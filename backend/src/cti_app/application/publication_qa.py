@@ -9,6 +9,7 @@ from typing import Any
 
 from cti_app.application.brief_publication_builder import build_brief_publication_document_v5
 from cti_app.application.edition_classification import is_brief
+from cti_app.application.production_brief_synthesis import brief_month_precision_date
 from cti_app.application.publication_builder import (
     build_publication_document_v4,
     build_publication_document_v5,
@@ -705,7 +706,7 @@ def qa_publication_v7(
         and publication.base_publication.infrastructure_graph is None
     )
     checks["dated_sourced_timeline"] = all(
-        entry.event_date is not None
+        (entry.event_date is not None or brief_month_precision_date(entry.date_text) is not None)
         and entry.evidence_refs
         and all(
             ref.source_document_id in {source.source_document_id for source in document.sources}
