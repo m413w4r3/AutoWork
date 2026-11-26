@@ -3260,8 +3260,18 @@ class ProductionSynthesisRevisionService:
             validate_editorial_enrichment(
                 rebased, extraction=extraction, synthesis=revised_synthesis
             )
+            from cti_app.application.editorial_workspace.service import (
+                EditorialWorkspaceService,
+            )
+
+            workspace_record = await EditorialWorkspaceService(
+                uow_factory=cast(Any, self._synthesis._uow_factory),
+                artifact_store=self._synthesis._artifact_store,
+            ).snapshot_record_in_uow(uow, context.snapshot.subject_id)
+            if workspace_record.synthesis_artifact_id != synthesis_artifact.id:
+                raise ValueError("editorial_rebase_workspace_synthesis_mismatch")
             evidence_pack = build_editorial_enrichment_evidence_pack(
-                context.snapshot, extraction, revised_synthesis, projection
+                context.snapshot, extraction, revised_synthesis, projection, workspace_record
             )
             new_evidence_hash = editorial_enrichment_evidence_pack_hash(evidence_pack)
             projection_hash = projection.projection_hash if projection is not None else None
