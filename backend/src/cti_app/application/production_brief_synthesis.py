@@ -30,7 +30,7 @@ from cti_app.domain.production_synthesis import (
 )
 from cti_app.domain.wire_markers import contains_wire_marker_line
 
-BRIEF_SYNTHESIS_PROMPT_VERSION = "brief-synthesis-v1-french-grounded-chronology"
+BRIEF_SYNTHESIS_PROMPT_VERSION = "brief-synthesis-v2-lead-evidence-menu"
 BRIEF_TIMELINE_POLICY_VERSION = (
     "brief-timeline-v4-narrative-cited-relevance-ranked-publication-fallback"
 )
@@ -94,6 +94,14 @@ def build_brief_synthesis_prompt(
         "Place tous les paragraphes de synthèse dans LEAD. N'ajoute aucune SECTION.",
         "N'invente aucun fait, aucune date, aucun lien causal ni aucune attribution.",
         "Chaque paragraphe doit citer les handles E exacts qui étayent ses affirmations.",
+        (
+            "Dans LEAD, cite uniquement les handles fact/event du CURRENT EVIDENCE PACK "
+            "et les handles explicitement listés sous RESERVES / CONTRADICTIONS."
+        ),
+        (
+            "N'utilise pas les handles des candidats techniques qui ne figurent pas dans ces "
+            "blocs; remplace-les par une preuve autorisée ou supprime le claim."
+        ),
         "Présente les attributions comme des hypothèses lorsqu'elles ne sont pas confirmées.",
         "Attribue explicitement à leur source les réserves, contradictions et limites.",
         (
