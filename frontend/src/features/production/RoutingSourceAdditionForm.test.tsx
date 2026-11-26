@@ -3,19 +3,26 @@ import {
   QueryClientProvider,
   useQueryClient,
 } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../../api/editions";
+import { archiveManualSourceContent } from "../../api/collection";
 import {
   acquireSourceAddition,
   promoteSubjectSourceAdditions,
   recordSourceAdditionCandidate,
   redecideSubjectProductionRouting,
   selectSourceAddition,
+  rebuildSubjectReferences,
 } from "../../api/production";
 import { RoutingSourceAdditionForm } from "./RoutingSourceAdditionForm";
+
+vi.mock("../../api/collection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/collection")>()),
+  archiveManualSourceContent: vi.fn(),
+}));
 
 vi.mock("../../api/production", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/production")>();
@@ -26,6 +33,7 @@ vi.mock("../../api/production", async (importOriginal) => {
     recordSourceAdditionCandidate: vi.fn(),
     redecideSubjectProductionRouting: vi.fn(),
     selectSourceAddition: vi.fn(),
+    rebuildSubjectReferences: vi.fn(),
     usePromoteSubjectSourceAdditions: (subjectId: string) => {
       const queryClient = useQueryClient();
       return {
@@ -303,6 +311,68 @@ describe("RoutingSourceAdditionForm", () => {
     });
   });
 
+  it("archives an existing collection then rebuilds references without source addition calls", async () => {
+    vi.mocked(archiveManualSourceContent).mockResolvedValue({} as never);
+    vi.mocked(rebuildSubjectReferences).mockResolvedValue({
+      references_artifact_id: "artifact-refs",
+      changed: true,
+      restored_source_count: 1,
+      recommended_retry_stage: "extraction",
+    });
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RoutingSourceAdditionForm
+          subjectId="subject-1"
+          productionRunId="run-1"
+          initialUrl="https://example.test/page"
+          mode="content"
+          collectionId="collection-1"
+          requireManualFile
+        />
+      </QueryClientProvider>,
+    );
+    const file = new File(["<html>page</html>"], "page.html", {
+      type: "text/html",
+    });
+    await user.upload(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+      file,
+    );
+    fireEvent.submit(
+      screen
+        .getByRole("button", { name: "Envoyer le contenu" })
+        .closest("form")!,
+    );
+    expect(archiveManualSourceContent).toHaveBeenCalled();
+    expect(
+      await screen.findByText(/Page archivée ; références reconstruites/),
+    ).toBeInTheDocument();
+    expect(archiveManualSourceContent).toHaveBeenCalledWith(
+      "subject-1",
+      "collection-1",
+      {
+        content: file,
+        declaredMimeType: "text/html",
+        finalUrl: "https://example.test/page",
+      },
+    );
+    expect(rebuildSubjectReferences).toHaveBeenCalledWith("subject-1", {
+      resume: true,
+    });
+    expect(recordSourceAdditionCandidate).not.toHaveBeenCalled();
+    expect(selectSourceAddition).not.toHaveBeenCalled();
+    expect(acquireSourceAddition).not.toHaveBeenCalled();
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith({
+      queryKey: ["production", "subject-1"],
+    });
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith({
+      queryKey: ["production-repairs", "subject-1"],
+    });
+  });
+
   it("keeps the URL after a collection refusal and retries with a new request id and file", async () => {
     let requestIndex = 0;
     vi.stubGlobal("crypto", {
@@ -395,8 +465,22 @@ describe("RoutingSourceAdditionForm", () => {
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
     await user.type(screen.getByLabelText("URL"), "https://example.test");
     await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
+    expect(await screen.findByText("Stale")).toBeInTheDocument();
+  });
+
+  it("shows an API detail message in place of the generic error", async () => {
+    vi.mocked(recordSourceAdditionCandidate).mockRejectedValue(
+      new ApiError("Fallback", "conflict", 409, {
+        code: "production_reconciliation_required",
+        message: "Réconciliation requise.",
+      }),
+    );
+    const user = userEvent.setup();
+    renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
+    await user.type(screen.getByLabelText("URL"), "https://example.test");
+    await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
     expect(
-      await screen.findByText("La situation a changé, rechargez la page."),
+      await screen.findByText("Réconciliation requise."),
     ).toBeInTheDocument();
   });
 });

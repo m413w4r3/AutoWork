@@ -239,6 +239,27 @@ export interface ProductionRoutingSource {
   human_waiver_path?: "not_consumed_by_routing" | "consumed_by_routing";
 }
 
+export interface SubjectProductionRepairIssue {
+  repair_key: string;
+  collection_id: string | null;
+  repair_state: string;
+  recommended_action: string;
+}
+
+export interface SubjectProductionRepairs {
+  subject_id: string;
+  supplemental_source_issues: SubjectProductionRepairIssue[];
+}
+
+export interface RebuildSubjectReferencesResult {
+  references_artifact_id: string;
+  changed: boolean;
+  restored_source_count: number;
+  recommended_retry_stage: string;
+  resume?: Record<string, unknown>;
+  resume_error?: { code?: string; message?: string } | null;
+}
+
 export interface ProductionRoutingProjection {
   decision_id?: string;
   decision_hash?: string;
@@ -1433,6 +1454,28 @@ export async function getSubjectProduction(
   subjectId: string,
 ): Promise<ProductionStatus | null> {
   return requestOrNull(`/api/subjects/${subjectId}/production`);
+}
+
+export async function getSubjectProductionRepairs(
+  subjectId: string,
+): Promise<SubjectProductionRepairs> {
+  return request(
+    `/api/subjects/${encodeURIComponent(subjectId)}/production/repairs`,
+  );
+}
+
+export async function rebuildSubjectReferences(
+  subjectId: string,
+  input: { resume: boolean },
+): Promise<RebuildSubjectReferencesResult> {
+  return request(
+    `/api/subjects/${encodeURIComponent(subjectId)}/production/repairs/rebuild-references`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
 }
 
 export async function getSubjectProductionRuns(

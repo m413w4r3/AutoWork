@@ -1,12 +1,15 @@
 import { useState, type FormEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { ApiError } from "../../api/editions";
+import { archiveManualSourceContent } from "../../api/collection";
 import {
   acquireSourceAddition,
   recordSourceAdditionCandidate,
   usePromoteSubjectSourceAdditions,
   useRedecideSubjectProductionRouting,
   selectSourceAddition,
+  rebuildSubjectReferences,
   type SubjectProductionRoutingRedecisionRequest,
 } from "../../api/production";
 
@@ -24,8 +27,16 @@ function isHttpUrl(value: string): boolean {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof ApiError && error.status === 409) {
-    return "La situation a changé, rechargez la page.";
+  if (error instanceof ApiError) {
+    const detailMessage = error.details?.message;
+    const detailCode = error.details?.code;
+    const display =
+      typeof detailMessage === "string"
+        ? detailMessage
+        : typeof detailCode === "string"
+          ? detailCode
+          : error.message;
+    return display.replace(/\p{Cc}/gu, " ").slice(0, 400);
   }
   return error instanceof Error
     ? error.message
@@ -60,6 +71,7 @@ export function RoutingSourceAdditionForm({
   initialTier = "core",
   initialEditorialRole = "primary",
   requireManualFile = false,
+  collectionId,
   mode = "replacement",
   onCancel,
 }: {
@@ -69,6 +81,7 @@ export function RoutingSourceAdditionForm({
   initialTier?: SourceTier;
   initialEditorialRole?: EditorialRole;
   requireManualFile?: boolean;
+  collectionId?: string;
   mode?: "content" | "replacement";
   onCancel?: () => void;
 }) {
@@ -81,6 +94,7 @@ export function RoutingSourceAdditionForm({
   const [pending, setPending] = useState(false);
   const [resumeRequest, setResumeRequest] =
     useState<SubjectProductionRoutingRedecisionRequest | null>(null);
+  const queryClient = useQueryClient();
 
   const currentSubjectId = subjectId ?? "";
   const promoteMutation = usePromoteSubjectSourceAdditions(currentSubjectId);
@@ -95,8 +109,8 @@ export function RoutingSourceAdditionForm({
       setStatus("Saisissez une URL http ou https valide.");
       return;
     }
-    const runId = productionRunId;
-    if (!runId) {
+    const runId = productionRunId ?? "";
+    if (!runId && mode !== "content") {
       setStatus("L’identifiant du run est indisponible.");
       return;
     }
@@ -109,8 +123,44 @@ export function RoutingSourceAdditionForm({
       url: candidateUrl,
     };
     setPending(true);
-    setStatus("Enregistrement de la source…");
+    setStatus(
+      mode === "content"
+        ? "Archivage de la page…"
+        : "Enregistrement de la source…",
+    );
     try {
+      if (mode === "content") {
+        if (!collectionId || !manualFile) {
+          setStatus("Le fichier ou la collection à réparer est indisponible.");
+          return;
+        }
+        await archiveManualSourceContent(currentSubjectId, collectionId, {
+          content: manualFile,
+          declaredMimeType: manualFile.type || "text/html",
+          finalUrl: candidateUrl,
+        });
+        const rebuilt = await rebuildSubjectReferences(currentSubjectId, {
+          resume: true,
+        });
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: ["production", currentSubjectId],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ["production-repairs", currentSubjectId],
+          }),
+        ]);
+        setStatus(
+          rebuilt.resume_error
+            ? "Page archivée et références reconstruites, mais la reprise a échoué : relancez la production."
+            : "Page archivée ; références reconstruites, la production reprend à l’extraction.",
+        );
+        return;
+      }
+      if (!runId) {
+        setStatus("L’identifiant du run est indisponible.");
+        return;
+      }
       await recordSourceAdditionCandidate(currentSubjectId, {
         ...request,
         origin: manualFile ? "manual_archive" : "operator_url",
