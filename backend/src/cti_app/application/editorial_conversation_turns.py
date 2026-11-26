@@ -47,7 +47,30 @@ if TYPE_CHECKING:
     from cti_app.domain.production_synthesis import ExtractionEvidenceRefV1
     from cti_app.domain.publication_kind import PublicationKind
 
-EDITORIAL_DISCUSSION_PROMPT_VERSION = "6"
+EDITORIAL_DISCUSSION_PROMPT_VERSION = "7"
+MAX_EDITORIAL_HISTORY_MESSAGES = 20
+MAX_EDITORIAL_HISTORY_CHARS = 16_000
+
+
+def bound_editorial_discussion_history(
+    history: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """Keep the newest 20 history messages and at most 16,000 text characters.
+
+    When the character budget cuts through a message, preserve its ending and
+    discard the oldest characters first. Current evidence and the new user
+    instruction are outside this conversation-history budget.
+    """
+    recent = history[-MAX_EDITORIAL_HISTORY_MESSAGES:]
+    remaining = MAX_EDITORIAL_HISTORY_CHARS
+    bounded: list[tuple[str, str]] = []
+    for speaker, text in reversed(recent):
+        if remaining == 0:
+            break
+        kept_text = text[-remaining:]
+        bounded.append((speaker, kept_text))
+        remaining -= len(kept_text)
+    return tuple(reversed(bounded))
 
 
 class EditorialDiscussionObjective(StrEnum):
@@ -110,12 +133,15 @@ def _editorial_discussion_data(
     context: EditorialDiscussionContext,
     objective: EditorialDiscussionObjective,
 ) -> _EditorialDiscussionData:
+    bounded_history = bound_editorial_discussion_history(context.history)
     data: _EditorialDiscussionData = {
         "section_title": context.section_title,
         "block_text": context.block_text,
         "adjacent_paragraphs": list(context.adjacent_paragraphs),
         "admitted_evidence": list(context.admitted_evidence),
-        "history": [{"speaker": speaker, "text": text} for speaker, text in context.history],
+        "history": [
+            {"speaker": speaker, "text": text} for speaker, text in bounded_history
+        ],
         "current_instruction": message,
     }
     if objective is EditorialDiscussionObjective.PROPOSAL:

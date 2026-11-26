@@ -135,7 +135,6 @@ class EditorialThreadWorker:
                 if (
                     parent is None
                     or parent.status is not ConversationTurnStatus.SUCCEEDED
-                    or not parent.external_turn_id
                 ):
                     await self._close_reconciliation(job_id, record.thread.id, lease_token)
                     return None
@@ -204,6 +203,7 @@ class EditorialThreadWorker:
                 mode=mode,
                 external_llm_allowed=current.external_llm_allowed,
                 web_search=False,
+                stateless_external=True,
                 idempotency_key=turn_idempotency_key,
                 correlation_id=str(job_id),
                 context_subject_id=record.thread.origin.subject_id,

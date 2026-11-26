@@ -332,12 +332,16 @@ async def submit_editorial_turn(
             raise ConversationPolicyError(
                 "Le transport Conversation API OpenAI natif n'est pas encore configuré"
             )
+        stateless_purpose_allowed = conversation.purpose is ConversationPurpose.PIVOT_RESEARCH or (
+            conversation.purpose is ConversationPurpose.EDITORIAL_DISCUSSION
+            and editorial_turn is not None
+        )
         if stateless_external and (
             conversation.transport is not ConversationTransport.CHATGPT_BRIDGE
-            or conversation.purpose is not ConversationPurpose.PIVOT_RESEARCH
+            or not stateless_purpose_allowed
         ):
             raise ConversationPolicyError(
-                "Le transport stateless est réservé aux tours Bridge d'investigation"
+                "Le transport stateless est réservé aux tours Bridge d'investigation ou éditoriaux"
             )
         if mode is ConversationMode.CONTINUE and conversation.transport not in {
             ConversationTransport.CHATGPT_BRIDGE,

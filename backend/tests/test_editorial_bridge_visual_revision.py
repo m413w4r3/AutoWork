@@ -1118,7 +1118,7 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
         operations=("rewrite_chart", "update_visual_caption"),
     )
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "6"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "7"
     data = _editorial_discussion_data(
         "Corrige le graphique.", discussion_context, EditorialDiscussionObjective.PROPOSAL
     )

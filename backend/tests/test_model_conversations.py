@@ -267,7 +267,17 @@ class _ScriptedBridgeAdapter:
         del output_schema
         self.calls.append(request)
         context = request.conversation
-        assert context is not None
+        conversation_result = (
+            ConversationResult(
+                id=str(context.id),
+                mode=context.mode,
+                external_locator="https://chatgpt.com/?temporary-chat=true",
+                turn_id=self._turn_id,
+                verified=True,
+            )
+            if context is not None
+            else None
+        )
         return AdapterResult(
             status=AdapterResultStatus.COMPLETED,
             provider=self.provider,
@@ -275,13 +285,7 @@ class _ScriptedBridgeAdapter:
             actual_model_version=self.requested_model,
             usage=ModelUsage(input_tokens=3, output_tokens=5, total_tokens=8),
             output_text=self._answer,
-            conversation=ConversationResult(
-                id=str(context.id),
-                mode=context.mode,
-                external_locator="https://chatgpt.com/?temporary-chat=true",
-                turn_id=self._turn_id,
-                verified=True,
-            ),
+            conversation=conversation_result,
         )
 
     async def resume(
