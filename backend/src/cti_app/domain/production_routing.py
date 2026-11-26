@@ -473,6 +473,30 @@ def _brief_feasibility_diagnostics(
     )
 
 
+def critical_source_omission_diagnostics(
+    extraction: ProductionExtractionV1,
+    *,
+    existing_source_urls: frozenset[str] = frozenset(),
+) -> tuple[RoutingCriticalSourceDiagnosticV1, ...]:
+    """Build the CORE omission diagnostics before source repair resolution."""
+    return tuple(
+        RoutingCriticalSourceDiagnosticV1(
+            source_id=None,
+            source_url=omission.canonical_url,
+            failure_code=(omission.error_code or omission.reason.value),
+            tier=omission.tier.value,
+            criticality=ProductionSourceCriticality.CRITICAL,
+            criticality_reason=ProductionSourceCriticalityReason.CORE_TIER.value,
+            policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+            omission_collection_state=omission.collection_state,
+            omission_error_code=omission.error_code,
+        )
+        for omission in extraction.omitted_sources
+        if omission.tier is ProductionReferenceTier.CORE
+        and omission.canonical_url not in existing_source_urls
+    )
+
+
 def decide_publication_routing(
     *,
     production_run_id: UUID,
@@ -588,11 +612,6 @@ def decide_publication_routing(
         ):
             reason = RoutingReasonCode.PROVENANCE_MISMATCH
         diagnostics_by_url = {diagnostic.source_url for diagnostic in diagnostics}
-        core_omissions = tuple(
-            omission
-            for omission in extraction.omitted_sources
-            if omission.tier is ProductionReferenceTier.CORE
-        )
         diagnostics = tuple(
             replace(
                 diagnostic,
@@ -612,20 +631,9 @@ def decide_publication_routing(
             else diagnostic
             for diagnostic in diagnostics
         )
-        omission_diagnostics = tuple(
-            RoutingCriticalSourceDiagnosticV1(
-                source_id=None,
-                source_url=omission.canonical_url,
-                failure_code=(omission.error_code or omission.reason.value),
-                tier=omission.tier.value,
-                criticality=ProductionSourceCriticality.CRITICAL,
-                criticality_reason=ProductionSourceCriticalityReason.CORE_TIER.value,
-                policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
-                omission_collection_state=omission.collection_state,
-                omission_error_code=omission.error_code,
-            )
-            for omission in core_omissions
-            if omission.canonical_url not in diagnostics_by_url
+        omission_diagnostics = critical_source_omission_diagnostics(
+            extraction,
+            existing_source_urls=frozenset(diagnostics_by_url),
         )
         alternative_sources = tuple(
             source

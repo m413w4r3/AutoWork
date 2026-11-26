@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cti_app.application import production_routing as production_routing_app
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.application.production_references import production_reference_corpus_to_json
 from cti_app.application.production_repair_keys import (
     repair_key_for_source_extraction_failure,
     repair_key_for_supplemental_source,
@@ -58,6 +60,7 @@ from cti_app.domain.production_extraction import (
     ProductionExtractionV1,
     ProductionSourceExtractionV1,
     production_extraction_hashes,
+    production_extraction_to_json,
 )
 from cti_app.domain.production_references import (
     PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
@@ -2438,6 +2441,214 @@ async def test_historical_v2_critical_source_missing_route_can_be_redecided(monk
     assert run.routing_decision_id == decision.decision_id
     assert run.version == 8
     assert uow.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_redecision_loads_references_and_binds_unarchived_core_omission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(production_routing_app, "load_legitimate_services", lambda: _SERVICES)
+    source_url = "https://core.example/unarchived-reference"
+    omission = ProductionExtractionOmissionV1(
+        canonical_url=source_url,
+        tier=ProductionReferenceTier.CORE,
+        collection_state=CollectionState.BLOCKED,
+        reason=ProductionExtractionOmissionReason.REFERENCE_NOT_ELIGIBLE,
+        error_code=None,
+    )
+    extraction = _extraction(events=(_dated_event(),), omitted_sources=(omission,))
+    projection = _projection(extraction)
+    corpus = ProductionReferenceCorpusV1(
+        schema_version=1,
+        subject_id=SUBJECT_ID,
+        research_date=date(2026, 11, 1),
+        production_input_hash="b" * 64,
+        research_status=ProductionReferenceResearchStatus.COMPLETED,
+        sources=(
+            ProductionReferenceSourceV1(
+                canonical_url=source_url,
+                tier=ProductionReferenceTier.CORE,
+                kind=ProductionReferenceKind.PUBLICATION,
+                role=SourceRole.PRIMARY,
+                title="Core report",
+                publisher="Publisher",
+                published_at=None,
+                source_collection_id=None,
+                source_document_id=None,
+                discovery_candidate_ids=(),
+                collection_state=CollectionState.BLOCKED,
+                content_sha256=None,
+                relevance_reason=None,
+                proposed_by_model=False,
+                eligible_for_extraction=False,
+                editorial_role=ProductionEditorialRole.PRIMARY,
+            ),
+        ),
+        warnings=(),
+    )
+
+    class _CanonicalCatalog:
+        def __init__(self) -> None:
+            self.contents: dict[UUID, bytes] = {}
+            self.reads: list[UUID] = []
+
+        async def ingest(self, source, *, logical_bucket: str, mime_type: str):
+            del logical_bucket, mime_type
+            blob_id = uuid4()
+            self.contents[blob_id] = source.read()
+            return SimpleNamespace(id=blob_id)
+
+        async def read(self, blob_id: UUID, *, max_bytes: int | None = None) -> bytes:
+            del max_bytes
+            self.reads.append(blob_id)
+            return self.contents[blob_id]
+
+    catalog = _CanonicalCatalog()
+    artifact_store = ProductionArtifactStore(cast(Any, catalog))
+    extraction_blob_id = await artifact_store.put_json(
+        production_extraction_to_json(extraction), bucket="test-canonical"
+    )
+    relevance_blob_id = await artifact_store.put_json(
+        relevance_projection_to_json(projection), bucket="test-canonical"
+    )
+    references_blob_id = await artifact_store.put_json(
+        production_reference_corpus_to_json(corpus), bucket="test-canonical"
+    )
+
+    def _artifact(
+        stage: ProductionArtifactStage, blob_id: UUID, input_hash: str
+    ) -> ProductionArtifact:
+        return ProductionArtifact(
+            production_run_id=RUN_ID,
+            subject_id=SUBJECT_ID,
+            stage=stage,
+            version=1,
+            input_hash=input_hash,
+            canonical_blob_id=blob_id,
+            status=ProductionArtifactStatus.VERIFIED,
+            metadata={"deterministic_verification": {"source_loss_diagnostics": []}},
+        )
+
+    extraction_artifact = _artifact(
+        ProductionArtifactStage.EXTRACTION,
+        extraction_blob_id,
+        production_extraction_hashes(extraction)[0],
+    )
+    relevance_artifact = _artifact(
+        ProductionArtifactStage.RELEVANCE_PROJECTION,
+        relevance_blob_id,
+        projection.input_hash,
+    )
+    references_artifact = _artifact(
+        ProductionArtifactStage.REFERENCES,
+        references_blob_id,
+        "c" * 64,
+    )
+    unbound_route = _inputs(
+        extraction,
+        projection,
+        extraction_artifact=extraction_artifact,
+        projection_artifact=relevance_artifact,
+    )
+    run = SimpleNamespace(
+        id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        edition_id=uuid4(),
+        version=4,
+        pipeline_generation=0,
+        routing_decision_id=unbound_route.decision_id,
+    )
+
+    artifacts_by_stage = {
+        ProductionArtifactStage.EXTRACTION.value: extraction_artifact,
+        ProductionArtifactStage.RELEVANCE_PROJECTION.value: relevance_artifact,
+        ProductionArtifactStage.REFERENCES.value: references_artifact,
+    }
+
+    class _RoutingRepository:
+        def __init__(self) -> None:
+            self.rows = {unbound_route.decision_id: unbound_route}
+
+        async def get(self, decision_id: UUID):
+            return self.rows.get(decision_id)
+
+        async def append_and_adopt(self, decision, *, expected_version: int):
+            assert expected_version == 4
+            self.rows[decision.decision_id] = decision
+            run.routing_decision_id = decision.decision_id
+            run.version += 1
+            return decision
+
+    class _Uow:
+        def __init__(self) -> None:
+            self.production_runs = SimpleNamespace(
+                get_for_update=lambda _run_id: _async_result(run)
+            )
+            self.production_routing_decisions = _RoutingRepository()
+            self.production_artifacts = SimpleNamespace(
+                get_current=lambda _run_id, stage: _async_result(artifacts_by_stage.get(stage))
+            )
+            self.blobs = SimpleNamespace(
+                get=lambda blob_id: _async_result(
+                    SimpleNamespace(
+                        descriptor=SimpleNamespace(
+                            sha256=hashlib.sha256(catalog.contents[blob_id]).hexdigest()
+                        )
+                    )
+                )
+            )
+            self.production_repair_decisions = SimpleNamespace(
+                effective_decisions=lambda *_args: _async_result(())
+            )
+            self.source_collections = SimpleNamespace(
+                get_by_canonical_url=lambda *_args: _async_result(
+                    SimpleNamespace(
+                        state=CollectionState.BLOCKED,
+                        failure_reason_code="access_blocked",
+                    )
+                )
+            )
+            self.production_input_snapshots = SimpleNamespace(
+                get_by_run=lambda _run_id: _async_result(None)
+            )
+
+        async def commit(self) -> None:
+            return None
+
+    uow = _Uow()
+
+    class _Context:
+        async def __aenter__(self):
+            return uow
+
+        async def __aexit__(self, *_args):
+            return None
+
+    decision = await redecide_production_routing(
+        uow_factory=lambda: _Context(),
+        artifact_store=artifact_store,
+        production_run_id=RUN_ID,
+        expected_routing_decision_id=unbound_route.decision_id,
+        expected_decision_hash=unbound_route.decision_hash,
+        expected_pipeline_generation=0,
+        expected_run_version=4,
+        decided_at=NOW,
+    )
+
+    (diagnostic,) = decision.critical_source_diagnostics
+    assert diagnostic.source_url == source_url
+    assert diagnostic.failure_code == "reference_not_eligible"
+    assert diagnostic.repair_key == repair_key_for_supplemental_source(
+        edition_id=run.edition_id,
+        subject_id=SUBJECT_ID,
+        source_url=source_url,
+    )
+    assert diagnostic.observed_artifact_id == references_artifact.id
+    assert diagnostic.waiver_unavailable_reason is None
+    assert decision.input_hash != unbound_route.input_hash
+    assert references_blob_id in catalog.reads
+    assert run.routing_decision_id == decision.decision_id
+    assert run.version == 5
 
 
 async def _async_result(value):

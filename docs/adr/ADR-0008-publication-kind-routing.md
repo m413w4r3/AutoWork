@@ -33,6 +33,8 @@ ARTICLE ou BRIEF après un arrêt de revue dû au routage, le run reprend à
 `RELEVANCE_PROJECTION` dans la même génération, après validation des fences de
 batch, afin de conserver les fences des décisions humaines.
 
+Le hash d'entrée canonique inclut le JSON complet des diagnostics résolus, dont `repair_key` et `waiver_unavailable_reason`, afin qu'un changement de liaison crée une nouvelle clé d'idempotence.
+
 ## Contexte
 
 ADR-0006 fait de V4 le contrat unique, rejette un branchement « brève » et fige

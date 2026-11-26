@@ -60,6 +60,7 @@ from cti_app.domain.production_routing import (
     RoutingRemainingControlCode,
     RoutingStatus,
     RoutingWaiverUnavailableReason,
+    critical_source_omission_diagnostics,
     decide_publication_routing,
 )
 from cti_app.infrastructure.legitimate_services import load_legitimate_services
@@ -254,6 +255,14 @@ async def decide_production_routing_in_uow(
         artifact_store=artifact_store,
         run_id=run.id,
     )
+    if isinstance(extraction_input.payload, ProductionExtractionV1):
+        diagnostics = (
+            *diagnostics,
+            *critical_source_omission_diagnostics(
+                extraction_input.payload,
+                existing_source_urls=frozenset(item.source_url for item in diagnostics),
+            ),
+        )
     if diagnostics:
         references_artifact, reference_corpus = await _load_reference_corpus(
             uow=uow,
