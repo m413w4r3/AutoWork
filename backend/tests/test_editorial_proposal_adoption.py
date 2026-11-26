@@ -1160,10 +1160,14 @@ async def test_persisted_routing_decision_hash_mismatch_keeps_writer_fence_stric
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placement_changed", [False, True])
+@pytest.mark.parametrize(
+    ("synthesis_rebase", "placement_changed"),
+    [(False, False), (False, True), (True, False)],
+)
 async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_candidate_core(
     monkeypatch: pytest.MonkeyPatch,
     placement_changed: bool,
+    synthesis_rebase: bool,
 ) -> None:
     from cti_app.application.editorial_proposal_adoption_inputs import (
         ProductionEditorialProposalAdoptionInputs,
@@ -1171,18 +1175,30 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
     )
     from cti_app.application.editorial_workspace.registry import resolve_occurrence
     from cti_app.application.production_editorial_enrichment import (
+        EditorialEnrichmentRevisionConflictError,
         EditorialEnrichmentV1,
         EnrichmentPlacementKind,
         EnrichmentPlacementProposalV1,
+        build_editorial_enrichment_evidence_pack,
         build_editorial_figure_catalog,
+        compute_editorial_enrichment_input_hash,
+        editorial_enrichment_evidence_pack_hash,
         parse_editorial_enrichment_proposal_wire,
     )
     from cti_app.application.production_stages import EditorialEnrichmentService
     from cti_app.application.production_synthesis import SynthesisAccessPolicyV1
+    from cti_app.application.production_synthesis_revision import (
+        ProductionSynthesisRevisionService,
+        _RevisionContext,
+    )
     from cti_app.domain.editorial_workspace import (
         EditorialSourceStage,
     )
     from cti_app.domain.production import ProductionArtifactStatus
+    from cti_app.domain.production_editorial_revision import (
+        TargetedEditorialRevisionPlacement,
+        TargetedEditorialRevisionPlacementKind,
+    )
     from cti_app.domain.production_synthesis import production_synthesis_to_json
     from tests.test_production_editorial_enrichment_application import (
         _RecordingGateway,
@@ -1191,10 +1207,180 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
     )
     from tests.test_production_enrichment_candidate_core import _validated_table_patch
 
+    gateway = _RecordingGateway(
+        AssertionError("revision and adoption must not call the model")
+    )
     harness = await _revision_harness(
         monkeypatch,
-        _RecordingGateway(AssertionError("adoption must not call the model")),
+        gateway,
     )
+    if synthesis_rebase:
+        from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
+
+        async with harness.service._enrichment._uow_factory() as old_workspace_uow:
+            await EditorialWorkspaceService(
+                uow_factory=harness.service._enrichment._uow_factory,
+                artifact_store=harness.world.store,
+            ).snapshot_record_in_uow(old_workspace_uow, harness.world.snapshot.subject_id)
+        old_synthesis = harness.world.synthesis
+        old_synthesis_artifact = harness.world.synthesis_artifact
+        revised_synthesis = replace(old_synthesis, title=f"Revised {old_synthesis.title}")
+        revised_synthesis_payload = production_synthesis_to_json(revised_synthesis)
+        revised_synthesis_artifact = replace(
+            old_synthesis_artifact,
+            id=uuid4(),
+            version=old_synthesis_artifact.version + 1,
+            input_hash="d" * 64,
+            canonical_blob_id=harness.world.store.put(revised_synthesis_payload),
+        )
+        harness.artifacts.artifacts.append(revised_synthesis_artifact)
+        harness.world.synthesis = revised_synthesis
+        harness.world.synthesis_artifact = revised_synthesis_artifact
+        harness.world.workspace.artifacts = (revised_synthesis_artifact,)
+        publication_artifact = next(
+            item
+            for item in harness.artifacts.artifacts
+            if item.stage is ProductionArtifactStage.PUBLICATION
+        )
+        rebase_service = ProductionSynthesisRevisionService(
+            synthesis_service=cast(
+                Any,
+                SimpleNamespace(
+                    _artifact_store=harness.world.store,
+                    _uow_factory=harness.service._enrichment._uow_factory,
+                ),
+            ),
+            synthesis_persistence=cast(Any, object()),
+            enrichment_persistence=harness.service._persistence,
+            publication_render_service=None,
+        )
+        context = _RevisionContext(
+            run=harness.world.run,
+            snapshot=harness.world.snapshot,
+            base_artifact=old_synthesis_artifact,
+            base_payload=production_synthesis_to_json(old_synthesis),
+            references_artifact=harness.reference_artifact,
+            extraction_artifact=harness.world.extraction_artifact,
+            projection_artifact=None,
+            publication_artifact=publication_artifact,
+            effective_repair_decisions=(),
+            publication_kind=PublicationKind.BRIEF,
+        )
+        async with harness.service._enrichment._uow_factory() as uow:
+            revision_artifact, rebased_enrichment = (
+                await rebase_service._rebase_enrichment_if_valid(
+                    context=context,
+                    extraction=harness.world.extraction,
+                    projection=None,
+                    revised_synthesis=revised_synthesis,
+                    synthesis_artifact=revised_synthesis_artifact,
+                    access_policy_hash=str(harness.base.metadata["access_policy_hash"]),
+                    uow=uow,
+                )
+            )
+            await uow.commit()
+        assert revision_artifact is not None and rebased_enrichment is not None
+        assert "revision_rebase" in revision_artifact.metadata
+        harness.base = revision_artifact
+        harness.base_payload = await harness.world.store.read_json(
+            revision_artifact.canonical_blob_id
+        )
+        harness.base_sha256 = hashlib.sha256(
+            await harness.world.store.read_bytes(revision_artifact.canonical_blob_id)
+        ).hexdigest()
+        harness.input_hash = revision_artifact.input_hash
+        async with harness.service._enrichment._uow_factory() as workspace_uow:
+            current_workspace_record = await EditorialWorkspaceService(
+                uow_factory=harness.service._enrichment._uow_factory,
+                artifact_store=harness.world.store,
+            ).snapshot_record_in_uow(workspace_uow, harness.world.snapshot.subject_id)
+        harness.evidence_pack = build_editorial_enrichment_evidence_pack(
+            harness.world.snapshot,
+            harness.world.extraction,
+            revised_synthesis,
+            workspace_record=current_workspace_record,
+        )
+        workspace_hash = editorial_enrichment_evidence_pack_hash(harness.evidence_pack)
+        assert revision_artifact.metadata["evidence_pack_hash"] == workspace_hash
+        workspace_input_hash = compute_editorial_enrichment_input_hash(
+            extraction=harness.world.extraction,
+            synthesis=revised_synthesis,
+            evidence_pack_hash=workspace_hash,
+            access_policy_hash=str(revision_artifact.metadata["access_policy_hash"]),
+            projection_hash=None,
+            source_figure_inventory_hash=str(
+                revision_artifact.metadata["source_figure_inventory_hash"]
+            ),
+            resource_search_enabled=False,
+        )
+
+        legacy_pack = build_editorial_enrichment_evidence_pack(
+            harness.world.snapshot,
+            harness.world.extraction,
+            revised_synthesis,
+        )
+        legacy_hash = editorial_enrichment_evidence_pack_hash(legacy_pack)
+        legacy_input_hash = compute_editorial_enrichment_input_hash(
+            extraction=harness.world.extraction,
+            synthesis=revised_synthesis,
+            evidence_pack_hash=legacy_hash,
+            access_policy_hash=str(revision_artifact.metadata["access_policy_hash"]),
+            projection_hash=None,
+            source_figure_inventory_hash=str(
+                revision_artifact.metadata["source_figure_inventory_hash"]
+            ),
+            resource_search_enabled=False,
+        )
+        revision_rebase = dict(revision_artifact.metadata["revision_rebase"])
+        revision_rebase["evidence_pack_hash"] = legacy_hash
+        legacy_metadata = {
+            **revision_artifact.metadata,
+            "evidence_pack_hash": legacy_hash,
+            "revision_rebase": revision_rebase,
+        }
+        legacy_base = replace(
+            revision_artifact,
+            input_hash=legacy_input_hash,
+            metadata=legacy_metadata,
+        )
+        harness.artifacts.artifacts = [
+            legacy_base if item.id == revision_artifact.id else item
+            for item in harness.artifacts.artifacts
+        ]
+        harness.base = legacy_base
+        harness.input_hash = legacy_input_hash
+        compatibility_fence = await harness.service._validate_input_fence(
+            snapshot=harness.world.snapshot,
+            base_artifact=legacy_base,
+            extraction_artifact=harness.world.extraction_artifact,
+            projection_artifact=None,
+            synthesis_artifact=revised_synthesis_artifact,
+            extraction=harness.world.extraction,
+            projection=None,
+            synthesis=revised_synthesis,
+            read_only_media=True,
+        )
+        assert compatibility_fence.evidence_pack_hash == workspace_hash
+        assert compatibility_fence.accepted_base_input_hash == legacy_input_hash
+        invalid_hash = "f" * 64
+        assert invalid_hash not in {workspace_hash, legacy_hash}
+        stale_base = replace(
+            legacy_base,
+            metadata={**legacy_base.metadata, "evidence_pack_hash": invalid_hash},
+        )
+        with pytest.raises(EditorialEnrichmentRevisionConflictError):
+            await harness.service._validate_input_fence(
+                snapshot=harness.world.snapshot,
+                base_artifact=stale_base,
+                extraction_artifact=harness.world.extraction_artifact,
+                projection_artifact=None,
+                synthesis_artifact=revised_synthesis_artifact,
+                extraction=harness.world.extraction,
+                projection=None,
+                synthesis=revised_synthesis,
+                read_only_media=True,
+            )
+
     validated_patch = await _validated_table_patch(harness)
     base_enrichment = editorial_enrichment_from_json(harness.base_payload)
     assert isinstance(base_enrichment, EditorialEnrichmentV1)
@@ -1212,27 +1398,55 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
     base_bytes = await harness.world.store.read_bytes(harness.base.canonical_blob_id)
     run = harness.world.run
     subject_id = harness.world.snapshot.subject_id
-    occurrence_id = uuid4()
     actor_id = uuid4()
+    if synthesis_rebase:
+        from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
 
-    target = TargetedEditorialRevisionTarget(
-        kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
-        element_kind=EditorialEnrichmentElementKind.TABLE,
-        element_key="tools_table",
-    )
+        async with harness.service._enrichment._uow_factory() as workspace_uow:
+            current_workspace_record = await EditorialWorkspaceService(
+                uow_factory=harness.service._enrichment._uow_factory,
+                artifact_store=harness.world.store,
+            ).snapshot_record_in_uow(workspace_uow, subject_id)
+        entry = next(
+            item
+            for item in current_workspace_record.block_registry
+            if item.block_id == anchor_block_id
+        )
+        occurrence_id = anchor_block_id
+        before_hash = entry.content_sha256
+        operation = TargetedEditorialRevisionOperation.CREATE_TABLE
+        target = TargetedEditorialRevisionTarget(
+            kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+            element_kind=EditorialEnrichmentElementKind.TABLE,
+            element_key=None,
+            placement=TargetedEditorialRevisionPlacement(
+                kind=TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH,
+                anchor_block_id=anchor_block_id,
+            ),
+        )
+    else:
+        occurrence_id = uuid4()
+        before_hash = hashlib.sha256(
+            ProductionArtifactStore.canonical_json_bytes(
+                {"value": harness.base_payload["tables"][0]}
+            )
+        ).hexdigest()
+        entry = BlockRegistryEntry(
+            block_id=occurrence_id,
+            kind=EditorialBlockKind.TABLE,
+            parent_block_id=None,
+            position=0,
+            content_sha256=before_hash,
+            source_stage=EditorialSourceStage.EDITORIAL_ENRICHMENT,
+            structural_pointer="/tables/0",
+        )
+        operation = TargetedEditorialRevisionOperation.REWRITE_TABLE
+        target = TargetedEditorialRevisionTarget(
+            kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+            element_kind=EditorialEnrichmentElementKind.TABLE,
+            element_key="tools_table",
+        )
     target_id = _target_id(target)
-    before_hash = hashlib.sha256(
-        ProductionArtifactStore.canonical_json_bytes({"value": harness.base_payload["tables"][0]})
-    ).hexdigest()
-    entry = BlockRegistryEntry(
-        block_id=occurrence_id,
-        kind=EditorialBlockKind.TABLE,
-        parent_block_id=None,
-        position=0,
-        content_sha256=before_hash,
-        source_stage=EditorialSourceStage.EDITORIAL_ENRICHMENT,
-        structural_pointer="/tables/0",
-    )
     snapshot = WorkspaceSnapshotRecord(
         snapshot_id=uuid4(),
         subject_id=subject_id,
@@ -1264,19 +1478,43 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
     resolution = resolve_occurrence(snapshot, occurrence_id)
     workspace = _MemoryWorkspace(resolution)
     enrichment_patch = parsed_patch.proposal
-    if placement_changed:
-        changed_table = enrichment_patch.tables[0].model_copy(
+    if synthesis_rebase:
+        inserted_purpose = enrichment_patch.tables[0].purpose.model_copy(
             update={
-                "placement": EnrichmentPlacementProposalV1(
-                    kind=EnrichmentPlacementKind.AFTER_SECTION,
-                    section_index=0,
-                )
+                "question": "What documented role is attributed to the named tool?",
+                "comprehension_gain": (
+                    "This added table pairs the named tool with its documented role."
+                ),
             }
         )
-        enrichment_patch = enrichment_patch.model_copy(update={"tables": (changed_table,)})
+        inserted_table = enrichment_patch.tables[0].model_copy(
+            update={
+                "key": "adopted_tools_table",
+                "purpose": inserted_purpose,
+                "placement": EnrichmentPlacementProposalV1(
+                    kind=EnrichmentPlacementKind.AFTER_PARAGRAPH,
+                    anchor_block_id=anchor_block_id,
+                ),
+            }
+        )
+        enrichment_patch = enrichment_patch.model_copy(update={"tables": (inserted_table,)})
+    else:
+        requested_placement = (
+            EnrichmentPlacementProposalV1(
+                kind=EnrichmentPlacementKind.AFTER_SECTION,
+                section_index=0,
+            )
+            if placement_changed
+            else enrichment_patch.tables[0].placement
+        )
+        if requested_placement != enrichment_patch.tables[0].placement:
+            changed_table = enrichment_patch.tables[0].model_copy(
+                update={"placement": requested_placement}
+            )
+            enrichment_patch = enrichment_patch.model_copy(update={"tables": (changed_table,)})
     patch_payload = {
         "schema_version": "editorial-patch-v1",
-        "operation": TargetedEditorialRevisionOperation.REWRITE_TABLE.value,
+        "operation": operation.value,
         "target": target.to_json(),
         "target_id": target_id,
         "occurrence_id": str(occurrence_id),
@@ -1303,7 +1541,7 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
         base_routing_hash=None,
         base_pin_hash=snapshot.workspace_pin_hash,
         target_id=target_id,
-        operation=TargetedEditorialRevisionOperation.REWRITE_TABLE.value,
+        operation=operation.value,
         before_hash=before_hash,
         patch_blob_ref=patch_blob.id,
         patch_sha256=patch_sha256,
@@ -1354,23 +1592,28 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
         inventory_hash=str(harness.base.metadata["source_figure_inventory_hash"]),
         figure_catalog=figure_catalog,
         input_hash=harness.input_hash,
+        accepted_base_input_hash=None,
     )
-    enrichment_loader = SimpleNamespace()
+    if synthesis_rebase:
+        enrichment_loader = harness.service._enrichment
+        revision_service = harness.service
+    else:
+        enrichment_loader = SimpleNamespace()
 
-    async def load_extraction(*_args: Any, **_kwargs: Any) -> Any:
-        return harness.world.extraction
+        async def load_extraction(*_args: Any, **_kwargs: Any) -> Any:
+            return harness.world.extraction
 
-    async def load_synthesis(*_args: Any, **_kwargs: Any) -> Any:
-        return harness.world.synthesis
+        async def load_synthesis(*_args: Any, **_kwargs: Any) -> Any:
+            return harness.world.synthesis
 
-    enrichment_loader._load_extraction = load_extraction
-    enrichment_loader._load_synthesis = load_synthesis
-    revision_service = SimpleNamespace()
+        enrichment_loader._load_extraction = load_extraction
+        enrichment_loader._load_synthesis = load_synthesis
+        revision_service = SimpleNamespace()
 
-    async def validate_input_fence(**_kwargs: Any) -> Any:
-        return fence
+        async def validate_input_fence(**_kwargs: Any) -> Any:
+            return fence
 
-    revision_service._validate_input_fence = validate_input_fence
+        revision_service._validate_input_fence = validate_input_fence
     inputs = ProductionEditorialProposalAdoptionInputs(
         uow_factory=fixture.factory,
         artifact_store=artifact_store,
@@ -1417,7 +1660,7 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
                 production_run_id=proposal.production_run_id,
                 subject_id=proposal.subject_id,
                 stage=stage,
-                version=2,
+                version=harness.base.version + 1,
                 input_hash=candidate.input_hash,
                 canonical_blob_id=blob.id,
                 status=ProductionArtifactStatus.VERIFIED,
@@ -1453,18 +1696,27 @@ async def test_simple_enrichment_table_adoption_uses_parsed_base_and_production_
 
     assert result.proposal.state is EditorialProposalState.ACCEPTED
     assert result.artifact.stage is ProductionArtifactStage.EDITORIAL_ENRICHMENT
-    assert result.artifact.version == 2
+    assert result.artifact.version == harness.base.version + 1
+    if synthesis_rebase:
+        assert result.artifact.input_hash == workspace_input_hash
     accepted_blob = fixture.factory.state.blobs[result.artifact.canonical_blob_id]
     adopted_payload = json.loads(
         fixture.blob_store.objects[
             (accepted_blob.descriptor.logical_bucket, accepted_blob.descriptor.sha256)
         ]
     )
-    assert adopted_payload["tables"][0]["title"] == validated_patch.tables[0].title
-    assert (
-        adopted_payload["tables"][0]["placement"] == harness.base_payload["tables"][0]["placement"]
+    adopted_table = next(
+        item
+        for item in adopted_payload["tables"]
+        if item["key"] == ("adopted_tools_table" if synthesis_rebase else "tools_table")
     )
-    assert result.snapshot.enrichment_version == 2
+    assert adopted_table["title"] == validated_patch.tables[0].title
+    if synthesis_rebase:
+        assert adopted_table["placement"]["kind"] == "after_paragraph"
+        assert adopted_table["placement"]["anchor_block_id"] == str(anchor_block_id)
+    else:
+        assert adopted_table["placement"] == harness.base_payload["tables"][0]["placement"]
+    assert result.snapshot.enrichment_version == result.artifact.version
 
 
 @pytest.mark.asyncio

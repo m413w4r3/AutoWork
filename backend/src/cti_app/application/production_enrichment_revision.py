@@ -149,6 +149,7 @@ class _EditorialEnrichmentRevisionFence:
     inventory_hash: str | None
     input_hash: str
     workspace_record: Any
+    accepted_base_input_hash: str | None = None
 
 
 class _ReadOnlyWorkspaceSnapshotRepository:
@@ -330,13 +331,91 @@ class ProductionEditorialEnrichmentRevisionService:
                 "The editorial workspace registry does not match the current synthesis"
             ) from exc
         evidence_pack_hash = editorial_enrichment_evidence_pack_hash(evidence_pack)
+        rebase_marker = base_artifact.metadata.get("revision_rebase")
         legacy_evidence_pack = (
             build_editorial_enrichment_evidence_pack(snapshot, extraction, synthesis, projection)
-            if base_enrichment.schema_version < 9
-            else evidence_pack
+            if base_enrichment.schema_version < 9 or isinstance(rebase_marker, Mapping)
+            else None
         )
-        if not lineage_rebased and base_artifact.metadata.get("evidence_pack_hash") != (
+        legacy_evidence_pack_hash = (
             editorial_enrichment_evidence_pack_hash(legacy_evidence_pack)
+            if legacy_evidence_pack is not None
+            else None
+        )
+        accepted_evidence_pack_hashes = (
+            {legacy_evidence_pack_hash}
+            if base_enrichment.schema_version < 9 and legacy_evidence_pack_hash is not None
+            else {evidence_pack_hash}
+        )
+        recognized_synthesis_rebase = False
+        # Preserve the v8 artifact contract: its evidence digest omits the
+        # workspace registry. New v9+ artifacts and synthesis rebases use the
+        # workspace-aware digest below.
+        if (
+            base_enrichment.schema_version >= 9
+            and isinstance(rebase_marker, Mapping)
+            and legacy_evidence_pack_hash is not None
+        ):
+            stored_evidence_hash = base_artifact.metadata.get("evidence_pack_hash")
+            source_inventory_hash = base_artifact.metadata.get("source_figure_inventory_hash")
+            expected_legacy_input_hash = compute_editorial_enrichment_input_hash(
+                extraction=extraction,
+                synthesis=synthesis,
+                evidence_pack_hash=legacy_evidence_pack_hash,
+                access_policy_hash=str(base_artifact.metadata.get("access_policy_hash", "")),
+                projection_hash=projection_hash,
+                source_figure_inventory_hash=(
+                    source_inventory_hash if isinstance(source_inventory_hash, str) else None
+                ),
+                resource_search_enabled=self._enrichment._resource_search_enabled,
+            )
+            paragraph_anchor_ids = tuple(
+                item.placement.anchor_block_id
+                for items in (
+                    base_enrichment.tables,
+                    base_enrichment.diagrams,
+                    base_enrichment.charts,
+                    base_enrichment.source_figures,
+                )
+                for item in items
+                if item.placement.kind.value == "after_paragraph"
+            )
+            registered_anchor_ids = evidence_pack.registered_anchor_ids
+            anchors_match = not paragraph_anchor_ids or (
+                registered_anchor_ids is not None
+                and all(anchor_id in registered_anchor_ids for anchor_id in paragraph_anchor_ids)
+            )
+            source_artifact_id: UUID | None = None
+            try:
+                source_artifact_id = UUID(str(rebase_marker.get("from_artifact_id")))
+            except (TypeError, ValueError):
+                pass
+            source_artifact = None
+            if source_artifact_id is not None:
+                async with self._enrichment._uow_factory() as uow:
+                    source_artifact = await uow.production_artifacts.get(source_artifact_id)
+            recognized_synthesis_rebase = (
+                rebase_marker.get("anchor_validation") == "passed"
+                and rebase_marker.get("synthesis_artifact_id") == str(synthesis_artifact.id)
+                and rebase_marker.get("evidence_pack_hash") == stored_evidence_hash
+                and stored_evidence_hash == legacy_evidence_pack_hash
+                and base_artifact.input_hash == expected_legacy_input_hash
+                and base_artifact.metadata.get("extraction_hash") == extraction_hash
+                and base_artifact.metadata.get("synthesis_hash") == synthesis_hash
+                and base_artifact.metadata.get("relevance_projection_hash") == projection_hash
+                and anchors_match
+                and source_artifact is not None
+                and source_artifact.production_run_id == base_artifact.production_run_id
+                and source_artifact.stage is ProductionArtifactStage.EDITORIAL_ENRICHMENT
+                and source_artifact.version < base_artifact.version
+                and source_artifact.status is ProductionArtifactStatus.VERIFIED
+            )
+            if recognized_synthesis_rebase:
+                accepted_evidence_pack_hashes.add(legacy_evidence_pack_hash)
+        if (
+            not lineage_rebased
+            and base_artifact.metadata.get("evidence_pack_hash")
+            not in accepted_evidence_pack_hashes
         ):
             raise EditorialEnrichmentRevisionConflictError(
                 "The admitted evidence pack no longer matches the base artifact"
@@ -364,7 +443,11 @@ class ProductionEditorialEnrichmentRevisionService:
             source_figure_inventory_hash=inventory_hash,
             resource_search_enabled=self._enrichment._resource_search_enabled,
         )
-        if input_hash != base_artifact.input_hash and not lineage_rebased:
+        if (
+            input_hash != base_artifact.input_hash
+            and not lineage_rebased
+            and not recognized_synthesis_rebase
+        ):
             if not self._legacy_input_fence_matches(
                 base_artifact=base_artifact,
                 extraction=extraction,
@@ -385,6 +468,9 @@ class ProductionEditorialEnrichmentRevisionService:
             inventory_hash=inventory_hash,
             input_hash=input_hash,
             workspace_record=workspace_record,
+            accepted_base_input_hash=(
+                base_artifact.input_hash if recognized_synthesis_rebase else None
+            ),
         )
 
     @staticmethod

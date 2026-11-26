@@ -223,6 +223,7 @@ class EnrichmentCandidateInputs:
     element_key: str | None
     input_hash: str
     artifact_id: UUID
+    accepted_base_input_hash: str | None = None
     figure_catalog: tuple[ResolvedSourceFigureV1, ...] = ()
     validated_patch: EditorialEnrichmentV1 | None = None
     revised_enrichment: EditorialEnrichmentV1 | None = None
@@ -681,7 +682,10 @@ class EditorialProposalAdoptionService:
             raise EditorialProposalAdoptionError(
                 "proposal_base_stale", reason="fence:base_canonical_sha256"
             )
-        if enrichment_inputs.input_hash != proposal.base_input_hash:
+        if (
+            enrichment_inputs.input_hash != proposal.base_input_hash
+            and enrichment_inputs.accepted_base_input_hash != proposal.base_input_hash
+        ):
             raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:input_hash")
         if request.operation is not operation:
             raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:operation")
