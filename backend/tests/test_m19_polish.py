@@ -9,7 +9,10 @@ from uuid import UUID
 
 import pytest
 
-from cti_app.application.brief_publication_builder import wrap_publication_document_v7
+from cti_app.application.brief_publication_builder import (
+    BRIEF_ASSEMBLY_POLICY_VERSION,
+    wrap_publication_document_v7,
+)
 from cti_app.application.edition_typst_rendering import EditionTypstRenderer
 from cti_app.application.typst_render_execution import TypstRenderExecutor
 from cti_app.application.typst_rendering import (
@@ -629,3 +632,41 @@ def test_brief_timeline_policy_replays_legacy_and_projects_v4_for_both_renderers
         "14 octobre 2026",
         "16 octobre 2026",
     ]
+
+
+def test_current_brief_policy_renders_month_precision_without_inventing_a_day() -> None:
+    primary = replace(
+        _source(
+            _SOURCE_ID,
+            url="https://primary.example/report",
+            title="Primary report",
+            publisher="Primary Press",
+            published_at=None,
+        ),
+        editorial_role=ProductionEditorialRole.PRIMARY,
+    )
+    month_entry = PublicationTimelineEntryV1(
+        event_date=None,
+        date_text="April 2026",
+        text="The campaign began.",
+        evidence_refs=(_ref(_SOURCE_ID, "c"),),
+    )
+    brief = wrap_publication_document_v7(
+        _publication(sources=(primary,), timeline=(month_entry,)),
+        base_publication_artifact_id=UUID("20000000-0000-0000-0000-000000000005"),
+        publication_kind=PublicationKind.BRIEF,
+        routing_decision_hash="7" * 64,
+        routing_policy_version="test-v1",
+    )
+
+    model = project_publication_to_typst_model(
+        brief,
+        include_brief_chronology=True,
+        brief_timeline_policy_version=BRIEF_ASSEMBLY_POLICY_VERSION,
+    )
+    chronology = next(
+        section for section in model.content_sections if section["type"] == "chronology"
+    )
+
+    assert chronology["timeline"][0]["display_date"] == "April 2026"
+    assert len(chronology["timeline"]) == 1
