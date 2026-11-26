@@ -1,3 +1,4 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError, type EditionStatus } from "./editions";
 import type { EditorialReadOnlyReason } from "./editorialReadOnly";
 
@@ -222,11 +223,27 @@ export interface ProductionRoutingSource {
   acquisition_method?: string | null;
   collection_state?: string | null;
   error_code?: string | null;
-  remaining_control_code?: "human_review_required" | "no_routing_block";
-  human_waiver_path?: "not_consumed_by_routing";
+  repair_key?: string | null;
+  observed_artifact_id?: string | null;
+  observed_pipeline_generation?: number | null;
+  expected_effective_decision_id?: string | null;
+  repair_decision_id?: string | null;
+  repair_decision_actor_id?: string | null;
+  repair_decision_reason?: string | null;
+  waiver_unavailable_reason?:
+    | "no_current_repair_issue"
+    | "repair_issue_stale"
+    | "repair_issue_identity_mismatch"
+    | null;
+  remaining_control_code?: string;
+  human_waiver_path?: "not_consumed_by_routing" | "consumed_by_routing";
 }
 
 export interface ProductionRoutingProjection {
+  decision_id?: string;
+  decision_hash?: string;
+  pipeline_generation?: number;
+  run_version?: number;
   status: ProductionRoutingStatus;
   publication_kind: "article" | "brief" | null;
   reason_code: string | null;
@@ -1864,6 +1881,61 @@ export interface SourceAdditionCandidateRequest {
   kind?: string;
   role?: string;
   extraction_intent?: SourceAdditionExtractionIntent;
+  tier?: string;
+  editorial_role?: string;
+}
+
+export type ProductionRepairDecisionAction =
+  "include" | "exclude" | "replace" | "continue_without_source";
+
+export interface SubjectProductionRepairDecisionRequest {
+  action: ProductionRepairDecisionAction;
+  observed_artifact_id: string;
+  observed_pipeline_generation: number;
+  expected_effective_decision_id: string | null;
+  reason: string | null;
+  replacement_value?: string | null;
+}
+
+export interface SubjectProductionRoutingRedecisionRequest {
+  expected_routing_decision_id: string;
+  expected_decision_hash: string;
+  expected_pipeline_generation: number;
+  expected_run_version: number;
+}
+
+export interface SubjectProductionRoutingRedecisionResponse {
+  routing: ProductionRoutingProjection;
+  resumed: boolean;
+  resume: Record<string, unknown> | null;
+}
+
+export type SourceAdditionBaseArtifactStage =
+  "references" | "extraction" | "relevance_projection";
+
+export interface SourceAdditionBaseArtifact {
+  stage: SourceAdditionBaseArtifactStage;
+  artifact_id: string;
+  canonical_sha256: string;
+}
+
+export interface PromoteSubjectSourceAdditionsRequest {
+  production_run_id: string;
+  request_id: string;
+  expected_pipeline_generation: number;
+  base_artifacts: SourceAdditionBaseArtifact[];
+  manifest_hash: string;
+}
+
+export interface PromoteSubjectSourceAdditionsResponse {
+  production_run_id: string;
+  request_id: string;
+  source_additions_hash: string;
+  already_promoted: boolean;
+  routing: ProductionRoutingProjection | null;
+  resumed: boolean;
+  resume: Record<string, unknown> | null;
+  [key: string]: unknown;
 }
 
 export interface SourceAdditionSelectionRequest {
@@ -1884,6 +1956,20 @@ export interface SourceAdditionAcquireRequest {
   final_url?: string | null;
 }
 
+export interface SourceAdditionPromotionPlan {
+  production_run_id: string;
+  subject_id: string;
+  pipeline_generation: number;
+  source_additions_hash: string;
+  base_artifacts: Array<
+    SourceAdditionBaseArtifact & {
+      version: number;
+      input_hash: string;
+    }
+  >;
+  projected_artifacts: Array<Record<string, unknown>>;
+}
+
 export interface SourceAdditionOperationResponse {
   addition: Record<string, unknown>;
   model_calls?: number;
@@ -1894,6 +1980,10 @@ export interface SourceAdditionOperationResponse {
     reason: string;
     details: Record<string, string>;
   } | null;
+}
+
+export interface SourceAdditionAcquireResponse extends SourceAdditionOperationResponse {
+  promotion_plan?: SourceAdditionPromotionPlan | null;
 }
 
 export type TargetedEditorialRevisionTargetKind =
@@ -2089,7 +2179,7 @@ export async function selectSourceAddition(
 export async function acquireSourceAddition(
   subjectId: string,
   body: SourceAdditionAcquireRequest,
-): Promise<SourceAdditionOperationResponse> {
+): Promise<SourceAdditionAcquireResponse> {
   return request(
     `/api/subjects/${subjectId}/production/source-additions/acquire`,
     {
@@ -2098,6 +2188,101 @@ export async function acquireSourceAddition(
       body: JSON.stringify(body),
     },
   );
+}
+
+export async function decideSubjectProductionRepair(
+  subjectId: string,
+  repairKey: string,
+  body: SubjectProductionRepairDecisionRequest,
+): Promise<Record<string, unknown>> {
+  return request(
+    `/api/subjects/${encodeURIComponent(subjectId)}/production/repairs/${encodeURIComponent(repairKey)}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function redecideSubjectProductionRouting(
+  subjectId: string,
+  body: SubjectProductionRoutingRedecisionRequest,
+): Promise<SubjectProductionRoutingRedecisionResponse> {
+  return request(
+    `/api/subjects/${encodeURIComponent(subjectId)}/production/routing/redecide`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function promoteSubjectSourceAdditions(
+  subjectId: string,
+  body: PromoteSubjectSourceAdditionsRequest,
+): Promise<PromoteSubjectSourceAdditionsResponse> {
+  return request(
+    `/api/subjects/${encodeURIComponent(subjectId)}/production/source-additions/promote`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+const subjectProductionMutationQueryKeys = (subjectId: string) =>
+  [
+    ["production", subjectId],
+    ["production-runs", subjectId],
+    ["subject-production", subjectId],
+    ["subject-production-runs", subjectId],
+  ] as const;
+
+function invalidateSubjectProductionMutationQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  subjectId: string,
+): Promise<void[]> {
+  return Promise.all(
+    subjectProductionMutationQueryKeys(subjectId).map((queryKey) =>
+      queryClient.invalidateQueries({ queryKey }),
+    ),
+  );
+}
+
+export function useDecideSubjectProductionRepair(
+  subjectId: string,
+  repairKey: string,
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: SubjectProductionRepairDecisionRequest) =>
+      decideSubjectProductionRepair(subjectId, repairKey, body),
+    onSuccess: () =>
+      invalidateSubjectProductionMutationQueries(queryClient, subjectId),
+  });
+}
+
+export function useRedecideSubjectProductionRouting(subjectId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: SubjectProductionRoutingRedecisionRequest) =>
+      redecideSubjectProductionRouting(subjectId, body),
+    onSuccess: () =>
+      invalidateSubjectProductionMutationQueries(queryClient, subjectId),
+  });
+}
+
+export function usePromoteSubjectSourceAdditions(subjectId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: PromoteSubjectSourceAdditionsRequest) =>
+      promoteSubjectSourceAdditions(subjectId, body),
+    onSuccess: () =>
+      invalidateSubjectProductionMutationQueries(queryClient, subjectId),
+  });
 }
 
 export async function previewTargetedEditorialRevision(

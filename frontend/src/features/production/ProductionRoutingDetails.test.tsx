@@ -1,5 +1,7 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   ProductionRoutingProjection,
@@ -45,11 +47,449 @@ function routingSource(
   };
 }
 
+const routingFences = {
+  decision_id: "routing-decision-1",
+  decision_hash: "hash-1",
+  pipeline_generation: 7,
+  run_version: 3,
+};
+
+function renderWithSubjectId(
+  source: ProductionRoutingSource,
+  overrides: Partial<ProductionRoutingProjection> = {},
+) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <ProductionRoutingDetails
+        subjectId="subject-1"
+        routing={routing({
+          status: "needs_review",
+          publication_kind: null,
+          reason_code: "critical_source_inaccessible",
+          sources: [source],
+          ...overrides,
+        })}
+      />
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
 describe("ProductionRoutingDetails", () => {
   it("indicates that the format is undetermined when no routing decision exists", () => {
     render(<ProductionRoutingDetails />);
 
     expect(screen.getByText("Format : à déterminer")).toBeInTheDocument();
+  });
+
+  it("only shows the source waiver action when a subject id is provided", () => {
+    const source = routingSource({
+      repair_key: "repair-1",
+      observed_artifact_id: "artifact-1",
+      observed_pipeline_generation: 4,
+    });
+    const routingWithSource = routing({
+      status: "needs_review",
+      publication_kind: null,
+      reason_code: "critical_source_inaccessible",
+      sources: [source],
+    });
+
+    const { unmount } = render(
+      <ProductionRoutingDetails routing={routingWithSource} />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Écarter cette source du routage",
+      }),
+    ).not.toBeInTheDocument();
+
+    unmount();
+    renderWithSubjectId(source);
+    expect(
+      screen.getByRole("button", {
+        name: "Écarter cette source du routage",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("requires a trimmed reason and sends the expected waiver decision", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderWithSubjectId(
+      routingSource({
+        repair_key: "repair-1",
+        observed_artifact_id: "artifact-1",
+        observed_pipeline_generation: 4,
+        expected_effective_decision_id: "decision-1",
+      }),
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Écarter cette source du routage",
+      }),
+    );
+    const reason = screen.getByLabelText("Motif");
+    expect(reason).toHaveAttribute("required");
+    expect(reason).toHaveAttribute("maxLength", "500");
+    await user.type(reason, "   ");
+    await user.click(screen.getByRole("button", { name: "Confirmer" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("motif est requis");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await user.clear(reason);
+    await user.type(reason, "  Source non exploitable  ");
+    await user.click(screen.getByRole("button", { name: "Confirmer" }));
+
+    expect(
+      await screen.findByText("Décision enregistrée."),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, request] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(request.body as string)).toEqual({
+      action: "continue_without_source",
+      observed_artifact_id: "artifact-1",
+      observed_pipeline_generation: 4,
+      expected_effective_decision_id: "decision-1",
+      reason: "Source non exploitable",
+    });
+  });
+
+  it("shows rerouting only with a subject, a review status, and all routing fences", () => {
+    const eligibleRouting = routing({
+      ...routingFences,
+      status: "needs_review",
+      publication_kind: null,
+    });
+    const { unmount } = render(
+      <ProductionRoutingDetails routing={eligibleRouting} />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Relancer le routage" }),
+    ).not.toBeInTheDocument();
+
+    unmount();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount: unmountFenced } = render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={eligibleRouting}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByRole("button", { name: "Relancer le routage" }),
+    ).toBeInTheDocument();
+    unmountFenced();
+    render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={routing({ ...routingFences })}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Relancer le routage" }),
+    ).not.toBeInTheDocument();
+    client.clear();
+  });
+
+  it("does not show rerouting when a routing fence is missing", () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={{
+            ...routing({ status: "needs_review", ...routingFences }),
+            run_version: undefined,
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Relancer le routage" }),
+    ).not.toBeInTheDocument();
+    client.clear();
+  });
+
+  it("sends the routing fences and reports a resumed decided route", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        routing: routing({ status: "decided", publication_kind: "article" }),
+        resumed: true,
+        resume: {},
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderWithSubjectId(routingSource(), routingFences);
+
+    await user.click(
+      screen.getByRole("button", { name: "Relancer le routage" }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Routage débloqué : format article. La production reprend.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, request] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(request.body as string)).toEqual({
+      expected_routing_decision_id: "routing-decision-1",
+      expected_decision_hash: "hash-1",
+      expected_pipeline_generation: 7,
+      expected_run_version: 3,
+    });
+  });
+
+  it("offers recovery after dispatch failure and retries with response routing fences", async () => {
+    const responseRouting = routing({
+      ...routingFences,
+      decision_id: "new-decision",
+      decision_hash: "new-hash",
+      pipeline_generation: 8,
+      run_version: 4,
+      status: "decided",
+      publication_kind: "article",
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          routing: responseRouting,
+          resumed: false,
+          resume: { status: "dispatch_failed" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          routing: responseRouting,
+          resumed: true,
+          resume: { status: "resumed" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderWithSubjectId(routingSource(), routingFences);
+
+    await user.click(
+      screen.getByRole("button", { name: "Relancer le routage" }),
+    );
+    expect(
+      await screen.findByText(
+        "Routage débloqué, mais la reprise n'a pas pu être lancée.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Relancer la reprise" }),
+    );
+    expect(
+      await screen.findByText("La production reprend."),
+    ).toBeInTheDocument();
+
+    const [, recoveryRequest] = fetchMock.mock.calls[1] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(recoveryRequest.body as string)).toEqual({
+      expected_routing_decision_id: "new-decision",
+      expected_decision_hash: "new-hash",
+      expected_pipeline_generation: 8,
+      expected_run_version: 4,
+    });
+    expect(
+      screen.queryByRole("button", { name: "Relancer la reprise" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reports when the route remains blocked", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          routing: routing({ status: "needs_review", publication_kind: null }),
+          resumed: false,
+          resume: null,
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderWithSubjectId(routingSource(), routingFences);
+
+    await user.click(
+      screen.getByRole("button", { name: "Relancer le routage" }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Le routage reste bloqué : vérifiez les sources restantes.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("maps a stale redecision conflict to the reload message", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json(
+          {
+            detail: {
+              code: "production_routing_redecision_stale",
+              message: "Stale routing",
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderWithSubjectId(routingSource(), routingFences);
+
+    await user.click(
+      screen.getByRole("button", { name: "Relancer le routage" }),
+    );
+
+    expect(
+      await screen.findByText("La situation a changé, rechargez la page."),
+    ).toBeInTheDocument();
+  });
+
+  it("automatically redecides once after recording a waiver", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(
+        Response.json({
+          routing: routing({ status: "decided", publication_kind: "brief" }),
+          resumed: false,
+          resume: null,
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderWithSubjectId(
+      routingSource({
+        repair_key: "repair-1",
+        observed_artifact_id: "artifact-1",
+        observed_pipeline_generation: 7,
+      }),
+      routingFences,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Écarter cette source du routage" }),
+    );
+    await user.type(screen.getByLabelText("Motif"), "Source non exploitable");
+    await user.click(screen.getByRole("button", { name: "Confirmer" }));
+
+    expect(
+      await screen.findByText(
+        "Routage débloqué : format brève. Relancez la production depuis l'onglet.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, redecisionRequest] = fetchMock.mock.calls[1] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(redecisionRequest.body as string)).toEqual({
+      expected_routing_decision_id: "routing-decision-1",
+      expected_decision_hash: "hash-1",
+      expected_pipeline_generation: 7,
+      expected_run_version: 3,
+    });
+  });
+
+  it.each([
+    [409, "Conflit côté API", "La situation a changé, rechargez la page."],
+    [422, "Raison refusée", "Raison refusée"],
+  ])(
+    "shows the appropriate API error for status %s",
+    async (status, apiMessage, expected) => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            Response.json({ detail: { message: apiMessage } }, { status }),
+          ),
+      );
+      const user = userEvent.setup();
+      renderWithSubjectId(
+        routingSource({
+          repair_key: "repair-1",
+          observed_artifact_id: "artifact-1",
+          observed_pipeline_generation: 4,
+        }),
+      );
+      await user.click(
+        screen.getByRole("button", {
+          name: "Écarter cette source du routage",
+        }),
+      );
+      await user.type(screen.getByLabelText("Motif"), "Source non exploitable");
+      await user.click(screen.getByRole("button", { name: "Confirmer" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+    },
+  );
+
+  it.each([
+    [
+      "no_current_repair_issue",
+      "Aucune décision possible : la source n’a pas de problème de réparation courant.",
+    ],
+    ["repair_issue_stale", "Diagnostic périmé : relancez le routage."],
+    [
+      "repair_issue_identity_mismatch",
+      "Identité de la source incohérente : relancez le routage.",
+    ],
+  ] as const)("explains unavailable waiver reason %s", (code, message) => {
+    renderWithSubjectId(routingSource({ waiver_unavailable_reason: code }));
+
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Écarter cette source du routage",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the recorded waiver actor and reason after routing consumed it", () => {
+    renderWithSubjectId(
+      routingSource({
+        human_waiver_path: "consumed_by_routing",
+        repair_decision_id: "repair-decision-1",
+        repair_decision_actor_id: "analyst-1",
+        repair_decision_reason: "Source non exploitable",
+        repair_key: "repair-1",
+        observed_artifact_id: "artifact-1",
+        observed_pipeline_generation: 4,
+      }),
+    );
+
+    expect(
+      screen.getByText("Écartée par analyst-1 : Source non exploitable"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Écarter cette source du routage",
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it.each([

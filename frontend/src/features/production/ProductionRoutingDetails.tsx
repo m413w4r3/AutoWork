@@ -1,8 +1,16 @@
+import { useState, type FormEvent } from "react";
+
+import { ApiError } from "../../api/editions";
 import type {
   ProductionRoutingProjection,
   ProductionRoutingSource,
 } from "../../api/production";
+import {
+  useDecideSubjectProductionRepair,
+  useRedecideSubjectProductionRouting,
+} from "../../api/production";
 import { safeHttpHref, sanitizeUrlForDisplay } from "../../urlDisplay";
+import { RoutingSourceAdditionForm } from "./RoutingSourceAdditionForm";
 
 function formatLabel(routing: ProductionRoutingProjection | undefined): string {
   if (!routing || routing.status === "not_yet") return "à déterminer";
@@ -218,10 +226,16 @@ function actionForReason(reasonCode: string | null): string {
 function ProductionRoutingSourceList({
   sources,
   reasonCode,
+  subjectId,
+  redecidePending = false,
+  onWaiverSuccess,
   warning = false,
 }: {
   sources: ProductionRoutingSource[];
   reasonCode: string | null;
+  subjectId?: string;
+  redecidePending?: boolean;
+  onWaiverSuccess?: () => Promise<string>;
   warning?: boolean;
 }) {
   return (
@@ -243,6 +257,14 @@ function ProductionRoutingSourceList({
             {warning
               ? warningSourceState(source)
               : sourceStateForReason(reasonCode, source)}
+            {!warning ? (
+              <ProductionRoutingRepairAction
+                source={source}
+                subjectId={subjectId}
+                redecidePending={redecidePending}
+                onWaiverSuccess={onWaiverSuccess}
+              />
+            ) : null}
           </li>
         );
       })}
@@ -250,7 +272,309 @@ function ProductionRoutingSourceList({
   );
 }
 
-function RoutingReview({ routing }: { routing: ProductionRoutingProjection }) {
+const waiverUnavailableMessages: Record<
+  NonNullable<ProductionRoutingSource["waiver_unavailable_reason"]>,
+  string
+> = {
+  no_current_repair_issue:
+    "Aucune décision possible : la source n’a pas de problème de réparation courant.",
+  repair_issue_stale: "Diagnostic périmé : relancez le routage.",
+  repair_issue_identity_mismatch:
+    "Identité de la source incohérente : relancez le routage.",
+};
+
+function ProductionRoutingRepairAction({
+  source,
+  subjectId,
+  redecidePending,
+  onWaiverSuccess,
+}: {
+  source: ProductionRoutingSource;
+  subjectId?: string;
+  redecidePending: boolean;
+  onWaiverSuccess?: () => Promise<string>;
+}) {
+  if (source.criticality !== "critical") return null;
+
+  const unavailableReason = source.waiver_unavailable_reason;
+  if (unavailableReason) {
+    return <p>{waiverUnavailableMessages[unavailableReason]}</p>;
+  }
+
+  if (
+    source.human_waiver_path === "consumed_by_routing" ||
+    source.repair_decision_id
+  ) {
+    return (
+      <p>
+        {`Écartée par ${source.repair_decision_actor_id ?? "un utilisateur"} : ${source.repair_decision_reason ?? "motif non renseigné"}`}
+      </p>
+    );
+  }
+
+  if (
+    !subjectId ||
+    !source.repair_key ||
+    !source.observed_artifact_id ||
+    source.observed_pipeline_generation === null ||
+    source.observed_pipeline_generation === undefined
+  ) {
+    return null;
+  }
+
+  return (
+    <ProductionRoutingRepairForm
+      source={source}
+      subjectId={subjectId}
+      redecidePending={redecidePending}
+      onWaiverSuccess={onWaiverSuccess}
+    />
+  );
+}
+
+function ProductionRoutingRepairForm({
+  source,
+  subjectId,
+  redecidePending,
+  onWaiverSuccess,
+}: {
+  source: ProductionRoutingSource;
+  subjectId: string;
+  redecidePending: boolean;
+  onWaiverSuccess?: () => Promise<string>;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState(false);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const repair = useDecideSubjectProductionRepair(
+    subjectId,
+    source.repair_key!,
+  );
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      setReasonError(true);
+      return;
+    }
+    setReasonError(false);
+    repair.mutate(
+      {
+        action: "continue_without_source",
+        observed_artifact_id: source.observed_artifact_id!,
+        observed_pipeline_generation: source.observed_pipeline_generation!,
+        expected_effective_decision_id:
+          source.expected_effective_decision_id ?? null,
+        reason: trimmedReason,
+      },
+      {
+        onSuccess: () => {
+          setIsOpen(false);
+          if (onWaiverSuccess) {
+            setSuccessMessage("Relance du routage en cours.");
+            void onWaiverSuccess().then(setSuccessMessage);
+          } else {
+            setSuccessMessage("Décision enregistrée.");
+          }
+        },
+      },
+    );
+  }
+
+  if (repair.isSuccess) {
+    return <p>{successMessage ?? "Décision enregistrée."}</p>;
+  }
+
+  const errorMessage =
+    repair.error instanceof ApiError && repair.error.status === 409
+      ? "La situation a changé, rechargez la page."
+      : repair.error?.message;
+
+  return (
+    <div>
+      {!isOpen ? (
+        <button
+          type="button"
+          disabled={redecidePending}
+          onClick={() => setIsOpen(true)}
+        >
+          Écarter cette source du routage
+        </button>
+      ) : (
+        <form onSubmit={submit}>
+          <label>
+            Motif
+            <textarea
+              required
+              maxLength={500}
+              value={reason}
+              onChange={(event) => setReason(event.currentTarget.value)}
+              aria-invalid={reasonError}
+              aria-describedby={reasonError ? "repair-reason-error" : undefined}
+            />
+          </label>
+          {reasonError ? (
+            <p id="repair-reason-error" role="alert">
+              Le motif est requis.
+            </p>
+          ) : null}
+          <button type="submit" disabled={repair.isPending || redecidePending}>
+            Confirmer
+          </button>
+          <button
+            type="button"
+            disabled={repair.isPending || redecidePending}
+            onClick={() => {
+              setIsOpen(false);
+              setReasonError(false);
+              repair.reset();
+            }}
+          >
+            Annuler
+          </button>
+        </form>
+      )}
+      {errorMessage ? <p role="alert">{errorMessage}</p> : null}
+    </div>
+  );
+}
+
+function RoutingReview({
+  routing,
+  subjectId,
+  productionRunId,
+}: {
+  routing: ProductionRoutingProjection;
+  subjectId?: string;
+  productionRunId?: string;
+}) {
+  return subjectId ? (
+    <RoutingReviewWithSubject
+      routing={routing}
+      subjectId={subjectId}
+      productionRunId={productionRunId}
+    />
+  ) : (
+    <RoutingReviewContent routing={routing} />
+  );
+}
+
+function RoutingReviewWithSubject({
+  routing,
+  subjectId,
+  productionRunId,
+}: {
+  routing: ProductionRoutingProjection;
+  subjectId: string;
+  productionRunId?: string;
+}) {
+  const redecideMutation = useRedecideSubjectProductionRouting(subjectId);
+  const [redecisionMessage, setRedecisionMessage] = useState<string | null>(
+    null,
+  );
+  const [resumeRouting, setResumeRouting] =
+    useState<ProductionRoutingProjection | null>(null);
+  const redecisionBody =
+    routing.decision_id &&
+    routing.decision_hash &&
+    routing.pipeline_generation !== undefined &&
+    routing.run_version !== undefined
+      ? {
+          expected_routing_decision_id: routing.decision_id,
+          expected_decision_hash: routing.decision_hash,
+          expected_pipeline_generation: routing.pipeline_generation,
+          expected_run_version: routing.run_version,
+        }
+      : null;
+
+  async function redecide(
+    showInReview = true,
+    retryRouting?: ProductionRoutingProjection,
+  ): Promise<string> {
+    const body = retryRouting
+      ? retryRouting.decision_id &&
+        retryRouting.decision_hash &&
+        retryRouting.pipeline_generation !== undefined &&
+        retryRouting.run_version !== undefined
+        ? {
+            expected_routing_decision_id: retryRouting.decision_id,
+            expected_decision_hash: retryRouting.decision_hash,
+            expected_pipeline_generation: retryRouting.pipeline_generation,
+            expected_run_version: retryRouting.run_version,
+          }
+        : null
+      : redecisionBody;
+    if (!body) return "La situation a changé, rechargez la page.";
+    if (showInReview) setRedecisionMessage(null);
+    try {
+      const result = await redecideMutation.mutateAsync(body);
+      const dispatchFailed = result.resume?.status === "dispatch_failed";
+      if (dispatchFailed) setResumeRouting(result.routing);
+      else if (retryRouting) setResumeRouting(null);
+      const message = dispatchFailed
+        ? "Routage débloqué, mais la reprise n'a pas pu être lancée."
+        : retryRouting
+          ? "La production reprend."
+          : result.routing.status === "decided"
+            ? `Routage débloqué : format ${result.routing.publication_kind === "article" ? "article" : "brève"}. ${result.resumed ? "La production reprend." : "Relancez la production depuis l'onglet."}`
+            : "Le routage reste bloqué : vérifiez les sources restantes.";
+      if (showInReview) setRedecisionMessage(message);
+      return message;
+    } catch (error) {
+      const message =
+        error instanceof ApiError && error.status === 409
+          ? "La situation a changé, rechargez la page."
+          : error instanceof Error
+            ? error.message
+            : "La production n’a pas pu être effectuée.";
+      if (showInReview) setRedecisionMessage(message);
+      return message;
+    }
+  }
+
+  return (
+    <RoutingReviewContent
+      routing={routing}
+      subjectId={subjectId}
+      productionRunId={productionRunId}
+      redecisionBodyAvailable={Boolean(redecisionBody)}
+      redecisionPending={redecideMutation.isPending}
+      redecisionMessage={redecisionMessage}
+      canRetryResume={Boolean(resumeRouting)}
+      onRedecide={() => void redecide()}
+      onRetryResume={() => {
+        if (resumeRouting) void redecide(true, resumeRouting);
+      }}
+      onWaiverSuccess={() => redecide(false)}
+    />
+  );
+}
+
+function RoutingReviewContent({
+  routing,
+  subjectId,
+  productionRunId,
+  redecisionBodyAvailable = false,
+  redecisionPending = false,
+  redecisionMessage,
+  canRetryResume = false,
+  onRedecide,
+  onRetryResume,
+  onWaiverSuccess,
+}: {
+  routing: ProductionRoutingProjection;
+  subjectId?: string;
+  productionRunId?: string;
+  redecisionBodyAvailable?: boolean;
+  redecisionPending?: boolean;
+  redecisionMessage?: string | null;
+  canRetryResume?: boolean;
+  onRedecide?: () => void;
+  onRetryResume?: () => void;
+  onWaiverSuccess?: () => Promise<string>;
+}) {
   const reasonCode = routing.reason_code;
   const chronologySources = routing.sources.filter(
     (source) => source.failure_code === "brief_chronology_source_undated",
@@ -283,6 +607,21 @@ function RoutingReview({ routing }: { routing: ProductionRoutingProjection }) {
       <p>
         <strong>Routage bloqué</strong> — {reviewCause(reasonCode)}
       </p>
+      {subjectId && redecisionBodyAvailable ? (
+        <button type="button" disabled={redecisionPending} onClick={onRedecide}>
+          Relancer le routage
+        </button>
+      ) : null}
+      {redecisionMessage ? <p role="status">{redecisionMessage}</p> : null}
+      {canRetryResume ? (
+        <button
+          type="button"
+          disabled={redecisionPending}
+          onClick={onRetryResume}
+        >
+          Relancer la reprise
+        </button>
+      ) : null}
       {reasonCode === "brief_evidence_chronology_missing" ? (
         chronologySources.length > 0 ? (
           <p>
@@ -310,6 +649,17 @@ function RoutingReview({ routing }: { routing: ProductionRoutingProjection }) {
         <ProductionRoutingSourceList
           sources={blockingSources}
           reasonCode={reasonCode}
+          subjectId={subjectId}
+          redecidePending={redecisionPending}
+          onWaiverSuccess={
+            redecisionBodyAvailable ? onWaiverSuccess : undefined
+          }
+        />
+      ) : null}
+      {subjectId ? (
+        <RoutingSourceAdditionForm
+          subjectId={subjectId}
+          productionRunId={productionRunId}
         />
       ) : null}
       {action ? <p>{action}</p> : null}
@@ -344,15 +694,23 @@ function RoutingReview({ routing }: { routing: ProductionRoutingProjection }) {
 
 export function ProductionRoutingDetails({
   routing,
+  subjectId,
+  productionRunId,
 }: {
   routing?: ProductionRoutingProjection | null;
+  subjectId?: string;
+  productionRunId?: string;
 }) {
   const confirmedCount = routing?.confirmed_ioc_count;
   return (
     <section className="production-routing" aria-label="Format de publication">
       <p>{`Format : ${formatLabel(routing ?? undefined)}`}</p>
       {routing?.status === "needs_review" ? (
-        <RoutingReview routing={routing} />
+        <RoutingReview
+          routing={routing}
+          subjectId={subjectId}
+          productionRunId={productionRunId}
+        />
       ) : null}
       <details>
         <summary>Détail diagnostic</summary>
