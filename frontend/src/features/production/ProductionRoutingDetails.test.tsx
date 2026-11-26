@@ -7,6 +7,7 @@ import type {
   ProductionRoutingProjection,
   ProductionRoutingSource,
 } from "../../api/production";
+import * as productionApi from "../../api/production";
 import { ProductionRoutingDetails } from "./ProductionRoutingDetails";
 
 function routing(
@@ -59,6 +60,13 @@ function renderWithSubjectId(
   source: ProductionRoutingSource,
   overrides: Partial<ProductionRoutingProjection> = {},
   productionRunId?: string,
+  repairIssueOverrides: Partial<{
+    source_url: string;
+    rebuild_required: boolean;
+    resolved: boolean;
+    recommended_action: string;
+    repair_state: string;
+  }> = {},
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -71,6 +79,8 @@ function renderWithSubjectId(
         collection_id: "collection-1",
         repair_state: "unarchived",
         recommended_action: "archive_manual_content",
+        source_url: source.source_url,
+        ...repairIssueOverrides,
       },
     ],
   });
@@ -91,7 +101,10 @@ function renderWithSubjectId(
   );
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("ProductionRoutingDetails", () => {
   it("indicates that the format is undetermined when no routing decision exists", () => {
@@ -150,6 +163,90 @@ describe("ProductionRoutingDetails", () => {
         name: "Remplacer par une autre source",
       }),
     ).toHaveLength(2);
+    expect(
+      screen.queryByText(/Du contenu a été archivé pour/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the subject-level rebuild notice and resumes production", async () => {
+    const user = userEvent.setup();
+    const rebuild = vi
+      .spyOn(productionApi, "rebuildSubjectReferences")
+      .mockResolvedValue({
+        references_artifact_id: "references-1",
+        changed: true,
+        restored_source_count: 1,
+        recommended_retry_stage: "extraction",
+        resume_error: null,
+      });
+    renderWithSubjectId(
+      routingSource({
+        repair_key: null,
+        waiver_unavailable_reason: "no_current_repair_issue",
+      }),
+      {},
+      undefined,
+      {
+        repair_state: "archived_pending_references",
+        recommended_action: "rebuild_references",
+      },
+    );
+
+    expect(
+      screen.getByText(
+        "Du contenu a été archivé pour 1 source : reconstruisez les références pour l’intégrer, puis la production reprendra.",
+      ),
+    ).toBeInTheDocument();
+    const notice = screen
+      .getByText(/Du contenu a été archivé pour 1 source/)
+      .closest("aside");
+    expect(notice).not.toBeNull();
+    expect(
+      within(notice as HTMLElement).getByRole("link", {
+        name: "source.example/report",
+      }),
+    ).toHaveAttribute("href", "https://source.example/report");
+    const rebuildButton = screen.getByRole("button", {
+      name: "Reconstruire les références et reprendre",
+    });
+    expect(rebuildButton).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Contenu archivé — en attente de reconstruction des références.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Aucune décision possible/),
+    ).not.toBeInTheDocument();
+
+    await user.click(rebuildButton);
+    expect(rebuild).toHaveBeenCalledWith("subject-1", { resume: true });
+    expect(
+      await screen.findByText(
+        "Références reconstruites ; la production reprend à l’extraction.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the rebuild notice for unresolved rebuild-required issues", () => {
+    renderWithSubjectId(routingSource(), {}, undefined, {
+      rebuild_required: true,
+      resolved: false,
+    });
+
+    expect(
+      screen.getByText(/Du contenu a été archivé pour 1 source/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "Reconstruire les références et reprendre",
+      }),
+    ).toBeInTheDocument();
   });
 
   it("prefills page content read-only and requires an uploaded file", async () => {

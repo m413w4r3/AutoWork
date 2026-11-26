@@ -263,8 +263,8 @@ function RebuildSubjectReferencesAction({ subjectId }: { subjectId: string }) {
       ]);
       setStatus(
         result.resume_error
-          ? "Page archivée et références reconstruites, mais la reprise a échoué : relancez la production."
-          : "Page archivée ; références reconstruites, la production reprend à l’extraction.",
+          ? "Références reconstruites, mais la reprise a échoué : relancez la production."
+          : "Références reconstruites ; la production reprend à l’extraction.",
       );
     } catch (error) {
       setStatus(apiErrorMessage(error));
@@ -290,6 +290,67 @@ function RebuildSubjectReferencesAction({ subjectId }: { subjectId: string }) {
   );
 }
 
+type RoutingRepairIssue = {
+  repair_key: string;
+  collection_id: string | null;
+  repair_state: string;
+  recommended_action: string;
+  source_url?: string;
+  rebuild_required?: boolean;
+  resolved?: boolean;
+};
+
+function requiresReferenceRebuild(issue: RoutingRepairIssue): boolean {
+  return (
+    issue.recommended_action === "rebuild_references" ||
+    (issue.rebuild_required === true && issue.resolved === false)
+  );
+}
+
+function PendingReferenceRebuildNotice({
+  subjectId,
+  issues,
+}: {
+  subjectId: string;
+  issues: RoutingRepairIssue[];
+}) {
+  return (
+    <aside
+      className="production-routing__review"
+      role="status"
+      style={{
+        padding: "0.75rem 1rem",
+        border: "1px solid #c98035",
+        borderRadius: "0.65rem",
+        background: "#fff8eb",
+      }}
+    >
+      <p>
+        Du contenu a été archivé pour {issues.length} source
+        {issues.length > 1 ? "s" : ""} : reconstruisez les références pour
+        l’intégrer, puis la production reprendra.
+      </p>
+      <ul>
+        {issues.map((issue) => {
+          const link = sourceLink(issue.source_url ?? "");
+          return (
+            <li key={issue.repair_key}>
+              {link.href ? (
+                <a href={link.href} rel="noreferrer" target="_blank">
+                  {link.label}
+                </a>
+              ) : (
+                link.label
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <RebuildSubjectReferencesAction subjectId={subjectId} />
+    </aside>
+  );
+}
+
 function ProductionRoutingSourceList({
   subjectId,
   ...props
@@ -302,38 +363,11 @@ function ProductionRoutingSourceList({
   onWaiverSuccess?: () => Promise<string>;
   onRowFormOpen?: () => void;
   warning?: boolean;
+  repairIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
 }) {
-  return subjectId ? (
-    <ProductionRoutingSourceListWithRepairs {...props} subjectId={subjectId} />
-  ) : (
-    <ProductionRoutingSourceListContent {...props} />
-  );
-}
-
-function ProductionRoutingSourceListWithRepairs({
-  subjectId,
-  ...props
-}: {
-  sources: ProductionRoutingSource[];
-  reasonCode: string | null;
-  subjectId: string;
-  productionRunId?: string;
-  redecidePending?: boolean;
-  onWaiverSuccess?: () => Promise<string>;
-  onRowFormOpen?: () => void;
-  warning?: boolean;
-}) {
-  const repairs = useQuery({
-    queryKey: ["production-repairs", subjectId],
-    queryFn: () => getSubjectProductionRepairs(subjectId),
-    staleTime: 30_000,
-  });
   return (
-    <ProductionRoutingSourceListContent
-      {...props}
-      subjectId={subjectId}
-      repairIssues={repairs.data?.supplemental_source_issues}
-    />
+    <ProductionRoutingSourceListContent {...props} subjectId={subjectId} />
   );
 }
 
@@ -347,6 +381,7 @@ function ProductionRoutingSourceListContent({
   onRowFormOpen,
   warning = false,
   repairIssues,
+  pendingReferenceUrls,
 }: {
   sources: ProductionRoutingSource[];
   reasonCode: string | null;
@@ -356,12 +391,8 @@ function ProductionRoutingSourceListContent({
   onWaiverSuccess?: () => Promise<string>;
   onRowFormOpen?: () => void;
   warning?: boolean;
-  repairIssues?: Array<{
-    repair_key: string;
-    collection_id: string | null;
-    repair_state: string;
-    recommended_action: string;
-  }>;
+  repairIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
 }) {
   const [openAddition, setOpenAddition] = useState<{
     sourceKey: string;
@@ -393,6 +424,9 @@ function ProductionRoutingSourceListContent({
               (issue) => issue.repair_key === source.repair_key,
             )
           : undefined;
+        const referenceRebuildPending = pendingReferenceUrls?.has(
+          source.source_url,
+        );
         return (
           <li key={sourceKey}>
             {link.href ? (
@@ -429,6 +463,7 @@ function ProductionRoutingSourceListContent({
                           <ProductionRoutingRepairAction
                             source={source}
                             subjectId={subjectId}
+                            pendingReferenceRebuild={referenceRebuildPending}
                             redecidePending={redecidePending}
                             onWaiverSuccess={onWaiverSuccess}
                             isOpen={false}
@@ -440,8 +475,8 @@ function ProductionRoutingSourceListContent({
                               }
                             }}
                           />
-                          {repairIssue?.recommended_action ===
-                          "rebuild_references" ? (
+                          {referenceRebuildPending ? null : repairIssue?.recommended_action ===
+                            "rebuild_references" ? (
                             <>
                               <p>
                                 Le contenu de cette page est archivé ; il reste
@@ -537,6 +572,7 @@ const waiverUnavailableMessages: Record<
 function ProductionRoutingRepairAction({
   source,
   subjectId,
+  pendingReferenceRebuild = false,
   redecidePending,
   onWaiverSuccess,
   isOpen = false,
@@ -544,6 +580,7 @@ function ProductionRoutingRepairAction({
 }: {
   source: ProductionRoutingSource;
   subjectId?: string;
+  pendingReferenceRebuild?: boolean;
   redecidePending: boolean;
   onWaiverSuccess?: () => Promise<string>;
   isOpen?: boolean;
@@ -555,7 +592,9 @@ function ProductionRoutingRepairAction({
   if (unavailableReason) {
     return (
       <p style={{ color: "var(--text-muted, #596579)" }}>
-        {waiverUnavailableMessages[unavailableReason]}
+        {pendingReferenceRebuild
+          ? "Contenu archivé — en attente de reconstruction des références."
+          : waiverUnavailableMessages[unavailableReason]}
       </p>
     );
   }
@@ -718,19 +757,29 @@ function RoutingReview({
   routing,
   subjectId,
   productionRunId,
+  repairIssues,
+  pendingReferenceUrls,
 }: {
   routing: ProductionRoutingProjection;
   subjectId?: string;
   productionRunId?: string;
+  repairIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
 }) {
   return subjectId ? (
     <RoutingReviewWithSubject
       routing={routing}
       subjectId={subjectId}
       productionRunId={productionRunId}
+      repairIssues={repairIssues}
+      pendingReferenceUrls={pendingReferenceUrls}
     />
   ) : (
-    <RoutingReviewContent routing={routing} />
+    <RoutingReviewContent
+      routing={routing}
+      repairIssues={repairIssues}
+      pendingReferenceUrls={pendingReferenceUrls}
+    />
   );
 }
 
@@ -738,10 +787,14 @@ function RoutingReviewWithSubject({
   routing,
   subjectId,
   productionRunId,
+  repairIssues,
+  pendingReferenceUrls,
 }: {
   routing: ProductionRoutingProjection;
   subjectId: string;
   productionRunId?: string;
+  repairIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
 }) {
   const redecideMutation = useRedecideSubjectProductionRouting(subjectId);
   const [redecisionMessage, setRedecisionMessage] = useState<string | null>(
@@ -807,6 +860,8 @@ function RoutingReviewWithSubject({
       routing={routing}
       subjectId={subjectId}
       productionRunId={productionRunId}
+      repairIssues={repairIssues}
+      pendingReferenceUrls={pendingReferenceUrls}
       redecisionBodyAvailable={Boolean(redecisionBody)}
       redecisionPending={redecideMutation.isPending}
       redecisionMessage={redecisionMessage}
@@ -825,6 +880,8 @@ function RoutingReviewContent({
   routing,
   subjectId,
   productionRunId,
+  repairIssues,
+  pendingReferenceUrls,
   redecisionBodyAvailable = false,
   redecisionPending = false,
   redecisionMessage,
@@ -837,6 +894,8 @@ function RoutingReviewContent({
   routing: ProductionRoutingProjection;
   subjectId?: string;
   productionRunId?: string;
+  repairIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
   redecisionBodyAvailable?: boolean;
   redecisionPending?: boolean;
   redecisionMessage?: string | null;
@@ -934,6 +993,8 @@ function RoutingReviewContent({
             redecisionBodyAvailable ? onWaiverSuccess : undefined
           }
           onRowFormOpen={onRowFormOpen}
+          repairIssues={repairIssues}
+          pendingReferenceUrls={pendingReferenceUrls}
         />
       ) : null}
       {hasSourceActions ? (
@@ -986,6 +1047,72 @@ export function ProductionRoutingDetails({
   subjectId?: string;
   productionRunId?: string;
 }) {
+  return subjectId ? (
+    <ProductionRoutingDetailsWithRepairs
+      routing={routing}
+      subjectId={subjectId}
+      productionRunId={productionRunId}
+    />
+  ) : (
+    <ProductionRoutingDetailsContent
+      routing={routing}
+      productionRunId={productionRunId}
+    />
+  );
+}
+
+function ProductionRoutingDetailsWithRepairs({
+  routing,
+  subjectId,
+  productionRunId,
+}: {
+  routing?: ProductionRoutingProjection | null;
+  subjectId: string;
+  productionRunId?: string;
+}) {
+  const repairs = useQuery({
+    queryKey: ["production-repairs", subjectId],
+    queryFn: () => getSubjectProductionRepairs(subjectId ?? ""),
+    enabled: Boolean(subjectId),
+    staleTime: 30_000,
+  });
+  const repairIssues: RoutingRepairIssue[] =
+    repairs.data?.supplemental_source_issues ?? [];
+  const pendingRebuildIssues = repairIssues.filter(
+    (issue) => requiresReferenceRebuild(issue) && Boolean(issue.source_url),
+  );
+  const pendingReferenceUrls = new Set(
+    pendingRebuildIssues.flatMap((issue) =>
+      issue.source_url ? [issue.source_url] : [],
+    ),
+  );
+  return (
+    <ProductionRoutingDetailsContent
+      routing={routing}
+      subjectId={subjectId}
+      productionRunId={productionRunId}
+      repairIssues={repairIssues}
+      pendingRebuildIssues={pendingRebuildIssues}
+      pendingReferenceUrls={pendingReferenceUrls}
+    />
+  );
+}
+
+function ProductionRoutingDetailsContent({
+  routing,
+  subjectId,
+  productionRunId,
+  repairIssues = [],
+  pendingRebuildIssues = [],
+  pendingReferenceUrls = new Set<string>(),
+}: {
+  routing?: ProductionRoutingProjection | null;
+  subjectId?: string;
+  productionRunId?: string;
+  repairIssues?: RoutingRepairIssue[];
+  pendingRebuildIssues?: RoutingRepairIssue[];
+  pendingReferenceUrls?: Set<string>;
+}) {
   const confirmedCount = routing?.confirmed_ioc_count;
   return (
     <section
@@ -994,6 +1121,12 @@ export function ProductionRoutingDetails({
       aria-labelledby="production-routing-heading"
     >
       <h3 id="production-routing-heading">Sources bloquant le routage</h3>
+      {subjectId && pendingRebuildIssues.length ? (
+        <PendingReferenceRebuildNotice
+          subjectId={subjectId}
+          issues={pendingRebuildIssues}
+        />
+      ) : null}
       {routing?.status === "needs_review" ? null : (
         <p>{`Format : ${formatLabel(routing ?? undefined)}`}</p>
       )}
@@ -1002,6 +1135,8 @@ export function ProductionRoutingDetails({
           routing={routing}
           subjectId={subjectId}
           productionRunId={productionRunId}
+          repairIssues={repairIssues}
+          pendingReferenceUrls={pendingReferenceUrls}
         />
       ) : null}
       <details>
