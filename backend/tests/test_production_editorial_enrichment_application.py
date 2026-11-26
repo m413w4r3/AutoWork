@@ -4608,6 +4608,8 @@ async def test_enabled_pipeline_archives_source_images_once_and_keeps_image_fail
     ).encode()
     source_blob_id = UUID(int=8801)
     image_blob_id = UUID(int=8802)
+    image_bytes = b"synthetic archived figure bytes"
+    image_sha256 = hashlib.sha256(image_bytes).hexdigest()
     source_document = replace(
         _document(),
         blob_id=source_blob_id,
@@ -4616,9 +4618,20 @@ async def test_enabled_pipeline_archives_source_images_once_and_keeps_image_fail
     )
     source_documents = _MemorySourceDocuments((source_document,))
     world.store.payloads[source_blob_id] = article_bytes
+    world.store.payloads[image_blob_id] = image_bytes
 
     class _SourceBlobRepository:
         async def get(self, blob_id: UUID) -> BlobRecord | None:
+            if blob_id == image_blob_id:
+                return BlobRecord(
+                    id=image_blob_id,
+                    descriptor=BlobDescriptor(
+                        sha256=image_sha256,
+                        size=len(image_bytes),
+                        mime_type="image/png",
+                        logical_bucket="test",
+                    ),
+                )
             if blob_id != source_blob_id:
                 return None
             return BlobRecord(
@@ -4680,11 +4693,11 @@ async def test_enabled_pipeline_archives_source_images_once_and_keeps_image_fail
                         status=SourceMediaStatus.ACCEPTED_FOR_REVIEW,
                         reason_code=SourceMediaReasonCode.ELIGIBLE_FOR_REVIEW,
                         blob_id=image_blob_id,
-                        sha256="f" * 64,
+                        sha256=image_sha256,
                         mime_type="image/png",
                         width=640,
                         height=400,
-                        byte_size=4096,
+                        byte_size=len(image_bytes),
                         dom_locator=observation.dom_locator,
                         requested_url=observation.requested_url,
                         final_url=image_url,
@@ -4733,7 +4746,11 @@ async def test_enabled_pipeline_archives_source_images_once_and_keeps_image_fail
         )
 
 
-async def test_source_figure_inventory_reads_archived_blobs_without_collection() -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper", ["none", "candidate_sha", "stored_bytes"])
+async def test_source_figure_inventory_verifies_candidate_archive_bytes_without_collection(
+    tamper: str,
+) -> None:
     world = _world(
         _RecordingGateway(lambda request: _succeeded_text(request, _empty_article_wire()))
     )
@@ -4770,6 +4787,13 @@ async def test_source_figure_inventory_reads_archived_blobs_without_collection()
     archive_store = _MemoryArtifactStore()
     archive_store.payloads[source_blob_id] = source_bytes
     archive_store.payloads[image_blob_id] = image_bytes
+    if tamper == "stored_bytes":
+        archive_store.payloads[image_blob_id] = b"different bytes at the archived blob id"
+    candidate_sha256 = (
+        "b" * 64
+        if tamper == "candidate_sha"
+        else hashlib.sha256(image_bytes).hexdigest()
+    )
 
     class _NoCollectionArchive:
         policy_sha256 = "a" * 64
@@ -4787,7 +4811,7 @@ async def test_source_figure_inventory_reads_archived_blobs_without_collection()
                 status=SourceMediaStatus.ACCEPTED_FOR_REVIEW,
                 reason_code=SourceMediaReasonCode.ELIGIBLE_FOR_REVIEW,
                 blob_id=image_blob_id,
-                sha256=hashlib.sha256(image_bytes).hexdigest(),
+                sha256=candidate_sha256,
                 mime_type="image/png",
                 width=640,
                 height=400,
@@ -4807,8 +4831,16 @@ async def test_source_figure_inventory_reads_archived_blobs_without_collection()
         media_archiver=_NoCollectionArchive(),  # type: ignore[arg-type]
     )
 
-    assert len(inventory.accepted) == 1
-    assert inventory.accepted[0].blob_id == image_blob_id
+    if tamper == "none":
+        assert len(inventory.accepted) == 1
+        assert inventory.accepted[0].blob_id == image_blob_id
+    else:
+        assert inventory.accepted == ()
+        assert inventory.figures[0].decision is SourceFigureDecision.PENDING
+        assert inventory.figures[0].decision_reason in {
+            "image_bytes_not_in_blob_store",
+            "image_not_in_local_archive",
+        }
     assert media_candidates.calls == [(world.snapshot.subject_id, "a" * 64)]
 
 
@@ -6724,10 +6756,12 @@ async def test_stale_enrichment_restore_uses_compare_and_append_fence(
 
 def _inventory_with_second_figure(
     inventory: SourceFigureInventoryResult,
+    *,
+    page: int = 3,
 ) -> SourceFigureInventoryResult:
     original = inventory.figures[0]
     alternative_locator = SourceFigureLocatorV1(
-        page=3,
+        page=page,
         section="Network overview",
         figure_label="Alternative ExampleRAT process map",
         original_asset_url="https://cdn.example.test/example-rat-alternative.png",
@@ -6768,6 +6802,88 @@ def _inventory_with_second_figure(
             ),
         ),
     )
+
+
+def _install_pending_archive_upgrade_base(
+    harness: SimpleNamespace,
+    *,
+    pending_reason: str = "image_bytes_not_in_blob_store",
+    pending_sha256: str | None = None,
+) -> SourceFigureInventoryResult:
+    """Rewrite a fixture base as if its source image was not archived yet."""
+    accepted_inventory = harness.inventory_state.value
+    accepted = accepted_inventory.figures[0]
+    pending_id = source_figure_id(
+        source_document_id=accepted.source_document_id,
+        sha256=pending_sha256,
+        source=accepted.source,
+        locator=accepted.locator,
+    )
+    pending = accepted.model_copy(
+        update={
+            "figure_id": pending_id,
+            "blob_id": None,
+            "sha256": pending_sha256,
+            "mime_type": None,
+            "byte_size": None,
+            "decision": SourceFigureDecision.PENDING,
+            "decision_reason": pending_reason,
+        }
+    )
+    pending_inventory = replace(
+        accepted_inventory,
+        figures=(pending,),
+        catalog_metadata={
+            pending_id: accepted_inventory.catalog_metadata[accepted.figure_id]
+        },
+        provenance_diagnostics=(
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.DISCOVERED,
+                source_document_id=pending.source_document_id,
+                figure_id=pending_id,
+            ),
+        ),
+    )
+    catalog = build_editorial_figure_catalog(harness.world.extraction, pending_inventory)
+    enrichment = editorial_enrichment_from_json(harness.base_payload)
+    inventory_hash = pending_inventory.functional_hash()
+    metadata = {
+        **harness.base.metadata,
+        "source_figure_inventory_hash": inventory_hash,
+        "source_figure_provenance_version": (
+            enrichment_module.SOURCE_FIGURE_PROVENANCE_DIAGNOSTICS_VERSION
+        ),
+        "source_figure_provenance_diagnostics": (
+            enrichment_module.build_source_figure_provenance_diagnostics(
+                pending_inventory, catalog, enrichment
+            )
+        ),
+        "source_figure_inventory_diagnostics_version": (
+            enrichment_module.SOURCE_FIGURE_INVENTORY_DIAGNOSTICS_VERSION
+        ),
+        "source_figure_inventory_diagnostics": build_source_figure_inventory_diagnostics(
+            pending_inventory, catalog, enrichment
+        ),
+    }
+    input_hash = compute_editorial_enrichment_input_hash(
+        extraction=harness.world.extraction,
+        synthesis=harness.world.synthesis,
+        evidence_pack_hash=str(metadata["evidence_pack_hash"]),
+        access_policy_hash=str(metadata["access_policy_hash"]),
+        projection_hash=metadata.get("relevance_projection_hash"),
+        source_figure_inventory_hash=inventory_hash,
+        resource_search_enabled=False,
+    )
+    base = replace(harness.base, input_hash=input_hash, metadata=metadata)
+    harness.artifacts.artifacts = [
+        base if item.id == harness.base.id else item for item in harness.artifacts.artifacts
+    ]
+    harness.base = base
+    harness.input_hash = input_hash
+    harness.stored_input_hash = input_hash
+    harness.current_input_hash = input_hash
+    harness.inventory_state.value = pending_inventory
+    return cast(SourceFigureInventoryResult, accepted_inventory)
 
 
 def _revision_args(harness: SimpleNamespace) -> dict[str, Any]:
@@ -8845,7 +8961,6 @@ async def test_rebased_enrichment_revision_reseals_current_hashes_for_followup(
         "synthesis_hash",
         "projection_hash",
         "access_policy_hash",
-        "figure_inventory_hash",
     ],
 )
 @pytest.mark.asyncio
@@ -8856,7 +8971,6 @@ async def test_rebased_enrichment_revision_conflicts_on_real_lineage_divergence(
     harness = await _revision_harness(
         monkeypatch,
         _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
-        include_figure=divergence == "figure_inventory_hash",
     )
     await _simulate_repair_rebase_with_uncontextualized_fact(harness)
     if divergence == "extraction_artifact_id":
@@ -8883,9 +8997,6 @@ async def test_rebased_enrichment_revision_conflicts_on_real_lineage_divergence(
         _replace_rebased_base_metadata(harness, relevance_projection_hash="0" * 64)
     elif divergence == "access_policy_hash":
         _replace_rebased_base_metadata(harness, access_policy_hash="0" * 64)
-    else:
-        harness.inventory_state.value = _inventory_with_second_figure(harness.inventory_state.value)
-
     request = _common_enrichment_request(
         harness,
         element_kind=EditorialEnrichmentElementKind.TABLE,
@@ -8895,6 +9006,44 @@ async def test_rebased_enrichment_revision_conflicts_on_real_lineage_divergence(
     with pytest.raises(TargetedEditorialRevisionConflictError):
         await harness.service.preview_targeted(request)
     assert harness.world.gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_rebased_enrichment_revision_accepts_additive_inventory_and_reseals_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+        include_figure=True,
+    )
+    await _simulate_repair_rebase_with_uncontextualized_fact(harness)
+    expanded_inventory = _inventory_with_second_figure(harness.inventory_state.value)
+    harness.inventory_state.value = expanded_inventory
+    request = _common_enrichment_request(
+        harness,
+        element_kind=EditorialEnrichmentElementKind.TABLE,
+        operation=TargetedEditorialRevisionOperation.REWRITE_TABLE,
+        element_key="tools_table",
+    )
+
+    result = await _common_revision_service(harness).revise(request)
+
+    assert result.refusal is None and result.artifact is not None
+    assert result.artifact.metadata["source_figure_inventory_hash"] == (
+        expanded_inventory.functional_hash()
+    )
+    expected_input_hash = compute_editorial_enrichment_input_hash(
+        extraction=harness.world.extraction,
+        synthesis=harness.world.synthesis,
+        evidence_pack_hash=str(result.artifact.metadata["evidence_pack_hash"]),
+        access_policy_hash=str(result.artifact.metadata["access_policy_hash"]),
+        projection_hash=None,
+        source_figure_inventory_hash=expanded_inventory.functional_hash(),
+        resource_search_enabled=False,
+    )
+    assert result.artifact.input_hash == expected_input_hash
+    assert len(harness.world.gateway.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -8925,21 +9074,31 @@ async def test_non_rebased_enrichment_keeps_strict_evidence_pack_fence(
 
 
 @pytest.mark.asyncio
-async def test_common_revision_accepts_additive_inventory_without_rebasing_base_hash(
+@pytest.mark.parametrize(
+    ("pending_reason", "pending_sha256"),
+    [
+        ("image_bytes_not_in_blob_store", None),
+        ("image_not_in_local_archive", "f" * 64),
+    ],
+)
+async def test_common_revision_accepts_archived_upgrade_and_additive_inventory(
     monkeypatch: pytest.MonkeyPatch,
+    pending_reason: str,
+    pending_sha256: str | None,
 ) -> None:
     harness = await _revision_harness(
         monkeypatch,
         _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
-        include_figure=True,
-        legacy_v8_identity=True,
     )
-    original_inventory = harness.inventory_state.value
+    original_inventory = _install_pending_archive_upgrade_base(
+        harness, pending_reason=pending_reason, pending_sha256=pending_sha256
+    )
     stored_inventory_hash = harness.base.metadata["source_figure_inventory_hash"]
-    expanded_inventory = _inventory_with_second_figure(original_inventory)
+    expanded_inventory = _inventory_with_second_figure(original_inventory, page=1)
     harness.inventory_state.value = expanded_inventory
 
-    assert stored_inventory_hash == original_inventory.functional_hash()
+    assert stored_inventory_hash != original_inventory.functional_hash()
+    assert stored_inventory_hash != expanded_inventory.functional_hash()
     assert expanded_inventory.functional_hash() != stored_inventory_hash
 
     request = _common_enrichment_request(
@@ -8956,18 +9115,32 @@ async def test_common_revision_accepts_additive_inventory_without_rebasing_base_
     assert preview.base_input_hash == harness.base.input_hash
     assert result.refusal is None and result.artifact is not None
     assert replay.artifact is not None and replay.artifact.id == result.artifact.id
-    assert result.artifact.input_hash == harness.current_input_hash
+    expected_current_input_hash = compute_editorial_enrichment_input_hash(
+        extraction=harness.world.extraction,
+        synthesis=harness.world.synthesis,
+        evidence_pack_hash=str(result.artifact.metadata["evidence_pack_hash"]),
+        access_policy_hash=str(result.artifact.metadata["access_policy_hash"]),
+        projection_hash=None,
+        source_figure_inventory_hash=expanded_inventory.functional_hash(),
+        resource_search_enabled=False,
+    )
+    assert result.artifact.input_hash == expected_current_input_hash
     assert harness.base.input_hash == harness.stored_input_hash
     assert result.artifact.metadata["revision"]["base_input_hash"] == harness.stored_input_hash
     assert len(harness.world.gateway.calls) == 1
-    assert result.artifact.metadata["source_figure_inventory_hash"] == stored_inventory_hash
-    catalogued_ids = {
-        record["figure_id"]
+    assert result.artifact.metadata["source_figure_inventory_hash"] == (
+        expanded_inventory.functional_hash()
+    )
+    catalogued = {
+        record["figure_id"]: record["figure_handle"]
         for record in result.artifact.metadata["source_figure_provenance_diagnostics"]
         if record["stage"] == "catalogued"
     }
-    assert catalogued_ids == {str(original_inventory.figures[0].figure_id)}
-    assert str(expanded_inventory.figures[1].figure_id) not in catalogued_ids
+    assert catalogued == {
+        str(original_inventory.figures[0].figure_id): "F001",
+        str(expanded_inventory.figures[1].figure_id): "F002",
+    }
+    assert stored_inventory_hash != result.artifact.metadata["source_figure_inventory_hash"]
 
 
 @pytest.mark.parametrize("change", ["modified", "disappeared"])
@@ -9005,14 +9178,18 @@ async def test_common_revision_conflicts_when_an_admitted_figure_changes_or_disa
 
 
 @pytest.mark.asyncio
-async def test_common_revision_cannot_choose_a_figure_added_after_its_base_catalog(
+async def test_common_revision_can_choose_a_figure_added_after_its_base_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def choose_late_figure(request: ModelRequest) -> ModelExecution:
         prompt = json.loads(request.text)
-        assert len(prompt["figure_catalog"]) == 1
+        assert len(prompt["figure_catalog"]) == 2
         assert prompt["figure_catalog"][0]["handle"] == "F001"
         assert prompt["figure_catalog"][0]["figure_label"] != ("Alternative ExampleRAT process map")
+        assert prompt["figure_catalog"][1]["handle"] == "F002"
+        assert prompt["figure_catalog"][1]["figure_label"] == (
+            "Alternative ExampleRAT process map"
+        )
         return _succeeded_text(
             request,
             _figure_wire(handle="F002", caption="Unadmitted late figure"),
@@ -9035,8 +9212,19 @@ async def test_common_revision_cannot_choose_a_figure_added_after_its_base_catal
 
     result = await _common_revision_service(harness).revise(request)
 
-    assert result.artifact is None
-    assert result.refusal is not None
+    assert result.artifact is not None
+    assert result.refusal is None
+    assert result.artifact.metadata["source_figure_inventory_hash"] == (
+        harness.inventory_state.value.functional_hash()
+    )
+    selected = result.artifact.metadata["source_figure_provenance_diagnostics"]
+    assert any(
+        record["stage"] == "selected"
+        and record["figure_id"] == str(harness.inventory_state.value.figures[1].figure_id)
+        and record["blob_id"] == str(harness.inventory_state.value.figures[1].blob_id)
+        and record["sha256"] == harness.inventory_state.value.figures[1].sha256
+        for record in selected
+    )
     assert len(harness.world.gateway.calls) == 1
 
 

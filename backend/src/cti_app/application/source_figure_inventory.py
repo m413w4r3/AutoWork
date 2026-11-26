@@ -1299,10 +1299,34 @@ async def load_archived_source_figure_inventory(
         policy_sha256 = media_archiver.policy_sha256
     for candidate in media_candidates:
         if (
-            candidate.blob_id is None
+            candidate.subject_id != subject_id
+            or candidate.status is not SourceMediaStatus.ACCEPTED_FOR_REVIEW
+            or candidate.source_document_id not in documents_by_id
+            or candidate.blob_id is None
             or candidate.sha256 is None
             or candidate.mime_type is None
             or candidate.byte_size is None
+            or candidate.byte_size <= 0
+            or candidate.byte_size > MAX_SOURCE_FIGURE_BYTES
+        ):
+            continue
+        candidate_mime = _allowed_mime(candidate.mime_type)
+        if candidate_mime is None:
+            continue
+        descriptor = await descriptor_for(candidate.blob_id)
+        if (
+            descriptor is None
+            or descriptor.sha256 != candidate.sha256
+            or descriptor.size != candidate.byte_size
+            or _allowed_mime(descriptor.mime_type) != candidate_mime
+        ):
+            continue
+        content = await artifact_store.read_bytes(
+            candidate.blob_id, max_bytes=MAX_SOURCE_FIGURE_BYTES
+        )
+        if (
+            len(content) != candidate.byte_size
+            or hashlib.sha256(content).hexdigest() != candidate.sha256
         ):
             continue
         archived_assets.append(
@@ -1311,7 +1335,7 @@ async def load_archived_source_figure_inventory(
                 source_url=candidate.requested_url,
                 blob_id=candidate.blob_id,
                 sha256=candidate.sha256,
-                mime_type=candidate.mime_type,
+                mime_type=candidate_mime,
                 byte_size=candidate.byte_size,
                 width=candidate.width,
                 height=candidate.height,
