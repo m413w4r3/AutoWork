@@ -18,7 +18,10 @@ import {
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
 import { EditorialDiffView } from "./EditorialDiffView";
 import { ManualBarChartPreview } from "./ManualBarChartPreview";
-import { VisualProposalDiff } from "./VisualProposalDiff";
+import {
+  DiagramInsertionProposalDiff,
+  VisualProposalDiff,
+} from "./VisualProposalDiff";
 import {
   visualElementsSharingAnchor,
   visualPatchTarget,
@@ -166,6 +169,14 @@ function barChartFromPatch(
     purpose_question:
       typeof purpose.question === "string" ? purpose.question : "",
   };
+}
+
+function diagramFromPatch(
+  patch: EditorialProposalPatch | null,
+): unknown {
+  if (patch?.operation !== "create_diagram") return null;
+  const diagrams = patch.enrichment_patch?.diagrams;
+  return diagrams?.length === 1 ? (diagrams[0] ?? null) : null;
 }
 
 function BarChartProposalComparison({
@@ -525,6 +536,7 @@ export function EditorialProposalCard({
   const proposedText = textPatch?.after;
   const tableProposal = tableFromPatch(textPatch);
   const barChartProposal = barChartFromPatch(textPatch);
+  const diagramProposal = diagramFromPatch(textPatch);
   const sourceFigureProposal = sourceFiguresFromPatch(textPatch);
   const visualTarget = visualPatch ? visualPatchTarget(visualPatch) : null;
   const visualSnapshot = visualContext?.snapshot ?? null;
@@ -597,6 +609,12 @@ export function EditorialProposalCard({
           currentGroup={currentGroup}
           anchorLabel={anchorLabel}
           warnings={visualWarnings}
+        />
+      ) : diagramProposal ? (
+        <DiagramInsertionProposalDiff
+          diagram={diagramProposal}
+          evidenceRefs={textPatch?.evidence_refs}
+          anchorText={anchorText}
         />
       ) : tableProposal ? (
         <TableProposalComparison
@@ -829,6 +847,11 @@ export function EditorialProposalCard({
         {barChartProposal ? (
           <p className="editorial-proposal-card__table-anchor-id">
             Ancre · {barChartProposal.anchor_block_id ?? "non renseignée"}
+          </p>
+        ) : null}
+        {diagramProposal ? (
+          <p className="editorial-proposal-card__table-anchor-id">
+            Ancre · après le paragraphe ciblé
           </p>
         ) : null}
         {textPatch?.enrichment_patch ? (

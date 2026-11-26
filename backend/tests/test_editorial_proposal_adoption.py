@@ -1169,6 +1169,7 @@ async def test_persisted_routing_decision_hash_mismatch_keeps_writer_fence_stric
         (True, False, False, "table"),
         (True, False, True, "table"),
         (True, False, True, "figure"),
+        (False, False, False, "diagram"),
     ],
 )
 async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_core(
@@ -1178,6 +1179,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     archive_upgrade: bool,
     proposal_kind: str,
 ) -> None:
+    diagram_create = proposal_kind == "diagram"
     from cti_app.application.editorial_figure_catalog import opaque_figure_id
     from cti_app.application.editorial_proposal_adoption_inputs import (
         ProductionEditorialProposalAdoptionInputs,
@@ -1194,6 +1196,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         compute_editorial_enrichment_input_hash,
         editorial_enrichment_evidence_pack_hash,
         parse_editorial_enrichment_proposal_wire,
+        validate_editorial_enrichment_proposal,
     )
     from cti_app.application.production_stages import EditorialEnrichmentService
     from cti_app.application.production_synthesis import SynthesisAccessPolicyV1
@@ -1212,6 +1215,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     )
     from cti_app.domain.production_synthesis import production_synthesis_to_json
     from tests.test_production_editorial_enrichment_application import (
+        _diagram_wire_for_quality,
         _install_pending_archive_upgrade_base,
         _inventory_with_second_figure,
         _RecordingGateway,
@@ -1220,12 +1224,17 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     )
     from tests.test_production_enrichment_candidate_core import _validated_table_patch
 
-    gateway = _RecordingGateway(
-        AssertionError("revision and adoption must not call the model")
+    gateway = _RecordingGateway(AssertionError("revision and adoption must not call the model"))
+    diagram_anchor = (
+        "ExampleRAT downloads a payload; the payload installs a service, the service connects "
+        "to the command server, and the payload also reports to that server."
+        if diagram_create
+        else None
     )
     harness = await _revision_harness(
         monkeypatch,
         gateway,
+        anchor=diagram_anchor,
     )
     original_inventory = harness.inventory_state.value
     if synthesis_rebase:
@@ -1255,9 +1264,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             version=diagnostic_source_artifact.version + 1,
             metadata={
                 **intermediate_metadata,
-                "revision_rebase": {
-                    "from_artifact_id": str(diagnostic_source_artifact.id)
-                },
+                "revision_rebase": {"from_artifact_id": str(diagnostic_source_artifact.id)},
             },
         )
         harness.artifacts.artifacts.append(intermediate_artifact)
@@ -1307,16 +1314,17 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             publication_kind=PublicationKind.BRIEF,
         )
         async with harness.service._enrichment._uow_factory() as uow:
-            revision_artifact, rebased_enrichment = (
-                await rebase_service._rebase_enrichment_if_valid(
-                    context=context,
-                    extraction=harness.world.extraction,
-                    projection=None,
-                    revised_synthesis=revised_synthesis,
-                    synthesis_artifact=revised_synthesis_artifact,
-                    access_policy_hash=str(harness.base.metadata["access_policy_hash"]),
-                    uow=uow,
-                )
+            (
+                revision_artifact,
+                rebased_enrichment,
+            ) = await rebase_service._rebase_enrichment_if_valid(
+                context=context,
+                extraction=harness.world.extraction,
+                projection=None,
+                revised_synthesis=revised_synthesis,
+                synthesis_artifact=revised_synthesis_artifact,
+                access_policy_hash=str(harness.base.metadata["access_policy_hash"]),
+                uow=uow,
             )
             await uow.commit()
         assert revision_artifact is not None and rebased_enrichment is not None
@@ -1420,9 +1428,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             )
 
     if archive_upgrade:
-        harness.inventory_state.value = _inventory_with_second_figure(
-            original_inventory, page=1
-        )
+        harness.inventory_state.value = _inventory_with_second_figure(original_inventory, page=1)
     validated_patch = await _validated_table_patch(harness) if proposal_kind == "table" else None
     base_enrichment = editorial_enrichment_from_json(harness.base_payload)
     assert isinstance(base_enrichment, EditorialEnrichmentV1)
@@ -1431,7 +1437,44 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     )
     assert harness.evidence_pack.registered_anchor_ids is not None
     anchor_block_id = min(harness.evidence_pack.registered_anchor_ids, key=str)
-    if proposal_kind == "table":
+    if diagram_create:
+        evidence_handle = next(
+            str(record["handle"])
+            for record in harness.evidence_pack.narrative_evidence
+            if record.get("value") == diagram_anchor and isinstance(record.get("handle"), str)
+        )
+        diagram_wire = _diagram_wire_for_quality(
+            (
+                ("rat", "ExampleRAT", "unknown"),
+                ("payload", "payload", "unknown"),
+                ("service", "service", "unknown"),
+                ("c2", "command server", "unknown"),
+            ),
+            (
+                ("rat", "payload", "downloads"),
+                ("payload", "service", "installs"),
+                ("service", "c2", "connects"),
+                ("payload", "c2", "reports"),
+            ),
+            evidence_handle=evidence_handle,
+            key="bridge_created_adoption_flow",
+        ).replace(
+            "PLACEMENT: after_section\nSECTION_INDEX: 0",
+            f"PLACEMENT: after_paragraph\nANCHOR_BLOCK_ID: {anchor_block_id}",
+        )
+        parsed_patch = parse_editorial_enrichment_proposal_wire(
+            diagram_wire,
+            harness.evidence_pack,
+            figure_catalog=figure_catalog,
+        )
+        assert parsed_patch.proposal is not None
+        validated_patch = validate_editorial_enrichment_proposal(
+            parsed_patch.proposal,
+            harness.evidence_pack,
+            harness.world.extraction,
+            harness.world.synthesis,
+        )
+    elif proposal_kind == "table":
         parsed_patch = parse_editorial_enrichment_proposal_wire(
             _table_revision_wire(anchor_block_id=anchor_block_id),
             harness.evidence_pack,
@@ -1442,9 +1485,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         patch_enrichment_payload = enrichment_patch.model_dump(mode="json")
     else:
         assert archive_upgrade and synthesis_rebase
-        new_figure = next(
-            item for item in figure_catalog if item.figure.sha256 == "e" * 64
-        )
+        new_figure = next(item for item in figure_catalog if item.figure.sha256 == "e" * 64)
         assert new_figure.figure.decision is SourceFigureDecision.ACCEPTED
         enrichment_patch = {
             "manual_source_figures": [
@@ -1472,7 +1513,32 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     run = harness.world.run
     subject_id = harness.world.snapshot.subject_id
     actor_id = uuid4()
-    if synthesis_rebase:
+    if diagram_create:
+        from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
+
+        async with harness.service._enrichment._uow_factory() as workspace_uow:
+            current_workspace_record = await EditorialWorkspaceService(
+                uow_factory=harness.service._enrichment._uow_factory,
+                artifact_store=harness.world.store,
+            ).snapshot_record_in_uow(workspace_uow, subject_id)
+        entry = next(
+            item
+            for item in current_workspace_record.block_registry
+            if item.block_id == anchor_block_id
+        )
+        occurrence_id = anchor_block_id
+        before_hash = entry.content_sha256
+        operation = TargetedEditorialRevisionOperation.CREATE_DIAGRAM
+        target = TargetedEditorialRevisionTarget(
+            kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+            element_kind=EditorialEnrichmentElementKind.DIAGRAM,
+            element_key=None,
+            placement=TargetedEditorialRevisionPlacement(
+                kind=TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH,
+                anchor_block_id=anchor_block_id,
+            ),
+        )
+    elif synthesis_rebase:
         from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
 
         async with harness.service._enrichment._uow_factory() as workspace_uow:
@@ -1558,7 +1624,7 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     )
     resolution = resolve_occurrence(snapshot, occurrence_id)
     workspace = _MemoryWorkspace(resolution)
-    if proposal_kind == "table":
+    if proposal_kind in {"table", "diagram"}:
         enrichment_patch = parsed_patch.proposal
     if proposal_kind == "table" and synthesis_rebase:
         inserted_purpose = enrichment_patch.tables[0].purpose.model_copy(
@@ -1603,10 +1669,14 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         "before_hash": before_hash,
         "enrichment_patch": (
             enrichment_patch.model_dump(mode="json")
-            if proposal_kind == "table"
+            if proposal_kind in {"table", "diagram"}
             else patch_enrichment_payload
         ),
-        "rationale": "Synthetic editorial enrichment insertion.",
+        "rationale": (
+            "Synthetic diagram insertion."
+            if diagram_create
+            else "Synthetic editorial enrichment insertion."
+        ),
     }
     patch_bytes = ProductionArtifactStore.canonical_json_bytes(patch_payload)
     patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
@@ -1617,7 +1687,11 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         id=proposal_id,
         subject_id=subject_id,
         production_run_id=run.id,
-        origin=EditorialProposalOrigin.MANUAL_PATCH,
+        origin=(
+            EditorialProposalOrigin.BRIDGE_DRAFT
+            if diagram_create
+            else EditorialProposalOrigin.MANUAL_PATCH
+        ),
         snapshot_id=snapshot.snapshot_id,
         occurrence_id=occurrence_id,
         base_artifact_id=harness.base.id,
@@ -1633,10 +1707,10 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         patch_sha256=patch_sha256,
         evidence_refs=(),
         diagnostics={},
-        thread_id=None,
+        thread_id=uuid4() if diagram_create else None,
         variant_group_id=uuid4(),
-        model_run_id=None,
-        model_turn_id=None,
+        model_run_id=uuid4() if diagram_create else None,
+        model_turn_id=uuid4() if diagram_create else None,
         state=EditorialProposalState.PROPOSED,
         state_version=1,
         actor_id=actor_id,
@@ -1700,6 +1774,16 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             return fence
 
         revision_service._validate_input_fence = validate_input_fence
+        if diagram_create:
+            acceptance_trace: list[str] = []
+
+            async def materialize_diagram(diagram: Any, *, run_id: UUID) -> Any:
+                assert run_id == proposal.production_run_id
+                assert fixture.factory.open_uows > 0
+                acceptance_trace.append("compiled")
+                return replace(diagram, compiled_asset_id=uuid4())
+
+            revision_service._materialize_candidate_diagram = materialize_diagram
     inputs = ProductionEditorialProposalAdoptionInputs(
         uow_factory=fixture.factory,
         artifact_store=artifact_store,
@@ -1722,6 +1806,8 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         return access_policy, harness.world.snapshot.subject_version
 
     async def revalidate_fences(*_args: Any, **_kwargs: Any) -> None:
+        if diagram_create:
+            acceptance_trace.append("evidence_revalidated")
         return None
 
     inputs._load_base_context = load_base_context
@@ -1768,6 +1854,14 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         synthesis_writer=cast(Any, fixture.service._synthesis_writer),
         enrichment_writer=cast(EditorialEnrichmentService, object()),
     )
+    if diagram_create:
+        lock_run_row = fixture.service._revision_effects.lock_run_row
+
+        async def trace_run_lock(uow: Any, guard: Any) -> Any:
+            acceptance_trace.append("run_locked")
+            return await lock_run_row(uow, guard)
+
+        fixture.service._revision_effects.lock_run_row = trace_run_lock
 
     artifact_ids_before = set(fixture.factory.state.artifacts)
     snapshot_ids_before = set(fixture.factory.state.snapshots)
@@ -1807,7 +1901,17 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             (accepted_blob.descriptor.logical_bucket, accepted_blob.descriptor.sha256)
         ]
     )
-    if proposal_kind == "table":
+    if diagram_create:
+        assert acceptance_trace == ["run_locked", "evidence_revalidated", "compiled"]
+        adopted_diagram = next(
+            item
+            for item in adopted_payload["diagrams"]
+            if item["key"] == "bridge_created_adoption_flow"
+        )
+        assert adopted_diagram["compiled_asset_id"] is not None
+        assert adopted_diagram["placement"]["kind"] == "after_paragraph"
+        assert adopted_diagram["placement"]["anchor_block_id"] == str(anchor_block_id)
+    elif proposal_kind == "table":
         assert validated_patch is not None
         adopted_table = next(
             item
@@ -2534,3 +2638,195 @@ async def test_visual_stale_base_conflict_maps_to_the_closed_accept_code(
 
     assert caught.value.code == "proposal_base_stale"
     assert caught.value.reason == "fence:stale_base"
+
+
+@pytest.mark.asyncio
+async def test_create_diagram_candidate_defers_materialization_for_locked_acceptance() -> None:
+    from cti_app.application.editorial_proposal_adoption import EnrichmentCandidateInputs
+    from cti_app.application.production_editorial_enrichment import (
+        parse_editorial_enrichment_proposal_wire,
+        validate_editorial_enrichment_proposal,
+    )
+    from cti_app.domain.production_editorial_enrichment import (
+        EditorialEnrichmentElementKind,
+        EnrichmentPlacementKind,
+        editorial_enrichment_to_json,
+    )
+    from cti_app.domain.production_editorial_revision import (
+        TargetedEditorialRevisionMode,
+        TargetedEditorialRevisionPlacement,
+        TargetedEditorialRevisionPlacementKind,
+        TargetedEditorialRevisionRequest,
+    )
+    from tests.editorial_enrichment_support import build_empty_editorial_enrichment
+    from tests.test_production_editorial_enrichment_application import (
+        _diagram_wire_for_quality,
+        _quality_inputs,
+    )
+
+    anchor_text = "The loader downloads the payload, starts execution, and writes configuration."
+    snapshot, extraction, synthesis, evidence_pack = _quality_inputs(anchor_text)
+    anchor_id = uuid4()
+    current_synthesis = json.loads(json.dumps(dict(evidence_pack.current_synthesis)))
+    current_synthesis["sections"][0]["paragraphs"][0]["block_id"] = str(anchor_id)
+    evidence_pack = replace(
+        evidence_pack,
+        current_synthesis=current_synthesis,
+        registered_anchor_ids=frozenset({anchor_id}),
+    )
+    handle = next(
+        str(record["handle"])
+        for record in evidence_pack.narrative_evidence
+        if record.get("value") == anchor_text
+    )
+    wire = _diagram_wire_for_quality(
+        (
+            ("loader", "Loader", "unknown"),
+            ("payload", "Payload", "unknown"),
+            ("execution", "Execution", "unknown"),
+            ("configuration", "Configuration", "unknown"),
+        ),
+        (
+            ("loader", "payload", "downloads"),
+            ("loader", "execution", "starts"),
+            ("execution", "configuration", "writes"),
+        ),
+        evidence_handle=handle,
+        key="bridge_created_flow",
+    ).replace(
+        "PLACEMENT: after_section\nSECTION_INDEX: 0",
+        f"PLACEMENT: after_paragraph\nANCHOR_BLOCK_ID: {anchor_id}",
+    )
+    parsed = parse_editorial_enrichment_proposal_wire(wire, evidence_pack)
+    assert parsed.proposal is not None
+    validated_patch = validate_editorial_enrichment_proposal(
+        parsed.proposal,
+        evidence_pack,
+        extraction,
+        synthesis,
+    )
+    base_enrichment = build_empty_editorial_enrichment(
+        extraction=extraction,
+        synthesis=synthesis,
+    )
+    base_payload = editorial_enrichment_to_json(base_enrichment)
+    base_bytes = ProductionArtifactStore.canonical_json_bytes(base_payload)
+    base_sha256 = hashlib.sha256(base_bytes).hexdigest()
+    base_artifact = ProductionArtifact(
+        id=uuid4(),
+        production_run_id=snapshot.production_run_id,
+        subject_id=extraction.subject_id,
+        stage=ProductionArtifactStage.EDITORIAL_ENRICHMENT,
+        version=1,
+        input_hash=snapshot.input_hash,
+        canonical_blob_id=uuid4(),
+    )
+    target = TargetedEditorialRevisionTarget(
+        kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+        element_kind=EditorialEnrichmentElementKind.DIAGRAM,
+        placement=TargetedEditorialRevisionPlacement(
+            kind=TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH,
+            anchor_block_id=anchor_id,
+        ),
+    )
+    proposal = EditorialProposal(
+        id=uuid4(),
+        subject_id=extraction.subject_id,
+        production_run_id=snapshot.production_run_id,
+        origin=EditorialProposalOrigin.BRIDGE_DRAFT,
+        snapshot_id=uuid4(),
+        occurrence_id=anchor_id,
+        base_artifact_id=base_artifact.id,
+        base_artifact_version=base_artifact.version,
+        base_input_hash=base_artifact.input_hash,
+        base_canonical_sha256=base_sha256,
+        base_routing_hash=None,
+        base_pin_hash="7" * 64,
+        target_id="create-diagram-after-paragraph",
+        operation=TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value,
+        before_hash="8" * 64,
+        patch_blob_ref=uuid4(),
+        patch_sha256="9" * 64,
+        evidence_refs=(),
+        diagnostics={},
+        thread_id=uuid4(),
+        variant_group_id=uuid4(),
+        model_run_id=uuid4(),
+        model_turn_id=uuid4(),
+        state=EditorialProposalState.PROPOSED,
+        state_version=1,
+        actor_id=uuid4(),
+        idempotency_key=f"diagram-{uuid4().hex}",
+        request_sha256="a" * 64,
+    )
+    request = TargetedEditorialRevisionRequest(
+        subject_id=proposal.subject_id,
+        base_artifact_id=base_artifact.id,
+        base_version=base_artifact.version,
+        base_input_hash=base_artifact.input_hash,
+        base_canonical_sha256=base_sha256,
+        target=target,
+        operation=TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
+        instruction="Accept the validated diagram insertion.",
+        mode=TargetedEditorialRevisionMode.EXISTING_EVIDENCE_ONLY,
+        requester=str(proposal.actor_id),
+        before_hash=proposal.before_hash,
+    )
+    materialized_ids: list[UUID] = []
+
+    async def materialize(diagram: Any) -> Any:
+        asset_id = uuid4()
+        materialized_ids.append(asset_id)
+        return replace(diagram, compiled_asset_id=asset_id)
+
+    inputs = EnrichmentCandidateInputs(
+        base_payload=base_payload,
+        base_enrichment=base_enrichment,
+        extraction=extraction,
+        synthesis=synthesis,
+        evidence_pack=evidence_pack,
+        targeted_request=request,
+        element_kind=EditorialEnrichmentElementKind.DIAGRAM,
+        element_key="bridge_created_flow",
+        input_hash=base_artifact.input_hash,
+        artifact_id=uuid4(),
+        validated_patch=validated_patch,
+        is_create=True,
+        diagram_materializer=materialize,
+    )
+
+    class _DiagramInputs:
+        async def enrichment_inputs(self, *_args: Any, **_kwargs: Any) -> Any:
+            return inputs
+
+    service = EditorialProposalAdoptionService(
+        uow_factory=cast(Any, object()),
+        blob_store=cast(Any, object()),
+        artifact_store=cast(Any, object()),
+        workspace_service=cast(Any, object()),
+        inputs=cast(Any, _DiagramInputs()),
+        synthesis_writer=cast(Any, object()),
+        enrichment_writer=cast(Any, object()),
+    )
+    plan = await service._build_candidate(
+        ProductionArtifactStage.EDITORIAL_ENRICHMENT,
+        proposal,
+        {
+            "target": target.to_json(),
+            "enrichment_patch": {"diagrams": [{"key": "bridge_created_flow"}]},
+        },
+        base_artifact=base_artifact,
+        base_payload=base_payload,
+        base_bytes=base_bytes,
+        resolution=cast(Any, None),
+    )
+
+    diagram = plan.candidate.enrichment.diagrams[0]
+    assert len(plan.candidate.enrichment.diagrams) == 1
+    assert diagram.key == "bridge_created_flow"
+    assert diagram.placement.kind is EnrichmentPlacementKind.AFTER_PARAGRAPH
+    assert diagram.placement.anchor_block_id == anchor_id
+    assert diagram.compiled_asset_id is None
+    assert plan.candidate.diagram_materialization is not None
+    assert plan.candidate.diagram_materialization.key == "bridge_created_flow"
+    assert materialized_ids == []

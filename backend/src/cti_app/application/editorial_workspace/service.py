@@ -342,6 +342,7 @@ class EditorialWorkspaceService:
         if operation in {
             TargetedEditorialRevisionOperation.CREATE_TABLE.value,
             TargetedEditorialRevisionOperation.CREATE_BAR_CHART.value,
+            TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value,
             TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE.value,
         } and (
             record.enrichment_artifact_id is None
@@ -387,6 +388,7 @@ class EditorialWorkspaceService:
         if operation in {
             TargetedEditorialRevisionOperation.CREATE_TABLE.value,
             TargetedEditorialRevisionOperation.CREATE_BAR_CHART.value,
+            TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value,
             TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE.value,
         } and (
             record.enrichment_artifact_id is None

@@ -1,7 +1,6 @@
 import type {
   EditorialEvidenceReference,
   EditorialVisualRevisionChartPatch,
-  EditorialVisualRevisionDiagramPatch,
   EditorialVisualRevisionProposalPatch,
   EditorialWorkspaceBlock,
 } from "../../api/editorialWorkspace";
@@ -70,8 +69,26 @@ interface DiagramSummary {
   evidenceRefs: EditorialEvidenceReference[];
 }
 
+interface DiagramSummarySource {
+  title: string;
+  caption: string | null;
+  direction: string;
+  nodes: readonly {
+    node_id: string;
+    label: string;
+    evidence_refs?: EditorialEvidenceReference[];
+  }[];
+  edges: readonly {
+    source_node_id: string;
+    target_node_id: string;
+    label?: string | null;
+    evidence_refs?: EditorialEvidenceReference[];
+  }[];
+}
+
 function diagramSummary(
-  diagram: EditorialVisualRevisionDiagramPatch,
+  diagram: DiagramSummarySource,
+  additionalEvidenceRefs: readonly EditorialEvidenceReference[] = [],
 ): DiagramSummary {
   const nodeLabels = new Map<string, string>();
   const evidenceRefs = new Map<string, EditorialEvidenceReference>();
@@ -102,6 +119,9 @@ function diagramSummary(
       label: `${sourceLabel} → ${targetLabel}${label ? ` (${label})` : ""}`,
     };
   });
+  for (const reference of additionalEvidenceRefs) {
+    collectEvidence([reference]);
+  }
   return {
     title: diagram.title,
     caption: diagram.caption,
@@ -381,6 +401,84 @@ function DiagramProposalComparison({
         </details>
       ) : null}
     </section>
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function DiagramInsertionProposalDiff({
+  diagram,
+  evidenceRefs,
+  anchorText,
+}: {
+  diagram: unknown;
+  evidenceRefs?: EditorialEvidenceReference[];
+  anchorText?: string;
+}) {
+  if (
+    !isRecord(diagram) ||
+    typeof diagram.title !== "string" ||
+    (diagram.caption !== undefined &&
+      diagram.caption !== null &&
+      typeof diagram.caption !== "string") ||
+    typeof diagram.direction !== "string" ||
+    !Array.isArray(diagram.nodes) ||
+    !Array.isArray(diagram.edges)
+  ) {
+    return null;
+  }
+  const nodes = diagram.nodes.flatMap((node) =>
+    isRecord(node) &&
+    typeof node.node_id === "string" &&
+    typeof node.label === "string"
+      ? [{ node_id: node.node_id, label: node.label, evidence_refs: [] }]
+      : [],
+  );
+  const edges = diagram.edges.flatMap((edge) =>
+    isRecord(edge) &&
+    typeof edge.source_node_id === "string" &&
+    typeof edge.target_node_id === "string" &&
+    (edge.label === undefined ||
+      edge.label === null ||
+      typeof edge.label === "string")
+      ? [{
+          source_node_id: edge.source_node_id,
+          target_node_id: edge.target_node_id,
+          label: typeof edge.label === "string" ? edge.label : null,
+          evidence_refs: [],
+        }]
+      : [],
+  );
+  if (
+    nodes.length !== diagram.nodes.length ||
+    edges.length !== diagram.edges.length ||
+    nodes.length < 2 ||
+    edges.length === 0
+  ) {
+    return null;
+  }
+  const summary = diagramSummary(
+    {
+      title: diagram.title,
+      caption: typeof diagram.caption === "string" ? diagram.caption : null,
+      direction: diagram.direction,
+      nodes,
+      edges,
+    },
+    evidenceRefs,
+  );
+  return (
+    <>
+      <div className="visual-proposal-diff__placement">
+        <p>
+          <strong>Emplacement proposé · </strong>
+          {anchorText ?? "Après le paragraphe ciblé"}
+        </p>
+      </div>
+      <DiagramProposalComparison diagram={summary} currentElement={null} />
+    </>
   );
 }
 

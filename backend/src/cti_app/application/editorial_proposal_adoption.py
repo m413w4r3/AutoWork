@@ -438,10 +438,23 @@ class EditorialProposalAdoptionService:
             base_bytes=base_bytes,
             resolution=resolution,
         )
-        try:
-            descriptor = await self._blobs.upload_and_verify_candidate(plan.candidate)
-        except EditorialProposalBlobError as error:
-            raise EditorialProposalAdoptionError(error.code) from None
+        descriptor: BlobDescriptor | None = None
+        uploaded_descriptor: list[BlobDescriptor | None] = [None]
+        defer_diagram_materialization = (
+            isinstance(plan, _EnrichmentCandidatePlan)
+            and plan.inputs.targeted_request.operation
+            is TargetedEditorialRevisionOperation.CREATE_DIAGRAM
+            and plan.candidate.diagram_materialization is not None
+        )
+        # A newly created diagram must be compiled only after the locked pin and
+        # evidence checks in _persist_acceptance. Its compiled asset ID changes
+        # the canonical candidate bytes and hash, so upload follows compilation.
+        if not defer_diagram_materialization:
+            try:
+                descriptor = await self._blobs.upload_and_verify_candidate(plan.candidate)
+            except EditorialProposalBlobError as error:
+                raise EditorialProposalAdoptionError(error.code) from None
+            uploaded_descriptor[0] = descriptor
         try:
             return await self._persist_acceptance(
                 subject_id=subject_id,
@@ -456,12 +469,14 @@ class EditorialProposalAdoptionService:
                 stage=stage,
                 plan=plan,
                 descriptor=descriptor,
+                uploaded_descriptor=uploaded_descriptor,
             )
         except Exception:
-            try:
-                await self._blobs.cleanup_orphan_blob(descriptor)
-            except Exception:
-                pass
+            if uploaded_descriptor[0] is not None:
+                try:
+                    await self._blobs.cleanup_orphan_blob(uploaded_descriptor[0])
+                except Exception:
+                    pass
             raise
 
     async def _load_initial(
@@ -816,7 +831,10 @@ class EditorialProposalAdoptionService:
                 is_delete=enrichment_inputs.is_delete,
                 resource_need_proposal=enrichment_inputs.resource_need_proposal,
             )
-            if enrichment_candidate.diagram_materialization is not None:
+            if (
+                enrichment_candidate.diagram_materialization is not None
+                and request.operation is not TargetedEditorialRevisionOperation.CREATE_DIAGRAM
+            ):
                 if enrichment_inputs.diagram_materializer is None:
                     raise EditorialProposalAdoptionError(
                         "editorial_enrichment_diagram_materializer_unavailable"
@@ -851,7 +869,8 @@ class EditorialProposalAdoptionService:
         request_sha256: str,
         stage: _Stage,
         plan: _CandidatePlan,
-        descriptor: BlobDescriptor,
+        descriptor: BlobDescriptor | None,
+        uploaded_descriptor: list[BlobDescriptor | None],
     ) -> EditorialProposalAdoptionResult:
         async with self._uow_factory() as uow:
             run_guard = await self._revision_effects.acquire_run_guard(
@@ -933,6 +952,42 @@ class EditorialProposalAdoptionService:
             await self._inputs.revalidate_evidence_policy_and_thread(
                 uow, locked, patch_payload, resolution=resolution
             )
+            if descriptor is None:
+                if (
+                    not isinstance(plan, _EnrichmentCandidatePlan)
+                    or plan.inputs.targeted_request.operation
+                    is not TargetedEditorialRevisionOperation.CREATE_DIAGRAM
+                    or plan.candidate.diagram_materialization is None
+                    or plan.inputs.diagram_materializer is None
+                ):
+                    raise EditorialProposalAdoptionError("proposal_candidate_blob_unavailable")
+                try:
+                    materialized_candidate = await materialize_candidate_diagrams(
+                        plan.candidate,
+                        materializer=plan.inputs.diagram_materializer,
+                    )
+                except Exception as error:
+                    rejections = getattr(error, "rejections", ())
+                    rejection_code = (
+                        rejections[0].get("reason_code")
+                        if rejections and isinstance(rejections[0], Mapping)
+                        else None
+                    )
+                    code = (
+                        getattr(error, "reason_code", None)
+                        or rejection_code
+                        or getattr(error, "code", None)
+                    )
+                    raise EditorialProposalAdoptionError(
+                        str(code or "proposal_patch_invalid")
+                    ) from None
+                plan = replace(plan, candidate=materialized_candidate)
+                try:
+                    descriptor = await self._blobs.upload_and_verify_candidate(plan.candidate)
+                except EditorialProposalBlobError as error:
+                    raise EditorialProposalAdoptionError(error.code) from None
+                uploaded_descriptor[0] = descriptor
+            assert descriptor is not None
             await uow.blobs.lock_address(descriptor.logical_bucket, descriptor.sha256)
             existing_blob = await uow.blobs.get_by_address(
                 descriptor.logical_bucket, descriptor.sha256

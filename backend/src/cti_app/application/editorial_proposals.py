@@ -1819,6 +1819,7 @@ class EditorialProposalService:
             TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value,
             TargetedEditorialRevisionOperation.CREATE_TABLE.value,
             TargetedEditorialRevisionOperation.CREATE_BAR_CHART.value,
+            TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value,
             *_VISUAL_PROPOSAL_OPERATION_VALUES,
         }
         if not allowed_operations <= supported_operations:
@@ -1883,6 +1884,7 @@ class EditorialProposalService:
         is_enrichment_insertion = operation in {
             TargetedEditorialRevisionOperation.CREATE_TABLE,
             TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+            TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
         }
         if is_enrichment_insertion and (
             table_context is None
@@ -3560,6 +3562,7 @@ class EditorialProposalService:
             in {
                 TargetedEditorialRevisionOperation.CREATE_TABLE,
                 TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+                TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
                 TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
             }
             and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT
@@ -4323,12 +4326,19 @@ class EditorialProposalService:
             and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT
             and preparation.target.element_kind is EditorialEnrichmentElementKind.CHART
         )
+        typed_diagram_patch = (
+            preparation.operation is TargetedEditorialRevisionOperation.CREATE_DIAGRAM
+            and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT
+            and preparation.target.element_kind is EditorialEnrichmentElementKind.DIAGRAM
+        )
         typed_source_figure_patch = (
             preparation.operation is TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE
             and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT
             and preparation.target.element_kind is EditorialEnrichmentElementKind.FIGURE
         )
-        if preparation.strict_wire and (typed_table_patch or typed_bar_chart_patch):
+        if preparation.strict_wire and (
+            typed_table_patch or typed_bar_chart_patch or typed_diagram_patch
+        ):
             try:
                 typed_proposal = EditorialEnrichmentProposalV1.model_validate(
                     _parse_editorial_patch_payload(
@@ -4337,13 +4347,15 @@ class EditorialProposalService:
                 )
             except (TypeError, ValueError):
                 typed_proposal = None
-            markup_violation = typed_proposal is not None and (
-                len(typed_proposal.tables) == 1
-                and _editorial_table_text_violation(typed_proposal.tables[0])
-                if typed_table_patch
-                else len(typed_proposal.charts) == 1
-                and _editorial_bar_chart_text_violation(typed_proposal.charts[0])
-            )
+            markup_violation = False
+            if typed_proposal is not None and typed_table_patch:
+                markup_violation = len(typed_proposal.tables) == 1 and (
+                    _editorial_table_text_violation(typed_proposal.tables[0])
+                )
+            elif typed_proposal is not None and typed_bar_chart_patch:
+                markup_violation = len(typed_proposal.charts) == 1 and (
+                    _editorial_bar_chart_text_violation(typed_proposal.charts[0])
+                )
             if markup_violation:
                 return (
                     None,
@@ -4359,6 +4371,7 @@ class EditorialProposalService:
                 preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH
                 or typed_table_patch
                 or typed_bar_chart_patch
+                or typed_diagram_patch
                 or typed_source_figure_patch
             )
             else (patch.after, patch.rationale)
@@ -4661,6 +4674,7 @@ class EditorialProposalService:
         create_bar_chart = (
             preparation.operation is TargetedEditorialRevisionOperation.CREATE_BAR_CHART
         )
+        create_diagram = preparation.operation is TargetedEditorialRevisionOperation.CREATE_DIAGRAM
         create_source_figure = (
             preparation.operation is TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE
         )
@@ -4786,6 +4800,19 @@ class EditorialProposalService:
                 },
             )
 
+        def refuse_diagram_not_applicable() -> tuple[
+            None,
+            EditorialProposalState,
+            EditorialProposalEventKind,
+            dict[str, object],
+        ]:
+            return (
+                None,
+                EditorialProposalState.REFUSED,
+                EditorialProposalEventKind.REFUSED,
+                {"code": "revision_not_applicable"},
+            )
+
         if create_bar_chart:
             raw_charts = raw.get("charts") if isinstance(raw, dict) else None
             points = (
@@ -4862,6 +4889,35 @@ class EditorialProposalService:
                 or not isinstance(chart_key, str)
             ):
                 raise EditorialProposalApplicationError("proposal_target_mismatch")
+        diagram_key = None
+        if create_diagram:
+            diagrams = raw.get("diagrams") if isinstance(raw, dict) else None
+            diagram_key = (
+                diagrams[0].get("key")
+                if isinstance(diagrams, list)
+                and len(diagrams) == 1
+                and isinstance(diagrams[0], dict)
+                else None
+            )
+            target = preparation.target
+            placement = target.placement
+            existing_keys = {
+                item.get("key")
+                for field_name in ("tables", "diagrams", "charts", "source_figures")
+                for item in context["base_content"].get(field_name, [])
+                if isinstance(item, Mapping) and isinstance(item.get("key"), str)
+            }
+            if (
+                target.element_kind is not EditorialEnrichmentElementKind.DIAGRAM
+                or target.element_key is not None
+                or placement is None
+                or placement.kind is not TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH
+                or placement.anchor_block_id != preparation.occurrence_id
+                or patch.target != context.get("target_path")
+                or not isinstance(diagram_key, str)
+                or diagram_key in existing_keys
+            ):
+                return refuse_diagram_not_applicable()
         try:
             candidate = validate_editorial_enrichment_patch(
                 raw,
@@ -4871,6 +4927,8 @@ class EditorialProposalService:
                     if create_table
                     else chart_key
                     if create_bar_chart
+                    else diagram_key
+                    if create_diagram
                     else preparation.target.element_key
                 )
                 or "new-element",
@@ -4880,6 +4938,8 @@ class EditorialProposalService:
                 figure_catalog=tuple(context.get("figure_catalog", ())),
             )
         except EditorialEnrichmentRevisionValidationError as error:
+            if create_diagram:
+                return refuse_diagram_not_applicable()
             if create_bar_chart and any(
                 rejection.get("diagnostic_code")
                 in {"bar_chart_value_not_finite", "bar_chart_value_not_evidenced"}
@@ -4900,13 +4960,21 @@ class EditorialProposalService:
             or candidate.charts[0].key != chart_key
         ):
             return refuse_bar_chart_for_insufficient_data()
+        if create_diagram and (
+            len(candidate.diagrams) != 1
+            or candidate.diagrams[0].key != diagram_key
+            or candidate.tables
+            or candidate.charts
+            or candidate.source_figures
+        ):
+            return refuse_diagram_not_applicable()
         assert_requested_placement(
             candidate=candidate,
             element_kind=preparation.target.element_kind,
             targeted_request=request,
             synthesis=context["synthesis"],
             evidence_pack=context.get("evidence_pack")
-            if create_table or create_bar_chart
+            if create_table or create_bar_chart or create_diagram
             else None,
         )
         evidence_refs: list[dict[str, object]] = []
@@ -4922,6 +4990,23 @@ class EditorialProposalService:
                 )
             evidence_refs.extend(
                 _evidence_reference_json(reference) for reference in purpose.evidence_refs
+            )
+        if create_diagram:
+            diagram = candidate.diagrams[0]
+            if diagram.purpose is None:
+                return refuse_diagram_not_applicable()
+            evidence_refs.extend(
+                _evidence_reference_json(reference) for reference in diagram.purpose.evidence_refs
+            )
+            evidence_refs.extend(
+                _evidence_reference_json(reference)
+                for node in diagram.nodes
+                for reference in node.evidence_refs
+            )
+            evidence_refs.extend(
+                _evidence_reference_json(reference)
+                for edge in diagram.edges
+                for reference in edge.evidence_refs
             )
         compiled_chart_asset: dict[str, str] | None = None
         if create_bar_chart:
@@ -4994,6 +5079,7 @@ class EditorialProposalService:
             in {
                 TargetedEditorialRevisionOperation.CREATE_TABLE,
                 TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+                TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
                 TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
             }
             and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT

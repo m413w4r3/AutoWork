@@ -729,6 +729,7 @@ def test_identical_paragraphs_in_one_section_get_distinct_occurrence_targets() -
             "delete_paragraph",
         )
         assert "create_table" in allowed_operations(entry, content, allow_table_insertion=True)
+        assert "create_diagram" in allowed_operations(entry, content, allow_diagram_insertion=True)
 
     blocks, _enrichments, _outline = project_blocks(
         entries=entries,

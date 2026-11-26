@@ -204,6 +204,7 @@ def test_insertion_anchor_requires_a_real_create_operation() -> None:
     for operation in sorted(INSERTION_OPERATIONS):
         assert insertion_anchor_ready([_block("paragraph", [operation])]) is True
     assert insertion_anchor_ready([_block("lead_paragraph", ["create_table"])]) is True
+    assert insertion_anchor_ready([_block("paragraph", ["create_diagram"])]) is True
     # `insert_after` is only a legacy placement marker: the real backend never
     # emits it, and it cannot prepare any of the three insertion routes.
     assert insertion_anchor_ready([_block("paragraph", ["insert_after"])]) is False

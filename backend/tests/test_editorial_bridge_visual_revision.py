@@ -1118,7 +1118,7 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
         operations=("rewrite_chart", "update_visual_caption"),
     )
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "7"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "8"
     data = _editorial_discussion_data(
         "Corrige le graphique.", discussion_context, EditorialDiscussionObjective.PROPOSAL
     )
@@ -1134,11 +1134,25 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
         nonce="0" * 32,
     )
     assert "rewrite_chart" in prompt
+    assert "Pour create_diagram" not in prompt
     assert "bar_chart_insufficient_data" in prompt
     assert "update_visual_caption" in prompt
     assert "current_element" in prompt
     assert "même key et le même placement" in prompt
     assert "recopié EXACTEMENT" in prompt
+
+    diagram_context = _context(
+        element_context=element_context,
+        entry=entry,
+        operations=("create_diagram",),
+    )
+    diagram_prompt = _editorial_discussion_prompt(
+        "Crée un diagramme.", diagram_context, objective=EditorialDiscussionObjective.PROPOSAL
+    )
+    assert "Pour create_diagram" in diagram_prompt
+    assert "aucune entité, relation ni séquence" in diagram_prompt
+    assert "editorial_enrichment_diagram_trivial" in diagram_prompt
+    assert "revision_not_applicable" in diagram_prompt
 
 
 def test_tolerant_parser_strips_fences_and_keeps_visual_refusal_codes() -> None:
@@ -1286,3 +1300,239 @@ async def test_visual_correction_turn_is_prepared_once_after_reconcile(
     assert calls == [(model_run_id, turn_id)]
     assert conversations.gateway_calls == 0
     assert repository.jobs[job.id].state is EditorialThreadJobState.COMPLETE
+
+
+def _diagram_insertion_after(
+    *,
+    anchor_block_id: UUID,
+    handle: str,
+    key: str,
+    trivial: bool = False,
+    unknown_handle: bool = False,
+) -> str:
+    if trivial:
+        nodes = [
+            {"node_id": "loader", "label": "Loader", "role": "unknown"},
+            {"node_id": "payload", "label": "Payload", "role": "unknown"},
+            {"node_id": "execution", "label": "Execution", "role": "unknown"},
+        ]
+        edges = [
+            {
+                "source_node_id": "loader",
+                "target_node_id": "payload",
+                "label": "downloads",
+                "relation_type": "factual",
+                "direction": "directed",
+            },
+            {
+                "source_node_id": "payload",
+                "target_node_id": "execution",
+                "label": "starts",
+                "relation_type": "factual",
+                "direction": "directed",
+            },
+        ]
+    else:
+        nodes = [
+            {"node_id": "loader", "label": "Loader", "role": "unknown"},
+            {"node_id": "payload", "label": "Payload", "role": "unknown"},
+            {"node_id": "execution", "label": "Execution", "role": "unknown"},
+            {"node_id": "configuration", "label": "Configuration", "role": "unknown"},
+        ]
+        edges = [
+            {
+                "source_node_id": "loader",
+                "target_node_id": "payload",
+                "label": "downloads",
+                "relation_type": "factual",
+                "direction": "directed",
+            },
+            {
+                "source_node_id": "loader",
+                "target_node_id": "execution",
+                "label": "starts",
+                "relation_type": "factual",
+                "direction": "directed",
+            },
+            {
+                "source_node_id": "execution",
+                "target_node_id": "configuration",
+                "label": "writes",
+                "relation_type": "factual",
+                "direction": "directed",
+            },
+        ]
+    for node in nodes:
+        evidence_handle = "E999" if unknown_handle and node["node_id"] == "loader" else handle
+        node["evidence_handles"] = [evidence_handle]
+    for edge in edges:
+        edge["evidence_handles"] = [handle]
+    return json.dumps(
+        {
+            "tables": [],
+            "charts": [],
+            "diagrams": [
+                {
+                    "key": key,
+                    "kind": "execution_sequence",
+                    "profile": "flow",
+                    "title": "Documented process",
+                    "caption": "Stages documented by the cited source.",
+                    "direction": "left_to_right",
+                    "placement": {
+                        "kind": "after_paragraph",
+                        "section_index": None,
+                        "anchor_block_id": str(anchor_block_id),
+                    },
+                    "purpose": {
+                        "question": "How does the documented process proceed?",
+                        "available_data": "The steps stated in the cited sentence.",
+                        "comprehension_gain": (
+                            "The structure makes the process relationships visible."
+                        ),
+                        "scope": "Only steps stated in the cited sentence.",
+                        "knowledge_limits": "No later stages are inferred.",
+                        "placement_reason": "Place after the anchor paragraph.",
+                        "evidence_handles": [handle],
+                    },
+                    "nodes": nodes,
+                    "edges": edges,
+                    "groups": [],
+                }
+            ],
+            "annotations": [],
+            "figures": [],
+            "resource_needs": [],
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_state"),
+    (
+        ("valid", EditorialProposalState.PROPOSED),
+        ("unknown_handle", EditorialProposalState.REFUSED),
+        ("trivial", EditorialProposalState.REFUSED),
+    ),
+)
+async def test_bridge_diagram_insertion_requires_admitted_nontrivial_evidence(
+    case: str, expected_state: EditorialProposalState
+) -> None:
+    from cti_app.application.editorial_proposals import EditorialProposalPreparation
+    from cti_app.application.editorial_workspace.registry import revision_target_path
+    from cti_app.domain.editorial_proposal import EditorialProposalEventKind
+    from cti_app.domain.editorial_workspace import canonical_content_sha256
+    from cti_app.domain.production_editorial_revision import (
+        TargetedEditorialRevisionPlacement,
+        TargetedEditorialRevisionPlacementKind,
+        TargetedEditorialRevisionTarget,
+        TargetedEditorialRevisionTargetKind,
+    )
+    from cti_app.domain.production_synthesis import production_synthesis_to_json
+    from tests.editorial_enrichment_support import build_empty_editorial_enrichment
+    from tests.test_production_editorial_enrichment_application import _quality_inputs
+
+    anchor_text = "The loader downloads the payload, starts execution, and writes configuration."
+    _snapshot, extraction, synthesis, evidence_pack = _quality_inputs(anchor_text)
+    anchor_block_id = uuid4()
+    synthesis_payload = production_synthesis_to_json(synthesis)
+    target_path_pointer = "/sections/0/paragraphs/0"
+    anchor_entry = BlockRegistryEntry(
+        block_id=anchor_block_id,
+        kind=EditorialBlockKind.PARAGRAPH,
+        parent_block_id=None,
+        position=0,
+        content_sha256=canonical_content_sha256(synthesis_payload["sections"][0]["paragraphs"][0]),
+        source_stage=EditorialSourceStage.SYNTHESIS,
+        structural_pointer=target_path_pointer,
+    )
+    current_synthesis = json.loads(json.dumps(dict(evidence_pack.current_synthesis)))
+    current_synthesis["sections"][0]["paragraphs"][0]["block_id"] = str(anchor_block_id)
+    evidence_pack = replace(
+        evidence_pack,
+        current_synthesis=current_synthesis,
+        registered_anchor_ids=frozenset({anchor_block_id}),
+    )
+    target_path = revision_target_path(anchor_entry)
+    base_enrichment = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
+    base_content = editorial_enrichment_to_json(base_enrichment)
+    handle = next(
+        str(record["handle"])
+        for record in evidence_pack.narrative_evidence
+        if record.get("value") == anchor_text
+    )
+    after = _diagram_insertion_after(
+        anchor_block_id=anchor_block_id,
+        handle=handle,
+        key="bridge_created_branching_flow",
+        trivial=case == "trivial",
+        unknown_handle=case == "unknown_handle",
+    )
+    target = TargetedEditorialRevisionTarget(
+        kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+        element_kind=EditorialEnrichmentElementKind.DIAGRAM,
+        placement=TargetedEditorialRevisionPlacement(
+            kind=TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH,
+            anchor_block_id=anchor_block_id,
+        ),
+    )
+    before_hash = anchor_entry.content_sha256
+    preparation = EditorialProposalPreparation(
+        subject_id=extraction.subject_id,
+        production_run_id=uuid4(),
+        snapshot_id=uuid4(),
+        occurrence_id=anchor_block_id,
+        thread_id=uuid4(),
+        base_artifact_id=uuid4(),
+        base_artifact_version=1,
+        base_input_hash=extraction.production_input_hash,
+        base_canonical_sha256=_base_sha(),
+        base_pin_hash="2" * 64,
+        routing_decision_hash=None,
+        target_id="create-diagram-after-paragraph",
+        target=target,
+        operation=TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
+        before_hash=before_hash,
+        base_content=base_content,
+        raw_response=_wire(
+            target=target_path,
+            action=TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value,
+            before_hash=before_hash,
+            after=after,
+        ),
+        model_run_id=_MODEL_RUN_ID,
+        model_turn_id=_MODEL_TURN_ID,
+        actor_id=_ACTOR_ID,
+        idempotency_key="bridge-diagram-create-0001",
+        request_sha256="3" * 64,
+        enrichment_context={
+            "target_path": target_path,
+            "base_content": base_content,
+            "evidence_pack": evidence_pack,
+            "extraction": extraction,
+            "synthesis": synthesis,
+            "figure_catalog": (),
+        },
+        strict_wire=True,
+        origin=EditorialProposalOrigin.BRIDGE_DRAFT,
+    )
+    service = EditorialProposalService(uow_factory=object())
+
+    patch, state, event, diagnostics = await service._validate_result(preparation)
+
+    assert state is expected_state
+    if case == "valid":
+        assert event is EditorialProposalEventKind.PREPARED
+        assert patch is not None
+        diagram = patch["enrichment_patch"]["diagrams"][0]
+        assert diagram["key"] == "bridge_created_branching_flow"
+        assert diagram["placement"]["kind"] == "after_paragraph"
+        assert diagram["placement"]["anchor_block_id"] == str(anchor_block_id)
+        assert len(diagram["nodes"]) == 4
+        assert patch["evidence_refs"]
+        assert diagnostics == {}
+    else:
+        assert event is EditorialProposalEventKind.REFUSED
+        assert patch is None
+        assert diagnostics == {"code": "revision_not_applicable"}

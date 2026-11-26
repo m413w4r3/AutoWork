@@ -170,6 +170,7 @@ def validate_targeted_request(request: TargetedEditorialRevisionRequest) -> None
             not in {
                 TargetedEditorialRevisionOperation.CREATE_TABLE,
                 TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+                TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
                 TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
             }
             or target.placement.anchor_block_id is None
@@ -306,6 +307,7 @@ def assert_requested_placement(
         if targeted_request.operation not in {
             TargetedEditorialRevisionOperation.CREATE_TABLE,
             TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+            TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
             TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
         }:
             raise ValueError("targeted_enrichment_revision_placement_invalid")
@@ -369,6 +371,7 @@ def requested_registered_placement(
             not in {
                 TargetedEditorialRevisionOperation.CREATE_TABLE,
                 TargetedEditorialRevisionOperation.CREATE_BAR_CHART,
+                TargetedEditorialRevisionOperation.CREATE_DIAGRAM,
                 TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
             }
             or anchor_id is None
