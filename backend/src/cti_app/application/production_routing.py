@@ -20,6 +20,7 @@ from cti_app.application.production_repair_keys import (
     repair_key_for_source_extraction_failure,
     repair_key_for_supplemental_source,
 )
+from cti_app.domain.collection import CollectionState
 from cti_app.domain.production import (
     ProductionArtifact,
     ProductionArtifactStage,
@@ -565,7 +566,14 @@ async def _resolve_source_repair_dispositions(
                 issue_failure_code = getattr(
                     collection_failure, "value", collection_failure
                 ) or getattr(collection, "error_reason", None)
-                if issue_failure_code == diagnostic.failure_code:
+                collection_state = getattr(collection, "state", None)
+                collection_state = getattr(collection_state, "value", collection_state)
+                collection_is_archived = collection_state in {
+                    CollectionState.ARCHIVED.value,
+                    CollectionState.EXTRACTED.value,
+                    CollectionState.COMPLETED.value,
+                }
+                if collection is not None and not collection_is_archived:
                     key = repair_key_for_supplemental_source(
                         edition_id=run.edition_id,
                         subject_id=run.subject_id,
@@ -610,9 +618,13 @@ async def _resolve_source_repair_dispositions(
         )
         expected_effective_id = decision.id if decision is not None and observed_decision else None
         identity_matches = (
-            issue_failure_code == diagnostic.failure_code
+            (
+                issue_kind is ProductionRepairIssueKind.SUPPLEMENTAL_SOURCE_UNARCHIVED
+                or issue_failure_code == diagnostic.failure_code
+            )
             and issue_criticality is diagnostic.criticality
             and issue_criticality_reason == diagnostic.criticality_reason
+            and diagnostic.policy_version == PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION
         )
         if not identity_matches:
             resolved.append(
@@ -634,7 +646,12 @@ async def _resolve_source_repair_dispositions(
             and decision is not None
             and decision.action is ProductionRepairAction.CONTINUE_WITHOUT_SOURCE
             and bool((decision.reason or "").strip())
-            and decision.failure_code == diagnostic.failure_code
+            and decision.failure_code
+            == (
+                issue_failure_code
+                if issue_kind is ProductionRepairIssueKind.SUPPLEMENTAL_SOURCE_UNARCHIVED
+                else diagnostic.failure_code
+            )
             and decision.source_criticality is diagnostic.criticality
             and decision.criticality_reason is not None
             and decision.criticality_reason.value == diagnostic.criticality_reason
