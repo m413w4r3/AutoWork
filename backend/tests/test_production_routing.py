@@ -11,10 +11,16 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cti_app.application import production_routing as production_routing_app
+from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.application.production_repair_keys import (
+    repair_key_for_source_extraction_failure,
+)
 from cti_app.application.production_routing import (
     _projection_has_incomplete_coverage,
+    _resolve_source_repair_dispositions,
     brief_feasibility_for_routing,
     compute_brief_routing_feasibility,
+    redecide_production_routing,
 )
 from cti_app.domain.classification import TLP
 from cti_app.domain.collection import CollectionState, SourceAcquisitionMethod
@@ -27,6 +33,9 @@ from cti_app.domain.production import (
     ProductionArtifactStatus,
     ProductionInputSnapshot,
     ProductionInputSource,
+    ProductionRepairAction,
+    ProductionRepairDecision,
+    ProductionRepairIssueKind,
 )
 from cti_app.domain.production_extraction import (
     PRODUCTION_EXTRACTION_SCHEMA_VERSION,
@@ -45,7 +54,10 @@ from cti_app.domain.production_extraction import (
 from cti_app.domain.production_references import (
     PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
     ProductionEditorialRole,
+    ProductionReferenceCorpusV1,
     ProductionReferenceKind,
+    ProductionReferenceResearchStatus,
+    ProductionReferenceSourceV1,
     ProductionReferenceTier,
     ProductionSourceCriticality,
     ProductionSourceCriticalityReason,
@@ -68,6 +80,7 @@ from cti_app.domain.production_routing import (
     RoutingReasonCode,
     RoutingRemainingControlCode,
     RoutingStatus,
+    RoutingWaiverUnavailableReason,
     decide_publication_routing,
 )
 from cti_app.domain.production_synthesis import (
@@ -848,7 +861,7 @@ def test_adding_a_source_verified_date_changes_routing_hash_and_replays_stably()
     assert recomputed.publication_kind is PublicationKind.BRIEF
     assert recomputed.input_hash != first.input_hash
     assert recomputed.decision_hash != first.decision_hash
-    assert recomputed.policy_version == "subject-publication-routing-v5-validation-hash-v1"
+    assert recomputed.policy_version == "subject-publication-routing-v6-source-disposition-v1"
     assert replay.input_hash == recomputed.input_hash
     assert replay.decision_hash == recomputed.decision_hash
     assert replay.decision_id == recomputed.decision_id
@@ -916,7 +929,7 @@ def test_alternative_core_provenance_has_distinct_reason_and_diagnostic(method, 
     assert diagnostic.to_json()["error_code"] is None
     assert diagnostic.to_json()["remaining_control_code"] == "human_review_required"
     assert diagnostic.to_json()["human_waiver_path"] == "not_consumed_by_routing"
-    assert decision.policy_version == "subject-publication-routing-v5-validation-hash-v1"
+    assert decision.policy_version == "subject-publication-routing-v6-source-disposition-v1"
 
 
 def test_critical_source_omission_needs_review_with_explicit_diagnostic():
@@ -1024,7 +1037,7 @@ def test_supporting_secondary_missing_source_does_not_block_routing():
 
 def test_historical_critical_source_missing_reason_still_deserializes():
     assert RoutingReasonCode("critical_source_missing") is RoutingReasonCode.CRITICAL_SOURCE_MISSING
-    assert ROUTING_POLICY_VERSION == "subject-publication-routing-v5-validation-hash-v1"
+    assert ROUTING_POLICY_VERSION == "subject-publication-routing-v6-source-disposition-v1"
 
 
 def _routing_decision_with_expanded_source_diagnostic() -> ProductionRoutingDecisionV1:
@@ -1077,6 +1090,14 @@ async def test_routing_repository_reader_defaults_historical_diagnostic_fields()
         "acquisition_method",
         "collection_state",
         "error_code",
+        "repair_key",
+        "observed_artifact_id",
+        "observed_pipeline_generation",
+        "expected_effective_decision_id",
+        "repair_decision_id",
+        "repair_decision_actor_id",
+        "repair_decision_reason",
+        "waiver_unavailable_reason",
         "remaining_control_code",
         "human_waiver_path",
     ):
@@ -1615,3 +1636,407 @@ def test_validation_errors_are_part_of_the_input_hash():
     assert flagged.decision_hash != clean.decision_hash
     assert again.input_hash == flagged.input_hash
     assert again.decision_hash == flagged.decision_hash
+
+
+@pytest.mark.asyncio
+async def test_exact_current_source_repair_disposition_is_audited_and_source_local() -> None:
+    edition_id = uuid4()
+    omission = ProductionExtractionOmissionV1(
+        canonical_url="https://missing.example/report",
+        tier=ProductionReferenceTier.SUPPORTING,
+        collection_state=CollectionState.UNAVAILABLE,
+        reason=ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED,
+        error_code="extraction_timeout",
+    )
+    extraction = _extraction(omitted_sources=(omission,))
+    artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.EXTRACTION,
+        version=1,
+        input_hash="e" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    diagnostic = RoutingCriticalSourceDiagnosticV1(
+        source_id=None,
+        source_url=omission.canonical_url,
+        failure_code="extraction_timeout",
+        tier=ProductionReferenceTier.SUPPORTING.value,
+        criticality=ProductionSourceCriticality.CRITICAL,
+        criticality_reason=ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value,
+        policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+    )
+    repair_key = repair_key_for_source_extraction_failure(
+        edition_id=edition_id,
+        subject_id=SUBJECT_ID,
+        source_url=omission.canonical_url,
+        observed_artifact_id=artifact.id,
+        observed_references_artifact_id=None,
+        failure_code="extraction_timeout",
+    )
+    repair = ProductionRepairDecision(
+        edition_id=edition_id,
+        subject_id=SUBJECT_ID,
+        production_run_id=RUN_ID,
+        observed_artifact_id=artifact.id,
+        observed_pipeline_generation=0,
+        repair_key=repair_key,
+        issue_kind=ProductionRepairIssueKind.SOURCE_EXTRACTION_FAILED,
+        action=ProductionRepairAction.CONTINUE_WITHOUT_SOURCE,
+        actor_id="analyst@example.test",
+        reason="The archived report is unavailable and remaining coverage is sufficient.",
+        source_criticality=ProductionSourceCriticality.CRITICAL,
+        criticality_reason=ProductionSourceCriticalityReason.COVERAGE_UNKNOWN,
+        failure_code="extraction_timeout",
+        criticality_policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+    )
+    current = await _resolve_source_repair_dispositions(
+        uow=SimpleNamespace(),
+        run=SimpleNamespace(
+            id=RUN_ID,
+            subject_id=SUBJECT_ID,
+            edition_id=edition_id,
+            pipeline_generation=0,
+        ),
+        extraction_input=ProductionRoutingArtifactInputV1(
+            artifact, production_extraction_hashes(extraction)[0], extraction
+        ),
+        references_artifact=None,
+        reference_corpus=None,
+        diagnostics=(diagnostic,),
+        effective_decisions=(repair,),
+    )
+    consumed = current[0]
+    assert consumed.repair_key == repair_key
+    assert consumed.expected_effective_decision_id == repair.id
+    assert consumed.repair_decision_id == repair.id
+    assert consumed.repair_decision_actor_id == repair.actor_id
+    assert consumed.repair_decision_reason == repair.reason
+    assert consumed.human_waiver_path is RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
+    assert consumed.remaining_control_code is RoutingRemainingControlCode.NO_ROUTING_BLOCK
+    assert consumed.waiver_unavailable_reason is None
+
+    projection = _projection(extraction)
+    projection_artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.RELEVANCE_PROJECTION,
+        version=1,
+        input_hash="f" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    route_artifacts = {
+        "extraction_artifact": artifact,
+        "projection_artifact": projection_artifact,
+    }
+    waived_route = _inputs(extraction, projection, diagnostics=current, **route_artifacts)
+    blocked_route = _inputs(extraction, projection, diagnostics=(diagnostic,), **route_artifacts)
+    assert waived_route.status is RoutingStatus.DECIDED
+    assert waived_route.input_hash != blocked_route.input_hash
+    assert waived_route.decision_hash != blocked_route.decision_hash
+    assert (
+        _inputs(extraction, projection, diagnostics=current, **route_artifacts).decision_hash
+        == waived_route.decision_hash
+    )
+
+    stale_repair = replace(repair, observed_artifact_id=uuid4())
+    stale = await _resolve_source_repair_dispositions(
+        uow=SimpleNamespace(),
+        run=SimpleNamespace(
+            id=RUN_ID,
+            subject_id=SUBJECT_ID,
+            edition_id=edition_id,
+            pipeline_generation=0,
+        ),
+        extraction_input=ProductionRoutingArtifactInputV1(
+            artifact, production_extraction_hashes(extraction)[0], extraction
+        ),
+        references_artifact=None,
+        reference_corpus=None,
+        diagnostics=(diagnostic,),
+        effective_decisions=(stale_repair,),
+    )
+    assert stale[0].human_waiver_path is RoutingHumanWaiverPath.NOT_CONSUMED_BY_ROUTING
+    assert stale[0].repair_decision_id is None
+    assert stale[0].waiver_unavailable_reason is RoutingWaiverUnavailableReason.REPAIR_ISSUE_STALE
+
+
+@pytest.mark.asyncio
+async def test_current_q1_and_q2_issues_without_decisions_expose_first_waiver_fences() -> None:
+    edition_id = uuid4()
+    q1_url = "https://missing.example/q1"
+    q2_url = "https://missing.example/q2"
+    extraction = _extraction(
+        omitted_sources=(
+            ProductionExtractionOmissionV1(
+                canonical_url=q1_url,
+                tier=ProductionReferenceTier.SUPPORTING,
+                collection_state=CollectionState.UNAVAILABLE,
+                reason=ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED,
+                error_code="q1_timeout",
+            ),
+        )
+    )
+    artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.EXTRACTION,
+        version=3,
+        input_hash="e" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    references_artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.REFERENCES,
+        version=2,
+        input_hash="c" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    q2_source = ProductionReferenceSourceV1(
+        canonical_url=q2_url,
+        tier=ProductionReferenceTier.SUPPORTING,
+        kind=ProductionReferenceKind.PUBLICATION,
+        role=SourceRole.PRIMARY,
+        title="Q2 report",
+        publisher="Publisher",
+        published_at=None,
+        source_collection_id=uuid4(),
+        source_document_id=None,
+        discovery_candidate_ids=(),
+        collection_state=CollectionState.FAILED_TERMINAL,
+        content_sha256=None,
+        relevance_reason="Primary source for this finding",
+        proposed_by_model=True,
+        eligible_for_extraction=False,
+        editorial_role=ProductionEditorialRole.PRIMARY,
+    )
+    corpus = ProductionReferenceCorpusV1(
+        schema_version=1,
+        subject_id=SUBJECT_ID,
+        research_date=date(2026, 11, 1),
+        production_input_hash="b" * 64,
+        research_status=ProductionReferenceResearchStatus.COMPLETED,
+        sources=(q2_source,),
+        warnings=(),
+    )
+    diagnostics = (
+        RoutingCriticalSourceDiagnosticV1(
+            source_id=None,
+            source_url=q1_url,
+            failure_code="q1_timeout",
+            tier=ProductionReferenceTier.SUPPORTING.value,
+            criticality=ProductionSourceCriticality.CRITICAL,
+            criticality_reason=ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value,
+            policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+        ),
+        RoutingCriticalSourceDiagnosticV1(
+            source_id=None,
+            source_url=q2_url,
+            failure_code="q2_failed",
+            tier=ProductionReferenceTier.SUPPORTING.value,
+            criticality=ProductionSourceCriticality.CRITICAL,
+            criticality_reason=ProductionSourceCriticalityReason.PRIMARY_ROLE.value,
+            policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+        ),
+    )
+    uow = SimpleNamespace(
+        source_collections=SimpleNamespace(
+            get_by_canonical_url=lambda _subject_id, _url: _async_result(
+                SimpleNamespace(failure_reason_code="q2_failed")
+            )
+        )
+    )
+    resolved = await _resolve_source_repair_dispositions(
+        uow=uow,
+        run=SimpleNamespace(
+            id=RUN_ID,
+            subject_id=SUBJECT_ID,
+            edition_id=edition_id,
+            pipeline_generation=4,
+        ),
+        extraction_input=ProductionRoutingArtifactInputV1(
+            artifact, production_extraction_hashes(extraction)[0], extraction
+        ),
+        references_artifact=references_artifact,
+        reference_corpus=corpus,
+        diagnostics=diagnostics,
+        effective_decisions=(),
+    )
+
+    route = _inputs(
+        extraction,
+        _projection(extraction),
+        generation=4,
+        extraction_artifact=artifact,
+        diagnostics=resolved,
+    )
+    projected = route.critical_source_diagnostics
+    assert len(projected) == 2
+    for diagnostic in projected:
+        assert diagnostic.repair_key is not None
+        assert diagnostic.observed_artifact_id == (
+            artifact.id if diagnostic.source_url == q1_url else references_artifact.id
+        )
+        assert diagnostic.observed_pipeline_generation == 4
+        assert diagnostic.expected_effective_decision_id is None
+        assert diagnostic.waiver_unavailable_reason is None
+
+
+@pytest.mark.asyncio
+async def test_historical_v2_critical_source_missing_route_can_be_redecided(monkeypatch) -> None:
+    historical_extraction = _extraction(
+        omitted_sources=(
+            ProductionExtractionOmissionV1(
+                canonical_url="https://core.example/report",
+                tier=ProductionReferenceTier.SUPPORTING,
+                collection_state=CollectionState.UNAVAILABLE,
+                reason=ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED,
+                error_code="critical_source_missing",
+            ),
+        )
+    )
+    historical_diagnostic = RoutingCriticalSourceDiagnosticV1(
+        source_id="core-source",
+        source_url="https://core.example/report",
+        failure_code="critical_source_missing",
+        tier=ProductionReferenceTier.SUPPORTING.value,
+        criticality=ProductionSourceCriticality.CRITICAL,
+        criticality_reason=ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value,
+        policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+    )
+    historical = replace(
+        _inputs(
+            historical_extraction,
+            _projection(historical_extraction),
+            diagnostics=(historical_diagnostic,),
+        ),
+        policy_version="subject-publication-routing-v2-bridge-evidence-v1",
+        reason_code=RoutingReasonCode.CRITICAL_SOURCE_MISSING,
+    )
+    run = SimpleNamespace(
+        id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        edition_id=uuid4(),
+        version=7,
+        pipeline_generation=0,
+        routing_decision_id=historical.decision_id,
+    )
+    current_extraction = _extraction(indicators=(_indicator("c2.example"),))
+    current_projection = _projection(
+        current_extraction,
+        decisions={
+            "c2.example": (
+                RelevanceClassification.DIRECT,
+                RelevanceReasonCode.MALICIOUS_SUBJECT_RELATION,
+            )
+        },
+    )
+    extraction_artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.EXTRACTION,
+        version=2,
+        input_hash="1" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    relevance_artifact = ProductionArtifact(
+        production_run_id=RUN_ID,
+        subject_id=SUBJECT_ID,
+        stage=ProductionArtifactStage.RELEVANCE_PROJECTION,
+        version=2,
+        input_hash="2" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+
+    async def load_extraction(**_kwargs):
+        return (
+            ProductionRoutingArtifactInputV1(
+                extraction_artifact,
+                production_extraction_hashes(current_extraction)[0],
+                current_extraction,
+            ),
+            (),
+        )
+
+    async def load_relevance(**_kwargs):
+        return ProductionRoutingArtifactInputV1(
+            relevance_artifact, current_projection.projection_hash, current_projection
+        )
+
+    async def load_references(**_kwargs):
+        return None, None
+
+    async def no_repair_decisions(*_args):
+        return ()
+
+    monkeypatch.setattr(production_routing_app, "_load_extraction_input", load_extraction)
+    monkeypatch.setattr(production_routing_app, "_load_relevance_input", load_relevance)
+    monkeypatch.setattr(production_routing_app, "_load_reference_corpus", load_references)
+    monkeypatch.setattr(
+        production_routing_app,
+        "_effective_source_repair_decisions",
+        no_repair_decisions,
+    )
+
+    class _HistoricalDecisionRepository:
+        def __init__(self) -> None:
+            self.rows = {historical.decision_id: historical}
+
+        async def get(self, decision_id: UUID):
+            return self.rows.get(decision_id)
+
+        async def append_and_adopt(self, decision, *, expected_version: int):
+            assert expected_version == 7
+            self.rows[decision.decision_id] = decision
+            run.routing_decision_id = decision.decision_id
+            run.version += 1
+            return decision
+
+    class _Uow:
+        def __init__(self) -> None:
+            self.production_runs = SimpleNamespace(
+                get_for_update=lambda _run_id: _async_result(run)
+            )
+            self.production_routing_decisions = _HistoricalDecisionRepository()
+            self.production_input_snapshots = SimpleNamespace(
+                get_by_run=lambda _run_id: _async_result(None)
+            )
+            self.commits = 0
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+    uow = _Uow()
+
+    class _Context:
+        async def __aenter__(self):
+            return uow
+
+        async def __aexit__(self, *_args):
+            return None
+
+    decision = await redecide_production_routing(
+        uow_factory=lambda: _Context(),
+        artifact_store=cast(ProductionArtifactStore, object()),
+        production_run_id=RUN_ID,
+        expected_routing_decision_id=historical.decision_id,
+        expected_decision_hash=historical.decision_hash,
+        expected_pipeline_generation=0,
+        expected_run_version=7,
+        decided_at=NOW,
+    )
+    assert historical.policy_version == "subject-publication-routing-v2-bridge-evidence-v1"
+    assert historical.reason_code is RoutingReasonCode.CRITICAL_SOURCE_MISSING
+    assert decision.policy_version == ROUTING_POLICY_VERSION
+    assert decision.policy_version == "subject-publication-routing-v6-source-disposition-v1"
+    assert decision.status is RoutingStatus.DECIDED, decision.reason_code
+    assert decision.extraction_artifact_id == extraction_artifact.id
+    assert decision.relevance_artifact_id == relevance_artifact.id
+    assert run.routing_decision_id == decision.decision_id
+    assert run.version == 8
+    assert uow.commits == 1
+
+
+async def _async_result(value):
+    return value

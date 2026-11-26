@@ -229,13 +229,21 @@ class SourceAdditionV1:
             raise ValueError("source_addition_role_invalid")
         if not isinstance(self.extraction_intent, SourceAdditionExtractionIntent):
             raise ValueError("source_addition_extraction_intent_invalid")
-        if self.editorial_role is not ProductionEditorialRole.CONTEXT:
-            raise ValueError("source_addition_editorial_role_must_be_context")
+        if not isinstance(self.editorial_role, ProductionEditorialRole):
+            raise ValueError("source_addition_editorial_role_invalid")
         if self.kind is ProductionReferenceKind.PUBLICATION:
-            if self.tier is not ProductionReferenceTier.SUPPORTING:
-                raise ValueError("source_addition_publication_tier_must_be_supporting")
+            if self.tier not in {
+                ProductionReferenceTier.CORE,
+                ProductionReferenceTier.SUPPORTING,
+            }:
+                raise ValueError("source_addition_publication_tier_invalid")
         elif self.tier is not ProductionReferenceTier.TECHNICAL:
             raise ValueError("source_addition_technical_tier_must_be_technical")
+        if (
+            self.tier is ProductionReferenceTier.CORE
+            and self.editorial_role is not ProductionEditorialRole.PRIMARY
+        ):
+            raise ValueError("source_addition_core_must_be_primary")
         if (self.criticality is None) != (self.criticality_reason is None):
             raise ValueError("source_addition_criticality_pair_required")
         if not self.criticality_policy_version.strip():

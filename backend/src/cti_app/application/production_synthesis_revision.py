@@ -43,11 +43,11 @@ from cti_app.application.production_prompts import (
     SYNTHESIS_TARGETED_REVISION_PROMPT_VERSION,
 )
 from cti_app.application.production_references import production_reference_corpus_from_json
+from cti_app.application.production_repair_keys import repair_key_for_source_extraction_failure
 from cti_app.application.production_repairs import (
     _decision_for_current_source_issue,
     _effective_decisions_for_reader,
     _source_waiver_has_analyst_reason,
-    repair_key_for_source_extraction_failure,
 )
 from cti_app.application.production_routing import get_adopted_production_routing_decision
 from cti_app.application.production_source_additions import (

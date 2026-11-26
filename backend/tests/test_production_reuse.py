@@ -83,11 +83,15 @@ from cti_app.domain.production_extraction import (
     ExtractionReuseState,
     ProductionExtractionV1,
     ProductionSourceExtractionV1,
+    production_extraction_hashes,
     production_extraction_to_json,
 )
 from cti_app.domain.production_references import (
+    PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
     ProductionReferenceKind,
     ProductionReferenceTier,
+    ProductionSourceCriticality,
+    ProductionSourceCriticalityReason,
 )
 from cti_app.domain.production_relevance import (
     RelevanceClassification,
@@ -1481,6 +1485,16 @@ class _SynthesisRoutingDecisions:
         return decision
 
 
+class _SynthesisRepairDecisions:
+    def __init__(self) -> None:
+        self.decisions: tuple[Any, ...] = ()
+        self.requested: list[tuple[UUID, UUID]] = []
+
+    async def effective_decisions(self, edition_id: UUID, subject_id: UUID) -> tuple[Any, ...]:
+        self.requested.append((edition_id, subject_id))
+        return self.decisions
+
+
 class _SynthesisUow:
     """Only the frozen snapshot, the extraction and its documents are reachable."""
 
@@ -1498,6 +1512,7 @@ class _SynthesisUow:
         self.production_artifacts = artifacts
         self.blobs = _SynthesisBlobs(store)
         self.production_routing_decisions = _SynthesisRoutingDecisions(runs)
+        self.production_repair_decisions = _SynthesisRepairDecisions()
         self.production_reuse_invalidations = _Invalidations()
         self.source_documents = _SynthesisDocuments(list(documents or []))
         self.source_collections = _SynthesisCollections()
@@ -1986,6 +2001,149 @@ async def test_synthesis_stage_uses_extraction_and_only_its_relevance_projection
     assert canonical.publication_language == "fr"
     assert canonical.lead[0].text == "FooRAT was identified."
     assert canonical.timeline[0].event_date == date(2026, 7, 2)
+
+
+def _install_source_loss_route(world: SimpleNamespace, repair_decision_id: UUID):
+    repair_key = "e" * 64
+    source_url = "https://missing.example/report"
+    world.extraction_artifact.metadata["deterministic_verification"] = {
+        "source_loss_diagnostics": [
+            {
+                "source_id": None,
+                "source_url": source_url,
+                "failure_code": "extraction_timeout",
+                "tier": ProductionReferenceTier.SUPPORTING.value,
+                "source_criticality": ProductionSourceCriticality.CRITICAL.value,
+                "criticality_reason": ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value,
+                "criticality_policy_version": PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+            }
+        ]
+    }
+    diagnostic = production_routing_domain.RoutingCriticalSourceDiagnosticV1(
+        source_id=None,
+        source_url=source_url,
+        failure_code="extraction_timeout",
+        tier=ProductionReferenceTier.SUPPORTING.value,
+        criticality=ProductionSourceCriticality.CRITICAL,
+        criticality_reason=ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value,
+        policy_version=PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
+        repair_key=repair_key,
+        observed_artifact_id=world.extraction_artifact.id,
+        observed_pipeline_generation=world.run.pipeline_generation,
+        expected_effective_decision_id=repair_decision_id,
+        repair_decision_id=repair_decision_id,
+        repair_decision_actor_id="analyst@example.test",
+        repair_decision_reason="The source is unavailable and remaining coverage is sufficient.",
+        remaining_control_code=(
+            production_routing_domain.RoutingRemainingControlCode.NO_ROUTING_BLOCK
+        ),
+        human_waiver_path=production_routing_domain.RoutingHumanWaiverPath.CONSUMED_BY_ROUTING,
+    )
+    route = production_routing_domain.ProductionRoutingDecisionV1(
+        decision_id=uuid4(),
+        production_run_id=world.run.id,
+        pipeline_generation=world.run.pipeline_generation,
+        extraction_artifact_id=world.extraction_artifact.id,
+        extraction_artifact_hash=production_extraction_hashes(world.extraction)[0],
+        relevance_artifact_id=world.projection_artifact.id,
+        relevance_artifact_hash=world.projection.projection_hash,
+        input_hash="c" * 64,
+        policy_version=production_routing_domain.ROUTING_POLICY_VERSION,
+        status=production_routing_domain.RoutingStatus.DECIDED,
+        publication_kind=PublicationKind.ARTICLE,
+        reason_code=production_routing_domain.RoutingReasonCode.CRITICAL_SOURCE_MISSING,
+        confirmed_ioc_count=1,
+        contextual_ioc_count=0,
+        ambiguous_ioc_count=0,
+        critical_source_diagnostics=(diagnostic,),
+        decided_at=datetime.now(UTC),
+        decision_hash="d" * 64,
+    )
+    world.run.routing_decision_id = route.decision_id
+    world.uow.production_routing_decisions.decisions[route.decision_id] = route
+    return route, repair_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "extraction_artifact_id",
+        "extraction_artifact_hash",
+        "relevance_artifact_id",
+        "relevance_artifact_hash",
+    ],
+)
+async def test_synthesis_rejects_source_loss_route_with_changed_artifact_identity(
+    change: str,
+) -> None:
+    world = _synthesis_world()
+    repair_decision_id = uuid4()
+    route, repair_key = _install_source_loss_route(world, repair_decision_id)
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=repair_decision_id, repair_key=repair_key),
+    )
+    if change == "extraction_artifact_id":
+        world.artifacts.items.append(replace(world.extraction_artifact, id=uuid4(), version=2))
+        stale_route = route
+    elif change == "relevance_artifact_id":
+        world.artifacts.items.append(replace(world.projection_artifact, id=uuid4(), version=2))
+        stale_route = route
+    else:
+        stale_route = replace(route, **{change: "f" * 64})
+    world.uow.production_routing_decisions.decisions[route.decision_id] = stale_route
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "needs_review"
+    assert result["error_code"] == "production_routing_decision_stale"
+    assert world.gateway.requests == []
+    assert world.artifacts.appended == []
+    assert all(stage != "references" for _, stage in world.artifacts.requested)
+
+
+@pytest.mark.asyncio
+async def test_synthesis_rejects_source_loss_route_when_repair_decision_was_superseded() -> None:
+    world = _synthesis_world()
+    consumed_decision_id = uuid4()
+    route, repair_key = _install_source_loss_route(world, consumed_decision_id)
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=uuid4(), repair_key=repair_key),
+    )
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "needs_review"
+    assert result["error_code"] == "production_routing_decision_stale"
+    assert world.uow.production_repair_decisions.requested == [
+        (world.run.edition_id, world.run.subject_id)
+    ]
+    assert world.gateway.requests == []
+    assert world.artifacts.appended == []
+    assert all(stage != "references" for _, stage in world.artifacts.requested)
+    assert route.decision_id == world.run.routing_decision_id
+
+
+@pytest.mark.asyncio
+async def test_synthesis_accepts_source_loss_route_when_artifacts_and_repair_decision_match() -> (
+    None
+):
+    world = _synthesis_world()
+    repair_decision_id = uuid4()
+    _route, repair_key = _install_source_loss_route(world, repair_decision_id)
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=repair_decision_id, repair_key=repair_key),
+    )
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "success"
+    assert world.uow.production_repair_decisions.requested == [
+        (world.run.edition_id, world.run.subject_id)
+    ]
+    assert len(world.gateway.requests) == 1
+    assert len(world.artifacts.appended) == 1
+    assert all(stage != "references" for _, stage in world.artifacts.requested)
 
 
 def test_brief_prompt_is_french_and_treats_word_count_as_a_target() -> None:

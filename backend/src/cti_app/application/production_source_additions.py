@@ -21,7 +21,7 @@ from cti_app.application.collection import (
     SupplementalSource,
 )
 from cti_app.application.collection_errors import CollectionNotAllowedError
-from cti_app.application.persistence import ProductionUnitOfWorkFactory
+from cti_app.application.persistence import ProductionUnitOfWork, ProductionUnitOfWorkFactory
 from cti_app.application.production_access_policy import resolve_source_policy
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_extraction import (
@@ -41,9 +41,9 @@ from cti_app.application.production_references import (
 from cti_app.application.production_relevance import (
     relevance_projection_input_hash,
 )
+from cti_app.application.production_repair_keys import repair_key_for_supplemental_source
 from cti_app.application.production_repairs import (
     _decision_for_current_source_issue,
-    repair_key_for_supplemental_source,
 )
 from cti_app.application.production_synthesis import (
     canonical_extraction_hash,
@@ -54,6 +54,7 @@ from cti_app.domain.collection import (
     SourceOriginKind,
 )
 from cti_app.domain.discovery import SourceRole, canonicalize_http_url
+from cti_app.domain.jobs import Job, JobEvent, JobStatus
 from cti_app.domain.production import (
     EXTRACTION_PROFILE_POLICY_VERSION,
     SOURCE_ADDITION_EXTRACTION_PROFILE_POLICY_VERSION,
@@ -109,6 +110,7 @@ from cti_app.domain.production_source_additions import (
     source_additions_hash,
 )
 from cti_app.domain.production_synthesis import extraction_evidence_refs_v1
+from cti_app.logging import get_correlation_id
 
 
 class SourceAdditionRefusalCode(StrEnum):
@@ -167,6 +169,7 @@ class SourceAdditionResult:
     refusal: SourceAdditionRefusal | None = None
     model_calls: int = 0
     reused_checkpoints: int = 0
+    promotion_plan: SourceAdditionPromotionPlanV1 | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +206,37 @@ class SourceAdditionPromotionResult:
     source_additions_hash: str
     already_promoted: bool
     promotion_plan: SourceAdditionPromotionPlanV1 | None = None
+
+
+def source_addition_collection_job_key(addition: SourceAdditionV1, collection_id: UUID) -> str:
+    return (
+        f"source.addition.collect:{addition.production_run_id}:{addition.request_id}:"
+        f"{addition.addition_id}:{collection_id}"
+    )
+
+
+async def _append_source_addition_job_event(
+    uow: ProductionUnitOfWork,
+    job: Job,
+    from_status: JobStatus | None,
+    event_type: str,
+    actor_id: str,
+) -> None:
+    await uow.job_events.append(
+        JobEvent(
+            job_id=job.id,
+            event_type=event_type,
+            from_status=from_status,
+            to_status=job.status,
+            actor_id=actor_id,
+            correlation_id=job.correlation_id,
+            payload={
+                "attempt": job.attempt,
+                "progress_current": job.progress_current,
+                "progress_total": job.progress_total,
+            },
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,7 +293,9 @@ class SourceAdditionService:
         publisher: str | None = None,
         published_at: date | None = None,
         kind: ProductionReferenceKind = ProductionReferenceKind.TECHNICAL_RESOURCE,
+        tier: ProductionReferenceTier | None = None,
         role: SourceRole = SourceRole.UNKNOWN,
+        editorial_role: ProductionEditorialRole = ProductionEditorialRole.CONTEXT,
         extraction_intent: SourceAdditionExtractionIntent = (
             SourceAdditionExtractionIntent.INDICATORS_ONLY
         ),
@@ -270,7 +306,7 @@ class SourceAdditionService:
         receipt and archive-backed extraction can produce usable handles.
         """
         canonical_url = canonicalize_http_url(url)
-        tier = (
+        selected_tier = tier or (
             ProductionReferenceTier.SUPPORTING
             if kind is ProductionReferenceKind.PUBLICATION
             else ProductionReferenceTier.TECHNICAL
@@ -290,6 +326,9 @@ class SourceAdditionService:
                     addition.canonical_url != canonical_url
                     or addition.origin is not origin
                     or addition.kind is not kind
+                    or addition.tier is not selected_tier
+                    or addition.role is not role
+                    or addition.editorial_role is not editorial_role
                     or addition.extraction_intent is not extraction_intent
                 ):
                     raise SourceAdditionConflictError("source_addition_request_identity_changed")
@@ -309,11 +348,11 @@ class SourceAdditionService:
                 title=_clean_optional(title),
                 publisher=_clean_optional(publisher),
                 published_at=published_at,
-                tier=tier,
+                tier=selected_tier,
                 kind=kind,
                 role=role,
                 extraction_intent=extraction_intent,
-                editorial_role=ProductionEditorialRole.CONTEXT,
+                editorial_role=editorial_role,
             )
             await uow.production_source_additions.append(
                 SourceAdditionJournalEntryV1(addition=addition, version=1)
@@ -347,7 +386,9 @@ class SourceAdditionService:
                         publisher=proposal.publisher,
                         published_at=proposal.published_at,
                         kind=proposal.kind,
+                        tier=proposal.tier,
                         role=proposal.role,
+                        editorial_role=proposal.editorial_role,
                     )
                 )
             else:
@@ -432,7 +473,13 @@ class SourceAdditionService:
             raise SourceAdditionError("source_addition_candidate_not_found")
         addition = entry.addition
         if addition.state is SourceAdditionState.READY:
-            return SourceAdditionResult(addition=addition, reused_checkpoints=1)
+            return SourceAdditionResult(
+                addition=addition,
+                reused_checkpoints=1,
+                promotion_plan=await self._ready_request_promotion_plan(
+                    production_run_id, request_id
+                ),
+            )
         if addition.state is SourceAdditionState.REFUSED:
             return SourceAdditionResult(
                 addition=addition, refusal=self._refusal_from_addition(addition)
@@ -740,6 +787,104 @@ class SourceAdditionService:
             promotion_plan=plan,
         )
 
+    async def promote_for_routing(
+        self,
+        *,
+        production_run_id: UUID,
+        request_id: UUID,
+        expected_pipeline_generation: int,
+        expected_base_artifacts: Mapping[ProductionArtifactStage, tuple[UUID, str]],
+        manifest_hash: str,
+    ) -> tuple[SourceAdditionPromotionResult, Any]:
+        """Promote a ready addition and adopt routing in the same transaction."""
+        from cti_app.application.production_routing import decide_production_routing_in_uow
+
+        async with self._uow_factory() as uow:
+            run = await uow.production_runs.get_for_update(production_run_id)
+            if run is None:
+                raise SourceAdditionConflictError("source_addition_run_missing")
+            current_run = await uow.production_runs.get_current_for_subject(run.subject_id)
+            if current_run is None or current_run.id != run.id:
+                raise SourceAdditionConflictError("source_addition_run_not_current")
+            entries = await uow.production_source_additions.list_latest_for_request(
+                run.id, request_id
+            )
+            ready = tuple(
+                entry for entry in entries if entry.addition.state is SourceAdditionState.READY
+            )
+            if not ready:
+                raise SourceAdditionError("source_addition_not_ready")
+            plan = ready[0].promotion_plan
+            if plan is None or any(entry.promotion_plan != plan for entry in ready):
+                raise SourceAdditionConflictError("source_addition_projection_plan_mismatch")
+            if expected_pipeline_generation != run.pipeline_generation or (
+                plan.pipeline_generation != expected_pipeline_generation
+            ):
+                raise SourceAdditionConflictError("source_addition_generation_changed")
+            if manifest_hash != plan.source_additions_hash:
+                raise SourceAdditionConflictError("source_addition_manifest_changed")
+            expected_stages = {
+                ProductionArtifactStage.REFERENCES,
+                ProductionArtifactStage.EXTRACTION,
+                ProductionArtifactStage.RELEVANCE_PROJECTION,
+            }
+            if set(expected_base_artifacts) != expected_stages:
+                raise SourceAdditionConflictError("source_addition_base_artifact_fences_incomplete")
+            for fence in plan.base_artifacts:
+                expected = expected_base_artifacts[fence.stage]
+                if expected != (fence.artifact_id, fence.canonical_sha256):
+                    raise SourceAdditionConflictError("source_addition_base_artifact_mismatch")
+
+            projected_by_stage = {item.stage: item for item in plan.projected_artifacts}
+            current_artifacts = [
+                await uow.production_artifacts.get_current(run.id, stage.value)
+                for stage in (
+                    ProductionArtifactStage.REFERENCES,
+                    ProductionArtifactStage.EXTRACTION,
+                    ProductionArtifactStage.RELEVANCE_PROJECTION,
+                )
+            ]
+            already_promoted = all(
+                artifact is not None
+                and artifact.status is ProductionArtifactStatus.VERIFIED
+                and artifact.id == projected_by_stage[artifact.stage].artifact_id
+                and artifact.version == projected_by_stage[artifact.stage].version
+                and artifact.input_hash == projected_by_stage[artifact.stage].input_hash
+                and artifact.canonical_blob_id
+                == projected_by_stage[artifact.stage].canonical_blob_id
+                for artifact in current_artifacts
+            )
+            if already_promoted:
+                promoted = SourceAdditionPromotionResult(
+                    production_run_id=run.id,
+                    request_id=request_id,
+                    artifacts=tuple(
+                        artifact for artifact in current_artifacts if artifact is not None
+                    ),
+                    source_additions_hash=plan.source_additions_hash,
+                    already_promoted=True,
+                    promotion_plan=plan,
+                )
+            else:
+                if run.status not in {
+                    ProductionRunStatus.READY,
+                    ProductionRunStatus.NEEDS_REVIEW,
+                }:
+                    raise SourceAdditionConflictError("source_addition_fence_conflict")
+                promoted = await self.promote_in_uow(
+                    uow,
+                    production_run_id=run.id,
+                    request_id=request_id,
+                )
+            route = await decide_production_routing_in_uow(
+                uow=uow,
+                artifact_store=self._artifact_store,
+                run=run,
+                expected_version=run.version,
+            )
+            await uow.commit()
+            return promoted, route
+
     async def _archive_selected(
         self,
         addition: SourceAdditionV1,
@@ -843,9 +988,44 @@ class SourceAdditionService:
                         details=(("diagnostic", type(exc).__name__),),
                     )
             else:
+                automatic_job = None
+                automatic_job_started = False
+                if job_id is None and addition.origin is SourceAdditionOrigin.OPERATOR_URL:
+                    automatic_job = await self._create_source_addition_collection_job(
+                        addition, collection.id
+                    )
+                    job_id = automatic_job.id
+                    automatic_job_started = await self._start_source_addition_collection_job(
+                        job_id, actor_id=addition.selected_by or "system"
+                    )
                 if job_id is None:
                     raise SourceAdditionError("source_addition_collection_job_required")
-                state = await self._collection_service.archive_one(collection.id, job_id)
+                try:
+                    state = await self._collection_service.archive_one(collection.id, job_id)
+                except Exception as exc:
+                    if automatic_job is not None:
+                        await self._finish_source_addition_collection_job(
+                            job_id,
+                            succeeded=False,
+                            error_code=str(
+                                getattr(exc, "code", None) or "source_addition_collection_failed"
+                            ),
+                            actor_id=addition.selected_by or "system",
+                        )
+                    raise
+                if automatic_job is not None and (
+                    state is not CollectionState.FETCHING or automatic_job_started
+                ):
+                    await self._finish_source_addition_collection_job(
+                        job_id,
+                        succeeded=state
+                        in {
+                            CollectionState.ARCHIVED,
+                            CollectionState.EXTRACTED,
+                            CollectionState.COMPLETED,
+                        },
+                        actor_id=addition.selected_by or "system",
+                    )
                 if state in {CollectionState.BLOCKED, CollectionState.FAILED_TERMINAL}:
                     async with self._uow_factory() as uow:
                         refreshed_collection = await uow.source_collections.get(collection.id)
@@ -1001,6 +1181,90 @@ class SourceAdditionService:
             collection_policy_snapshot_id=str(policy_snapshot_id),
         )
         return archived, None
+
+    async def _create_source_addition_collection_job(
+        self, addition: SourceAdditionV1, collection_id: UUID
+    ) -> Job:
+        idempotency_key = source_addition_collection_job_key(addition, collection_id)
+        requested_by = addition.selected_by or "system"
+        job = Job(
+            kind="source.collect",
+            aggregate_type="source_collection",
+            aggregate_id=collection_id,
+            idempotency_key=idempotency_key,
+            correlation_id=get_correlation_id(),
+            input_parameters={
+                "subject_id": str(addition.subject_id),
+                "collection_id": str(collection_id),
+                "requested_by": requested_by,
+            },
+            max_attempts=3,
+            user_message="Tâche en attente",
+        )
+        async with self._uow_factory() as uow:
+            inserted = await uow.jobs.add_if_absent(job)
+            if not inserted:
+                existing = await uow.jobs.get_by_idempotency_key(idempotency_key)
+                if existing is None:
+                    raise RuntimeError("Idempotency conflict without an existing job")
+                job = existing
+            else:
+                await _append_source_addition_job_event(
+                    uow, job, None, "job.submitted", requested_by
+                )
+            await uow.commit()
+        return job
+
+    async def _start_source_addition_collection_job(self, job_id: UUID, *, actor_id: str) -> bool:
+        async with self._uow_factory() as uow:
+            job = await uow.jobs.get_for_update(job_id)
+            if job is None:
+                raise SourceAdditionError("source_addition_collection_job_missing")
+            if job.status in {JobStatus.FAILED, JobStatus.WAITING_HUMAN}:
+                if job.attempt >= job.max_attempts:
+                    raise SourceAdditionError("source_addition_collection_job_attempts_exhausted")
+                previous_status = job.status
+                job.retry_manually()
+                await uow.jobs.save(job)
+                await _append_source_addition_job_event(
+                    uow, job, previous_status, "job.retry_requested", actor_id
+                )
+            if job.status is not JobStatus.QUEUED:
+                return False
+            previous_status = job.status
+            job.start()
+            await uow.jobs.save(job)
+            await _append_source_addition_job_event(
+                uow, job, previous_status, "job.started", actor_id
+            )
+            await uow.commit()
+            return True
+
+    async def _finish_source_addition_collection_job(
+        self,
+        job_id: UUID,
+        *,
+        succeeded: bool,
+        actor_id: str,
+        error_code: str = "source_collection_not_archived",
+    ) -> None:
+        async with self._uow_factory() as uow:
+            job = await uow.jobs.get_for_update(job_id)
+            if job is None or job.is_terminal or job.status is not JobStatus.RUNNING:
+                return
+            previous_status = job.status
+            if succeeded:
+                job.succeed(f"source_collection:{job.aggregate_id}")
+                event_type = "job.succeeded"
+            else:
+                job.fail(
+                    error_code,
+                    "Source collection did not produce an admissible archive.",
+                )
+                event_type = "job.failed"
+            await uow.jobs.save(job)
+            await _append_source_addition_job_event(uow, job, previous_status, event_type, actor_id)
+            await uow.commit()
 
     async def _prepare_prospective(
         self,
@@ -1346,6 +1610,7 @@ class SourceAdditionService:
             raise SourceAdditionError("source_addition_ready_record_missing")
         return SourceAdditionResult(
             addition=latest.addition,
+            promotion_plan=await self._ready_request_promotion_plan(production_run_id, request_id),
             model_calls=execution.model_calls,
             reused_checkpoints=sum(
                 source.reuse_state
@@ -1380,7 +1645,8 @@ class SourceAdditionService:
                 role=item.role,
                 kind=item.kind,
                 relevance_reason=(item.selection_criterion or "operator-selected additive source"),
-                editorial_role=ProductionEditorialRole.CONTEXT,
+                editorial_role=item.editorial_role,
+                requested_tier=item.tier,
                 proposed_by_model=item.origin is SourceAdditionOrigin.DISCOVERY,
             )
             for item in additions
@@ -1697,6 +1963,22 @@ class SourceAdditionService:
                 request_id,
                 source_addition_source_key(canonical_url),
             )
+
+    async def _ready_request_promotion_plan(
+        self, production_run_id: UUID, request_id: UUID
+    ) -> SourceAdditionPromotionPlanV1 | None:
+        async with self._uow_factory() as uow:
+            entries = await uow.production_source_additions.list_latest_for_request(
+                production_run_id, request_id
+            )
+        if not entries or any(
+            entry.addition.state is not SourceAdditionState.READY for entry in entries
+        ):
+            return None
+        plan = entries[0].promotion_plan
+        if plan is None or any(entry.promotion_plan != plan for entry in entries):
+            raise SourceAdditionConflictError("source_addition_projection_plan_mismatch")
+        return plan
 
     async def _load_run(self, production_run_id: UUID) -> ProductionRun:
         async with self._uow_factory() as uow:

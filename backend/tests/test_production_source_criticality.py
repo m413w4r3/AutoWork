@@ -321,7 +321,7 @@ def test_extraction_loss_decision_identity_tracks_artifact_failure_and_policy(
     assert first != key(artifact_id, "different_failure")
     assert first != key(artifact_id, "extraction_source_output_invalid", uuid4())
     monkeypatch.setattr(
-        "cti_app.application.production_repairs.PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION",
+        "cti_app.application.production_repair_keys.PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION",
         "source-criticality-v2",
     )
     assert first != key(artifact_id, "extraction_source_output_invalid")

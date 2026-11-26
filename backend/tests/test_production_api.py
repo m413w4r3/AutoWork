@@ -75,6 +75,7 @@ from cti_app.domain.production_routing import (
     RoutingReasonCode,
     RoutingRemainingControlCode,
     RoutingStatus,
+    RoutingWaiverUnavailableReason,
 )
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.selection import SubjectDiscoveryOrigin
@@ -893,6 +894,47 @@ async def test_invalidate_reuse_rejects_active_run(api: AsyncClient, uow: _Uow) 
     assert response.json()["detail"]["code"] == "reuse_invalidation_run_active"
 
 
+async def test_source_addition_promotion_fence_conflict_maps_to_409(
+    api: AsyncClient, uow: _Uow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edition_id, subject_id = uuid4(), uuid4()
+    _select(uow, edition_id, "Promotion fence", subject_id)
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=edition_id,
+        status=ProductionRunStatus.RUNNING,
+    )
+    await uow.production_runs.add(run)
+
+    class _Service:
+        async def promote_for_routing(self, **_kwargs: Any) -> Any:
+            raise production_api.SourceAdditionConflictError("source_addition_fence_conflict")
+
+    monkeypatch.setattr(
+        production_api, "_production_source_addition_service", lambda _request: _Service()
+    )
+    response = await api.post(
+        f"/api/subjects/{subject_id}/production/source-additions/promote",
+        json={
+            "production_run_id": str(run.id),
+            "request_id": str(uuid4()),
+            "expected_pipeline_generation": run.pipeline_generation,
+            "base_artifacts": [
+                {
+                    "stage": stage,
+                    "artifact_id": str(uuid4()),
+                    "canonical_sha256": "a" * 64,
+                }
+                for stage in ("references", "extraction", "relevance_projection")
+            ],
+            "manifest_hash": "b" * 64,
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "source_addition_fence_conflict"
+
+
 @pytest.mark.parametrize("from_stage", ["sources", "assembly"])
 async def test_invalidate_reuse_rejects_non_costly_stage(
     api: AsyncClient, uow: _Uow, from_stage: str
@@ -1504,6 +1546,264 @@ async def test_routing_projection_is_additive_and_uses_the_run_decision_pointer(
     assert review_projection["reason_code"] == "incomplete_extraction"
 
 
+async def test_routing_redecision_api_forwards_cas_fences_and_returns_current_route(
+    api: AsyncClient,
+    production_app: FastAPI,
+    uow: _Uow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, edition_id = uuid4(), uuid4()
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=edition_id,
+        status=ProductionRunStatus.READY,
+        current_stage=ProductionStage.RELEVANCE_PROJECTION,
+    )
+    await uow.production_runs.add(run)
+    historical_decision_id = uuid4()
+    historical_decision_hash = "a" * 64
+    run.routing_decision_id = historical_decision_id
+    expected_run_version = run.version
+    uow_factory = production_app.state.uow_factory
+    new_decision_id = uuid4()
+    new_decision_hash = "b" * 64
+    seen: dict[str, Any] = {}
+
+    async def redecide(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        run.routing_decision_id = new_decision_id
+        run.version += 1
+        return SimpleNamespace(status=RoutingStatus.DECIDED)
+
+    async def routing_view(_uow: _Uow, current: ProductionRun) -> Any:
+        assert current.id == run.id
+        return production_api.ProductionRoutingView(
+            status="decided",
+            decision_id=new_decision_id,
+            decision_hash=new_decision_hash,
+            pipeline_generation=run.pipeline_generation,
+            run_version=run.version,
+            publication_kind=PublicationKind.ARTICLE,
+            reason_code=RoutingReasonCode.SUBJECT_IOC_CONFIRMED,
+            policy_version="subject-publication-routing-v6-source-disposition-v1",
+            confirmed_ioc_count=1,
+            contextual_ioc_count=0,
+            ambiguous_ioc_count=0,
+            extraction_verification_state="verified",
+        )
+
+    monkeypatch.setattr(production_api, "redecide_production_routing", redecide)
+    monkeypatch.setattr(production_api, "_production_routing_view", routing_view)
+    production_app.state.production_artifact_store = _ArtifactStore()
+    response = await api.post(
+        f"/api/subjects/{subject_id}/production/routing/redecide",
+        json={
+            "expected_routing_decision_id": str(historical_decision_id),
+            "expected_decision_hash": historical_decision_hash,
+            "expected_pipeline_generation": run.pipeline_generation,
+            "expected_run_version": expected_run_version,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen["uow_factory"] is uow_factory
+    assert seen["artifact_store"] is production_app.state.production_artifact_store
+    assert seen["production_run_id"] == run.id
+    assert seen["expected_routing_decision_id"] == historical_decision_id
+    assert seen["expected_decision_hash"] == historical_decision_hash
+    assert seen["expected_pipeline_generation"] == run.pipeline_generation
+    assert seen["expected_run_version"] == expected_run_version
+    assert response.json()["routing"]["decision_id"] == str(new_decision_id)
+    assert response.json()["routing"]["decision_hash"] == new_decision_hash
+    assert response.json()["resumed"] is False
+    assert response.json()["resume"] is None
+
+    async def stale_redecision(**_kwargs: Any) -> Any:
+        raise production_api.ProductionRoutingRedecisionConflictError
+
+    monkeypatch.setattr(production_api, "redecide_production_routing", stale_redecision)
+    stale_response = await api.post(
+        f"/api/subjects/{subject_id}/production/routing/redecide",
+        json={
+            "expected_routing_decision_id": str(historical_decision_id),
+            "expected_decision_hash": historical_decision_hash,
+            "expected_pipeline_generation": run.pipeline_generation,
+            "expected_run_version": expected_run_version,
+        },
+    )
+    assert stale_response.status_code == 409
+    assert stale_response.json()["detail"]["code"] == "production_routing_redecision_stale"
+
+
+@pytest.mark.asyncio
+async def test_redecide_dispatch_failure_is_recoverable(
+    api: AsyncClient,
+    production_app: FastAPI,
+    uow: _Uow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, edition_id = uuid4(), uuid4()
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=edition_id,
+        status=ProductionRunStatus.NEEDS_REVIEW,
+        current_stage=ProductionStage.RELEVANCE_PROJECTION,
+    )
+    run.error_code = "publication_routing_needs_review"
+    historical_decision_id = uuid4()
+    run.routing_decision_id = historical_decision_id
+    await uow.production_runs.add(run)
+
+    decision = SimpleNamespace(
+        decision_id=uuid4(),
+        production_run_id=run.id,
+        pipeline_generation=run.pipeline_generation,
+        decision_hash="b" * 64,
+        status=RoutingStatus.DECIDED,
+        publication_kind=PublicationKind.ARTICLE,
+    )
+    initial_version = run.version
+    redecision_calls = 0
+
+    async def redecide(**kwargs: Any) -> Any:
+        nonlocal redecision_calls
+        redecision_calls += 1
+        if (
+            kwargs["expected_routing_decision_id"] != historical_decision_id
+            or kwargs["expected_run_version"] != initial_version
+        ):
+            raise production_api.ProductionRoutingRedecisionConflictError
+        run.routing_decision_id = decision.decision_id
+        run.version += 1
+        uow.production_routing_decisions.items[decision.decision_id] = decision
+        return decision
+
+    async def routing_view(_uow: _Uow, current: ProductionRun) -> Any:
+        return production_api.ProductionRoutingView(
+            status="decided",
+            decision_id=decision.decision_id,
+            decision_hash=decision.decision_hash,
+            pipeline_generation=current.pipeline_generation,
+            run_version=current.version,
+            publication_kind=PublicationKind.ARTICLE,
+            reason_code=RoutingReasonCode.SUBJECT_IOC_CONFIRMED,
+            policy_version="subject-publication-routing-v6-source-disposition-v1",
+            confirmed_ioc_count=1,
+            contextual_ioc_count=0,
+            ambiguous_ioc_count=0,
+            extraction_verification_state="verified",
+        )
+
+    monkeypatch.setattr(production_api, "redecide_production_routing", redecide)
+    monkeypatch.setattr(production_api, "_production_routing_view", routing_view)
+    production_app.state.job_dispatcher.fail_before_dispatch = True
+
+    first = await api.post(
+        f"/api/subjects/{subject_id}/production/routing/redecide",
+        json={
+            "expected_routing_decision_id": str(historical_decision_id),
+            "expected_decision_hash": "a" * 64,
+            "expected_pipeline_generation": run.pipeline_generation,
+            "expected_run_version": initial_version,
+        },
+    )
+
+    assert first.status_code == 200, first.text
+    assert first.json()["resumed"] is True
+    assert first.json()["resume"]["status"] == "dispatch_failed"
+    assert uow.production_runs.items[run.id].status is ProductionRunStatus.RUNNING
+    assert production_app.state.job_service.submitted[0]["idempotency_key"] == (
+        f"production-routing-resume-{run.id}-{decision.decision_id}"
+    )
+
+    # Use the current routing fences returned by the failed attempt. The endpoint
+    # reuses the committed route and route-specific job instead of recomputing it.
+    route = first.json()["routing"]
+    recovery_fences = {
+        "expected_routing_decision_id": route["decision_id"],
+        "expected_decision_hash": route["decision_hash"],
+        "expected_pipeline_generation": route["pipeline_generation"],
+        "expected_run_version": route["run_version"],
+    }
+    recovered = await api.post(
+        f"/api/subjects/{subject_id}/production/routing/redecide",
+        json=recovery_fences,
+    )
+
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["resume"]["status"] == "queued"
+    assert redecision_calls == 1
+    assert len(production_app.state.job_service.submitted) == 1
+    assert len(production_app.state.job_dispatcher.dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_redecide_recovery_double_call_does_not_dispatch_duplicate(
+    api: AsyncClient,
+    production_app: FastAPI,
+    uow: _Uow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, edition_id = uuid4(), uuid4()
+    decision_id = uuid4()
+    decision_hash = "c" * 64
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=edition_id,
+        status=ProductionRunStatus.RUNNING,
+        current_stage=ProductionStage.RELEVANCE_PROJECTION,
+    )
+    run.routing_decision_id = decision_id
+    await uow.production_runs.add(run)
+    decision = SimpleNamespace(
+        decision_id=decision_id,
+        production_run_id=run.id,
+        pipeline_generation=run.pipeline_generation,
+        decision_hash=decision_hash,
+        status=RoutingStatus.DECIDED,
+        publication_kind=PublicationKind.ARTICLE,
+    )
+    uow.production_routing_decisions.items[decision_id] = decision
+
+    async def stale_redecision(**_kwargs: Any) -> Any:
+        raise production_api.ProductionRoutingRedecisionConflictError
+
+    async def routing_view(_uow: _Uow, current: ProductionRun) -> Any:
+        return production_api.ProductionRoutingView(
+            status="decided",
+            decision_id=decision_id,
+            decision_hash=decision_hash,
+            pipeline_generation=current.pipeline_generation,
+            run_version=current.version,
+            publication_kind=PublicationKind.ARTICLE,
+            reason_code=RoutingReasonCode.SUBJECT_IOC_CONFIRMED,
+            policy_version="subject-publication-routing-v6-source-disposition-v1",
+            confirmed_ioc_count=1,
+            contextual_ioc_count=0,
+            ambiguous_ioc_count=0,
+            extraction_verification_state="verified",
+        )
+
+    monkeypatch.setattr(production_api, "redecide_production_routing", stale_redecision)
+    monkeypatch.setattr(production_api, "_production_routing_view", routing_view)
+    payload = {
+        "expected_routing_decision_id": str(decision_id),
+        "expected_decision_hash": decision_hash,
+        "expected_pipeline_generation": run.pipeline_generation,
+        "expected_run_version": run.version,
+    }
+    url = f"/api/subjects/{subject_id}/production/routing/redecide"
+
+    first = await api.post(url, json=payload)
+    duplicate = await api.post(url, json=payload)
+
+    assert first.status_code == 200, first.text
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "production_routing_redecision_stale"
+    assert len(production_app.state.job_service.submitted) == 1
+    assert len(production_app.state.job_dispatcher.dispatched) == 1
+
+
 @pytest.mark.parametrize(
     ("reason_code", "acquisition_method", "collection_state", "error_code"),
     (
@@ -1597,6 +1897,16 @@ async def test_needs_review_routing_projection_exposes_safe_source_diagnostics(
             "acquisition_method": acquisition_method.value if acquisition_method else None,
             "collection_state": collection_state.value if collection_state else None,
             "error_code": error_code,
+            "repair_key": None,
+            "observed_artifact_id": None,
+            "observed_pipeline_generation": None,
+            "expected_effective_decision_id": None,
+            "repair_decision_id": None,
+            "repair_decision_actor_id": None,
+            "repair_decision_reason": None,
+            "waiver_unavailable_reason": (
+                RoutingWaiverUnavailableReason.NO_CURRENT_REPAIR_ISSUE.value
+            ),
             "remaining_control_code": RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED.value,
             "human_waiver_path": RoutingHumanWaiverPath.NOT_CONSUMED_BY_ROUTING.value,
         }

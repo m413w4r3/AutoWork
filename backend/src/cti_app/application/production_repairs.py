@@ -76,6 +76,10 @@ from cti_app.application.production_relevance import (
     build_relevance_projection,
     persist_relevance_projection_in_uow,
 )
+from cti_app.application.production_repair_keys import (
+    repair_key_for_source_extraction_failure,
+    repair_key_for_supplemental_source,
+)
 from cti_app.application.production_repair_payloads import (
     ProductionRepairPayloadResolver,
     RepairPayloadOrigin,
@@ -278,50 +282,6 @@ def repair_key_for_rejection_hash(
         "source_url": canonical_url,
         "artifact_type": artifact_type,
         "value_sha256": value_sha256,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def repair_key_for_supplemental_source(
-    *, edition_id: UUID, subject_id: UUID, source_url: str
-) -> str:
-    """Return the stable identity reserved for an unarchived source issue."""
-    payload = {
-        "version": "1",
-        "edition_id": str(edition_id),
-        "subject_id": str(subject_id),
-        "kind": ProductionRepairIssueKind.SUPPLEMENTAL_SOURCE_UNARCHIVED.value,
-        "source_url": canonicalize_http_url(source_url),
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def repair_key_for_source_extraction_failure(
-    *,
-    edition_id: UUID,
-    subject_id: UUID,
-    source_url: str,
-    observed_artifact_id: UUID,
-    observed_references_artifact_id: UUID | None,
-    failure_code: str,
-) -> str:
-    """Return the versioned identity of one artifact-bound source loss."""
-    payload = {
-        "version": "1",
-        "edition_id": str(edition_id),
-        "subject_id": str(subject_id),
-        "kind": ProductionRepairIssueKind.SOURCE_EXTRACTION_FAILED.value,
-        "source_url": canonicalize_http_url(source_url),
-        "observed_artifact_id": str(observed_artifact_id),
-        "observed_references_artifact_id": (
-            str(observed_references_artifact_id)
-            if observed_references_artifact_id is not None
-            else None
-        ),
-        "failure_code": failure_code,
-        "criticality_policy_version": PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
