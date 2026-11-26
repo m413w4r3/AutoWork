@@ -56,13 +56,24 @@ async function fileToBase64(file: File): Promise<string> {
 export function RoutingSourceAdditionForm({
   subjectId,
   productionRunId,
+  initialUrl = "",
+  initialTier = "core",
+  initialEditorialRole = "primary",
+  requireManualFile = false,
+  mode = "replacement",
 }: {
   subjectId?: string;
   productionRunId?: string;
+  initialUrl?: string;
+  initialTier?: SourceTier;
+  initialEditorialRole?: EditorialRole;
+  requireManualFile?: boolean;
+  mode?: "content" | "replacement";
 }) {
-  const [url, setUrl] = useState("");
-  const [tier, setTier] = useState<SourceTier>("core");
-  const [editorialRole, setEditorialRole] = useState<EditorialRole>("primary");
+  const [url, setUrl] = useState(initialUrl);
+  const [tier, setTier] = useState<SourceTier>(initialTier);
+  const [editorialRole, setEditorialRole] =
+    useState<EditorialRole>(initialEditorialRole);
   const [manualFile, setManualFile] = useState<File | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -207,13 +218,18 @@ export function RoutingSourceAdditionForm({
   }
 
   return (
-    <details>
-      <summary>Ajouter une source de remplacement</summary>
+    <div className="production-routing__source-addition">
+      <p>
+        {mode === "content"
+          ? "Fournir le contenu de cette page"
+          : "Remplacer par une autre source"}
+      </p>
       <form onSubmit={(event) => void submit(event)}>
         <label>
           URL
           <input
             required
+            readOnly={mode === "content"}
             type="url"
             value={url}
             onChange={(event) => setUrl(event.currentTarget.value)}
@@ -254,6 +270,7 @@ export function RoutingSourceAdditionForm({
           <input
             type="file"
             accept=".html,.htm,.txt,.md,.pdf,.json"
+            required={requireManualFile}
             onChange={(event) =>
               setManualFile(event.currentTarget.files?.[0] ?? null)
             }
@@ -265,7 +282,7 @@ export function RoutingSourceAdditionForm({
             {new Intl.NumberFormat("fr-FR").format(manualFile.size)} octets
           </p>
         ) : null}
-        <button type="submit" disabled={pending}>
+        <button type="submit" className="button" disabled={pending}>
           Ajouter la source
         </button>
       </form>
@@ -273,12 +290,13 @@ export function RoutingSourceAdditionForm({
       {resumeRequest ? (
         <button
           type="button"
+          className="button button--secondary"
           disabled={pending}
           onClick={() => void retryResume()}
         >
           Relancer la reprise
         </button>
       ) : null}
-    </details>
+    </div>
   );
 }

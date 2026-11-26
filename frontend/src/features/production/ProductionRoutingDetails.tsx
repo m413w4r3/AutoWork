@@ -107,7 +107,7 @@ function sourceStateForReason(
   switch (reasonCode) {
     case "critical_source_inaccessible": {
       const statusCode = responseStatusCode(source);
-      if (statusCode) return `bloquée par le site distant (${statusCode})`;
+      if (statusCode) return `bloquée (HTTP ${statusCode})`;
       return collectionState
         ? `inaccessible, collecte ${collectionState}`
         : "inaccessible";
@@ -132,11 +132,11 @@ function sourceStateForReason(
 }
 
 function sourceRoleAndTier(source: ProductionRoutingSource): string {
-  const tier = source.tier ? source.tier.toUpperCase() : "niveau non renseigné";
+  const tier = source.tier ? source.tier.toUpperCase() : "non renseigné";
   const role = source.editorial_role
     ? source.editorial_role.toUpperCase()
-    : "rôle non renseigné";
-  return `${tier} / ${role}`;
+    : "non renseigné";
+  return `Niveau ${tier} · rôle éditorial ${role}`;
 }
 
 function isBlockingSource(source: ProductionRoutingSource): boolean {
@@ -227,6 +227,7 @@ function ProductionRoutingSourceList({
   sources,
   reasonCode,
   subjectId,
+  productionRunId,
   redecidePending = false,
   onWaiverSuccess,
   warning = false,
@@ -234,16 +235,37 @@ function ProductionRoutingSourceList({
   sources: ProductionRoutingSource[];
   reasonCode: string | null;
   subjectId?: string;
+  productionRunId?: string;
   redecidePending?: boolean;
   onWaiverSuccess?: () => Promise<string>;
   warning?: boolean;
 }) {
+  const [openAddition, setOpenAddition] = useState<{
+    sourceKey: string;
+    mode: "content" | "replacement";
+  } | null>(null);
+
   return (
     <ul>
       {sources.map((source, index) => {
         const link = sourceLink(source.source_url);
+        const sourceKey = `${source.source_id ?? link.href ?? link.label}-${index}`;
+        const sourceTier = source.tier.toLowerCase();
+        const initialTier =
+          sourceTier === "supporting" || sourceTier === "technical"
+            ? sourceTier
+            : "core";
+        const sourceRole = source.editorial_role?.toLowerCase();
+        const initialEditorialRole =
+          sourceRole === "corroboration" ||
+          sourceRole === "context" ||
+          sourceRole === "counter_analysis"
+            ? sourceRole
+            : "primary";
+        const additionMode =
+          openAddition?.sourceKey === sourceKey ? openAddition.mode : null;
         return (
-          <li key={`${source.source_id ?? link.href ?? link.label}-${index}`}>
+          <li key={sourceKey}>
             {link.href ? (
               <a href={link.href} rel="noreferrer" target="_blank">
                 {link.label}
@@ -251,19 +273,77 @@ function ProductionRoutingSourceList({
             ) : (
               link.label
             )}
-            {" — Rôle/tier : "}
+            {" · "}
             {sourceRoleAndTier(source)}
-            {" — État : "}
+            {" · collecte "}
             {warning
               ? warningSourceState(source)
               : sourceStateForReason(reasonCode, source)}
             {!warning ? (
-              <ProductionRoutingRepairAction
-                source={source}
-                subjectId={subjectId}
-                redecidePending={redecidePending}
-                onWaiverSuccess={onWaiverSuccess}
-              />
+              <>
+                {subjectId ? (
+                  <div className="production-routing__source-actions">
+                    <ProductionRoutingRepairAction
+                      source={source}
+                      subjectId={subjectId}
+                      redecidePending={redecidePending}
+                      onWaiverSuccess={onWaiverSuccess}
+                    />
+                    <button
+                      type="button"
+                      className="button button--secondary"
+                      onClick={() =>
+                        setOpenAddition(
+                          additionMode === "content"
+                            ? null
+                            : { sourceKey, mode: "content" },
+                        )
+                      }
+                    >
+                      Fournir le contenu de cette page
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--secondary"
+                      onClick={() =>
+                        setOpenAddition(
+                          additionMode === "replacement"
+                            ? null
+                            : { sourceKey, mode: "replacement" },
+                        )
+                      }
+                    >
+                      Remplacer par une autre source
+                    </button>
+                  </div>
+                ) : (
+                  <ProductionRoutingRepairAction
+                    source={source}
+                    redecidePending={redecidePending}
+                    onWaiverSuccess={onWaiverSuccess}
+                  />
+                )}
+                {additionMode ? (
+                  <RoutingSourceAdditionForm
+                    key={`${sourceKey}-${additionMode}`}
+                    subjectId={subjectId}
+                    productionRunId={productionRunId}
+                    initialUrl={
+                      additionMode === "content" ? source.source_url : ""
+                    }
+                    initialTier={
+                      additionMode === "content" ? initialTier : "core"
+                    }
+                    initialEditorialRole={
+                      additionMode === "content"
+                        ? initialEditorialRole
+                        : "primary"
+                    }
+                    requireManualFile={additionMode === "content"}
+                    mode={additionMode}
+                  />
+                ) : null}
+              </>
             ) : null}
           </li>
         );
@@ -298,7 +378,11 @@ function ProductionRoutingRepairAction({
 
   const unavailableReason = source.waiver_unavailable_reason;
   if (unavailableReason) {
-    return <p>{waiverUnavailableMessages[unavailableReason]}</p>;
+    return (
+      <p style={{ color: "var(--text-muted, #596579)" }}>
+        {waiverUnavailableMessages[unavailableReason]}
+      </p>
+    );
   }
 
   if (
@@ -397,6 +481,7 @@ function ProductionRoutingRepairForm({
       {!isOpen ? (
         <button
           type="button"
+          className="button button--secondary"
           disabled={redecidePending}
           onClick={() => setIsOpen(true)}
         >
@@ -420,11 +505,16 @@ function ProductionRoutingRepairForm({
               Le motif est requis.
             </p>
           ) : null}
-          <button type="submit" disabled={repair.isPending || redecidePending}>
+          <button
+            type="submit"
+            className="button"
+            disabled={repair.isPending || redecidePending}
+          >
             Confirmer
           </button>
           <button
             type="button"
+            className="button button--secondary"
             disabled={repair.isPending || redecidePending}
             onClick={() => {
               setIsOpen(false);
@@ -588,6 +678,7 @@ function RoutingReviewContent({
       ? []
       : routing.sources.filter((source) => !isBlockingSource(source));
   const action = actionForReason(reasonCode);
+  const hasSourceActions = Boolean(subjectId && blockingSources.length);
   const hasRecomputeGuidance =
     reasonCode === "critical_source_inaccessible" ||
     reasonCode === "critical_source_unreadable" ||
@@ -608,7 +699,12 @@ function RoutingReviewContent({
         <strong>Routage bloqué</strong> — {reviewCause(reasonCode)}
       </p>
       {subjectId && redecisionBodyAvailable ? (
-        <button type="button" disabled={redecisionPending} onClick={onRedecide}>
+        <button
+          type="button"
+          className="button"
+          disabled={redecisionPending}
+          onClick={onRedecide}
+        >
           Relancer le routage
         </button>
       ) : null}
@@ -616,6 +712,7 @@ function RoutingReviewContent({
       {canRetryResume ? (
         <button
           type="button"
+          className="button button--secondary"
           disabled={redecisionPending}
           onClick={onRetryResume}
         >
@@ -650,31 +747,38 @@ function RoutingReviewContent({
           sources={blockingSources}
           reasonCode={reasonCode}
           subjectId={subjectId}
+          productionRunId={productionRunId}
           redecidePending={redecisionPending}
           onWaiverSuccess={
             redecisionBodyAvailable ? onWaiverSuccess : undefined
           }
         />
       ) : null}
-      {subjectId ? (
-        <RoutingSourceAdditionForm
-          subjectId={subjectId}
-          productionRunId={productionRunId}
-        />
-      ) : null}
-      {action ? <p>{action}</p> : null}
-      {hasRecomputeGuidance ? (
+      {hasSourceActions ? (
         <>
+          <p>Joignez le contenu de la page pour débloquer cette source.</p>
           <p>
-            Après l’action, le routage sera recalculé à partir de l’extraction,
-            puis les étapes suivantes.
-          </p>
-          <p>
-            Les sources archivées, leurs empreintes et l’historique seront
-            conservés.
+            Après une action, le routage est recalculé ; les sources archivées
+            et l’historique sont conservés.
           </p>
         </>
-      ) : null}
+      ) : (
+        <>
+          {action ? <p>{action}</p> : null}
+          {hasRecomputeGuidance ? (
+            <>
+              <p>
+                Après l’action, le routage sera recalculé à partir de
+                l’extraction, puis les étapes suivantes.
+              </p>
+              <p>
+                Les sources archivées, leurs empreintes et l’historique seront
+                conservés.
+              </p>
+            </>
+          ) : null}
+        </>
+      )}
       {warningSources.length ? (
         <div>
           <p>
@@ -703,7 +807,12 @@ export function ProductionRoutingDetails({
 }) {
   const confirmedCount = routing?.confirmed_ioc_count;
   return (
-    <section className="production-routing" aria-label="Format de publication">
+    <section
+      className="production-routing production-state-transfer"
+      id="production-routing-card"
+      aria-labelledby="production-routing-heading"
+    >
+      <h3 id="production-routing-heading">Sources bloquant le routage</h3>
       <p>{`Format : ${formatLabel(routing ?? undefined)}`}</p>
       {routing?.status === "needs_review" ? (
         <RoutingReview

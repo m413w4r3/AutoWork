@@ -57,6 +57,7 @@ const routingFences = {
 function renderWithSubjectId(
   source: ProductionRoutingSource,
   overrides: Partial<ProductionRoutingProjection> = {},
+  productionRunId?: string,
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -65,6 +66,7 @@ function renderWithSubjectId(
     <QueryClientProvider client={client}>
       <ProductionRoutingDetails
         subjectId="subject-1"
+        productionRunId={productionRunId}
         routing={routing({
           status: "needs_review",
           publication_kind: null,
@@ -115,6 +117,105 @@ describe("ProductionRoutingDetails", () => {
         name: "Écarter cette source du routage",
       }),
     ).toBeInTheDocument();
+  });
+
+  it("shows both source actions on each blocking row", () => {
+    const second = routingSource({
+      source_id: "source-2",
+      source_url: "https://source.example/second",
+    });
+    renderWithSubjectId(routingSource(), {
+      sources: [routingSource(), second],
+    });
+
+    expect(
+      screen.getAllByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    ).toHaveLength(2);
+    expect(
+      screen.getAllByRole("button", {
+        name: "Remplacer par une autre source",
+      }),
+    ).toHaveLength(2);
+  });
+
+  it("prefills page content read-only and requires an uploaded file", async () => {
+    const user = userEvent.setup();
+    renderWithSubjectId(
+      routingSource({ tier: "supporting", editorial_role: "context" }),
+      {},
+      "run-1",
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    );
+
+    expect(screen.getByLabelText("URL")).toHaveValue(
+      "https://source.example/report",
+    );
+    expect(screen.getByLabelText("URL")).toHaveAttribute("readOnly");
+    expect(screen.getByLabelText("Niveau")).toHaveValue("supporting");
+    expect(screen.getByLabelText("Rôle éditorial")).toHaveValue("context");
+    expect(
+      screen.getByLabelText("Contenu fourni manuellement"),
+    ).toHaveAttribute("required");
+  });
+
+  it("keeps only one inline source form open at a time", async () => {
+    const user = userEvent.setup();
+    renderWithSubjectId(routingSource(), {
+      sources: [
+        routingSource(),
+        routingSource({
+          source_id: "source-2",
+          source_url: "https://source.example/second",
+        }),
+      ],
+    });
+
+    await user.click(
+      screen.getAllByRole("button", {
+        name: "Fournir le contenu de cette page",
+      })[0]!,
+    );
+    expect(screen.getAllByLabelText("URL")).toHaveLength(1);
+    expect(
+      screen.getByLabelText("Contenu fourni manuellement"),
+    ).toHaveAttribute("required");
+
+    await user.click(
+      screen.getAllByRole("button", {
+        name: "Remplacer par une autre source",
+      })[1]!,
+    );
+    expect(screen.getAllByLabelText("URL")).toHaveLength(1);
+    expect(screen.getByLabelText("URL")).toHaveValue("");
+    expect(
+      screen.getByLabelText("Contenu fourni manuellement"),
+    ).not.toHaveAttribute("required");
+  });
+
+  it("shows row-specific recovery guidance and the consolidated footer", () => {
+    renderWithSubjectId(routingSource());
+    const review = within(screen.getByRole("status"));
+
+    expect(
+      review.getByText(
+        "Joignez le contenu de la page pour débloquer cette source.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      review.getByText(
+        "Après une action, le routage est recalculé ; les sources archivées et l’historique sont conservés.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      review.queryByText(/Dans l’onglet Pipeline, étape Sources/),
+    ).toBeNull();
   });
 
   it("requires a trimmed reason and sends the expected waiver decision", async () => {
@@ -461,7 +562,9 @@ describe("ProductionRoutingDetails", () => {
   ] as const)("explains unavailable waiver reason %s", (code, message) => {
     renderWithSubjectId(routingSource({ waiver_unavailable_reason: code }));
 
-    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByText(message)).toHaveStyle({
+      color: "var(--text-muted, #596579)",
+    });
     expect(
       screen.queryByRole("button", {
         name: "Écarter cette source du routage",
@@ -570,7 +673,9 @@ describe("ProductionRoutingDetails", () => {
       review.getByText(/CORE.*PRIMARY|PRIMARY.*CORE/i),
     ).toBeInTheDocument();
     expect(
-      review.getByText(/bloquée par le site distant \(403\)/i),
+      review.getByText(
+        /Niveau CORE · rôle éditorial PRIMARY · collecte bloquée \(HTTP 403\)/i,
+      ),
     ).toBeInTheDocument();
     expect(
       review.getByText(/réacquérir ou remplacer la source/i),
@@ -785,7 +890,7 @@ describe("ProductionRoutingDetails", () => {
     const review = within(screen.getByRole("status"));
     expect(review.getByText(/critical\.example\/report/)).toBeInTheDocument();
     expect(
-      review.getByText(/bloquée par le site distant \(403\)/i),
+      review.getByText(/collecte bloquée \(HTTP 403\)/i),
     ).toBeInTheDocument();
   });
 

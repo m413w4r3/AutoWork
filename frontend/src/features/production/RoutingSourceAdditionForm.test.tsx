@@ -156,7 +156,6 @@ describe("RoutingSourceAdditionForm", () => {
       subjectId: "subject-1",
       productionRunId: "run-1",
     });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(
       screen.getByLabelText("URL"),
       "https://example.test/replacement",
@@ -238,7 +237,6 @@ describe("RoutingSourceAdditionForm", () => {
       subjectId: "subject-1",
       productionRunId: "run-1",
     });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(
       screen.getByLabelText("URL"),
       "https://example.test/replacement",
@@ -270,7 +268,6 @@ describe("RoutingSourceAdditionForm", () => {
   it("sends a selected file as base64 with its MIME type and source URL", async () => {
     const user = userEvent.setup();
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(screen.getByLabelText("URL"), "https://example.test/page");
     const file = new File(["<html>contenu</html>"], "page.html", {
       type: "text/html",
@@ -316,7 +313,6 @@ describe("RoutingSourceAdditionForm", () => {
       .mockResolvedValueOnce({ addition: {}, promotion_plan: null });
     const user = userEvent.setup();
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(screen.getByLabelText("URL"), "https://example.test/page");
     await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
 
@@ -363,7 +359,6 @@ describe("RoutingSourceAdditionForm", () => {
     });
     const user = userEvent.setup();
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(screen.getByLabelText("URL"), "https://example.test");
     await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
     expect(
@@ -384,7 +379,6 @@ describe("RoutingSourceAdditionForm", () => {
     });
     const user = userEvent.setup();
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(screen.getByLabelText("URL"), "https://example.test");
     await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
     expect(
@@ -399,7 +393,6 @@ describe("RoutingSourceAdditionForm", () => {
     );
     const user = userEvent.setup();
     renderForm({ subjectId: "subject-1", productionRunId: "run-1" });
-    await user.click(screen.getByText("Ajouter une source de remplacement"));
     await user.type(screen.getByLabelText("URL"), "https://example.test");
     await user.click(screen.getByRole("button", { name: "Ajouter la source" }));
     expect(

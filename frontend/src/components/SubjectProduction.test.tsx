@@ -3,7 +3,10 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ExtractionProgress } from "../api/production";
+import type {
+  ExtractionProgress,
+  ProductionRoutingProjection,
+} from "../api/production";
 import { shouldPollProduction } from "../api/production";
 import { SubjectProduction } from "./SubjectProduction";
 
@@ -44,13 +47,17 @@ function extractionProgress(
   };
 }
 
-function renderProduction() {
+function renderProduction(routing?: ProductionRoutingProjection) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <SubjectProduction subjectId={SUBJECT_ID} editionId={EDITION_ID} />
+      <SubjectProduction
+        subjectId={SUBJECT_ID}
+        editionId={EDITION_ID}
+        routing={routing}
+      />
     </QueryClientProvider>,
   );
 }
@@ -421,10 +428,8 @@ describe("SubjectProduction retry from stage", () => {
     renderProduction();
 
     const alert = await screen.findByRole("alert");
-    const warningHeading = screen.getByRole("heading", {
-      name: "Avertissements non bloquants",
-    });
-    const warningSection = warningHeading.closest("section");
+    const warningSummary = screen.getByText("Avertissements non bloquants (1)");
+    const warningSection = warningSummary.closest("section");
     if (!warningSection) throw new Error("Warning section not found");
 
     expect(alert).toHaveTextContent("Problème bloquant");
@@ -1017,6 +1022,95 @@ describe("SubjectProduction retry from stage", () => {
       expect(screen.getByText("En cours")).toBeInTheDocument(),
     );
     expect(shouldPollProduction("running")).toBe(true);
+  });
+});
+
+describe("SubjectProduction warnings", () => {
+  it("groups identical generic warning text with occurrence counts", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          ...status("ready"),
+          warnings: [
+            "source_collection_failure",
+            "source_collection_failure",
+            "source_collection_failure",
+            "reference_not_eligible",
+            "reference_not_eligible",
+          ],
+        }),
+      ),
+    );
+    renderProduction();
+
+    expect(
+      await screen.findByText("Source collection failure × 3"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Reference not eligible × 2")).toBeInTheDocument();
+    expect(screen.getAllByText("Source collection failure × 3")).toHaveLength(
+      1,
+    );
+  });
+
+  it("replie le détail par défaut au-delà de cinq avertissements", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          ...status("ready"),
+          warnings: Array.from(
+            { length: 6 },
+            () => "source_collection_failure",
+          ),
+        }),
+      ),
+    );
+    renderProduction();
+
+    const summary = await screen.findByText("Avertissements non bloquants (6)");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+  });
+
+  it("signale une source supplémentaire critique comme bloquante pour le routage", async () => {
+    const sourceUrl = "https://example.test/critical-source";
+    const routing: ProductionRoutingProjection = {
+      status: "needs_review",
+      publication_kind: null,
+      reason_code: "critical_source_inaccessible",
+      policy_version: "v1",
+      confirmed_ioc_count: 0,
+      contextual_ioc_count: 0,
+      ambiguous_ioc_count: 0,
+      extraction_verification_state: "needs_review",
+      sources: [
+        {
+          source_id: "source-1",
+          source_url: sourceUrl,
+          failure_code: "source_collection_failed",
+          tier: "critical",
+          criticality: "critical",
+          criticality_reason: "Required source",
+          policy_version: "v1",
+        },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          ...status("ready"),
+          warnings: [`supplemental_collection_failed:url=${sourceUrl}`],
+        }),
+      ),
+    );
+    renderProduction(routing);
+
+    expect(
+      await screen.findByText(
+        "Cette source n’a pas pu être collectée et bloque le routage : voir « Sources bloquant le routage ».",
+      ),
+    ).toBeInTheDocument();
   });
 });
 

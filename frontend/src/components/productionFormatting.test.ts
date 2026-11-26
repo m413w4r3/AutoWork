@@ -25,3 +25,17 @@ describe("formatProductionWarning source evidence rejections", () => {
     expect(warning.message).toContain("source_evidence_missing");
   });
 });
+
+describe("formatProductionWarning supplemental sources", () => {
+  it("signale que la source supplémentaire bloque le routage", () => {
+    const sourceUrl = "https://example.test/critical-source";
+    const warning = formatProductionWarning(
+      `supplemental_collection_failed:url=${sourceUrl}`,
+      new Set([sourceUrl]),
+    );
+
+    expect(warning.message).toBe(
+      "Cette source n’a pas pu être collectée et bloque le routage : voir « Sources bloquant le routage ».",
+    );
+  });
+});
