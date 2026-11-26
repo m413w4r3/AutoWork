@@ -1,13 +1,15 @@
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
   getSubjectProductionRepairs,
   getSubjectProductionRuns,
+  rebuildSubjectReferences,
   resumeProduction,
   retryProductionStage,
   startProductionBatch,
 } from "../api/production";
 import { cancelProductionRun } from "../api/publication";
+import { ApiError } from "../api/editions";
 import type {
   ExtractionRejection,
   ExtractionRejections,
@@ -28,6 +30,7 @@ import { ExtractionProgressView } from "./ExtractionProgress";
 import { ProductionStageCard } from "./ProductionStageCard";
 import { ProductionStateTransfer } from "./ProductionStateTransfer";
 import { ProductionRoutingDetails } from "../features/production/ProductionRoutingDetails";
+import { UnarchivedSourceContentAction } from "./UnarchivedSourceContentAction";
 import {
   STAGE_LABELS,
   STATUS_LABELS,
@@ -302,9 +305,32 @@ export function SubjectProduction({
     enabled: Boolean(status),
     staleTime: 30_000,
   });
+  const queryClient = useQueryClient();
   const [startIdempotencyKey, setStartIdempotencyKey] = useState<string | null>(
     null,
   );
+  const [confirmReferenceRebuild, setConfirmReferenceRebuild] = useState(false);
+  const [referenceRebuildMessage, setReferenceRebuildMessage] = useState<
+    string | null
+  >(null);
+
+  const referenceRebuildMutation = useMutation({
+    mutationFn: () => rebuildSubjectReferences(subjectId, { resume: true }),
+    onSuccess: async (result) => {
+      setConfirmReferenceRebuild(false);
+      setReferenceRebuildMessage(
+        result.resume_error
+          ? "Références reconstruites ; la reprise a échoué : relancez la production."
+          : "Références reconstruites ; la production reprend à l’extraction.",
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["production", subjectId] }),
+        queryClient.invalidateQueries({
+          queryKey: ["production-repairs", subjectId],
+        }),
+      ]);
+    },
+  });
 
   const retryStageMutation = useMutation({
     mutationFn: (stage: RetryStage) => retryProductionStage(subjectId, stage),
@@ -472,6 +498,19 @@ export function SubjectProduction({
   );
   const skippedSources = getSkippedSources(safeExtractionProgress);
   const currentSupplementalIssues = repairs.data?.supplemental_source_issues;
+  const manualArchiveCollectionIds = new Map(
+    (currentSupplementalIssues ?? [])
+      .filter(
+        (issue) =>
+          issue.recommended_action === "archive_manual_content" &&
+          issue.source_url &&
+          issue.collection_id,
+      )
+      .map((issue) => [issue.source_url!, issue.collection_id!]),
+  );
+  const pendingReferenceIssues = (currentSupplementalIssues ?? []).filter(
+    (issue) => issue.recommended_action === "rebuild_references",
+  );
   const currentSupplementalUrls =
     currentSupplementalIssues && repairs.data?.has_more !== true
       ? new Set(
@@ -481,9 +520,19 @@ export function SubjectProduction({
         )
       : null;
   const presentedWarnings = warnings
-    .map((warning) =>
-      formatProductionWarning(warning, blockingRoutingSourceUrls),
-    )
+    .map((warning) => {
+      const formatted = formatProductionWarning(
+        warning,
+        blockingRoutingSourceUrls,
+      );
+      return {
+        ...formatted,
+        archiveCollectionId:
+          formatted.code === "supplemental_collection_failed" && formatted.url
+            ? (manualArchiveCollectionIds.get(formatted.url) ?? null)
+            : null,
+      };
+    })
     .filter(
       (warning) =>
         warning.code !== "supplemental_collection_failed" ||
@@ -505,6 +554,7 @@ export function SubjectProduction({
         message:
           "Son archive n’a pas pu être analysée ; la production continue sans elle.",
         raw: "",
+        archiveCollectionId: null,
       })),
     );
   const supplementalWarnings = presentedWarnings.filter(
@@ -837,16 +887,91 @@ export function SubjectProduction({
 
       <ProductionRunHistory runs={runs.data} isLoading={runs.isPending} />
 
-      {presentedWarnings.length > 0 && (
+      {(presentedWarnings.length > 0 ||
+        (status.status !== "needs_review" &&
+          pendingReferenceIssues.length > 0)) && (
         <section
           className="verification-warning"
           role="note"
           aria-labelledby="production-warnings-heading"
         >
-          <details open={presentedWarnings.length <= 5}>
+          <details
+            open={
+              presentedWarnings.length <= 5 ||
+              (status.status !== "needs_review" &&
+                pendingReferenceIssues.length > 0) ||
+              presentedWarnings.some((warning) => warning.archiveCollectionId)
+            }
+          >
             <summary id="production-warnings-heading">
               Avertissements non bloquants ({presentedWarnings.length})
             </summary>
+            {status.status !== "needs_review" &&
+            pendingReferenceIssues.length > 0 ? (
+              <div className="production-reference-rebuild" role="note">
+                <p>
+                  {pendingReferenceIssues.length} source(s) archivée(s) en
+                  attente d’intégration.
+                </p>
+                {confirmReferenceRebuild ? (
+                  <div>
+                    <p>
+                      La production sera relancée depuis l’extraction : la
+                      synthèse et l’enrichissement seront régénérés (appels au
+                      modèle). Continuer ?
+                    </p>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={referenceRebuildMutation.isPending}
+                      onClick={() => referenceRebuildMutation.mutate()}
+                    >
+                      {referenceRebuildMutation.isPending
+                        ? "Relance…"
+                        : "Relancer"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--secondary"
+                      disabled={referenceRebuildMutation.isPending}
+                      onClick={() => setConfirmReferenceRebuild(false)}
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    onClick={() => {
+                      setReferenceRebuildMessage(null);
+                      if (status.status === "ready") {
+                        setConfirmReferenceRebuild(true);
+                      } else {
+                        referenceRebuildMutation.mutate();
+                      }
+                    }}
+                    disabled={referenceRebuildMutation.isPending}
+                  >
+                    {referenceRebuildMutation.isPending
+                      ? "Intégration…"
+                      : "Intégrer les sources archivées"}
+                  </button>
+                )}
+                {referenceRebuildMessage ? (
+                  <p role="status">{referenceRebuildMessage}</p>
+                ) : null}
+                {referenceRebuildMutation.error ? (
+                  <p className="error-message" role="alert">
+                    {referenceRebuildMutation.error instanceof ApiError
+                      ? `${referenceRebuildMutation.error.message} (${referenceRebuildMutation.error.code})`
+                      : sanitizeTextForDisplay(
+                          String(referenceRebuildMutation.error),
+                        )}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
             <ul>
               {[...supplementalWarnings, ...specificWarnings].map(
                 (warning, index) => {
@@ -872,6 +997,15 @@ export function SubjectProduction({
                       ) : null}
                       <br />
                       <span>{warning.message}</span>
+                      {warning.archiveCollectionId ? (
+                        <>
+                          <br />
+                          <UnarchivedSourceContentAction
+                            subjectId={subjectId}
+                            collectionId={warning.archiveCollectionId}
+                          />
+                        </>
+                      ) : null}
                     </li>
                   );
                 },
