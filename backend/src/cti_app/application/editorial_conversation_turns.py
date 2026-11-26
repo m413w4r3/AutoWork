@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from cti_app.domain.production_synthesis import ExtractionEvidenceRefV1
     from cti_app.domain.publication_kind import PublicationKind
 
-EDITORIAL_DISCUSSION_PROMPT_VERSION = "8"
+EDITORIAL_DISCUSSION_PROMPT_VERSION = "9"
 MAX_EDITORIAL_HISTORY_MESSAGES = 20
 MAX_EDITORIAL_HISTORY_CHARS = 16_000
 
@@ -207,11 +207,39 @@ def _editorial_discussion_prompt(
             "avec exactement un diagramme; les tableaux, graphiques, annotations, figures et "
             "resource_needs doivent être vides, "
             "une nouvelle key, et le placement {kind: after_paragraph, anchor_block_id: l'UUID "
-            "exact fourni}. Chaque nœud et arête doit citer uniquement des handles admis; chaque "
+            "exact fourni}. Chaque nœud, arête et purpose doit citer uniquement des handles "
+            "admis; chaque "
             "groupe ne peut réunir que des nœuds ainsi étayés. "
             "n'inventez aucune entité, relation ni séquence. N'incluez ni balisage ni code. Si les "
             "preuves ne permettent pas un diagramme non trivial, notamment selon la règle "
-            "editorial_enrichment_diagram_trivial, refusez avec revision_not_applicable."
+            "editorial_enrichment_diagram_trivial, refusez avec revision_not_applicable. "
+            "Exemple JSON complet (remplacez HANDLE_1/HANDLE_2 et l'UUID par les valeurs "
+            "admises) : "
+            '`{"tables":[],"charts":[],"diagrams":[{"key":"diagram_key",'
+            '"kind":"network_flow","title":"Flux observé","caption":"Résumé",'
+            '"direction":"left_to_right","nodes":[{"node_id":"node_a",'
+            '"label":"Source","evidence_handles":["HANDLE_1"],"role":"unknown"},'
+            '{"node_id":"node_b","label":"Cible","evidence_handles":["HANDLE_2"],'
+            '"role":"unknown"}],"edges":[{"source_node_id":"node_a",'
+            '"target_node_id":"node_b","label":"contacte","relation_type":"factual",'
+            '"direction":"directed","evidence_handles":["HANDLE_1"]}],"groups":[{'
+            '"group_id":"group_ab","label":"Flux observé","node_ids":["node_a",'
+            '"node_b"]}], '
+            '"placement":{"kind":"after_paragraph","section_index":null,'
+            '"anchor_block_id":"00000000-0000-4000-8000-000000000000"},"purpose":{'
+            '"question":"Quel flux est observé ?","available_data":"Deux éléments",'
+            '"comprehension_gain":"Visualiser le flux","scope":"Éléments cités",'
+            '"evidence_handles":["HANDLE_1"],"knowledge_limits":"Aucune autre étape",'
+            '"placement_reason":"Après le paragraphe concerné"},"profile":"flow"}],'
+            '"annotations":[],"figures":[],"resource_needs":[]}`. Valeurs enum autorisées : '
+            "kind=infection_chain|network_flow|execution_sequence|component_relationship|"
+            "infrastructure|custom; direction=left_to_right|top_to_bottom; profile=flow|"
+            "architecture|relationship|protocol_sequence|protocol_state_machine|"
+            "protocol_message_format; role=actor|victim|malware_tool|infrastructure|"
+            "data_artifact|technique_step|unknown|protocol_participant|protocol_state|"
+            "protocol_field|protocol_note; relation_type=factual|inference|comparison|"
+            "protocol_factual|protocol_inference; arête direction=directed|undirected; "
+            "placement kind=after_lead|after_section|after_paragraph|after_timeline|end."
             if "create_diagram" in context.proposal_operations
             else ""
         )

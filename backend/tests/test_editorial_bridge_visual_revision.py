@@ -11,6 +11,7 @@ the real proposal rows, adoption and reconciliation replay.
 from __future__ import annotations
 
 import json
+import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from cti_app.application.editorial_conversation_turns import (
     EDITORIAL_DISCUSSION_PROMPT_VERSION,
@@ -39,6 +41,9 @@ from cti_app.application.editorial_proposals import (
 )
 from cti_app.application.editorial_synthesis.patch_validation import (
     parse_wire_patch,
+)
+from cti_app.application.production_editorial_enrichment import (
+    EditorialEnrichmentProposalV1,
 )
 from cti_app.domain.classification import TLP
 from cti_app.domain.editorial_proposal import EditorialProposalOrigin, EditorialProposalState
@@ -1118,7 +1123,7 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
         operations=("rewrite_chart", "update_visual_caption"),
     )
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "8"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "9"
     data = _editorial_discussion_data(
         "Corrige le graphique.", discussion_context, EditorialDiscussionObjective.PROPOSAL
     )
@@ -1153,6 +1158,115 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
     assert "aucune entité, relation ni séquence" in diagram_prompt
     assert "editorial_enrichment_diagram_trivial" in diagram_prompt
     assert "revision_not_applicable" in diagram_prompt
+
+
+def test_create_diagram_prompt_example_matches_strict_proposal_schema() -> None:
+    (
+        _extraction,
+        _refs,
+        _synthesis,
+        _chart,
+        diagram,
+        _enrichment,
+        element_context,
+        payload,
+        handles,
+    ) = _fixture(EditorialEnrichmentElementKind.DIAGRAM)
+    entry = _entry(
+        kind=EditorialBlockKind.DIAGRAM,
+        pointer="/diagrams/0",
+        payload=payload,
+    )
+    element_context = _element_context(
+        kind=EditorialEnrichmentElementKind.DIAGRAM,
+        entry=entry,
+        payload=payload,
+        context=element_context,
+        extraction=_extraction,
+        synthesis=_synthesis,
+        handles=handles,
+        element_key=diagram.key,
+    )
+    context = _context(
+        element_context=element_context,
+        entry=entry,
+        operations=("create_diagram",),
+    )
+    prompt = _editorial_discussion_prompt(
+        "Crée un diagramme.", context, objective=EditorialDiscussionObjective.PROPOSAL
+    )
+    match = re.search(r"Exemple JSON complet.*?: `(\{.*\})`\. Valeurs enum", prompt)
+    assert match is not None
+    example = json.loads(match.group(1))
+
+    assert set(example) == {
+        "tables",
+        "charts",
+        "diagrams",
+        "annotations",
+        "figures",
+        "resource_needs",
+    }
+    assert set(example["diagrams"][0]) == {
+        "key",
+        "kind",
+        "title",
+        "caption",
+        "direction",
+        "nodes",
+        "edges",
+        "groups",
+        "placement",
+        "purpose",
+        "profile",
+    }
+    assert set(example["diagrams"][0]["nodes"][0]) == {
+        "node_id",
+        "label",
+        "evidence_handles",
+        "role",
+    }
+    assert set(example["diagrams"][0]["edges"][0]) == {
+        "source_node_id",
+        "target_node_id",
+        "label",
+        "relation_type",
+        "direction",
+        "evidence_handles",
+    }
+    assert set(example["diagrams"][0]["groups"][0]) == {
+        "group_id",
+        "label",
+        "node_ids",
+    }
+    assert set(example["diagrams"][0]["purpose"]) == {
+        "question",
+        "available_data",
+        "comprehension_gain",
+        "scope",
+        "evidence_handles",
+        "knowledge_limits",
+        "placement_reason",
+    }
+
+    handle_values = iter(handles.values())
+    valid_example = json.loads(json.dumps(example))
+    encoded = json.dumps(valid_example)
+    encoded = encoded.replace('"HANDLE_1"', json.dumps(next(handle_values)))
+    encoded = encoded.replace('"HANDLE_2"', json.dumps(next(handle_values)))
+    encoded = encoded.replace("00000000-0000-4000-8000-000000000000", str(ANCHOR))
+    valid_example = json.loads(encoded)
+    EditorialEnrichmentProposalV1.model_validate(valid_example)
+
+    reply_shape = json.loads(json.dumps(valid_example))
+    reply_diagram = reply_shape["diagrams"][0]
+    del reply_diagram["kind"]
+    del reply_diagram["direction"]
+    reply_diagram["nodes"][0]["key"] = reply_diagram["nodes"][0].pop("node_id")
+    reply_diagram["edges"][0]["from"] = reply_diagram["edges"][0].pop("source_node_id")
+    reply_diagram["edges"][0]["to"] = reply_diagram["edges"][0].pop("target_node_id")
+    with pytest.raises(ValidationError):
+        EditorialEnrichmentProposalV1.model_validate(reply_shape)
 
 
 def test_tolerant_parser_strips_fences_and_keeps_visual_refusal_codes() -> None:
