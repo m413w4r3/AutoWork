@@ -191,7 +191,7 @@ describe("EditorialInspector tabs", () => {
       screen.getByRole("heading", { name: "Sources et preuves" }),
     ).toBeVisible();
     expect(screen.getAllByText("Synthetic source — fact")).toHaveLength(1);
-    expect(screen.getByText(": Synthetic evidence quote.")).toBeVisible();
+    expect(screen.getByText("Synthetic evidence quote.")).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "Discussion Bridge" }));
     expect(screen.getByTestId("conversation-panel")).toBeVisible();
   });

@@ -90,7 +90,7 @@ function EvidenceReference({
   return (
     <li className="editorial-evidence__item">
       <strong>{`${source} — ${reference.kind}`}</strong>
-      {passage ? <p>: {passage}</p> : null}
+      {passage ? <p>{passage}</p> : null}
     </li>
   );
 }
