@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sys
 import traceback
@@ -242,6 +243,8 @@ _VISUAL_PROPOSAL_OPERATION_VALUES = frozenset(
 )
 # Codes the model may carry in a REFUSAL block for a visual revision. The
 # planner already owns this closed set; the parser only has to accept it.
+_logger = logging.getLogger(__name__)
+
 _VISUAL_MODEL_REFUSAL_CODES = frozenset({"revision_not_applicable", *VISUAL_REVISION_ERROR_CODES})
 # Every code a visual proposal may persist as a refused outcome. Wire parser
 # reason codes are bounded here so a malformed Bridge answer never becomes a
@@ -4800,17 +4803,30 @@ class EditorialProposalService:
                 },
             )
 
-        def refuse_diagram_not_applicable() -> tuple[
+        def refuse_diagram_not_applicable(
+            reason: str,
+            rejections: tuple[str, ...] = (),
+        ) -> tuple[
             None,
             EditorialProposalState,
             EditorialProposalEventKind,
             dict[str, object],
         ]:
+            # Closed codes only: keep the validator's verdict inspectable.
+            codes = tuple(dict.fromkeys(code for code in rejections if code))[:12]
+            _logger.warning(
+                "editorial_diagram_proposal_refused reason=%s rejections=%s",
+                reason,
+                ",".join(codes) or "-",
+            )
+            details: dict[str, object] = {"code": "revision_not_applicable", "reason": reason}
+            if codes:
+                details["rejections"] = list(codes)
             return (
                 None,
                 EditorialProposalState.REFUSED,
                 EditorialProposalEventKind.REFUSED,
-                {"code": "revision_not_applicable"},
+                details,
             )
 
         if create_bar_chart:
@@ -4917,7 +4933,7 @@ class EditorialProposalService:
                 or not isinstance(diagram_key, str)
                 or diagram_key in existing_keys
             ):
-                return refuse_diagram_not_applicable()
+                return refuse_diagram_not_applicable("diagram_target_invalid")
         try:
             candidate = validate_editorial_enrichment_patch(
                 raw,
@@ -4939,7 +4955,13 @@ class EditorialProposalService:
             )
         except EditorialEnrichmentRevisionValidationError as error:
             if create_diagram:
-                return refuse_diagram_not_applicable()
+                return refuse_diagram_not_applicable(
+                    "diagram_validation_rejected",
+                    tuple(
+                        str(rejection.get("diagnostic_code") or rejection.get("reason_code") or "")
+                        for rejection in error.rejections
+                    ),
+                )
             if create_bar_chart and any(
                 rejection.get("diagnostic_code")
                 in {"bar_chart_value_not_finite", "bar_chart_value_not_evidenced"}
@@ -4967,7 +4989,15 @@ class EditorialProposalService:
             or candidate.charts
             or candidate.source_figures
         ):
-            return refuse_diagram_not_applicable()
+            return refuse_diagram_not_applicable(
+                "diagram_dropped_by_validation",
+                tuple(
+                    warning.rsplit(":", 1)[-1]
+                    for warning in candidate.warnings
+                    if warning.startswith("editorial_enrichment_validation_block_dropped:DIAGRAM")
+                    or "diagram" in warning
+                ),
+            )
         assert_requested_placement(
             candidate=candidate,
             element_kind=preparation.target.element_kind,
@@ -4994,7 +5024,7 @@ class EditorialProposalService:
         if create_diagram:
             diagram = candidate.diagrams[0]
             if diagram.purpose is None:
-                return refuse_diagram_not_applicable()
+                return refuse_diagram_not_applicable("diagram_purpose_missing")
             evidence_refs.extend(
                 _evidence_reference_json(reference) for reference in diagram.purpose.evidence_refs
             )
