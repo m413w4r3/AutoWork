@@ -11,18 +11,22 @@ import type {
   ExtractionRejection,
   ExtractionRejections,
   ProductionRunSummary,
+  ProductionRoutingSource,
+  ProductionStatus,
   StageStatus,
 } from "../api/production";
 import {
   formatProductionWarning,
   getBlockingSources,
   getSkippedSources,
+  type PresentedProductionWarning,
 } from "./productionFormatting";
 import { ReconciliationPanel } from "../features/edition-workflow/ReconciliationPanel";
 import { subjectProductionQuery } from "../features/production/subjectProductionQuery";
 import { ExtractionProgressView } from "./ExtractionProgress";
 import { ProductionStageCard } from "./ProductionStageCard";
 import { ProductionStateTransfer } from "./ProductionStateTransfer";
+import { ProductionRoutingDetails } from "../features/production/ProductionRoutingDetails";
 import {
   STAGE_LABELS,
   STATUS_LABELS,
@@ -41,6 +45,8 @@ import {
 interface SubjectProductionProps {
   subjectId: string;
   editionId: string;
+  routing?: ProductionStatus["routing"] | null;
+  routingRunId?: string;
   onClose?: () => void;
 }
 
@@ -86,6 +92,27 @@ const SYNTHESIS_CORRECTION_RETRY_ERROR_CODES = new Set([
   "synthesis_corrective_parent_identity_mismatch",
   "synthesis_corrective_parent_raw_output_hash_mismatch",
 ]);
+
+function isBlockingRoutingSource(source: ProductionRoutingSource): boolean {
+  if (source.remaining_control_code === "no_routing_block") return false;
+  if (source.remaining_control_code === "human_review_required") return true;
+  return source.criticality === "critical";
+}
+
+function groupGenericWarnings(
+  warnings: PresentedProductionWarning[],
+): Array<{ message: string; warnings: PresentedProductionWarning[] }> {
+  const groups = new Map<string, PresentedProductionWarning[]>();
+  for (const warning of warnings) {
+    const group = groups.get(warning.message);
+    if (group) group.push(warning);
+    else groups.set(warning.message, [warning]);
+  }
+  return [...groups].map(([message, entries]) => ({
+    message,
+    warnings: entries,
+  }));
+}
 
 const SENSITIVE_DIAGNOSTIC_FIELDS = new Set([
   "token",
@@ -254,6 +281,8 @@ function ProductionRunHistory({
 export function SubjectProduction({
   subjectId,
   editionId,
+  routing,
+  routingRunId,
   onClose,
 }: SubjectProductionProps) {
   const {
@@ -429,9 +458,16 @@ export function SubjectProduction({
   const blockingSources = showIssue
     ? getBlockingSources(status.error_details, safeExtractionProgress)
     : [];
+  const blockingRoutingSourceUrls = new Set(
+    (routing?.sources ?? [])
+      .filter(isBlockingRoutingSource)
+      .map((source) => source.source_url),
+  );
   const skippedSources = getSkippedSources(safeExtractionProgress);
   const presentedWarnings = warnings
-    .map((warning) => formatProductionWarning(warning))
+    .map((warning) =>
+      formatProductionWarning(warning, blockingRoutingSourceUrls),
+    )
     .map((warning) => ({
       ...warning,
       url: warning.url ? sanitizeUrlForDisplay(warning.url) : null,
@@ -448,6 +484,19 @@ export function SubjectProduction({
         raw: "",
       })),
     );
+  const supplementalWarnings = presentedWarnings.filter(
+    (warning) => warning.code === "supplemental_collection_failed",
+  );
+  const genericWarnings = groupGenericWarnings(
+    presentedWarnings.filter(
+      (warning) => warning.title === "Avertissement non bloquant",
+    ),
+  );
+  const specificWarnings = presentedWarnings.filter(
+    (warning) =>
+      warning.code !== "supplemental_collection_failed" &&
+      warning.title !== "Avertissement non bloquant",
+  );
   const rejectedItems = orderedRejectedItems(status.extraction_rejections);
   const rejectedGroups = groupRejectedItems(rejectedItems);
   const rejectedRuleCount =
@@ -614,8 +663,20 @@ export function SubjectProduction({
           <a href={stageArtifactHref(subjectId, status.current_stage)}>
             Voir les détails de l’étape
           </a>
+          {routing?.status === "needs_review" &&
+          issueCode === "publication_routing_needs_review" ? (
+            <a href="#production-routing-card">Corriger les sources ↓</a>
+          ) : null}
         </div>
       )}
+
+      {routing?.status === "needs_review" ? (
+        <ProductionRoutingDetails
+          routing={routing}
+          subjectId={subjectId}
+          productionRunId={routingRunId}
+        />
+      ) : null}
 
       {status.status === "needs_review" &&
       status.error_code === "model_submission_reconciliation_required" &&
@@ -756,31 +817,71 @@ export function SubjectProduction({
           role="note"
           aria-labelledby="production-warnings-heading"
         >
-          <h3 id="production-warnings-heading">Avertissements non bloquants</h3>
-          <ul>
-            {presentedWarnings.map((warning, index) => {
-              const href = warning.url ? safeHttpHref(warning.url) : null;
-              return (
-                <li key={`${warning.code}-${warning.source ?? ""}-${index}`}>
-                  <strong>{warning.title}</strong>
-                  {warning.source ? (
-                    <>
+          <details open={presentedWarnings.length <= 5}>
+            <summary id="production-warnings-heading">
+              Avertissements non bloquants ({presentedWarnings.length})
+            </summary>
+            <ul>
+              {[...supplementalWarnings, ...specificWarnings].map(
+                (warning, index) => {
+                  const href = warning.url ? safeHttpHref(warning.url) : null;
+                  return (
+                    <li
+                      key={`${warning.code}-${warning.source ?? ""}-${index}`}
+                    >
+                      <strong>{warning.title}</strong>
+                      {warning.source ? (
+                        <>
+                          <br />
+                          {href ? (
+                            <a href={href}>
+                              {sanitizeTextForDisplay(warning.source)}
+                            </a>
+                          ) : (
+                            <span>
+                              {sanitizeTextForDisplay(warning.source)}
+                            </span>
+                          )}
+                        </>
+                      ) : null}
                       <br />
-                      {href ? (
-                        <a href={href}>
-                          {sanitizeTextForDisplay(warning.source)}
-                        </a>
-                      ) : (
-                        <span>{sanitizeTextForDisplay(warning.source)}</span>
-                      )}
-                    </>
+                      <span>{warning.message}</span>
+                    </li>
+                  );
+                },
+              )}
+              {genericWarnings.map(({ message, warnings }, index) => (
+                <li key={`generic-warning-${index}`}>
+                  <strong>
+                    {message} × {warnings.length}
+                  </strong>
+                  {warnings.some((warning) => warning.source) ? (
+                    <ul>
+                      {warnings.map((warning, sourceIndex) => {
+                        if (!warning.source) return null;
+                        const href = warning.url
+                          ? safeHttpHref(warning.url)
+                          : null;
+                        return (
+                          <li key={`${warning.source}-${sourceIndex}`}>
+                            {href ? (
+                              <a href={href}>
+                                {sanitizeTextForDisplay(warning.source)}
+                              </a>
+                            ) : (
+                              <span>
+                                {sanitizeTextForDisplay(warning.source)}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   ) : null}
-                  <br />
-                  <span>{warning.message}</span>
                 </li>
-              );
-            })}
-          </ul>
+              ))}
+            </ul>
+          </details>
         </section>
       )}
 
@@ -861,8 +962,8 @@ export function SubjectProduction({
             <div>
               <p>Avertissements bruts</p>
               <ul>
-                {warnings.map((warning) => (
-                  <li key={warning}>
+                {warnings.map((warning, index) => (
+                  <li key={`${warning}-${index}`}>
                     <code>{sanitizeUrlForDisplay(warning)}</code>
                   </li>
                 ))}

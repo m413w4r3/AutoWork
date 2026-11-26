@@ -128,6 +128,7 @@ function humanizeCode(code: string): string {
 
 export function formatProductionWarning(
   raw: string,
+  blockingSourceUrls: ReadonlySet<string> = new Set(),
 ): PresentedProductionWarning {
   const parsed = parseWarning(raw);
   const url = stringValue(parsed.fields.url ?? parsed.fields.source_url);
@@ -137,13 +138,15 @@ export function formatProductionWarning(
     stringValue(parsed.fields.source_id);
 
   if (parsed.code === "supplemental_collection_failed") {
+    const blocksRouting = url !== null && blockingSourceUrls.has(url);
     return {
       code: parsed.code,
       title: "Source supplémentaire non archivée",
       source,
       url,
-      message:
-        "Cette source n’a pas pu être collectée. La production peut continuer.",
+      message: blocksRouting
+        ? "Cette source n’a pas pu être collectée et bloque le routage : voir « Sources bloquant le routage »."
+        : "Cette source n’a pas pu être collectée. La production peut continuer.",
       raw,
     };
   }

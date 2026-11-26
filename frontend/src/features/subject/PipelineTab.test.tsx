@@ -74,6 +74,57 @@ function renderPipeline() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("PipelineTab manual source content", () => {
+  it("place les sources bloquantes avant l’état de production et relie le blocage", async () => {
+    const routedProduction = {
+      ...production,
+      current_stage: "assembly",
+      error_code: "publication_routing_needs_review",
+      stages: {
+        ...production.stages,
+        assembly: {
+          status: "needs_review",
+          version: null,
+          error_code: "publication_routing_needs_review",
+          error_message: "Le routage de publication est bloqué.",
+        },
+      },
+      routing: {
+        decision_id: "decision-1",
+        decision_hash: "hash-1",
+        pipeline_generation: 1,
+        run_version: 1,
+        status: "needs_review",
+        publication_kind: null,
+        reason_code: "critical_source_inaccessible",
+        policy_version: "v1",
+        confirmed_ioc_count: 0,
+        contextual_ioc_count: 0,
+        ambiguous_ioc_count: 0,
+        extraction_verification_state: "verified",
+        sources: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(Response.json(routedProduction)),
+    );
+    const { container } = renderPipeline();
+
+    const routingHeading = await screen.findByRole("heading", {
+      name: "Sources bloquant le routage",
+    });
+    const transferHeading = await screen.findByRole("heading", {
+      name: "État de production",
+    });
+    const headings = Array.from(container.querySelectorAll("h2, h3"));
+    expect(headings.indexOf(routingHeading)).toBeLessThan(
+      headings.indexOf(transferHeading),
+    );
+    expect(
+      screen.getByRole("link", { name: "Corriger les sources ↓" }),
+    ).toHaveAttribute("href", "#production-routing-card");
+  });
+
   it("affiche les états, archive un contenu puis propose la relance", async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url =
