@@ -384,6 +384,16 @@ export interface EditorialThreadBinding {
   canonical_sha256: string;
 }
 
+export interface EditorialBridgeCapacityHolder {
+  subject_id: string;
+  thread_id: string;
+  occurrence_id: string;
+  acquired_at: string;
+  held_unknown: boolean;
+  attention_due_at: string | null;
+  attention_required: boolean;
+}
+
 export interface EditorialThreadTimelineEvent {
   id: string;
   sequence: number;
@@ -414,6 +424,7 @@ export interface EditorialThreadOpenRead extends EditorialThreadReadBase {
   origin: EditorialThreadBinding;
   binding_state: "valid";
   previous_sessions: number[];
+  bridge_capacity_holder?: EditorialBridgeCapacityHolder | null;
 }
 
 export interface EditorialThreadStaleRead extends EditorialThreadReadBase {
@@ -1479,6 +1490,22 @@ export async function reconcileEditorialThread(
     {
       method: "POST",
       headers: { "Idempotency-Key": crypto.randomUUID() },
+    },
+  );
+}
+
+export async function abandonEditorialThread(
+  subjectId: string,
+  occurrenceId: string,
+  reason: string,
+  idempotencyKey: string,
+): Promise<EditorialThreadReconciliationResult> {
+  return request<EditorialThreadReconciliationResult>(
+    `/api/subjects/${encodeURIComponent(subjectId)}/editor/threads/${encodeURIComponent(occurrenceId)}/abandon`,
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify({ reason }),
     },
   );
 }

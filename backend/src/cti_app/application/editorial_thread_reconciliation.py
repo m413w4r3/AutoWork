@@ -11,6 +11,7 @@ from cti_app.application.editorial_thread_common import (
     _binding_from_resolution,
     _resolve_current,
     _same_thread_scope,
+    is_editorial_turn_objective,
     is_valid_editorial_idempotency_key,
 )
 from cti_app.application.editorial_thread_job_completion import prepare_editorial_thread_proposal
@@ -31,6 +32,13 @@ from cti_app.domain.editorial_thread import (
     EditorialThreadJobState,
     EditorialThreadReconciliationOutcome,
 )
+from cti_app.domain.model_conversations import (
+    ConversationPurpose,
+    ConversationStatus,
+    ConversationTransport,
+    ConversationTurnStatus,
+)
+from cti_app.domain.model_runs import ModelBackend, ModelRunStatus, ModelSubmissionState
 
 if TYPE_CHECKING:
     from cti_app.application.editorial_discussion_context import EditorialDiscussionContextBuilder
@@ -366,6 +374,200 @@ class EditorialThreadReconciliation:
         if recorded_result is None:
             raise EditorialThreadApplicationError("editorial_thread_service_unavailable")
         return recorded_result
+
+    async def abandon(
+        self,
+        subject_id: UUID,
+        occurrence_id: UUID,
+        *,
+        actor_id: UUID,
+        reason: str,
+        idempotency_key: str,
+    ) -> EditorialThreadReconciliationResult:
+        """Explicitly close an unresolved turn, audit the operator reason, and free its slot."""
+        if not is_valid_editorial_idempotency_key(idempotency_key):
+            raise EditorialThreadApplicationError("idempotency_key_invalid")
+        normalized_reason = " ".join(reason.replace("\x00", " ").split())
+        if not normalized_reason or len(normalized_reason) > 1000:
+            raise EditorialThreadApplicationError("reconciliation_reason_required")
+
+        resolution = await _resolve_current(self._workspace, subject_id, occurrence_id)
+        binding = _binding_from_resolution(resolution)
+        async with self._uow_factory() as uow:
+            record = await uow.editorial_threads.get_current_by_occurrence(
+                subject_id, binding.production_run_id, occurrence_id
+            )
+            if record is None or not _same_thread_scope(record.thread, binding):
+                raise EditorialThreadApplicationError("thread_not_found")
+            job = await uow.editorial_threads.latest_job_for_thread(record.thread.id)
+            if job is None:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            send_event = next(
+                (event for event in record.events if event.id == job.send_event_id), None
+            )
+            if send_event is None or send_event.kind is not EditorialThreadEventKind.USER_MESSAGE:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            thread = record.thread
+            conversation_id = thread.model_conversation_id
+            slot = await uow.bridge_generation_slots.get()
+            slot_lease_token = None
+            if slot.state is not BridgeGenerationSlotState.FREE:
+                if (
+                    slot.holder_thread_id != thread.id
+                    or slot.holder_job_id != job.id
+                    or slot.state
+                    not in {BridgeGenerationSlotState.HELD, BridgeGenerationSlotState.HELD_UNKNOWN}
+                ):
+                    raise EditorialThreadApplicationError("reconciliation_required")
+                slot_lease_token = slot.lease_token
+
+        if conversation_id is None or self._model_conversations is None:
+            raise EditorialThreadApplicationError("reconciliation_required")
+        turn_idempotency_key = f"editorial-thread-message:{send_event.id}"
+        turn_content = await self._model_conversations.turn_content_by_idempotency_key(
+            conversation_id,
+            turn_idempotency_key,
+            context_subject_id=subject_id,
+            editorial_thread_id=thread.id,
+        )
+        turn_id = turn_content.turn.id if turn_content is not None else None
+        digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "kind": "abandon",
+                    "subject_id": str(subject_id),
+                    "occurrence_id": str(occurrence_id),
+                    "actor_id": str(actor_id),
+                    "reason": normalized_reason,
+                    "target": {
+                        "job_id": str(job.id),
+                        "send_event_id": str(send_event.id),
+                        "turn_id": str(turn_id) if turn_id is not None else None,
+                    },
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        existing = next(
+            (event for event in record.events if event.idempotency_key == idempotency_key),
+            None,
+        )
+        if existing is not None:
+            if (
+                existing.kind is not EditorialThreadEventKind.RECONCILIATION
+                or existing.request_sha256 != digest
+            ):
+                raise EditorialThreadApplicationError("idempotency_conflict")
+            return await _reconciliation_result_from_event(
+                thread.id, existing, self._artifact_store
+            )
+        message = _RECONCILIATION_MESSAGES[EditorialThreadReconciliationOutcome.SESSION_LOST]
+        payload = json.dumps(
+            {
+                "outcome": EditorialThreadReconciliationOutcome.SESSION_LOST.value,
+                "message": message,
+                "operator_action": "abandon_turn",
+                "reason": normalized_reason,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        payload_digest = hashlib.sha256(payload).hexdigest()
+        payload_blob = await self._artifact_store.put_bytes(
+            payload,
+            bucket="editorial-thread-events",
+            mime_type="text/plain; charset=utf-8",
+        )
+
+        async with self._uow_factory() as uow:
+            current = await uow.editorial_threads.get_current_by_occurrence(
+                subject_id, binding.production_run_id, occurrence_id
+            )
+            if current is None or current.thread.id != thread.id:
+                raise EditorialThreadApplicationError("thread_not_found")
+            current_job = await uow.editorial_threads.get_job_for_update(job.id)
+            if current_job is None or current_job.thread_id != thread.id:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            current_send_event = next(
+                (event for event in current.events if event.id == send_event.id), None
+            )
+            if current_send_event is None:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            existing = next(
+                (event for event in current.events if event.idempotency_key == idempotency_key),
+                None,
+            )
+            if existing is not None:
+                if (
+                    existing.kind is not EditorialThreadEventKind.RECONCILIATION
+                    or existing.request_sha256 != digest
+                ):
+                    raise EditorialThreadApplicationError("idempotency_conflict")
+                return await _reconciliation_result_from_event(
+                    thread.id, existing, self._artifact_store
+                )
+            if current_job.state is not EditorialThreadJobState.RECONCILIATION_REQUIRED:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            if turn_id is None or turn_content is None:
+                raise EditorialThreadApplicationError("reconciliation_required")
+            run = await uow.model_runs.get_for_update(turn_content.turn.model_run_id)
+            conversation = await uow.model_conversations.get_for_update(conversation_id)
+            turn = await uow.model_conversation_turns.get(turn_id)
+            if (
+                run is None
+                or conversation is None
+                or turn is None
+                or turn.id != turn_content.turn.id
+                or turn.conversation_id != conversation_id
+                or not is_editorial_turn_objective(turn.objective)
+                or conversation.purpose is not ConversationPurpose.EDITORIAL_DISCUSSION
+                or conversation.transport is not ConversationTransport.CHATGPT_BRIDGE
+                or run.backend is not ModelBackend.CHATGPT_BRIDGE
+                or run.status is not ModelRunStatus.NEEDS_REVIEW
+                or run.submission_state
+                not in {
+                    ModelSubmissionState.EXTERNAL_STATE_UNKNOWN,
+                    ModelSubmissionState.SUBMISSION_IN_PROGRESS,
+                }
+                or turn.status is not ConversationTurnStatus.NEEDS_REVIEW
+            ):
+                raise EditorialThreadApplicationError("reconciliation_required")
+            run.abandon_uncertain_submission(actor_id=str(actor_id), reason=normalized_reason)
+            turn.abandon_uncertain_submission(actor_id=str(actor_id), reason=normalized_reason)
+            if conversation.status is not ConversationStatus.UNAVAILABLE:
+                conversation.mark_problem(uncertain=False)
+            await uow.model_runs.save(run)
+            await uow.model_conversation_turns.save(turn)
+            await uow.model_conversations.save(conversation)
+
+            event = await uow.editorial_threads.append_event(
+                thread_id=thread.id,
+                kind=EditorialThreadEventKind.RECONCILIATION,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
+                request_sha256=digest,
+                payload_blob_ref=payload_blob,
+                payload_sha256=payload_digest,
+                model_turn_id=turn.id,
+            )
+            if slot_lease_token is not None:
+                released = await uow.bridge_generation_slots.release_after_reconciliation(
+                    lease_token=slot_lease_token,
+                    thread_id=thread.id,
+                    job_id=job.id,
+                    turn_id=turn.id,
+                    outcome=EditorialThreadReconciliationOutcome.SESSION_LOST,
+                )
+                if not released:
+                    raise EditorialThreadApplicationError("reconciliation_required")
+            await uow.editorial_threads.set_job_state(job.id, EditorialThreadJobState.COMPLETE)
+            await uow.editorial_threads.set_bridge_status(
+                thread.id, EditorialBridgeStatus.SESSION_LOST
+            )
+            await uow.commit()
+        return await _reconciliation_result_from_event(thread.id, event, self._artifact_store)
 
 
 async def _reconciliation_result_from_event(

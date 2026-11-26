@@ -573,6 +573,15 @@ describe("EditorialConversation", () => {
     const waiting = {
       ...ready,
       bridge_status: "waiting_for_capacity",
+      bridge_capacity_holder: {
+        subject_id: "subject-holder-1",
+        thread_id: "thread-holder-1",
+        occurrence_id: "occurrence-holder-1",
+        acquired_at: "2026-11-26T17:00:00Z",
+        held_unknown: true,
+        attention_due_at: "2026-11-26T17:30:00Z",
+        attention_required: true,
+      },
       etag: '"thread-waiting"',
     } satisfies EditorialThreadRead;
     const fetchMock = vi
@@ -609,6 +618,14 @@ describe("EditorialConversation", () => {
         "Votre demande attend qu’une capacité Bridge soit disponible. Son état sera suivi dans ce fil.",
       ),
     ).toBeVisible();
+    const capacityNotice = screen.getByTestId(
+      "editorial-bridge-capacity-holder",
+    );
+    expect(capacityNotice).toHaveTextContent("subject-holder-1");
+    expect(capacityNotice).toHaveTextContent("thread-holder-1");
+    expect(capacityNotice).toHaveTextContent("2026-11-26T17:00:00Z");
+    expect(capacityNotice).toHaveAttribute("role", "alert");
+    expect(capacityNotice.textContent).not.toContain("CTI title");
     expect(
       screen.queryByRole("button", { name: /réessayer/i }),
     ).not.toBeInTheDocument();
@@ -1044,6 +1061,95 @@ describe("EditorialConversation", () => {
     expect(reconcileCall?.[0]).toContain("/reconcile");
     expect(
       new Headers(reconcileCall?.[1]?.headers).get("Idempotency-Key"),
+    ).toBeTruthy();
+  });
+
+  it("abandons an uncertain turn with an operator reason and frees the thread", async () => {
+    const uncertain: EditorialThreadRead = {
+      kind: "open",
+      thread_id: "thread-1",
+      origin: binding,
+      current: binding,
+      binding_state: "valid",
+      previous_sessions: [],
+      bridge_status: "reconciliation_required",
+      event_sequence: 2,
+      timeline: [],
+      etag: '"thread-uncertain"',
+    };
+    const lost: EditorialThreadRead = {
+      ...uncertain,
+      bridge_status: "session_lost",
+      event_sequence: 3,
+      etag: '"thread-abandoned"',
+    };
+    let current = uncertain;
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (init?.method === "POST" && url.endsWith("/abandon")) {
+        current = lost;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              thread_id: "thread-1",
+              outcome: "session_lost",
+              message:
+                "Cette session Bridge est perdue. Ouvrez un nouveau fil pour poursuivre.",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(threadResponse(current));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialConversation
+          subjectId={binding.subject_id}
+          occurrenceId={binding.occurrence_id}
+          snapshotId="snapshot-1"
+          targetLabel="Paragraphe synthétique"
+          allowedOperations={["rewrite_paragraph"]}
+          onChangeTarget={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+
+    const reason = await screen.findByRole("textbox", {
+      name: "Raison obligatoire pour abandonner ce tour",
+    });
+    fireEvent.change(reason, {
+      target: { value: "Le relais a confirmé la fin du tour." },
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Abandonner ce tour et libérer le Bridge",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Démarrer une nouvelle discussion",
+      }),
+    ).toBeVisible();
+    const abandonCall = fetchMock.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    );
+    expect(abandonCall?.[0]).toContain("/abandon");
+    expect(abandonCall?.[1]?.body).toBe(
+      JSON.stringify({ reason: "Le relais a confirmé la fin du tour." }),
+    );
+    expect(
+      new Headers(abandonCall?.[1]?.headers).get("Idempotency-Key"),
     ).toBeTruthy();
   });
 

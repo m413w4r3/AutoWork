@@ -228,6 +228,7 @@ class Settings(BaseSettings):
     model_background_idle_timeout_research_seconds: float | None = Field(
         default=None, gt=0, le=86400
     )
+    editorial_bridge_unknown_attention_timeout_seconds: int = Field(default=1800, ge=60, le=604800)
     code_version: str = "0.1.0"
     # OSINT_OPEN is opt-in. These are generous policy defaults; independent hard
     # maxima bound any activation or extension request.

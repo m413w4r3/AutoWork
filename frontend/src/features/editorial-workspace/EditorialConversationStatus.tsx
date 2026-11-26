@@ -20,14 +20,25 @@ interface StartSessionStatus {
   belongsToCurrentTarget: boolean;
 }
 
+interface AbandonStatus {
+  isPending: boolean;
+  isSuccess: boolean;
+  isError: boolean;
+  message: string | null;
+  errorMessage: string | null;
+  belongsToCurrentTarget: boolean;
+}
+
 interface EditorialConversationStatusProps {
   data: EditorialThreadRead | undefined;
   isPending: boolean;
   queryErrorMessage: string | null;
   reconcile: ReconcileStatus;
   startSession: StartSessionStatus;
+  abandon: AbandonStatus;
   onReconcile: () => void;
   onStartSession: () => void;
+  onAbandon: (reason: string) => void;
   /** True when the Discussion tab is hidden by another inspector tab. */
   announceInPortal?: boolean;
 }
@@ -79,12 +90,17 @@ export function EditorialConversationStatus({
   queryErrorMessage,
   reconcile,
   startSession,
+  abandon,
   onReconcile,
   onStartSession,
+  onAbandon,
   announceInPortal = false,
 }: EditorialConversationStatusProps) {
+  const [abandonReason, setAbandonReason] = useState("");
   const bridgeStatusText =
     data && data.kind !== "unopened" ? bridgeLabels[data.bridge_status] : null;
+  const capacityHolder =
+    data?.kind === "open" ? data.bridge_capacity_holder : null;
   return (
     <>
       {isPending ? <p role="status">Chargement de la discussion…</p> : null}
@@ -112,16 +128,56 @@ export function EditorialConversationStatus({
             </p>
           ) : null}
           {data.bridge_status === "reconciliation_required" ? (
-            <button
-              className="editorial-conversation__reconcile"
-              type="button"
-              disabled={reconcile.isPending}
-              onClick={onReconcile}
+            <>
+              <button
+                className="editorial-conversation__reconcile"
+                type="button"
+                disabled={reconcile.isPending || abandon.isPending}
+                onClick={onReconcile}
+              >
+                {reconcile.isPending
+                  ? "Vérification en cours…"
+                  : "Vérifier l’état de l’envoi"}
+              </button>
+              <label className="editorial-conversation__abandon-reason">
+                Raison obligatoire pour abandonner ce tour
+                <textarea
+                  value={abandonReason}
+                  maxLength={1000}
+                  rows={2}
+                  onChange={(event) =>
+                    setAbandonReason(event.currentTarget.value)
+                  }
+                />
+              </label>
+              <button
+                className="editorial-conversation__abandon"
+                type="button"
+                disabled={abandon.isPending || !abandonReason.trim()}
+                onClick={() => onAbandon(abandonReason)}
+              >
+                {abandon.isPending
+                  ? "Abandon en cours…"
+                  : "Abandonner ce tour et libérer le Bridge"}
+              </button>
+            </>
+          ) : null}
+          {data.bridge_status === "waiting_for_capacity" && capacityHolder ? (
+            <p
+              className="editorial-conversation__capacity-holder"
+              role={capacityHolder.attention_required ? "alert" : "status"}
+              data-testid="editorial-bridge-capacity-holder"
             >
-              {reconcile.isPending
-                ? "Vérification en cours…"
-                : "Vérifier l’état de l’envoi"}
-            </button>
+              Bridge est occupé par le sujet {capacityHolder.subject_id}, fil{" "}
+              {capacityHolder.thread_id}, occurrence{" "}
+              {capacityHolder.occurrence_id}, depuis{" "}
+              {capacityHolder.acquired_at}.
+              {capacityHolder.held_unknown
+                ? capacityHolder.attention_required
+                  ? ` Le tour reste incertain au-delà du délai de surveillance (${capacityHolder.attention_due_at}). Ouvrez le fil indiqué pour le réconcilier ou l’abandonner avec justification.`
+                  : ` Le tour reste incertain. Vérification attendue après ${capacityHolder.attention_due_at}.`
+                : null}
+            </p>
           ) : null}
           {reconcile.isSuccess && reconcile.belongsToCurrentTarget ? (
             <p
@@ -136,6 +192,16 @@ export function EditorialConversationStatus({
           {reconcile.isError && reconcile.belongsToCurrentTarget ? (
             <p className="editorial-conversation__error" role="alert">
               {reconcile.errorMessage}
+            </p>
+          ) : null}
+          {abandon.isSuccess && abandon.belongsToCurrentTarget ? (
+            <p role="status" aria-live="polite" aria-atomic="true">
+              {abandon.message}
+            </p>
+          ) : null}
+          {abandon.isError && abandon.belongsToCurrentTarget ? (
+            <p className="editorial-conversation__error" role="alert">
+              {abandon.errorMessage}
             </p>
           ) : null}
           {data.bridge_status === "session_lost" ? (

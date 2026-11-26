@@ -2153,6 +2153,10 @@ def _responses_result(
             metadata["reason"] = (
                 reason[:64] if isinstance(reason, str) and reason else "no_final_answer"
             )
+        try:
+            output_text = _responses_output_text(raw)
+        except ModelGatewayError:
+            output_text = None
         return AdapterResult(
             status=AdapterResultStatus.NEEDS_REVIEW,
             provider=provider,
@@ -2160,6 +2164,7 @@ def _responses_result(
             actual_model_version=actual_model_version,
             response_id=response_id,
             usage=_usage(raw.get("usage")),
+            output_text=output_text,
             metadata=metadata,
         )
     if status == "failed":

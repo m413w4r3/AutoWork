@@ -697,7 +697,7 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
             return await uow.model_runs.get(run_id)
 
     async def reconcile_bridge_submission(self, run_id: UUID) -> str:
-        """Read the persisted Bridge run by its exact key and adopt a completed answer."""
+        """Read the exact Bridge run and adopt an available terminal answer."""
         run = await self.get_run(run_id)
         if (
             run is None
@@ -725,11 +725,30 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
         except Exception as exc:
             if getattr(exc, "status_code", None) == 404:
                 return "not_found"
+            if (
+                getattr(exc, "bridge_status", None) == "failed"
+                and getattr(exc, "verified_no_answer", False) is True
+                and getattr(exc, "bridge_run_id", None)
+            ):
+                exception_run_id = getattr(exc, "bridge_run_id", None)
+                if run.response_id and exception_run_id != run.response_id:
+                    return "unknown"
+                return "terminal_no_reply"
             return "unknown"
         if result.status is AdapterResultStatus.WAITING_BACKGROUND:
             return "in_progress"
-        if result.status is not AdapterResultStatus.COMPLETED or result.output_text is None:
+        if result.status not in {
+            AdapterResultStatus.COMPLETED,
+            AdapterResultStatus.NEEDS_REVIEW,
+        }:
             return "unknown"
+        if run.response_id and result.response_id and run.response_id != result.response_id:
+            return "unknown"
+        if not result.output_text or not result.output_text.strip():
+            # The exact lookup confirms a terminal response without a usable
+            # reply. The editorial caller can close the browser session without
+            # resubmitting the turn.
+            return "terminal_no_reply"
         await self.adopt_recovery_output(
             run.id,
             result.output_text.encode("utf-8"),

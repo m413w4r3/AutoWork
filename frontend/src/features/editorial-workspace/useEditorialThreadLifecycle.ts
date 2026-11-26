@@ -4,6 +4,7 @@ import { useRef } from "react";
 import { ApiError } from "../../api/editions";
 import {
   getEditorialThread,
+  abandonEditorialThread,
   reconcileEditorialThread,
   sendEditorialThreadMessage,
   startNewEditorialThreadSession,
@@ -28,6 +29,11 @@ interface SendMessageVariables extends ThreadTarget {
 type ReconcileVariables = ThreadTarget;
 
 interface StartSessionVariables extends ThreadTarget {
+  idempotencyKey: string;
+}
+
+interface AbandonVariables extends ThreadTarget {
+  reason: string;
   idempotencyKey: string;
 }
 
@@ -97,6 +103,10 @@ function sessionStartIdentity(target: ThreadTarget): string {
   return JSON.stringify([target.subjectId, target.occurrenceId]);
 }
 
+function abandonmentIdentity(target: ThreadTarget, reason: string): string {
+  return JSON.stringify([target.subjectId, target.occurrenceId, reason]);
+}
+
 export function useEditorialThreadLifecycle({
   subjectId,
   occurrenceId,
@@ -106,6 +116,7 @@ export function useEditorialThreadLifecycle({
   const queryClient = useQueryClient();
   const queryKey = threadQueryKey({ subjectId, occurrenceId, snapshotId });
   const sessionStartKeysRef = useRef<Map<string, string>>(new Map());
+  const abandonKeysRef = useRef<Map<string, string>>(new Map());
   const threadQuery = useQuery({
     queryKey,
     enabled: Boolean(subjectId && occurrenceId),
@@ -252,6 +263,35 @@ export function useEditorialThreadLifecycle({
       }
     },
   });
+  const abandonMutation = useMutation({
+    mutationFn: ({
+      subjectId: targetSubjectId,
+      occurrenceId: targetOccurrenceId,
+      reason,
+      idempotencyKey,
+    }: AbandonVariables) =>
+      abandonEditorialThread(
+        targetSubjectId,
+        targetOccurrenceId,
+        reason,
+        idempotencyKey,
+      ),
+    onSuccess: async (_result, variables) => {
+      const identity = abandonmentIdentity(variables, variables.reason);
+      if (abandonKeysRef.current.get(identity) === variables.idempotencyKey) {
+        abandonKeysRef.current.delete(identity);
+      }
+      reconcileMutation.reset();
+      await queryClient.invalidateQueries({
+        queryKey: threadQueryKey(variables),
+      });
+    },
+    onError: async (_error, variables) => {
+      await queryClient.invalidateQueries({
+        queryKey: threadQueryKey(variables),
+      });
+    },
+  });
 
   const matchesCurrentTarget = (target: ThreadTarget | undefined) =>
     target?.subjectId === subjectId &&
@@ -270,6 +310,7 @@ export function useEditorialThreadLifecycle({
     threadQuery.data?.bridge_status === "session_lost" ||
     reconcileMutation.isPending ||
     startSessionMutation.isPending ||
+    abandonMutation.isPending ||
     submissionUncertain;
   const controlsLocked = active || sendMutation.isPending;
   const canCompose =
@@ -323,6 +364,23 @@ export function useEditorialThreadLifecycle({
     });
   }
 
+  function abandon(reason: string) {
+    const normalizedReason = reason.trim();
+    if (!normalizedReason || abandonMutation.isPending) return;
+    const target = { subjectId, occurrenceId, snapshotId };
+    const identity = abandonmentIdentity(target, normalizedReason);
+    let idempotencyKey = abandonKeysRef.current.get(identity);
+    if (!idempotencyKey) {
+      idempotencyKey = crypto.randomUUID();
+      abandonKeysRef.current.set(identity, idempotencyKey);
+    }
+    abandonMutation.mutate({
+      ...target,
+      reason: normalizedReason,
+      idempotencyKey,
+    });
+  }
+
   return {
     threadQuery,
     active,
@@ -358,9 +416,18 @@ export function useEditorialThreadLifecycle({
         startSessionMutation.variables,
       ),
     },
+    abandonState: {
+      isPending: abandonMutation.isPending,
+      isSuccess: abandonMutation.isSuccess,
+      isError: abandonMutation.isError,
+      message: abandonMutation.data?.message ?? null,
+      errorMessage: abandonMutation.error?.message ?? null,
+      belongsToCurrentTarget: matchesCurrentTarget(abandonMutation.variables),
+    },
     submitMessage,
     clearSendResult,
     reconcile,
+    abandon,
     startNewSession,
   };
 }

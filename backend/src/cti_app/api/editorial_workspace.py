@@ -949,6 +949,18 @@ class UnopenedThreadReadView(BaseModel):
     etag: str
 
 
+class EditorialBridgeCapacityHolderView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_id: UUID
+    thread_id: UUID
+    occurrence_id: UUID
+    acquired_at: datetime
+    held_unknown: bool
+    attention_due_at: datetime | None
+    attention_required: bool
+
+
 class OpenThreadReadView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -970,6 +982,7 @@ class OpenThreadReadView(BaseModel):
     timeline: list[EditorialThreadTimelineEventView]
     etag: str
     previous_sessions: list[int] = Field(default_factory=list)
+    bridge_capacity_holder: EditorialBridgeCapacityHolderView | None = None
 
 
 class StaleThreadReadView(BaseModel):
@@ -1025,6 +1038,12 @@ class EditorialThreadReconciliationResultView(BaseModel):
     thread_id: UUID
     outcome: Literal["reconciled_reply", "not_submitted", "still_unknown", "session_lost"]
     message: str
+
+
+class EditorialThreadAbandonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 class EditorialProposalView(BaseModel):
@@ -1689,6 +1708,9 @@ _ERROR_MESSAGES = {
     ),
     "session_lost": "Cette session Bridge est perdue. Ouvrez un nouveau fil pour poursuivre.",
     "editorial_reconciliation_invalid": "La requête de réconciliation est invalide.",
+    "reconciliation_reason_required": (
+        "Une raison de 1 à 1000 caractères est requise pour abandonner ce tour."
+    ),
     "draft_not_found": "Brouillon introuvable.",
     "draft_expired": "Ce brouillon a expiré. Rechargez le document.",
     "draft_version_conflict": "Le brouillon a changé. Rechargez-le avant de continuer.",
@@ -2262,6 +2284,12 @@ def _thread_service(request: Request) -> EditorialThreadService:
             },
         )
     uow_factory = _uow_factory_for_request(request)
+    configured_settings = getattr(request.app.state, "settings", None)
+    settings = (
+        configured_settings
+        if isinstance(configured_settings, Settings)
+        else Settings(_env_file=None)
+    )
     blob_store = getattr(request.app.state, "blob_store", None)
     proposal_service = (
         EditorialProposalService(
@@ -2290,6 +2318,9 @@ def _thread_service(request: Request) -> EditorialThreadService:
             uow_factory=uow_factory,
             workspace_service=workspace_service,
             artifact_store=artifact_store,
+        ),
+        unknown_slot_attention_timeout_seconds=(
+            settings.editorial_bridge_unknown_attention_timeout_seconds
         ),
     )
 
@@ -4620,6 +4651,66 @@ async def reconcile_editorial_thread_entry(
             detail={
                 "code": code,
                 "message": _ERROR_MESSAGES.get(code, "La réconciliation est indisponible."),
+            },
+        ) from None
+    return EditorialThreadReconciliationResultView(
+        thread_id=result.thread_id,
+        outcome=result.outcome.value,
+        message=result.message,
+    )
+
+
+@router.post(
+    "/subjects/{subject_id}/editor/threads/{occurrence_id}/abandon",
+    response_model=EditorialThreadReconciliationResultView,
+)
+async def abandon_editorial_thread_entry(
+    subject_id: UUID,
+    occurrence_id: UUID,
+    request: Request,
+    payload: EditorialThreadAbandonRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> EditorialThreadReconciliationResultView:
+    if idempotency_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_required",
+                "message": _ERROR_MESSAGES["idempotency_key_required"],
+            },
+        )
+    if not is_valid_editorial_idempotency_key(idempotency_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_invalid",
+                "message": _ERROR_MESSAGES["idempotency_key_invalid"],
+            },
+        )
+    try:
+        result = await _thread_service(request).abandon(
+            subject_id,
+            occurrence_id,
+            actor_id=await _thread_actor_id(request),
+            reason=payload.reason,
+            idempotency_key=idempotency_key,
+        )
+    except EditorialThreadApplicationError as error:
+        code = error.code
+        response_status = (
+            status.HTTP_404_NOT_FOUND
+            if code == "thread_not_found"
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+            if code == "reconciliation_reason_required"
+            else status.HTTP_400_BAD_REQUEST
+            if code == "idempotency_key_invalid"
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(
+            response_status,
+            detail={
+                "code": code,
+                "message": _ERROR_MESSAGES.get(code, "La discussion est indisponible."),
             },
         ) from None
     return EditorialThreadReconciliationResultView(

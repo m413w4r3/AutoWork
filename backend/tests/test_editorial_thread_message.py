@@ -80,6 +80,7 @@ from cti_app.domain.model_runs import (
     ModelRun,
     ModelRunStatus,
     ModelSubmissionState,
+    ModelTransport,
     ModelUsage,
 )
 from cti_app.domain.production import ProductionArtifactStage, ProductionArtifactStatus
@@ -178,6 +179,9 @@ class MemoryThreadRepository:
     async def latest_job_for_thread(self, thread_id: UUID) -> EditorialThreadJob | None:
         jobs = [job for job in self.jobs.values() if job.thread_id == thread_id]
         return jobs[-1] if jobs else None
+
+    async def get_job_for_update(self, job_id: UUID) -> EditorialThreadJob | None:
+        return self.jobs.get(job_id)
 
     async def append_event(self, **values):
         record = next(item for item in self.records if item.thread.id == values["thread_id"])
@@ -285,6 +289,9 @@ class MemoryUow:
             slots = MemoryBridgeGenerationSlots()
             repository.bridge_generation_slots = slots
         self.bridge_generation_slots = slots
+        for name in ("model_runs", "model_conversations", "model_conversation_turns"):
+            if hasattr(repository, name):
+                setattr(self, name, getattr(repository, name))
         self.rollback_count = 0
 
     async def commit(self) -> None:
@@ -1027,6 +1034,7 @@ def make_service(monkeypatch: pytest.MonkeyPatch, *, binding_state: str = "valid
             self.conversations: dict[UUID, object] = {}
             self.reconcile_calls: list[tuple[UUID, UUID, str]] = []
             self.turn_ids: dict[str, UUID] = {}
+            self.turns: dict[str, ModelConversationTurn] = {}
 
         async def get_or_create(
             self,
@@ -1086,6 +1094,9 @@ def make_service(monkeypatch: pytest.MonkeyPatch, *, binding_state: str = "valid
         ):
             assert context_subject_id == subject_id
             assert editorial_thread_id is not None
+            existing_turn = self.turns.get(idempotency_key)
+            if existing_turn is not None:
+                return SimpleNamespace(turn=existing_turn, output_text=None)
             return SimpleNamespace(turn=SimpleNamespace(id=self.turn_id_for(idempotency_key)))
 
         async def _reconcile_editorial_thread_turn(
@@ -2012,6 +2023,257 @@ async def test_reconcile_records_each_typed_outcome_and_replays_result(
 
 
 @pytest.mark.asyncio
+async def test_operator_abandon_audits_releases_slot_and_allows_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, occurrence_id, service, repository, store, _queued, conversations = make_service(
+        monkeypatch
+    )
+    actor_id = UUID("00000000-0000-0000-0000-000000000099")
+    await service.send_message(
+        subject_id,
+        occurrence_id,
+        text="Synthetic uncertain message.",
+        actor_id=actor_id,
+        idempotency_key="operator-abandon-send-01",
+    )
+    record = repository.records[0]
+    thread = record.thread
+    job = next(iter(repository.jobs.values()))
+    repository.jobs[job.id] = replace(job, state=EditorialThreadJobState.RECONCILIATION_REQUIRED)
+    await repository.set_bridge_status(thread.id, EditorialBridgeStatus.RECONCILIATION_REQUIRED)
+    assert thread.model_conversation_id is not None
+
+    conversation = ModelConversation(
+        id=thread.model_conversation_id,
+        provider=ModelProvider.OPENAI,
+        transport=ConversationTransport.CHATGPT_BRIDGE,
+        purpose=ConversationPurpose.EDITORIAL_DISCUSSION,
+        title="Synthetic editorial discussion",
+        subject_id=subject_id,
+    )
+    conversations.conversations[conversation.id] = conversation
+    run = ModelRun(
+        provider=ModelProvider.OPENAI,
+        model_role=ModelRole.RESEARCH,
+        requested_model="synthetic-model",
+        prompt_template_id=EDITORIAL_DISCUSSION_PROMPT_ID,
+        prompt_template_version="v1",
+        authorized_input_hash="a" * 64,
+        evidence_pack_hash="b" * 64,
+        parameters={},
+        status=ModelRunStatus.NEEDS_REVIEW,
+        submission_state=ModelSubmissionState.EXTERNAL_STATE_UNKNOWN,
+        backend=ModelBackend.CHATGPT_BRIDGE,
+        transport=ModelTransport.OPENAI_RESPONSES,
+        error_code="model_submission_reconciliation_required",
+    )
+    turn_key = f"editorial-thread-message:{job.send_event_id}"
+    turn = ModelConversationTurn(
+        conversation_id=conversation.id,
+        sequence=1,
+        model_run_id=run.id,
+        input_blob_reference="sha256:" + "c" * 64,
+        input_sha256="c" * 64,
+        idempotency_key=turn_key,
+        objective="editorial_message",
+        status=ConversationTurnStatus.NEEDS_REVIEW,
+    )
+    conversations.turns[turn_key] = turn
+
+    class MemoryModelRuns:
+        def __init__(self) -> None:
+            self.rows = {run.id: run}
+
+        async def get_for_update(self, run_id: UUID):
+            return self.rows.get(run_id)
+
+        async def save(self, value: ModelRun) -> None:
+            self.rows[value.id] = value
+
+    class MemoryModelConversations:
+        def __init__(self) -> None:
+            self.rows = {conversation.id: conversation}
+
+        async def get_for_update(self, conversation_id: UUID):
+            return self.rows.get(conversation_id)
+
+        async def save(self, value: ModelConversation) -> None:
+            self.rows[value.id] = value
+
+    class MemoryModelTurns:
+        def __init__(self) -> None:
+            self.rows = {turn.id: turn}
+
+        async def get(self, turn_id: UUID):
+            return self.rows.get(turn_id)
+
+        async def save(self, value: ModelConversationTurn) -> None:
+            self.rows[value.id] = value
+
+    runs = MemoryModelRuns()
+    model_rows = MemoryModelConversations()
+    turns = MemoryModelTurns()
+    repository.model_runs = runs
+    repository.model_conversations = model_rows
+    repository.model_conversation_turns = turns
+    now = datetime.now(UTC)
+    slots = repository.bridge_generation_slots
+    slots.row = BridgeGenerationSlot(
+        singleton_key=1,
+        holder_thread_id=thread.id,
+        holder_job_id=job.id,
+        holder_turn_id=turn.id,
+        lease_token=9,
+        acquired_at=now - timedelta(minutes=40),
+        lease_expires_at=now - timedelta(minutes=10),
+        state=BridgeGenerationSlotState.HELD_UNKNOWN,
+    )
+
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    url = f"/api/subjects/{subject_id}/editor/threads/{occurrence_id}/abandon"
+    headers = {"Idempotency-Key": "operator-abandon-action-01"}
+    payload = {"reason": "Le relay a confirmé un état terminal incomplet."}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        first = await client.post(url, json=payload, headers=headers)
+        replay = await client.post(url, json=payload, headers=headers)
+
+    assert first.status_code == replay.status_code == 200
+    assert first.json() == replay.json()
+    assert first.json()["outcome"] == EditorialThreadReconciliationOutcome.SESSION_LOST.value
+    assert repository.jobs[job.id].state is EditorialThreadJobState.COMPLETE
+    assert repository.records[0].thread.bridge_status is EditorialBridgeStatus.SESSION_LOST
+    event = next(
+        event
+        for event in repository.records[0].events
+        if event.idempotency_key == headers["Idempotency-Key"]
+    )
+    assert event.kind is EditorialThreadEventKind.RECONCILIATION
+    assert event.actor_id == actor_id
+    assert event.model_turn_id == turn.id
+    assert event.payload_blob_ref is not None
+    audit = json.loads(store.payloads[event.payload_blob_ref])
+    assert audit["operator_action"] == "abandon_turn"
+    assert audit["reason"] == payload["reason"]
+    assert runs.rows[run.id].status is ModelRunStatus.FAILED
+    assert runs.rows[run.id].error_code == "operator_abandoned"
+    assert turns.rows[turn.id].status is ConversationTurnStatus.FAILED
+    assert turns.rows[turn.id].error_code == "operator_abandoned"
+    assert slots.row.state is BridgeGenerationSlotState.FREE
+
+    waiting_thread_id, waiting_job_id = uuid4(), uuid4()
+    worker_token = uuid4()
+    waiting_job = EditorialThreadJob(
+        id=waiting_job_id,
+        thread_id=waiting_thread_id,
+        send_event_id=uuid4(),
+        state=EditorialThreadJobState.RUNNING,
+        lease_token=worker_token,
+        lease_until=now + timedelta(minutes=1),
+    )
+
+    class WaitingJobRepository:
+        async def get_job_for_update(self, job_id: UUID):
+            return waiting_job if job_id == waiting_job_id else None
+
+        async def is_current_worker_lease(self, *, job_id, thread_id, lease_token):
+            return (
+                job_id == waiting_job_id
+                and thread_id == waiting_thread_id
+                and lease_token == worker_token
+            )
+
+    class GateUnitOfWork:
+        editorial_threads = WaitingJobRepository()
+        bridge_generation_slots = slots
+
+        async def commit(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def gate_uow_factory():
+        yield GateUnitOfWork()
+
+    attempt = await EditorialBridgeGate(gate_uow_factory).acquire(
+        thread_id=waiting_thread_id,
+        job_id=waiting_job_id,
+        worker_lease_token=worker_token,
+        turn_idempotency_key="editorial-thread-message:waiting-job",
+        test_now=now,
+    )
+    assert attempt.lease is not None
+    assert slots.row.state is BridgeGenerationSlotState.HELD
+    assert slots.row.holder_job_id == waiting_job_id
+
+
+@pytest.mark.asyncio
+async def test_waiting_thread_projects_holder_ids_and_unknown_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, occurrence_id, service, repository, _store, _queued, _conversations = make_service(
+        monkeypatch
+    )
+    await service.send_message(
+        subject_id,
+        occurrence_id,
+        text="Synthetic waiting message.",
+        actor_id=UUID("00000000-0000-0000-0000-000000000099"),
+        idempotency_key="capacity-holder-send-01",
+    )
+    current_thread = repository.records[0].thread
+    job = next(iter(repository.jobs.values()))
+    repository.jobs[job.id] = replace(job, state=EditorialThreadJobState.WAITING_FOR_CAPACITY)
+    await repository.set_bridge_status(
+        current_thread.id, EditorialBridgeStatus.WAITING_FOR_CAPACITY
+    )
+
+    holder_subject_id = uuid4()
+    holder_binding = replace(
+        current_thread.origin,
+        subject_id=holder_subject_id,
+        production_run_id=uuid4(),
+        occurrence_id=uuid4(),
+    )
+    holder_thread = EditorialThread(
+        id=uuid4(),
+        origin=holder_binding,
+        model_conversation_id=uuid4(),
+        bridge_status=EditorialBridgeStatus.RECONCILIATION_REQUIRED,
+        next_sequence=1,
+        version=1,
+    )
+    repository.records.append(EditorialThreadRecord(holder_thread, ()))
+    acquired_at = datetime.now(UTC) - timedelta(hours=1)
+    repository.bridge_generation_slots.row = BridgeGenerationSlot(
+        singleton_key=1,
+        holder_thread_id=holder_thread.id,
+        holder_job_id=uuid4(),
+        holder_turn_id=uuid4(),
+        lease_token=4,
+        acquired_at=acquired_at,
+        lease_expires_at=acquired_at + timedelta(minutes=30),
+        state=BridgeGenerationSlotState.HELD_UNKNOWN,
+    )
+
+    projected = await service.read(subject_id, occurrence_id)
+
+    assert projected.kind == "open"
+    holder = projected.bridge_capacity_holder
+    assert holder is not None
+    assert holder.subject_id == holder_subject_id
+    assert holder.thread_id == holder_thread.id
+    assert holder.occurrence_id == holder_binding.occurrence_id
+    assert holder.acquired_at == acquired_at
+    assert holder.held_unknown is True
+    assert holder.attention_required is True
+    assert holder.attention_due_at == acquired_at + timedelta(minutes=30)
+    assert "CTI" not in repr(holder)
+
+
+@pytest.mark.asyncio
 async def test_lost_session_requires_new_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     subject_id, occurrence_id, _service, _repository, _store, _queued, _conversations = (
         make_service(monkeypatch)
@@ -2126,6 +2388,8 @@ async def test_reconcile_returns_neutral_404_for_ambiguous_occurrence(
         ("completed", EditorialThreadReconciliationOutcome.RECONCILED_REPLY),
         ("not_found", EditorialThreadReconciliationOutcome.STILL_UNKNOWN),
         ("pre_submission", EditorialThreadReconciliationOutcome.NOT_SUBMITTED),
+        ("terminal_incomplete", EditorialThreadReconciliationOutcome.SESSION_LOST),
+        ("terminal_output", EditorialThreadReconciliationOutcome.RECONCILED_REPLY),
     ],
 )
 async def test_private_reconciliation_uses_only_exact_persisted_run_without_resubmitting(
@@ -2162,6 +2426,25 @@ async def test_private_reconciliation_uses_only_exact_persisted_run_without_resu
 
         async def reconcile_bridge_submission(self, request_id: str):
             self.reconcile_calls.append(request_id)
+            if reconcile_action == "terminal_incomplete":
+                return AdapterResult(
+                    status=AdapterResultStatus.NEEDS_REVIEW,
+                    provider=self.provider,
+                    requested_model=self.requested_model,
+                    actual_model_version=self.requested_model,
+                    usage=ModelUsage(),
+                    metadata={"reason": "external_turn_identity_unavailable"},
+                )
+            if reconcile_action == "terminal_output":
+                return AdapterResult(
+                    status=AdapterResultStatus.NEEDS_REVIEW,
+                    provider=self.provider,
+                    requested_model=self.requested_model,
+                    actual_model_version=self.requested_model,
+                    usage=ModelUsage(),
+                    output_text=answer,
+                    metadata={"reason": "external_turn_identity_unavailable"},
+                )
             if reconcile_action == "not_found":
                 raise BridgeTransportError(
                     "bridge_run_not_found",
@@ -2275,6 +2558,8 @@ async def test_private_reconciliation_uses_only_exact_persisted_run_without_resu
         "completed": 1,
         "not_found": 2,
         "pre_submission": 0,
+        "terminal_incomplete": 2,
+        "terminal_output": 1,
     }[reconcile_action]
     assert len(adapter.reconcile_calls) == expected_reconcile_calls
     persisted_turn = state.turns[next(iter(state.turns))]
@@ -2282,6 +2567,7 @@ async def test_private_reconciliation_uses_only_exact_persisted_run_without_resu
         EditorialThreadReconciliationOutcome.RECONCILED_REPLY: ConversationTurnStatus.SUCCEEDED,
         EditorialThreadReconciliationOutcome.STILL_UNKNOWN: ConversationTurnStatus.NEEDS_REVIEW,
         EditorialThreadReconciliationOutcome.NOT_SUBMITTED: ConversationTurnStatus.FAILED,
+        EditorialThreadReconciliationOutcome.SESSION_LOST: ConversationTurnStatus.NEEDS_REVIEW,
     }[expected_outcome]
     assert persisted_turn.status is expected_turn_status
 
