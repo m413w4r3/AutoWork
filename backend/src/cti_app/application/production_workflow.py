@@ -89,6 +89,7 @@ from cti_app.application.production_repairs import (
 from cti_app.application.production_resume import EXTRACTION_PROGRESS_COMPLETED_STATUSES
 from cti_app.application.production_routing import (
     decide_and_adopt_production_routing,
+    re_adopt_source_loss_route_for_generation,
     source_loss_route_matches_current_inputs,
 )
 from cti_app.application.production_stages import (
@@ -848,6 +849,27 @@ class ProductionWorkflowOrchestrator:
             and decision.pipeline_generation == run.pipeline_generation
             and decision.policy_version == ROUTING_POLICY_VERSION
         ):
+            if decision.production_run_id != run.id:
+                return None
+            if decision.status is RoutingStatus.DECIDED and decision.critical_source_diagnostics:
+                if self._artifact_store is None:
+                    return None
+                async with self._uow_factory() as uow:
+                    extraction_artifact = await uow.production_artifacts.get_current(
+                        run.id, ProductionArtifactStage.EXTRACTION.value
+                    )
+                    relevance_artifact = await uow.production_artifacts.get_current(
+                        run.id, ProductionArtifactStage.RELEVANCE_PROJECTION.value
+                    )
+                    if not await source_loss_route_matches_current_inputs(
+                        uow=uow,
+                        artifact_store=self._artifact_store,
+                        run=run,
+                        decision=decision,
+                        extraction_artifact=extraction_artifact,
+                        relevance_artifact=relevance_artifact,
+                    ):
+                        return None
             return decision
         if self._artifact_store is None:
             return decision
@@ -1858,19 +1880,30 @@ class ProductionWorkflowOrchestrator:
             route_is_stale = (
                 decision.decision_id != run.routing_decision_id
                 or decision.production_run_id != run.id
-                or decision.pipeline_generation != run.pipeline_generation
+                or decision.pipeline_generation > run.pipeline_generation
                 or decision.policy_version != ROUTING_POLICY_VERSION
             )
             if not route_is_stale:
-                async with self._uow_factory() as route_uow:
-                    route_is_stale = not await source_loss_route_matches_current_inputs(
-                        uow=route_uow,
-                        artifact_store=self._artifact_store,
+                if decision.pipeline_generation == run.pipeline_generation:
+                    async with self._uow_factory() as route_uow:
+                        route_is_stale = not await source_loss_route_matches_current_inputs(
+                            uow=route_uow,
+                            artifact_store=self._artifact_store,
+                            run=run,
+                            decision=decision,
+                            extraction_artifact=extraction_artifact,
+                            relevance_artifact=projection_artifact,
+                        )
+                else:
+                    rebound = await re_adopt_source_loss_route_for_generation(
+                        uow_factory=cast(Any, self._uow_factory),
+                        artifact_store=cast(ProductionArtifactStore, self._artifact_store),
                         run=run,
                         decision=decision,
-                        extraction_artifact=extraction_artifact,
-                        relevance_artifact=projection_artifact,
                     )
+                    route_is_stale = rebound is None
+                    if rebound is not None:
+                        decision = rebound
             if route_is_stale:
                 return {
                     "stage": "synthesis",
@@ -1970,8 +2003,16 @@ class ProductionWorkflowOrchestrator:
                 return {
                     "stage": ProductionStage.RELEVANCE_PROJECTION.value,
                     "status": "needs_review",
-                    "error_code": "publication_routing_decision_missing",
-                    "error": "La décision de format de publication est indisponible.",
+                    "error_code": (
+                        PRODUCTION_ROUTING_DECISION_STALE_CODE
+                        if run.routing_decision_id is not None
+                        else "publication_routing_decision_missing"
+                    ),
+                    "error": (
+                        "The persisted publication route is stale."
+                        if run.routing_decision_id is not None
+                        else "La décision de format de publication est indisponible."
+                    ),
                 }
             if decision.status is RoutingStatus.NEEDS_REVIEW:
                 return await self._mark_route_review(decision)
@@ -2130,8 +2171,16 @@ class ProductionWorkflowOrchestrator:
             return {
                 "stage": "editorial_enrichment",
                 "status": "needs_review",
-                "error_code": "publication_routing_decision_missing",
-                "error": "La décision de format de publication est indisponible.",
+                "error_code": (
+                    PRODUCTION_ROUTING_DECISION_STALE_CODE
+                    if run.routing_decision_id is not None
+                    else "publication_routing_decision_missing"
+                ),
+                "error": (
+                    "The persisted publication route is stale."
+                    if run.routing_decision_id is not None
+                    else "La décision de format de publication est indisponible."
+                ),
             }
         if decision.status is RoutingStatus.NEEDS_REVIEW:
             return await self._mark_route_review(
@@ -2214,8 +2263,16 @@ class ProductionWorkflowOrchestrator:
             return {
                 "stage": "assembly",
                 "status": "needs_review",
-                "error_code": "publication_routing_decision_missing",
-                "error": "La décision de format de publication est indisponible.",
+                "error_code": (
+                    PRODUCTION_ROUTING_DECISION_STALE_CODE
+                    if run.routing_decision_id is not None
+                    else "publication_routing_decision_missing"
+                ),
+                "error": (
+                    "The persisted publication route is stale."
+                    if run.routing_decision_id is not None
+                    else "La décision de format de publication est indisponible."
+                ),
             }
         if routing_decision.status is RoutingStatus.NEEDS_REVIEW:
             return await self._mark_route_review(routing_decision, stage=ProductionStage.ASSEMBLY)
