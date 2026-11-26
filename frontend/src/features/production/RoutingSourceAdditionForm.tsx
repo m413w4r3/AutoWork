@@ -72,6 +72,7 @@ export function RoutingSourceAdditionForm({
   initialEditorialRole = "primary",
   requireManualFile = false,
   collectionId,
+  unreadableArchivedContent = false,
   mode = "replacement",
   onCancel,
 }: {
@@ -82,6 +83,7 @@ export function RoutingSourceAdditionForm({
   initialEditorialRole?: EditorialRole;
   requireManualFile?: boolean;
   collectionId?: string;
+  unreadableArchivedContent?: boolean;
   mode?: "content" | "replacement";
   onCancel?: () => void;
 }) {
@@ -273,8 +275,9 @@ export function RoutingSourceAdditionForm({
     <div className="production-routing__source-addition">
       {mode === "content" ? (
         <p>
-          Enregistrez la page depuis votre navigateur (Fichier › Enregistrer
-          sous) puis joignez-la ici.
+          {unreadableArchivedContent
+            ? "La copie archivée de cette page est illisible. Enregistrez la page depuis votre navigateur (Fichier › Enregistrer sous) puis joignez-la ici ; l’ancienne copie reste dans l’historique."
+            : "Enregistrez la page depuis votre navigateur (Fichier › Enregistrer sous) puis joignez-la ici."}
         </p>
       ) : (
         <p>Remplacer par une autre source</p>

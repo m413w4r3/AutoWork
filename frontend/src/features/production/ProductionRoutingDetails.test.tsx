@@ -7,6 +7,7 @@ import type {
   ProductionRoutingProjection,
   ProductionRoutingSource,
 } from "../../api/production";
+import * as collectionApi from "../../api/collection";
 import * as productionApi from "../../api/production";
 import { ProductionRoutingDetails } from "./ProductionRoutingDetails";
 
@@ -284,6 +285,144 @@ describe("ProductionRoutingDetails", () => {
     expect(
       screen.getByRole("button", { name: "Remplacer par une autre source" }),
     ).toBeInTheDocument();
+  });
+
+  it("replaces unreadable Q2 source content and rebuilds references", async () => {
+    const user = userEvent.setup();
+    const archive = vi
+      .spyOn(collectionApi, "archiveManualSourceContent")
+      .mockResolvedValue({} as never);
+    const rebuild = vi
+      .spyOn(productionApi, "rebuildSubjectReferences")
+      .mockResolvedValue({
+        references_artifact_id: "references-1",
+        changed: true,
+        restored_source_count: 1,
+        recommended_retry_stage: "extraction",
+      });
+    const source = routingSource({
+      failure_code: "extraction_source_text_unreadable",
+      error_code: "extraction_source_text_unreadable",
+      collection_state: "archived",
+      repair_key: "repair-q2",
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const invalidateQueries = vi.spyOn(client, "invalidateQueries");
+    client.setQueryData(["production-repairs", "subject-1"], {
+      subject_id: "subject-1",
+      supplemental_source_issues: [],
+      issues: [
+        {
+          repair_key: "repair-q2",
+          kind: "source_extraction_failed",
+          collection_id: "collection-q2",
+          content_replaceable: true,
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={routing({
+            status: "needs_review",
+            publication_kind: null,
+            reason_code: "critical_source_unreadable",
+            sources: [source],
+          })}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByText(/collecte archivée mais illisible/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        /collecte archivée mais illisible \(texte illisible\)/,
+      ),
+    ).toBeNull();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    );
+    expect(
+      screen.getByText(
+        "La copie archivée de cette page est illisible. Enregistrez la page depuis votre navigateur (Fichier › Enregistrer sous) puis joignez-la ici ; l’ancienne copie reste dans l’historique.",
+      ),
+    ).toBeInTheDocument();
+    const file = new File(["<html>page</html>"], "page.html", {
+      type: "text/html",
+    });
+    await user.upload(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+      file,
+    );
+    fireEvent.submit(
+      screen
+        .getByRole("button", { name: "Envoyer le contenu" })
+        .closest("form")!,
+    );
+
+    expect(
+      await screen.findByText(/Page archivée ; références reconstruites/),
+    ).toBeInTheDocument();
+    expect(archive).toHaveBeenCalledWith("subject-1", "collection-q2", {
+      content: file,
+      declaredMimeType: "text/html",
+      finalUrl: "https://source.example/report",
+    });
+    expect(rebuild).toHaveBeenCalledWith("subject-1", { resume: true });
+    expect(invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["production", "subject-1"],
+    });
+    expect(invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["production-repairs", "subject-1"],
+    });
+  });
+
+  it("keeps Q2 content replacement disabled when the issue forbids it", () => {
+    const source = routingSource({ repair_key: "repair-q2" });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(["production-repairs", "subject-1"], {
+      subject_id: "subject-1",
+      supplemental_source_issues: [],
+      issues: [
+        {
+          repair_key: "repair-q2",
+          kind: "source_extraction_failed",
+          collection_id: "collection-q2",
+          content_replaceable: false,
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={routing({
+            status: "needs_review",
+            publication_kind: null,
+            reason_code: "critical_source_unreadable",
+            sources: [source],
+          })}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText("Remplacement non autorisé pour cette source."),
+    ).toHaveStyle({ color: "var(--text-muted, #596579)" });
   });
 
   it("offers reference rebuilding when the matching issue is already archived", () => {

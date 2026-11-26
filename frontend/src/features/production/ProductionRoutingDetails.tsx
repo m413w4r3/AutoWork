@@ -292,13 +292,29 @@ function RebuildSubjectReferencesAction({ subjectId }: { subjectId: string }) {
 
 type RoutingRepairIssue = {
   repair_key: string;
-  collection_id: string | null;
-  repair_state: string;
-  recommended_action: string;
+  collection_id?: string | null;
+  repair_state?: string;
+  recommended_action?: string;
   source_url?: string | null;
+  kind?: string;
+  content_replaceable?: boolean;
   rebuild_required?: boolean;
   resolved?: boolean;
 };
+
+function sourceStatusWithUnreadableHint(
+  status: string,
+  source: ProductionRoutingSource,
+): string {
+  const diagnostic = `${source.error_code ?? ""} ${source.failure_code}`;
+  if (
+    !/unreadable/i.test(diagnostic) ||
+    /illisible|texte illisible/i.test(status)
+  ) {
+    return status;
+  }
+  return `${status} (texte illisible)`;
+}
 
 function requiresReferenceRebuild(issue: RoutingRepairIssue): boolean {
   return (
@@ -424,6 +440,18 @@ function ProductionRoutingSourceListContent({
               (issue) => issue.repair_key === source.repair_key,
             )
           : undefined;
+        const q2RepairIssue = source.repair_key
+          ? repairIssues?.find(
+              (issue) =>
+                issue.repair_key === source.repair_key &&
+                issue.kind === "source_extraction_failed",
+            )
+          : undefined;
+        const contentCollectionId = q2RepairIssue
+          ? q2RepairIssue.content_replaceable === true
+            ? q2RepairIssue.collection_id
+            : undefined
+          : repairIssue?.collection_id;
         const referenceRebuildPending = pendingReferenceUrls?.has(
           source.source_url,
         );
@@ -439,9 +467,12 @@ function ProductionRoutingSourceListContent({
             {" · "}
             {sourceRoleAndTier(source)}
             {" · collecte "}
-            {warning
-              ? warningSourceState(source)
-              : sourceStateForReason(reasonCode, source)}
+            {sourceStatusWithUnreadableHint(
+              warning
+                ? warningSourceState(source)
+                : sourceStateForReason(reasonCode, source),
+              source,
+            )}
             {!warning ? (
               <>
                 {subjectId ? (
@@ -487,20 +518,32 @@ function ProductionRoutingSourceListContent({
                               />
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              className="button button--secondary"
-                              disabled={
-                                !repairIssue || !repairIssue.collection_id
-                              }
-                              onClick={() => {
-                                onRowFormOpen?.();
-                                setOpenWaiver(null);
-                                setOpenAddition({ sourceKey, mode: "content" });
-                              }}
-                            >
-                              Fournir le contenu de cette page
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="button button--secondary"
+                                disabled={!contentCollectionId}
+                                onClick={() => {
+                                  onRowFormOpen?.();
+                                  setOpenWaiver(null);
+                                  setOpenAddition({
+                                    sourceKey,
+                                    mode: "content",
+                                  });
+                                }}
+                              >
+                                Fournir le contenu de cette page
+                              </button>
+                              {q2RepairIssue?.content_replaceable === false ? (
+                                <p
+                                  style={{
+                                    color: "var(--text-muted, #596579)",
+                                  }}
+                                >
+                                  Remplacement non autorisé pour cette source.
+                                </p>
+                              ) : null}
+                            </>
                           )}
                           <button
                             type="button"
@@ -544,7 +587,10 @@ function ProductionRoutingSourceListContent({
                         : "primary"
                     }
                     requireManualFile={additionMode === "content"}
-                    collectionId={repairIssue?.collection_id ?? undefined}
+                    collectionId={contentCollectionId ?? undefined}
+                    unreadableArchivedContent={
+                      q2RepairIssue?.content_replaceable === true
+                    }
                     mode={additionMode}
                     onCancel={() => setOpenAddition(null)}
                   />
@@ -1076,8 +1122,10 @@ function ProductionRoutingDetailsWithRepairs({
     enabled: Boolean(subjectId),
     staleTime: 30_000,
   });
-  const repairIssues: RoutingRepairIssue[] =
-    repairs.data?.supplemental_source_issues ?? [];
+  const repairIssues: RoutingRepairIssue[] = [
+    ...(repairs.data?.supplemental_source_issues ?? []),
+    ...(repairs.data?.issues ?? []),
+  ];
   const pendingRebuildIssues = repairIssues.filter(
     (issue) => requiresReferenceRebuild(issue) && Boolean(issue.source_url),
   );
