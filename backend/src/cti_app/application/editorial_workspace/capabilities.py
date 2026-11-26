@@ -18,6 +18,7 @@ INSERTION_OPERATIONS: frozenset[str] = frozenset(
     {
         "create_table",
         "create_bar_chart",
+        "create_diagram",
         "create_source_figure",
     }
 )

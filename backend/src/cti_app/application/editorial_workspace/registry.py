@@ -515,6 +515,7 @@ def allowed_operations(
     *,
     allow_table_insertion: bool = False,
     allow_bar_chart_insertion: bool = False,
+    allow_diagram_insertion: bool = False,
     allow_figure_insertion: bool = False,
     allow_enrichment_reorder: bool = False,
 ) -> tuple[str, ...]:
@@ -546,6 +547,11 @@ def allowed_operations(
         EditorialBlockKind.PARAGRAPH,
     }:
         operations = (*operations, TargetedEditorialRevisionOperation.CREATE_BAR_CHART.value)
+    if allow_diagram_insertion and entry.kind in {
+        EditorialBlockKind.LEAD_PARAGRAPH,
+        EditorialBlockKind.PARAGRAPH,
+    }:
+        operations = (*operations, TargetedEditorialRevisionOperation.CREATE_DIAGRAM.value)
     if allow_figure_insertion and entry.kind in {
         EditorialBlockKind.LEAD_PARAGRAPH,
         EditorialBlockKind.PARAGRAPH,
@@ -603,6 +609,11 @@ def table_insertion_preparation_ready(
 
 def bar_chart_insertion_preparation_ready(**kwargs: Any) -> bool:
     """A bar chart shares the same verified anchor and enrichment pins as table insertion."""
+    return table_insertion_preparation_ready(**kwargs)
+
+
+def diagram_insertion_preparation_ready(**kwargs: Any) -> bool:
+    """A diagram shares the verified paragraph anchor and enrichment pins."""
     return table_insertion_preparation_ready(**kwargs)
 
 
@@ -910,6 +921,18 @@ def project_blocks(
                 allow_bar_chart_insertion=(
                     record is not None
                     and bar_chart_insertion_preparation_ready(
+                        record=record,
+                        entry=entry,
+                        synthesis_artifact=synthesis_artifact,
+                        synthesis_read_sha256=synthesis_read_sha256,
+                        enrichment_artifact=enrichment_artifact,
+                        enrichment_read_sha256=enrichment_read_sha256,
+                        anchor_registered=True,
+                    )
+                ),
+                allow_diagram_insertion=(
+                    record is not None
+                    and diagram_insertion_preparation_ready(
                         record=record,
                         entry=entry,
                         synthesis_artifact=synthesis_artifact,

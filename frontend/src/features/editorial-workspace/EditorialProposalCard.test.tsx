@@ -200,6 +200,118 @@ describe("EditorialProposalCard", () => {
     expect(screen.getByRole("button", { name: "Rejeter" })).toBeVisible();
   });
 
+  it("shows a diagram insertion with its paragraph anchor and diagram diff", async () => {
+    const anchorId = "22222222-2222-4222-8222-222222222222";
+    const sourceDocumentId = "11111111-1111-4111-8111-111111111111";
+    const evidenceKey = "d".repeat(64);
+    const proposal = {
+      id: "proposal-diagram",
+      subject_id: "subject-1",
+      production_run_id: "run-1",
+      occurrence_id: anchorId,
+      thread_id: null,
+      origin: "bridge_draft",
+      state: "proposed",
+      state_version: 1,
+      operation: "create_diagram",
+      base_artifact_id: "enrichment-1",
+      base_artifact_version: 2,
+      base_canonical_sha256: "a".repeat(64),
+      base_text: null,
+      patch_sha256: "b".repeat(64),
+      patch: {
+        schema_version: "editorial-patch-v1",
+        operation: "create_diagram",
+        target: {
+          kind: "enrichment_element",
+          placement: {
+            kind: "after_paragraph",
+            anchor_block_id: anchorId,
+          },
+        },
+        target_id: "target-diagram-1",
+        occurrence_id: anchorId,
+        before_hash: "c".repeat(64),
+        rationale: "Insertion fondée sur les étapes décrites.",
+        enrichment_patch: {
+          diagrams: [
+            {
+              key: "loader_flow",
+              title: "Flux documenté",
+              caption: "Étapes rapportées par la source.",
+              direction: "left_to_right",
+              nodes: [
+                { node_id: "loader", label: "Loader" },
+                { node_id: "payload", label: "Payload" },
+                { node_id: "execution", label: "Execution" },
+              ],
+              edges: [
+                {
+                  source_node_id: "loader",
+                  target_node_id: "payload",
+                  label: "downloads",
+                },
+                {
+                  source_node_id: "payload",
+                  target_node_id: "execution",
+                  label: "starts",
+                },
+              ],
+            },
+          ],
+        },
+        evidence_refs: [
+          {
+            source_document_id: sourceDocumentId,
+            kind: "fact",
+            evidence_key: evidenceKey,
+          },
+        ],
+      },
+      diagnostics: {},
+      created_at: "2026-11-21T12:00:00Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(proposal), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialProposalCard
+          subjectId="subject-1"
+          occurrenceId={anchorId}
+          proposalId="proposal-diagram"
+          anchorText="Le loader télécharge le payload puis lance son exécution."
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("region", { name: "Comparaison du diagramme" }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("Le loader télécharge le payload puis lance son exécution."),
+    ).toHaveLength(2);
+    expect(screen.getByText("Flux documenté")).toBeVisible();
+    expect(screen.getByText("Loader → Payload (downloads)")).toBeVisible();
+    expect(screen.getByText("Payload → Execution (starts)")).toBeVisible();
+    expect(screen.getByText("Emplacement proposé ·")).toBeVisible();
+    fireEvent.click(screen.getByText("Preuves du diagramme"));
+    expect(screen.getAllByText(evidenceKey)).toHaveLength(2);
+    expect(screen.getAllByText(`Source ${sourceDocumentId} · fact`)).toHaveLength(2);
+  });
+
   it("makes a structured enrichment patch inspectable in the details", async () => {
     const proposal = {
       id: "proposal-2",

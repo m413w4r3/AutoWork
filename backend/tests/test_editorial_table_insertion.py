@@ -206,6 +206,7 @@ def test_table_insertion_is_offered_for_a_registered_paragraph() -> None:
     ready = ready_to_prepare()
     assert ready
     assert "create_table" in allowed_operations(entry, synthesis, allow_table_insertion=ready)
+    assert "create_diagram" in allowed_operations(entry, synthesis, allow_diagram_insertion=ready)
     assert "create_source_figure" not in allowed_operations(entry, synthesis)
     assert "create_source_figure" in allowed_operations(
         entry, synthesis, allow_figure_insertion=ready
@@ -231,8 +232,13 @@ def test_table_insertion_is_offered_for_a_registered_paragraph() -> None:
 
     assert "create_source_figure" not in projected_operations(inventory_available=False)
     assert "create_source_figure" in projected_operations(inventory_available=True)
+    assert "create_diagram" in projected_operations(inventory_available=False)
     assert "create_source_figure" not in projected_operations(
         inventory_available=True,
+        pinned_enrichment=replace(enrichment_artifact, status=ProductionArtifactStatus.STALE),
+    )
+    assert "create_diagram" not in projected_operations(
+        inventory_available=False,
         pinned_enrichment=replace(enrichment_artifact, status=ProductionArtifactStatus.STALE),
     )
 

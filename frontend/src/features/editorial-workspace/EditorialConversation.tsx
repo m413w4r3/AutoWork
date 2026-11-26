@@ -232,7 +232,8 @@ export function EditorialConversation({
                 (operation) =>
                   operation === "rewrite_title" ||
                   operation === "rewrite_paragraph" ||
-                  operation === "create_table",
+                  operation === "create_table" ||
+                  operation === "create_diagram",
               )
             }
             controlsLocked={lifecycle.controlsLocked}

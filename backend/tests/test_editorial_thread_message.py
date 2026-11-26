@@ -3234,7 +3234,7 @@ def test_editorial_prompt_encodes_all_untrusted_fields_inside_nonce_envelope() -
     end_marker = f"<<<END_EDITORIAL_DATA:{nonce}>>>"
     payload = prompt.split(start_marker, 1)[1].split(end_marker, 1)[0].strip()
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "7"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "8"
     assert prompt.count(marker) == 1
     assert prompt.count("<<<END_EDITORIAL_DATA:") == 1
     assert "\nPREUVES ADMISES:" not in prompt
@@ -3711,9 +3711,7 @@ async def test_completed_stateless_proposal_reply_is_adopted_and_parsed(tmp_path
             parsed = parse_wire_patch_strict(values["raw_response"])
             assert parsed.target == proposal_context.proposal_target_path
             assert parsed.action.value == operation
-            parsed_proposals.append(
-                (parsed.target, parsed.action.value, parsed.after)
-            )
+            parsed_proposals.append((parsed.target, parsed.action.value, parsed.after))
             return SimpleNamespace(state="proposed")
 
     worker._proposal_service = ProposalService()

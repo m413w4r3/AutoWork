@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from cti_app.domain.production_synthesis import ExtractionEvidenceRefV1
     from cti_app.domain.publication_kind import PublicationKind
 
-EDITORIAL_DISCUSSION_PROMPT_VERSION = "7"
+EDITORIAL_DISCUSSION_PROMPT_VERSION = "8"
 MAX_EDITORIAL_HISTORY_MESSAGES = 20
 MAX_EDITORIAL_HISTORY_CHARS = 16_000
 
@@ -139,9 +139,7 @@ def _editorial_discussion_data(
         "block_text": context.block_text,
         "adjacent_paragraphs": list(context.adjacent_paragraphs),
         "admitted_evidence": list(context.admitted_evidence),
-        "history": [
-            {"speaker": speaker, "text": text} for speaker, text in bounded_history
-        ],
+        "history": [{"speaker": speaker, "text": text} for speaker, text in bounded_history],
         "current_instruction": message,
     }
     if objective is EditorialDiscussionObjective.PROPOSAL:
@@ -204,6 +202,19 @@ def _editorial_discussion_prompt(
             if "create_table" in context.proposal_operations
             else ""
         )
+        create_diagram_instructions = (
+            " Pour create_diagram, AFTER doit être un objet JSON EditorialEnrichmentProposalV1 "
+            "avec exactement un diagramme; les tableaux, graphiques, annotations, figures et "
+            "resource_needs doivent être vides, "
+            "une nouvelle key, et le placement {kind: after_paragraph, anchor_block_id: l'UUID "
+            "exact fourni}. Chaque nœud et arête doit citer uniquement des handles admis; chaque "
+            "groupe ne peut réunir que des nœuds ainsi étayés. "
+            "n'inventez aucune entité, relation ni séquence. N'incluez ni balisage ni code. Si les "
+            "preuves ne permettent pas un diagramme non trivial, notamment selon la règle "
+            "editorial_enrichment_diagram_trivial, refusez avec revision_not_applicable."
+            if "create_diagram" in context.proposal_operations
+            else ""
+        )
         bar_chart_instructions = (
             " Pour create_bar_chart, AFTER doit être un objet JSON EditorialEnrichmentProposalV1 "
             "avec exactement un graphique kind=bar, aucun tableau/diagramme/annotation/figure/"
@@ -260,6 +271,7 @@ def _editorial_discussion_prompt(
             "BASE_ARTIFACT_HASH, BEFORE_HASH, AFTER et RATIONALE, chacun dans son bloc @@. "
             "AFTER peut être entouré d'un bloc ```json; le texte hors bloc est ignoré."
             + table_instructions
+            + create_diagram_instructions
             + bar_chart_instructions
             + rewrite_chart_instructions
             + rewrite_diagram_instructions

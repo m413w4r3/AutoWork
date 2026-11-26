@@ -803,17 +803,22 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             }
             table_insertion = operation is TargetedEditorialRevisionOperation.CREATE_TABLE
             bar_chart_insertion = operation is TargetedEditorialRevisionOperation.CREATE_BAR_CHART
+            diagram_insertion = operation is TargetedEditorialRevisionOperation.CREATE_DIAGRAM
             source_figure_insertion = (
                 operation is TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE
             )
             paragraph_enrichment_insertion = (
-                table_insertion or bar_chart_insertion or source_figure_insertion
+                table_insertion
+                or bar_chart_insertion
+                or diagram_insertion
+                or source_figure_insertion
             )
             raw_patch = patch.get("enrichment_patch")
             if not isinstance(raw_patch, dict):
                 raise EditorialProposalAdoptionError("proposal_patch_invalid")
             table_key: str | None = None
             chart_key: str | None = None
+            diagram_key: str | None = None
             source_figure_key: str | None = None
             if table_insertion:
                 raw_tables = raw_patch.get("tables")
@@ -848,6 +853,22 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 ):
                     raise EditorialProposalAdoptionError("editorial_anchor_stale")
                 chart_key = str(raw_charts[0]["key"])
+            if diagram_insertion:
+                raw_diagrams = raw_patch.get("diagrams")
+                if (
+                    target.element_kind is not EditorialEnrichmentElementKind.DIAGRAM
+                    or target.element_key is not None
+                    or target.placement is None
+                    or target.placement.kind
+                    is not TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH
+                    or target.placement.anchor_block_id != proposal.occurrence_id
+                    or not isinstance(raw_diagrams, list)
+                    or len(raw_diagrams) != 1
+                    or not isinstance(raw_diagrams[0], Mapping)
+                    or not isinstance(raw_diagrams[0].get("key"), str)
+                ):
+                    raise EditorialProposalAdoptionError("editorial_anchor_stale")
+                diagram_key = str(raw_diagrams[0]["key"])
             if source_figure_insertion:
                 if (
                     target.element_kind is not EditorialEnrichmentElementKind.FIGURE
@@ -863,6 +884,8 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 if table_insertion
                 else chart_key
                 if bar_chart_insertion
+                else diagram_key
+                if diagram_insertion
                 else target.element_key
             )
             validated_manual_figure_patch: EditorialEnrichmentV1 | None = None
@@ -895,6 +918,8 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 if table_insertion
                 else chart_key
                 if bar_chart_insertion
+                else diagram_key
+                if diagram_insertion
                 else source_figure_key
                 if source_figure_insertion
                 else target.element_key

@@ -1407,30 +1407,33 @@ describe("EditorialConversation", () => {
     expect(await screen.findByText("Session précédente · 1")).toBeVisible();
   });
 
-  it("uses the mission proposal label even when create_table is allowed", async () => {
-    renderConversation(
-      {
-        kind: "open",
-        thread_id: "thread-1",
-        origin: binding,
-        current: binding,
-        binding_state: "valid",
-        previous_sessions: [],
-        bridge_status: "ready",
-        event_sequence: 0,
-        timeline: [],
-        etag: '"thread-ready"',
-      },
-      vi.fn(),
-      ["create_table"],
-    );
-    expect(
-      await screen.findByRole("button", { name: "Générer une proposition" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: "Demander au Bridge" }),
-    ).toBeNull();
-  });
+  it.each(["create_table", "create_diagram"] as const)(
+    "uses the mission proposal label when %s is allowed",
+    async (operation) => {
+      renderConversation(
+        {
+          kind: "open",
+          thread_id: "thread-1",
+          origin: binding,
+          current: binding,
+          binding_state: "valid",
+          previous_sessions: [],
+          bridge_status: "ready",
+          event_sequence: 0,
+          timeline: [],
+          etag: '"thread-ready"',
+        },
+        vi.fn(),
+        [operation],
+      );
+      expect(
+        await screen.findByRole("button", { name: "Générer une proposition" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Demander au Bridge" }),
+      ).toBeNull();
+    },
+  );
 
   it("announces an asynchronous reply outside a hidden Discussion panel", async () => {
     vi.stubGlobal(

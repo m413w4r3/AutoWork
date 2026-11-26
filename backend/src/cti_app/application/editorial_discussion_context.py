@@ -1091,6 +1091,8 @@ def _supported_proposal_operations(
             operations.append("create_table")
         if "create_bar_chart" in offered_operations and bar_chart_validation_ready:
             operations.append("create_bar_chart")
+        if "create_diagram" in offered_operations and enrichment_validation_ready:
+            operations.append("create_diagram")
         if (
             include_manual_source_figure
             and "create_source_figure" in offered_operations
