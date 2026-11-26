@@ -106,6 +106,10 @@ collecté, reste disponible et bloque les requêtes secondaires. Aucun contourne
 furtivité ou rotation de proxy n'est prévu. HTTP/2/curl sont enregistrés comme non implémentés tant
 qu'un adaptateur compatible avec le DNS épinglé n'existe pas.
 
+Le temps maximal d'analyse isolée des PDF est configurable avec `PDF_PARSE_TIMEOUT_SECONDS`
+(90 secondes par défaut, maximum 300). Cette limite s'applique aux PDFs reçus par collecte,
+aux archives manuelles et aux extractions PDF de repli.
+
 ## Raw, decoded et document analyste
 
 `source-raw` contient les octets après retrait du framing HTTP et avant décodage de

@@ -369,7 +369,7 @@ class Settings(BaseSettings):
     collection_playwright_sidecar_url: str = ""
     pdf_max_document_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
     pdf_max_pages: int = Field(default=200, gt=0, le=10_000)
-    pdf_parse_timeout_seconds: float = Field(default=15.0, gt=0, le=300)
+    pdf_parse_timeout_seconds: float = Field(default=90.0, gt=0, le=300)
     pdf_max_text_chars: int = Field(default=2_000_000, gt=0)
     pdf_max_metadata_length: int = Field(default=16_384, gt=0)
     qwen_chunk_max_chars: int = Field(default=12_000, gt=100)

@@ -329,6 +329,7 @@ def extract_candidates(
     expected_title: str | None,
     expected_languages: tuple[str, ...] = (),
     min_text_chars: int = 200,
+    pdf_timeout_seconds: float = 90.0,
 ) -> tuple[ExtractionCandidate, ...]:
     """Extract deterministic article candidates from an already-observed body."""
     if not isinstance(body, bytes) or len(body) > _MAX_INPUT_BYTES or min_text_chars < 0:
@@ -342,6 +343,7 @@ def extract_candidates(
             min_text_chars=min_text_chars,
             max_pages=200,
             expected_languages=expected_languages,
+            timeout_seconds=pdf_timeout_seconds,
         )
     if mime in {"application/rss+xml", "application/atom+xml", "application/feed+json"}:
         return _extract_feed_candidates(
@@ -499,6 +501,7 @@ def _extract_pdf_candidates(
     min_text_chars: int,
     max_pages: int,
     expected_languages: tuple[str, ...],
+    timeout_seconds: float = 90.0,
 ) -> tuple[ExtractionCandidate, ...]:
     if (
         not body.startswith(b"%PDF-")
@@ -514,6 +517,7 @@ def _extract_pdf_candidates(
             PdfParsingPolicy(
                 max_document_bytes=_MAX_INPUT_BYTES,
                 max_pages=max_pages,
+                timeout_seconds=timeout_seconds,
                 max_text_chars=_MAX_PDF_TEXT_CHARS,
             ),
         )

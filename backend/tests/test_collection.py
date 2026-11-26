@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import cti_app.application.collection as collection_module
 from cti_app.application.collection import (
     ManualArchiveReceipt,
     ManualContentAlreadyArchivedError,
@@ -28,6 +29,7 @@ from cti_app.application.collection import (
     collection_idempotency_key,
 )
 from cti_app.application.collection_review import CollectionReviewService
+from cti_app.application.extraction import PdfParsingPolicy
 from cti_app.application.http_collection import (
     CollectionPolicy,
     DnsResolver,
@@ -38,6 +40,7 @@ from cti_app.application.http_collection import (
     SafeHttpCollector,
 )
 from cti_app.application.jobs import JobCancelledError, JobExecutionContext, JobHandlerError
+from cti_app.config import Settings
 from cti_app.domain.classification import TLP
 from cti_app.domain.collection import (
     CollectionAttempt,
@@ -77,6 +80,7 @@ from cti_app.domain.production_extraction import (
 from cti_app.domain.production_references import ProductionReferenceKind, ProductionReferenceTier
 from cti_app.domain.selection import SubjectDiscoveryOrigin
 from cti_app.infrastructure.blob_storage.filesystem import FilesystemBlobStore
+from cti_app.infrastructure.collection_runtime import pdf_parsing_policy_from_settings
 from tests.collection_support import (
     InMemoryCollectionUnitOfWork,
     InMemoryCollectionUnitOfWorkFactory,
@@ -312,12 +316,14 @@ def service(
     root: Path,
     *,
     with_claims: bool = False,
+    pdf_parsing_policy: PdfParsingPolicy | None = None,
 ) -> SubjectCollectionService:
     del with_claims
     return SubjectCollectionService(
         factory,
         SafeHttpCollector(transport, Resolver()),
         FilesystemBlobStore(root),
+        pdf_parsing_policy=pdf_parsing_policy,
     )
 
 
@@ -538,6 +544,40 @@ async def test_manual_content_archives_blocked_source_and_records_provenance(
     assert completed[0].raw_blob_id
     assert completed[0].decoded_blob_id == str(archived.decoded_blob_id)
     assert "ExampleRAT" not in completed[0].getMessage()
+
+
+async def test_manual_pdf_archive_uses_configured_parse_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = InMemoryCollectionUnitOfWorkFactory()
+    subject = selected_subject(factory, ("https://blocked.example/report.pdf",))
+    configured_policy = pdf_parsing_policy_from_settings(
+        Settings(_env_file=None, pdf_parse_timeout_seconds=123.0)
+    )
+    app = service(
+        factory,
+        Transport([]),
+        tmp_path / "blobs",
+        pdf_parsing_policy=configured_policy,
+    )
+    source = (await app.initialize(subject.id))[0]
+    observed_policies: list[PdfParsingPolicy | None] = []
+
+    def parse_pdf(_content, _mime_type, pdf_policy=None):
+        observed_policies.append(pdf_policy)
+        return SimpleNamespace(text="PDF text", metadata={}, links=())
+
+    monkeypatch.setattr(collection_module, "parse_document", parse_pdf)
+    archived = await app.archive_manual_content(
+        source.id,
+        content=b"%PDF-1.7\nmanual archive fixture",
+        declared_mime_type="application/pdf",
+        final_url="https://blocked.example/report.pdf",
+        actor_id="analyst-1",
+    )
+
+    assert archived.state is CollectionState.ARCHIVED
+    assert observed_policies == [configured_policy]
 
 
 async def test_manual_archive_receipt_survives_a_reload_and_is_rebuilt_from_provenance(

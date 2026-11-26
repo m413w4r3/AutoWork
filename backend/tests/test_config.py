@@ -33,6 +33,16 @@ def test_settings_are_loaded_from_environment(monkeypatch: pytest.MonkeyPatch) -
     assert settings.readiness_timeout_seconds == 1.5
 
 
+def test_pdf_parse_timeout_has_a_ninety_second_default_and_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PDF_PARSE_TIMEOUT_SECONDS", raising=False)
+    assert Settings(_env_file=None).pdf_parse_timeout_seconds == 90.0
+
+    monkeypatch.setenv("PDF_PARSE_TIMEOUT_SECONDS", "123")
+    assert Settings(_env_file=None).pdf_parse_timeout_seconds == 123.0
+
+
 def test_advisor_disclosure_profile_defaults_and_is_configurable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -815,6 +815,7 @@ class AcquisitionRequest:
     publisher: str | None = None
     attempted_strategy_urls: frozenset[str] = frozenset()
     min_text_chars: int = 200
+    pdf_parse_timeout_seconds: float = 90.0
     expected_languages: tuple[str, ...] = ()
     policy: AcquisitionPolicyContext = field(default_factory=_default_policy_context)
 
@@ -1521,6 +1522,7 @@ def _candidate_article(
         expected_title=request.title,
         expected_languages=request.expected_languages,
         min_text_chars=request.min_text_chars,
+        pdf_timeout_seconds=request.pdf_parse_timeout_seconds,
     )
     preferred = tuple(candidate for candidate in candidates if candidate.method in allowed_methods)
     return select_best_candidate(
@@ -1546,6 +1548,7 @@ def _feed_article_candidate(
         expected_title=request.title,
         expected_languages=request.expected_languages,
         min_text_chars=request.min_text_chars,
+        pdf_timeout_seconds=request.pdf_parse_timeout_seconds,
     )
     allowed = _methods(_FEED_METHODS)
     accepted = []
@@ -2702,6 +2705,7 @@ class _PublisherPdfAdapter:
                 expected_title=request.title,
                 expected_languages=request.expected_languages,
                 min_text_chars=self.min_text_chars,
+                pdf_timeout_seconds=request.pdf_parse_timeout_seconds,
             )
             selection_title = (
                 request.title if any(candidate.title for candidate in candidates) else None
