@@ -158,11 +158,23 @@ describe("ProductionRoutingDetails", () => {
       "https://source.example/report",
     );
     expect(screen.getByLabelText("URL")).toHaveAttribute("readOnly");
-    expect(screen.getByLabelText("Niveau")).toHaveValue("supporting");
-    expect(screen.getByLabelText("Rôle éditorial")).toHaveValue("context");
+    expect(screen.queryByLabelText("Niveau")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Rôle éditorial")).not.toBeInTheDocument();
     expect(
-      screen.getByLabelText("Contenu fourni manuellement"),
+      screen.getByText(
+        "Enregistrez la page depuis votre navigateur (Fichier › Enregistrer sous) puis joignez-la ici.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
     ).toHaveAttribute("required");
+    expect(
+      screen.getByRole("button", { name: "Envoyer le contenu" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Annuler" }));
+    expect(
+      screen.getByRole("button", { name: "Remplacer par une autre source" }),
+    ).toBeInTheDocument();
   });
 
   it("keeps only one inline source form open at a time", async () => {
@@ -184,13 +196,13 @@ describe("ProductionRoutingDetails", () => {
     );
     expect(screen.getAllByLabelText("URL")).toHaveLength(1);
     expect(
-      screen.getByLabelText("Contenu fourni manuellement"),
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
     ).toHaveAttribute("required");
 
     await user.click(
-      screen.getAllByRole("button", {
+      screen.getByRole("button", {
         name: "Remplacer par une autre source",
-      })[1]!,
+      }),
     );
     expect(screen.getAllByLabelText("URL")).toHaveLength(1);
     expect(screen.getByLabelText("URL")).toHaveValue("");
@@ -199,15 +211,15 @@ describe("ProductionRoutingDetails", () => {
     ).not.toHaveAttribute("required");
   });
 
-  it("shows row-specific recovery guidance and the consolidated footer", () => {
+  it("omits floating content guidance and keeps the consolidated footer", () => {
     renderWithSubjectId(routingSource());
     const review = within(screen.getByRole("status"));
 
     expect(
-      review.getByText(
+      review.queryByText(
         "Joignez le contenu de la page pour débloquer cette source.",
       ),
-    ).toBeInTheDocument();
+    ).not.toBeInTheDocument();
     expect(
       review.getByText(
         "Après une action, le routage est recalculé ; les sources archivées et l’historique sont conservés.",
@@ -236,15 +248,20 @@ describe("ProductionRoutingDetails", () => {
         name: "Écarter cette source du routage",
       }),
     );
-    const reason = screen.getByLabelText("Motif");
-    expect(reason).toHaveAttribute("required");
+    const reason = screen.getByLabelText("Motif (obligatoire)");
+    expect(
+      screen.getByText(
+        "Pourquoi l’article peut-il être publié sans cette source ? Ce motif est conservé dans l’historique.",
+      ),
+    ).toBeInTheDocument();
     expect(reason).toHaveAttribute("maxLength", "500");
-    await user.type(reason, "   ");
     await user.click(screen.getByRole("button", { name: "Confirmer" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("motif est requis");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Indiquez pourquoi l’article peut être publié sans cette source.",
+    );
+    expect(reason).toHaveFocus();
     expect(fetchMock).not.toHaveBeenCalled();
 
-    await user.clear(reason);
     await user.type(reason, "  Source non exploitable  ");
     await user.click(screen.getByRole("button", { name: "Confirmer" }));
 
@@ -440,6 +457,14 @@ describe("ProductionRoutingDetails", () => {
         "Le routage reste bloqué : vérifiez les sources restantes.",
       ),
     ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Fournir le contenu de cette page" }),
+    );
+    expect(
+      screen.queryByText(
+        "Le routage reste bloqué : vérifiez les sources restantes.",
+      ),
+    ).not.toBeInTheDocument();
   });
 
   it("maps a stale redecision conflict to the reload message", async () => {
@@ -494,7 +519,10 @@ describe("ProductionRoutingDetails", () => {
     await user.click(
       screen.getByRole("button", { name: "Écarter cette source du routage" }),
     );
-    await user.type(screen.getByLabelText("Motif"), "Source non exploitable");
+    await user.type(
+      screen.getByLabelText("Motif (obligatoire)"),
+      "Source non exploitable",
+    );
     await user.click(screen.getByRole("button", { name: "Confirmer" }));
 
     expect(
@@ -542,7 +570,10 @@ describe("ProductionRoutingDetails", () => {
           name: "Écarter cette source du routage",
         }),
       );
-      await user.type(screen.getByLabelText("Motif"), "Source non exploitable");
+      await user.type(
+        screen.getByLabelText("Motif (obligatoire)"),
+        "Source non exploitable",
+      );
       await user.click(screen.getByRole("button", { name: "Confirmer" }));
 
       expect(await screen.findByRole("alert")).toHaveTextContent(expected);
@@ -641,8 +672,8 @@ describe("ProductionRoutingDetails", () => {
     );
 
     expect(
-      screen.getByText("Format : Qualification à revoir"),
-    ).toBeInTheDocument();
+      screen.queryByText("Format : Qualification à revoir"),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Détail diagnostic"));
     expect(screen.getByText("incomplete_extraction")).toBeInTheDocument();
     expect(screen.getByText("0")).toBeInTheDocument();

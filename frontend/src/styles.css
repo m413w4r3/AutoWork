@@ -107,6 +107,14 @@ main:has(.workshop-cockpit) {
   background: #92443b;
 }
 
+.production-routing__source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
 .danger-zone {
   margin-top: 2rem;
   padding: 1.25rem;

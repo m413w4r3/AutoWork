@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "../../api/editions";
 import type {
@@ -230,6 +230,7 @@ function ProductionRoutingSourceList({
   productionRunId,
   redecidePending = false,
   onWaiverSuccess,
+  onRowFormOpen,
   warning = false,
 }: {
   sources: ProductionRoutingSource[];
@@ -238,12 +239,14 @@ function ProductionRoutingSourceList({
   productionRunId?: string;
   redecidePending?: boolean;
   onWaiverSuccess?: () => Promise<string>;
+  onRowFormOpen?: () => void;
   warning?: boolean;
 }) {
   const [openAddition, setOpenAddition] = useState<{
     sourceKey: string;
     mode: "content" | "replacement";
   } | null>(null);
+  const [openWaiver, setOpenWaiver] = useState<string | null>(null);
 
   return (
     <ul>
@@ -282,40 +285,64 @@ function ProductionRoutingSourceList({
             {!warning ? (
               <>
                 {subjectId ? (
-                  <div className="production-routing__source-actions">
-                    <ProductionRoutingRepairAction
-                      source={source}
-                      subjectId={subjectId}
-                      redecidePending={redecidePending}
-                      onWaiverSuccess={onWaiverSuccess}
-                    />
-                    <button
-                      type="button"
-                      className="button button--secondary"
-                      onClick={() =>
-                        setOpenAddition(
-                          additionMode === "content"
-                            ? null
-                            : { sourceKey, mode: "content" },
-                        )
-                      }
-                    >
-                      Fournir le contenu de cette page
-                    </button>
-                    <button
-                      type="button"
-                      className="button button--secondary"
-                      onClick={() =>
-                        setOpenAddition(
-                          additionMode === "replacement"
-                            ? null
-                            : { sourceKey, mode: "replacement" },
-                        )
-                      }
-                    >
-                      Remplacer par une autre source
-                    </button>
-                  </div>
+                  additionMode ? null : (
+                    <div className="production-routing__source-actions">
+                      {openWaiver === sourceKey ? (
+                        <ProductionRoutingRepairAction
+                          source={source}
+                          subjectId={subjectId}
+                          redecidePending={redecidePending}
+                          onWaiverSuccess={onWaiverSuccess}
+                          isOpen
+                          onOpenChange={(isOpen) => {
+                            if (!isOpen) setOpenWaiver(null);
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <ProductionRoutingRepairAction
+                            source={source}
+                            subjectId={subjectId}
+                            redecidePending={redecidePending}
+                            onWaiverSuccess={onWaiverSuccess}
+                            isOpen={false}
+                            onOpenChange={(isOpen) => {
+                              if (isOpen) {
+                                onRowFormOpen?.();
+                                setOpenAddition(null);
+                                setOpenWaiver(sourceKey);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="button button--secondary"
+                            onClick={() => {
+                              onRowFormOpen?.();
+                              setOpenWaiver(null);
+                              setOpenAddition({ sourceKey, mode: "content" });
+                            }}
+                          >
+                            Fournir le contenu de cette page
+                          </button>
+                          <button
+                            type="button"
+                            className="button button--secondary"
+                            onClick={() => {
+                              onRowFormOpen?.();
+                              setOpenWaiver(null);
+                              setOpenAddition({
+                                sourceKey,
+                                mode: "replacement",
+                              });
+                            }}
+                          >
+                            Remplacer par une autre source
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )
                 ) : (
                   <ProductionRoutingRepairAction
                     source={source}
@@ -341,6 +368,7 @@ function ProductionRoutingSourceList({
                     }
                     requireManualFile={additionMode === "content"}
                     mode={additionMode}
+                    onCancel={() => setOpenAddition(null)}
                   />
                 ) : null}
               </>
@@ -368,11 +396,15 @@ function ProductionRoutingRepairAction({
   subjectId,
   redecidePending,
   onWaiverSuccess,
+  isOpen = false,
+  onOpenChange = () => undefined,
 }: {
   source: ProductionRoutingSource;
   subjectId?: string;
   redecidePending: boolean;
   onWaiverSuccess?: () => Promise<string>;
+  isOpen?: boolean;
+  onOpenChange?: (isOpen: boolean) => void;
 }) {
   if (source.criticality !== "critical") return null;
 
@@ -412,6 +444,8 @@ function ProductionRoutingRepairAction({
       subjectId={subjectId}
       redecidePending={redecidePending}
       onWaiverSuccess={onWaiverSuccess}
+      isOpen={isOpen}
+      onOpenChange={onOpenChange}
     />
   );
 }
@@ -421,16 +455,20 @@ function ProductionRoutingRepairForm({
   subjectId,
   redecidePending,
   onWaiverSuccess,
+  isOpen,
+  onOpenChange,
 }: {
   source: ProductionRoutingSource;
   subjectId: string;
   redecidePending: boolean;
   onWaiverSuccess?: () => Promise<string>;
+  isOpen: boolean;
+  onOpenChange: (isOpen: boolean) => void;
 }) {
-  const [isOpen, setIsOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const reasonInput = useRef<HTMLTextAreaElement>(null);
   const repair = useDecideSubjectProductionRepair(
     subjectId,
     source.repair_key!,
@@ -441,6 +479,7 @@ function ProductionRoutingRepairForm({
     const trimmedReason = reason.trim();
     if (!trimmedReason) {
       setReasonError(true);
+      reasonInput.current?.focus();
       return;
     }
     setReasonError(false);
@@ -455,7 +494,7 @@ function ProductionRoutingRepairForm({
       },
       {
         onSuccess: () => {
-          setIsOpen(false);
+          onOpenChange(false);
           if (onWaiverSuccess) {
             setSuccessMessage("Relance du routage en cours.");
             void onWaiverSuccess().then(setSuccessMessage);
@@ -483,26 +522,30 @@ function ProductionRoutingRepairForm({
           type="button"
           className="button button--secondary"
           disabled={redecidePending}
-          onClick={() => setIsOpen(true)}
+          onClick={() => onOpenChange(true)}
         >
           Écarter cette source du routage
         </button>
       ) : (
         <form onSubmit={submit}>
           <label>
-            Motif
+            Motif (obligatoire)
             <textarea
-              required
+              ref={reasonInput}
               maxLength={500}
               value={reason}
               onChange={(event) => setReason(event.currentTarget.value)}
               aria-invalid={reasonError}
-              aria-describedby={reasonError ? "repair-reason-error" : undefined}
+              aria-describedby="repair-reason-help"
             />
           </label>
+          <p id="repair-reason-help">
+            Pourquoi l’article peut-il être publié sans cette source ? Ce motif
+            est conservé dans l’historique.
+          </p>
           {reasonError ? (
             <p id="repair-reason-error" role="alert">
-              Le motif est requis.
+              Indiquez pourquoi l’article peut être publié sans cette source.
             </p>
           ) : null}
           <button
@@ -517,7 +560,7 @@ function ProductionRoutingRepairForm({
             className="button button--secondary"
             disabled={repair.isPending || redecidePending}
             onClick={() => {
-              setIsOpen(false);
+              onOpenChange(false);
               setReasonError(false);
               repair.reset();
             }}
@@ -632,6 +675,7 @@ function RoutingReviewWithSubject({
       redecisionBodyAvailable={Boolean(redecisionBody)}
       redecisionPending={redecideMutation.isPending}
       redecisionMessage={redecisionMessage}
+      onRowFormOpen={() => setRedecisionMessage(null)}
       canRetryResume={Boolean(resumeRouting)}
       onRedecide={() => void redecide()}
       onRetryResume={() => {
@@ -653,6 +697,7 @@ function RoutingReviewContent({
   onRedecide,
   onRetryResume,
   onWaiverSuccess,
+  onRowFormOpen,
 }: {
   routing: ProductionRoutingProjection;
   subjectId?: string;
@@ -664,6 +709,7 @@ function RoutingReviewContent({
   onRedecide?: () => void;
   onRetryResume?: () => void;
   onWaiverSuccess?: () => Promise<string>;
+  onRowFormOpen?: () => void;
 }) {
   const reasonCode = routing.reason_code;
   const chronologySources = routing.sources.filter(
@@ -752,11 +798,11 @@ function RoutingReviewContent({
           onWaiverSuccess={
             redecisionBodyAvailable ? onWaiverSuccess : undefined
           }
+          onRowFormOpen={onRowFormOpen}
         />
       ) : null}
       {hasSourceActions ? (
         <>
-          <p>Joignez le contenu de la page pour débloquer cette source.</p>
           <p>
             Après une action, le routage est recalculé ; les sources archivées
             et l’historique sont conservés.
@@ -813,7 +859,9 @@ export function ProductionRoutingDetails({
       aria-labelledby="production-routing-heading"
     >
       <h3 id="production-routing-heading">Sources bloquant le routage</h3>
-      <p>{`Format : ${formatLabel(routing ?? undefined)}`}</p>
+      {routing?.status === "needs_review" ? null : (
+        <p>{`Format : ${formatLabel(routing ?? undefined)}`}</p>
+      )}
       {routing?.status === "needs_review" ? (
         <RoutingReview
           routing={routing}

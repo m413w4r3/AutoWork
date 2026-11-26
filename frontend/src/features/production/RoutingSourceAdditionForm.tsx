@@ -61,6 +61,7 @@ export function RoutingSourceAdditionForm({
   initialEditorialRole = "primary",
   requireManualFile = false,
   mode = "replacement",
+  onCancel,
 }: {
   subjectId?: string;
   productionRunId?: string;
@@ -69,6 +70,7 @@ export function RoutingSourceAdditionForm({
   initialEditorialRole?: EditorialRole;
   requireManualFile?: boolean;
   mode?: "content" | "replacement";
+  onCancel?: () => void;
 }) {
   const [url, setUrl] = useState(initialUrl);
   const [tier, setTier] = useState<SourceTier>(initialTier);
@@ -219,11 +221,14 @@ export function RoutingSourceAdditionForm({
 
   return (
     <div className="production-routing__source-addition">
-      <p>
-        {mode === "content"
-          ? "Fournir le contenu de cette page"
-          : "Remplacer par une autre source"}
-      </p>
+      {mode === "content" ? (
+        <p>
+          Enregistrez la page depuis votre navigateur (Fichier › Enregistrer
+          sous) puis joignez-la ici.
+        </p>
+      ) : (
+        <p>Remplacer par une autre source</p>
+      )}
       <form onSubmit={(event) => void submit(event)}>
         <label>
           URL
@@ -235,38 +240,44 @@ export function RoutingSourceAdditionForm({
             onChange={(event) => setUrl(event.currentTarget.value)}
           />
         </label>
+        {mode === "content" ? null : (
+          <>
+            <label>
+              Niveau
+              <select
+                value={tier}
+                onChange={(event) => {
+                  const nextTier = event.currentTarget.value as SourceTier;
+                  setTier(nextTier);
+                  if (nextTier === "core") setEditorialRole("primary");
+                }}
+              >
+                <option value="core">CORE</option>
+                <option value="supporting">SUPPORTING</option>
+                <option value="technical">TECHNICAL</option>
+              </select>
+            </label>
+            <label>
+              Rôle éditorial
+              <select
+                disabled={tier === "core"}
+                value={tier === "core" ? "primary" : editorialRole}
+                onChange={(event) =>
+                  setEditorialRole(event.currentTarget.value as EditorialRole)
+                }
+              >
+                <option value="primary">PRIMARY</option>
+                <option value="corroboration">CORROBORATION</option>
+                <option value="context">CONTEXT</option>
+                <option value="counter_analysis">COUNTER_ANALYSIS</option>
+              </select>
+            </label>
+          </>
+        )}
         <label>
-          Niveau
-          <select
-            value={tier}
-            onChange={(event) => {
-              const nextTier = event.currentTarget.value as SourceTier;
-              setTier(nextTier);
-              if (nextTier === "core") setEditorialRole("primary");
-            }}
-          >
-            <option value="core">CORE</option>
-            <option value="supporting">SUPPORTING</option>
-            <option value="technical">TECHNICAL</option>
-          </select>
-        </label>
-        <label>
-          Rôle éditorial
-          <select
-            disabled={tier === "core"}
-            value={tier === "core" ? "primary" : editorialRole}
-            onChange={(event) =>
-              setEditorialRole(event.currentTarget.value as EditorialRole)
-            }
-          >
-            <option value="primary">PRIMARY</option>
-            <option value="corroboration">CORROBORATION</option>
-            <option value="context">CONTEXT</option>
-            <option value="counter_analysis">COUNTER_ANALYSIS</option>
-          </select>
-        </label>
-        <label>
-          Contenu fourni manuellement
+          {mode === "content"
+            ? "Page enregistrée (HTML ou PDF)"
+            : "Contenu fourni manuellement"}
           <input
             type="file"
             accept=".html,.htm,.txt,.md,.pdf,.json"
@@ -283,8 +294,18 @@ export function RoutingSourceAdditionForm({
           </p>
         ) : null}
         <button type="submit" className="button" disabled={pending}>
-          Ajouter la source
+          {mode === "content" ? "Envoyer le contenu" : "Ajouter la source"}
         </button>
+        {onCancel ? (
+          <button
+            type="button"
+            className="button button--secondary"
+            disabled={pending}
+            onClick={onCancel}
+          >
+            Annuler
+          </button>
+        ) : null}
       </form>
       {status ? <p role="status">{status}</p> : null}
       {resumeRequest ? (
