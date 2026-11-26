@@ -6437,6 +6437,7 @@ def validate_editorial_enrichment_proposal(
             "FIGURE": [],
         }
         dropped: list[EditorialEnrichmentValidationRejection] = []
+        dropped_diagnostics: list[str] = []
         proposal_groups = (
             ("TABLE", parsed.tables, "key"),
             ("CHART", parsed.charts, "key"),
@@ -6479,6 +6480,11 @@ def validate_editorial_enrichment_proposal(
                         else hashlib.sha256(item.model_dump_json().encode("utf-8")).hexdigest()
                     )
                     diagnostic = " ".join(str(block_error).split())[:300]
+                    if block_error.diagnostic_code:
+                        dropped_diagnostics.append(
+                            "editorial_enrichment_validation_block_diagnostic:"
+                            f"{kind}:{block_id}:{block_error.diagnostic_code}"
+                        )
                     dropped.append(
                         EditorialEnrichmentValidationRejection(
                             kind=kind,
@@ -6511,7 +6517,7 @@ def validate_editorial_enrichment_proposal(
             f"editorial_enrichment_validation_block_dropped:{item.kind}:{item.block_id}:"
             f"{item.reason_code.rsplit(':', 1)[-1]}"
             for item in dropped
-        )
+        ) + tuple(dict.fromkeys(dropped_diagnostics))
         filtered = parsed.model_copy(
             update={
                 "tables": tuple(valid["TABLE"]),
@@ -7373,12 +7379,8 @@ class ProductionEditorialEnrichmentService:
                         if self._source_media_archiver is not None and not collect_source_media
                         else None
                     ),
-                    media_archiver=(
-                        self._source_media_archiver if collect_source_media else None
-                    ),
-                    cancellation_check=(
-                        cancellation_check if collect_source_media else None
-                    ),
+                    media_archiver=(self._source_media_archiver if collect_source_media else None),
+                    cancellation_check=(cancellation_check if collect_source_media else None),
                 )
                 if collect_source_media and cancellation_check is not None:
                     await cancellation_check()

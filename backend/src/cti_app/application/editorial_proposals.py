@@ -5008,7 +5008,12 @@ class EditorialProposalService:
                 tuple(
                     warning.rsplit(":", 1)[-1]
                     for warning in candidate.warnings
-                    if warning.startswith("editorial_enrichment_validation_block_dropped:DIAGRAM")
+                    if warning.startswith(
+                        (
+                            "editorial_enrichment_validation_block_dropped:DIAGRAM",
+                            "editorial_enrichment_validation_block_diagnostic:DIAGRAM",
+                        )
+                    )
                     or "diagram" in warning
                 ),
             )
