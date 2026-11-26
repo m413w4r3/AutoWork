@@ -1032,6 +1032,179 @@ describe("SubjectProduction retry from stage", () => {
 });
 
 describe("SubjectProduction warnings", () => {
+  it("offers manual archive only for exact current archive_manual_content matches", async () => {
+    const archivableUrl = "https://example.test/archivable";
+    const otherUrl = "https://example.test/other";
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/production/repairs")) {
+        return Promise.resolve(
+          Response.json({
+            subject_id: SUBJECT_ID,
+            supplemental_source_issues: [
+              {
+                repair_key: "archive-one",
+                collection_id: "collection-one",
+                repair_state: "open",
+                recommended_action: "archive_manual_content",
+                source_url: archivableUrl,
+              },
+              {
+                repair_key: "other-action",
+                collection_id: "collection-two",
+                repair_state: "open",
+                recommended_action: "retry_collection",
+                source_url: otherUrl,
+              },
+            ],
+            has_more: false,
+          }),
+        );
+      }
+      if (url.endsWith("/production/runs"))
+        return Promise.resolve(Response.json([]));
+      return Promise.resolve(
+        Response.json({
+          ...status("ready"),
+          warnings: [
+            `supplemental_collection_failed:url=${archivableUrl}`,
+            `supplemental_collection_failed:url=${otherUrl}`,
+          ],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderProduction();
+
+    const action = await screen.findByRole("button", {
+      name: "Fournir le contenu",
+    });
+    expect(action).toBeInTheDocument();
+    const archivableWarning = action.closest("li");
+    expect(archivableWarning).toHaveTextContent("archivable");
+    const otherWarning = screen.getByText("other").closest("li");
+    expect(otherWarning).not.toHaveTextContent("Fournir le contenu");
+  });
+
+  it("confirms and rebuilds references with resume on a ready run", async () => {
+    const user = userEvent.setup();
+    const sourceUrl = "https://example.test/archived";
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/production/repairs/rebuild-references")) {
+        return Promise.resolve(
+          Response.json({
+            references_artifact_id: "references-1",
+            changed: true,
+            restored_source_count: 1,
+            recommended_retry_stage: "extraction",
+          }),
+        );
+      }
+      if (url.endsWith("/production/repairs")) {
+        return Promise.resolve(
+          Response.json({
+            subject_id: SUBJECT_ID,
+            supplemental_source_issues: [
+              {
+                repair_key: "rebuild-one",
+                collection_id: null,
+                repair_state: "open",
+                recommended_action: "rebuild_references",
+                source_url: sourceUrl,
+              },
+            ],
+            has_more: false,
+          }),
+        );
+      }
+      if (url.endsWith("/production/runs"))
+        return Promise.resolve(Response.json([]));
+      return Promise.resolve(
+        Response.json({
+          ...status("ready"),
+          warnings: [`supplemental_collection_failed:url=${sourceUrl}`],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderProduction();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Intégrer les sources archivées",
+      }),
+    );
+    expect(
+      screen.getByText(
+        "La production sera relancée depuis l’extraction : la synthèse et l’enrichissement seront régénérés (appels au modèle). Continuer ?",
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Relancer" }));
+
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) =>
+            fetchInputUrl(input).endsWith(
+              "/production/repairs/rebuild-references",
+            ) &&
+            init?.method === "POST" &&
+            init.body === JSON.stringify({ resume: true }),
+        ),
+      ).toBe(true),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Références reconstruites ; la production reprend à l’extraction.",
+    );
+  });
+
+  it("does not show the rebuild notice for needs_review runs", async () => {
+    const sourceUrl = "https://example.test/archived";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = fetchInputUrl(input);
+        if (url.endsWith("/production/repairs")) {
+          return Promise.resolve(
+            Response.json({
+              subject_id: SUBJECT_ID,
+              supplemental_source_issues: [
+                {
+                  repair_key: "rebuild-one",
+                  collection_id: null,
+                  repair_state: "open",
+                  recommended_action: "rebuild_references",
+                  source_url: sourceUrl,
+                },
+              ],
+              has_more: false,
+            }),
+          );
+        }
+        if (url.endsWith("/production/runs")) {
+          return Promise.resolve(Response.json([]));
+        }
+        return Promise.resolve(
+          Response.json({
+            ...status("needs_review"),
+            warnings: [`supplemental_collection_failed:url=${sourceUrl}`],
+          }),
+        );
+      }),
+    );
+    renderProduction();
+
+    await screen.findByText("Avertissements non bloquants (1)");
+    expect(
+      screen.queryByText(/source\(s\) archivée\(s\) en attente d’intégration/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Intégrer les sources archivées" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("hides a stale supplemental warning when repairs show no current unarchived source", async () => {
     const staleWarning =
       "supplemental_collection_failed:url=https://example.test/archived-source";
