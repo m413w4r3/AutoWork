@@ -1535,4 +1535,9 @@ async def test_bridge_diagram_insertion_requires_admitted_nontrivial_evidence(
     else:
         assert event is EditorialProposalEventKind.REFUSED
         assert patch is None
-        assert diagnostics == {"code": "revision_not_applicable"}
+        assert diagnostics["code"] == "revision_not_applicable"
+        assert diagnostics["reason"] in {
+            "diagram_validation_rejected",
+            "diagram_dropped_by_validation",
+        }
+        assert diagnostics["rejections"]
