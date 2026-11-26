@@ -70,6 +70,8 @@ from cti_app.application.model_gateway import (
     ModelRoutingHint,
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
+from cti_app.application.production_artifact_store import MAX_ARTIFACT_BYTES
+from cti_app.application.production_extraction import has_unreadable_source_text_omission
 from cti_app.application.source_filenames import analyst_filename
 from cti_app.application.source_media_collection import SourceMediaArchiveService
 from cti_app.application.subject_lineage import resolve_subject_discovery_lineage
@@ -107,7 +109,13 @@ from cti_app.domain.discovery import (
     canonicalize_http_url,
 )
 from cti_app.domain.entities import ProvenanceEvent, SourceDocument
-from cti_app.domain.production import ProductionInputSnapshot, ProductionInputSource
+from cti_app.domain.production import (
+    ProductionArtifactStage,
+    ProductionArtifactStatus,
+    ProductionInputSnapshot,
+    ProductionInputSource,
+)
+from cti_app.domain.production_extraction import production_extraction_from_json
 from cti_app.logging import get_correlation_id
 
 _FALLBACK_MODEL_RUN_NAMESPACE = UUID("79af24d6-1b5b-42b8-b21d-5116e2c3b2f5")
@@ -159,6 +167,8 @@ class _ManualAcquisition:
     manual_lease_id: UUID
     actor_id: str
     declared_mime_type: str
+    replaced_source_document_id: UUID | None = None
+    replacement_authorization_artifact_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1397,6 +1407,7 @@ class SubjectCollectionService:
                 subject_id = collection.subject_id
                 fallback_document_id = collection.source_document_id
                 replace_fallback = False
+                unreadable_replacement_artifact_id: UUID | None = None
                 if collection.state in _COLLECTED_STATES and fallback_document_id is not None:
                     events = await uow.provenance.list_for_aggregate(
                         "source_collection", collection.id
@@ -1417,13 +1428,20 @@ class SubjectCollectionService:
                     replace_fallback = bool(
                         current_archive and current_archive.event_type == "source.archived_fallback"
                     )
-                if collection.state in _COLLECTED_STATES and not replace_fallback:
+                    unreadable_replacement_artifact_id = (
+                        await self._unreadable_replacement_artifact(uow, collection)
+                    )
+                replace_unreadable = unreadable_replacement_artifact_id is not None
+                if collection.state in _COLLECTED_STATES and not (
+                    replace_fallback or replace_unreadable
+                ):
                     raise ManualContentAlreadyArchivedError("source_already_archived")
                 claimed = collection.claim_manual_upload(
                     manual_lease_id,
                     lease_duration=self._fetch_lease,
                     policy_snapshot_id=self._policy_snapshot.id,
                     allow_replace_archived_fallback=replace_fallback,
+                    allow_replace_archived_unreadable=replace_unreadable,
                     now=started_at,
                 )
                 if not claimed:
@@ -1460,6 +1478,10 @@ class SubjectCollectionService:
                     manual_lease_id=manual_lease_id,
                     actor_id=actor_id,
                     declared_mime_type=declared_mime_type,
+                    replaced_source_document_id=(
+                        fallback_document_id if replace_unreadable else None
+                    ),
+                    replacement_authorization_artifact_id=unreadable_replacement_artifact_id,
                 ),
                 processing_failure=processing_failure,
             )
@@ -1489,6 +1511,49 @@ class SubjectCollectionService:
                 },
             )
             raise
+
+    async def _unreadable_replacement_artifact(
+        self, uow: UnitOfWork, collection: SourceCollection
+    ) -> UUID | None:
+        """Return current verified Q2 artifact authorizing this exact replacement."""
+
+        runs = getattr(uow, "production_runs", None)
+        current_run_getter = getattr(runs, "get_current_for_subject", None)
+        artifacts = getattr(uow, "production_artifacts", None)
+        current_artifact_getter = getattr(artifacts, "get_current", None)
+        if not callable(current_run_getter) or not callable(current_artifact_getter):
+            return None
+        run = await current_run_getter(collection.subject_id)
+        if run is None or run.subject_id != collection.subject_id:
+            return None
+        artifact = await current_artifact_getter(run.id, ProductionArtifactStage.EXTRACTION.value)
+        if (
+            artifact is None
+            or artifact.production_run_id != run.id
+            or getattr(artifact.status, "value", artifact.status)
+            != ProductionArtifactStatus.VERIFIED.value
+            or artifact.canonical_blob_id is None
+        ):
+            return None
+        try:
+            blob = await uow.blobs.get(artifact.canonical_blob_id)
+            if blob is None:
+                return None
+            payload = json.loads(
+                await self._blob_store.read(blob.descriptor, max_bytes=MAX_ARTIFACT_BYTES)
+            )
+            extraction = production_extraction_from_json(payload)
+        except Exception:
+            # Malformed, oversized, or unavailable canonical artifacts cannot
+            # grant permission to replace an archived source.
+            return None
+        if extraction.subject_id != collection.subject_id:
+            return None
+        return (
+            artifact.id
+            if has_unreadable_source_text_omission(extraction, collection.canonical_url)
+            else None
+        )
 
     async def _candidate_for(
         self,
@@ -1880,6 +1945,19 @@ class SubjectCollectionService:
                     "final_url": response.final_url,
                     "correlation_id": get_correlation_id(),
                 }
+                if manual.replaced_source_document_id is not None:
+                    payload.update(
+                        {
+                            "replaced_source_document_id": str(manual.replaced_source_document_id),
+                            "replaced_unreadable_archive": True,
+                            "replacement_reason": "extraction_source_text_unreadable",
+                            "replacement_authorization_artifact_id": (
+                                str(manual.replacement_authorization_artifact_id)
+                                if manual.replacement_authorization_artifact_id is not None
+                                else None
+                            ),
+                        }
+                    )
             else:
                 if fallback is not None:
                     event_type = "source.archived_fallback"

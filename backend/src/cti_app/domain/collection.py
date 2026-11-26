@@ -294,14 +294,16 @@ class SourceCollection:
         lease_duration: timedelta,
         policy_snapshot_id: str,
         allow_replace_archived_fallback: bool = False,
+        allow_replace_archived_unreadable: bool = False,
         now: datetime | None = None,
     ) -> bool:
         """Open an archiving lease for content supplied by the analyst.
 
         Unlike `claim_fetch`, this accepts BLOCKED and FAILED_TERMINAL: those
         are exactly the states an analyst supplies content for. Direct and
-        manual archives are immutable; a provenance-verified fallback can be
-        superseded while its old document and blobs remain queryable.
+        manual archives are immutable; a provenance-verified fallback or an
+        archive omitted as unreadable by current extraction can be superseded
+        while its old document and blobs remain queryable.
 
         The lease token is generated for this one operation and is deliberately
         NOT a job id: an analyst upload is not a collector download, and no
@@ -315,7 +317,10 @@ class SourceCollection:
             CollectionState.ARCHIVED,
             CollectionState.EXTRACTED,
             CollectionState.COMPLETED,
-        } and not (allow_replace_archived_fallback and self.source_document_id is not None):
+        } and not (
+            (allow_replace_archived_fallback or allow_replace_archived_unreadable)
+            and self.source_document_id is not None
+        ):
             return False
         if self.state is CollectionState.FETCHING:
             if self.fetch_lease_expires_at and self.fetch_lease_expires_at > timestamp:

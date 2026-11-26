@@ -1123,6 +1123,66 @@ async def test_standalone_cancellation_exposes_archived_conflict_without_mutatio
     assert len(production_app.state.job_service.submitted) == 1
 
 
+async def test_rebuild_references_resume_retries_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id = uuid4()
+    run_id = uuid4()
+
+    class _Runs:
+        async def get_current_for_subject(self, requested_subject_id: UUID) -> Any:
+            if requested_subject_id != subject_id:
+                return None
+            return SimpleNamespace(id=run_id)
+
+    class _Uow:
+        production_runs = _Runs()
+
+        async def __aenter__(self) -> _Uow:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _ReferenceRepair:
+        async def rebuild_from_archived_q1(self, requested_run_id: UUID, *, actor_id: str) -> Any:
+            assert requested_run_id == run_id
+            assert actor_id == "repair-analyst"
+            return SimpleNamespace(
+                artifact=SimpleNamespace(id=uuid4()),
+                changed=True,
+                restored_source_ids=(),
+                restored_event_ids=(),
+            )
+
+    async def retry_stage(
+        _request: Any,
+        requested_run_id: UUID,
+        payload: Any,
+        _actor_id: str,
+    ) -> dict[str, str]:
+        assert requested_run_id == run_id
+        return {"stage": payload.stage.value}
+
+    monkeypatch.setattr(production_api, "_retry_production_run", retry_stage)
+    application = FastAPI()
+    application.include_router(router)
+    application.state.uow_factory = _Uow
+    application.state.production_reference_repair_service = _ReferenceRepair()
+    application.state.identity_provider = LocalIdentityProvider("repair-analyst")
+
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/subjects/{subject_id}/production/repairs/rebuild-references",
+            json={"resume": True},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["resume"]["stage"] == ProductionStage.EXTRACTION.value
+
+
 async def test_start_edition_uses_subject_origins_for_eligibility(
     api: AsyncClient, uow: _Uow
 ) -> None:

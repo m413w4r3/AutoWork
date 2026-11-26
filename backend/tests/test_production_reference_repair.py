@@ -14,11 +14,13 @@ from cti_app.application.production_parsers import (
     reconcile_reference_report_with_archives,
     reference_report_to_json,
 )
+from cti_app.application.production_references import production_reference_corpus_to_json
 from cti_app.application.production_repairs import (
     ProductionReferenceRepairService,
     ProductionRepairIssueService,
 )
 from cti_app.domain.collection import CollectionState
+from cti_app.domain.discovery import SourceRole
 from cti_app.domain.editions import EditionStatus
 from cti_app.domain.production import (
     ProductionArtifact,
@@ -27,6 +29,14 @@ from cti_app.domain.production import (
     ProductionRun,
 )
 from cti_app.domain.production_pipeline import downstream_artifacts_from_artifact_stage
+from cti_app.domain.production_references import (
+    ProductionEditorialRole,
+    ProductionReferenceCorpusV1,
+    ProductionReferenceKind,
+    ProductionReferenceResearchStatus,
+    ProductionReferenceSourceV1,
+    ProductionReferenceTier,
+)
 
 RAW_Q1 = """# REFERENCES
 ## SOURCE S1
@@ -301,3 +311,84 @@ async def test_rebuilds_q1_from_raw_without_model_and_is_idempotent() -> None:
         )
         == 2
     )
+
+
+@pytest.mark.asyncio
+async def test_rebuild_corpus_uses_replaced_collection_document_and_digest() -> None:
+    edition_id, subject_id = uuid4(), uuid4()
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=edition_id,
+        research_date=date(2026, 8, 10),
+    )
+    run.start_running()
+    run.mark_ready()
+    collection_id = uuid4()
+    old_document_id, new_document_id = uuid4(), uuid4()
+    old_digest, new_digest = "1" * 64, "2" * 64
+    collection = _collection(
+        subject_id,
+        "https://one.example/report",
+        state=CollectionState.ARCHIVED,
+        digest=new_digest,
+    )
+    collection.id = collection_id
+    collection.source_document_id = new_document_id
+    collection.document.id = new_document_id
+    corpus = ProductionReferenceCorpusV1(
+        schema_version=1,
+        subject_id=subject_id,
+        research_date=run.research_date,
+        production_input_hash="a" * 64,
+        research_status=ProductionReferenceResearchStatus.COMPLETED,
+        sources=(
+            ProductionReferenceSourceV1(
+                canonical_url=collection.canonical_url,
+                tier=ProductionReferenceTier.SUPPORTING,
+                kind=ProductionReferenceKind.PUBLICATION,
+                role=SourceRole.INDEPENDENT,
+                editorial_role=ProductionEditorialRole.CORROBORATION,
+                title="First",
+                publisher="One",
+                published_at=None,
+                source_collection_id=collection_id,
+                source_document_id=old_document_id,
+                discovery_candidate_ids=(),
+                collection_state=CollectionState.ARCHIVED,
+                content_sha256=old_digest,
+                relevance_reason=None,
+                proposed_by_model=False,
+                eligible_for_extraction=True,
+            ),
+        ),
+        warnings=(),
+    )
+    uow = _Uow(run, [collection])
+    store = _BlobStore()
+    raw_id, canonical_id, _ = await store.store_stage_payloads(
+        raw=RAW_Q1,
+        canonical=production_reference_corpus_to_json(corpus),
+    )
+    base = ProductionArtifact(
+        production_run_id=run.id,
+        subject_id=subject_id,
+        stage=ProductionArtifactStage.REFERENCES,
+        version=1,
+        input_hash="a" * 64,
+        status=ProductionArtifactStatus.VERIFIED,
+        raw_blob_id=raw_id,
+        canonical_blob_id=canonical_id,
+    )
+    await uow.production_artifacts.append(base)
+
+    result = await ProductionReferenceRepairService(_Factory(uow), store).rebuild_from_archived_q1(
+        run.id, actor_id="analyst"
+    )
+
+    assert result.changed is True
+    rebuilt = await store.read_json(result.artifact.canonical_blob_id)  # type: ignore[arg-type]
+    source = next(
+        item for item in rebuilt["sources"] if item["canonical_url"] == collection.canonical_url
+    )
+    assert source["source_document_id"] == str(new_document_id)
+    assert source["content_sha256"] == new_digest

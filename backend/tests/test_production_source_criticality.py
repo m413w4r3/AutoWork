@@ -392,11 +392,19 @@ class _ArtifactRepository:
 
 
 class _IssueUow:
-    def __init__(self, run: object, artifacts: tuple[object, ...]) -> None:
+    def __init__(
+        self,
+        run: object,
+        artifacts: tuple[object, ...],
+        collections: tuple[object, ...] = (),
+    ) -> None:
         self.production_runs = SimpleNamespace(
             list_for_edition=lambda _edition_id: _async_value([run])
         )
         self.production_artifacts = _ArtifactRepository(artifacts)
+        self.source_collections = SimpleNamespace(
+            list_for_subject=lambda _subject_id: _async_value(collections)
+        )
         self.production_repair_decisions = SimpleNamespace(
             effective_decisions=lambda _edition_id, _subject_id=None: _async_value(())
         )
@@ -480,6 +488,109 @@ async def test_q2_no_payload_is_a_durable_critical_source_loss_issue() -> None:
     assert issue.criticality_reason is ProductionSourceCriticalityReason.COUNTER_ANALYSIS
     assert repair_issue_execution_state(issue).resolved is False
     assert repair_issue_execution_state(issue).blocking is True
+
+
+@pytest.mark.asyncio
+async def test_unreadable_issue_marks_matching_archive_replaceable() -> None:
+    subject_id = uuid4()
+    core = _reference(
+        url="https://example.test/core",
+        title="Core report",
+        tier=ProductionReferenceTier.CORE,
+        role=SourceRole.PRIMARY,
+        editorial_role=ProductionEditorialRole.PRIMARY,
+    )
+    ncsc = _reference(
+        url="https://example.test/ncsc",
+        title="NCSC counter-analysis",
+        tier=ProductionReferenceTier.SUPPORTING,
+        role=SourceRole.INDEPENDENT,
+        editorial_role=ProductionEditorialRole.COUNTER_ANALYSIS,
+    )
+    corpus = ProductionReferenceCorpusV1(
+        schema_version=1,
+        subject_id=subject_id,
+        research_date=date(2026, 10, 8),
+        production_input_hash="b" * 64,
+        research_status=ProductionReferenceResearchStatus.COMPLETED,
+        sources=(core, ncsc),
+        warnings=(),
+    )
+    extraction = _source_extraction(core, subject_id=subject_id)
+    extraction = replace(
+        extraction,
+        omitted_sources=(
+            replace(
+                extraction.omitted_sources[0],
+                error_code="extraction_source_text_unreadable",
+            ),
+        ),
+    )
+    run_id = uuid4()
+    references_blob = uuid4()
+    extraction_blob = uuid4()
+    references_artifact = SimpleNamespace(
+        id=uuid4(),
+        production_run_id=run_id,
+        stage=ProductionArtifactStage.REFERENCES,
+        version=1,
+        status=ProductionArtifactStatus.VERIFIED,
+        canonical_blob_id=references_blob,
+    )
+    extraction_artifact = SimpleNamespace(
+        id=uuid4(),
+        production_run_id=run_id,
+        stage=ProductionArtifactStage.EXTRACTION,
+        version=1,
+        status=ProductionArtifactStatus.VERIFIED,
+        canonical_blob_id=extraction_blob,
+    )
+    run = SimpleNamespace(id=run_id, subject_id=subject_id, pipeline_generation=3)
+    collection = SimpleNamespace(
+        id=uuid4(),
+        subject_id=subject_id,
+        canonical_url=ncsc.canonical_url,
+        state=CollectionState.ARCHIVED,
+        source_document_id=uuid4(),
+    )
+    uow = _IssueUow(
+        run,
+        (references_artifact, extraction_artifact),
+        collections=(collection,),
+    )
+    store = _ArtifactStore(
+        {
+            references_blob: production_reference_corpus_to_json(corpus),
+            extraction_blob: production_extraction_to_json(extraction),
+        }
+    )
+
+    issue = (
+        await ProductionRepairIssueService(
+            lambda: uow, store
+        ).list_source_extraction_failure_issues(uuid4(), subject_id)
+    )[0]
+
+    assert issue.collection_id == collection.id
+    assert issue.content_replaceable is True
+
+    failed_for_another_reason = replace(
+        extraction,
+        omitted_sources=(
+            replace(
+                extraction.omitted_sources[0],
+                error_code="extraction_source_output_invalid",
+            ),
+        ),
+    )
+    store.payloads[extraction_blob] = production_extraction_to_json(failed_for_another_reason)
+    other_failure = (
+        await ProductionRepairIssueService(
+            lambda: uow, store
+        ).list_source_extraction_failure_issues(uuid4(), subject_id)
+    )[0]
+    assert other_failure.collection_id == collection.id
+    assert other_failure.content_replaceable is False
 
 
 @pytest.mark.asyncio
@@ -597,6 +708,8 @@ async def test_subject_repair_kind_filter_does_not_leak_source_failures() -> Non
         observed_artifact_id=uuid4(),
         observed_artifact_version=1,
         observed_pipeline_generation=2,
+        collection_id=uuid4(),
+        content_replaceable=True,
         subject_id=subject_id,
     )
     run = SimpleNamespace(id=uuid4(), edition_id=edition_id)
@@ -655,6 +768,8 @@ async def test_subject_repair_kind_filter_does_not_leak_source_failures() -> Non
     ]
     assert source_losses.json()["issues"][0]["blocking"] is True
     assert source_losses.json()["issues"][0]["recommended_action"] == "review_source_loss"
+    assert source_losses.json()["issues"][0]["collection_id"] == str(source_failure.collection_id)
+    assert source_losses.json()["issues"][0]["content_replaceable"] is True
 
 
 @pytest.mark.asyncio
