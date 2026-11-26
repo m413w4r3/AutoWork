@@ -31,12 +31,14 @@ from cti_app.application.model_gateway import ModelSubmissionReconciliationRequi
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_editorial_enrichment import (
     EDITORIAL_ENRICHMENT_MODEL_POLICY_VERSION,
+    SOURCE_FIGURE_INVENTORY_DIAGNOSTICS_VERSION,
     SOURCE_FIGURE_PROVENANCE_DIAGNOSTICS_VERSION,
     EditorialEnrichmentEvidencePackV1,
     EditorialEnrichmentProposalControlError,
     EditorialEnrichmentRevisionConflictError,
     EditorialEnrichmentWireParseResult,
     ProductionEditorialEnrichmentService,
+    _safe_asset_prompt_url,
     build_editorial_enrichment_evidence_pack,
     build_editorial_enrichment_model_request,
     build_editorial_figure_catalog,
@@ -89,6 +91,7 @@ from cti_app.domain.production_editorial_enrichment import (
     EditorialEnrichmentRevisionOutcome,
     EditorialEnrichmentV1,
     EnrichmentPlacementKind,
+    SourceFigureDecision,
     editorial_enrichment_evidence_refs,
     editorial_enrichment_from_json,
     editorial_enrichment_to_json,
@@ -110,6 +113,9 @@ from cti_app.domain.production_synthesis import (
 from cti_app.integrations.models import BridgeTransportError
 
 MAX_EDITORIAL_REVISION_INSTRUCTION_LENGTH = 2000
+_SOURCE_FIGURE_ARCHIVE_UPGRADE_REASONS = frozenset(
+    {"image_not_in_local_archive", "image_bytes_not_in_blob_store"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,14 +427,6 @@ class ProductionEditorialEnrichmentRevisionService:
                 "The admitted evidence pack no longer matches the base artifact"
             )
 
-        if (
-            lineage_rebased
-            and base_artifact.metadata.get("source_figure_inventory_hash")
-            != inventory.functional_hash()
-        ):
-            raise EditorialEnrichmentRevisionConflictError(
-                "The admitted figure catalog no longer matches the base artifact"
-            )
         figure_catalog, inventory_hash = self._catalog_for_base_artifact(
             base_artifact=base_artifact,
             extraction=extraction,
@@ -448,13 +446,45 @@ class ProductionEditorialEnrichmentRevisionService:
             and not lineage_rebased
             and not recognized_synthesis_rebase
         ):
-            if not self._legacy_input_fence_matches(
+            stored_inventory_hash = base_artifact.metadata.get(
+                "source_figure_inventory_hash"
+            )
+            stored_evidence_pack_hash = base_artifact.metadata.get("evidence_pack_hash")
+            stored_access_policy_hash = base_artifact.metadata.get("access_policy_hash")
+            stored_input_matches = False
+            if (
+                stored_evidence_pack_hash is None
+                or isinstance(stored_evidence_pack_hash, str)
+            ) and (
+                stored_access_policy_hash is None or isinstance(stored_access_policy_hash, str)
+            ) and (stored_inventory_hash is None or isinstance(stored_inventory_hash, str)):
+                try:
+                    stored_input_matches = (
+                        compute_editorial_enrichment_input_hash(
+                            extraction=extraction,
+                            synthesis=synthesis,
+                            evidence_pack_hash=str(stored_evidence_pack_hash or ""),
+                            access_policy_hash=str(stored_access_policy_hash or ""),
+                            projection_hash=projection_hash,
+                            source_figure_inventory_hash=(
+                                stored_inventory_hash
+                                if isinstance(stored_inventory_hash, str)
+                                else None
+                            ),
+                            resource_search_enabled=self._enrichment._resource_search_enabled,
+                        )
+                        == base_artifact.input_hash
+                    )
+                except ValueError:
+                    stored_input_matches = False
+            legacy_input_matches = self._legacy_input_fence_matches(
                 base_artifact=base_artifact,
                 extraction=extraction,
                 synthesis=synthesis,
                 projection=projection,
                 resource_search_enabled=self._enrichment._resource_search_enabled,
-            ):
+            )
+            if not stored_input_matches and not legacy_input_matches:
                 raise EditorialEnrichmentRevisionConflictError(
                     "The Editorial Enrichment inputs no longer match the base artifact"
                 )
@@ -517,10 +547,14 @@ class ProductionEditorialEnrichmentRevisionService:
     ) -> tuple[tuple[Any, ...], str | None]:
         stored_hash = base_artifact.metadata.get("source_figure_inventory_hash")
         current_hash = inventory.functional_hash()
-        if stored_hash is None or stored_hash == current_hash:
-            return build_editorial_figure_catalog(extraction, inventory), current_hash
-
         conflict_message = "The admitted figure catalog no longer matches the base artifact"
+        try:
+            current_catalog = build_editorial_figure_catalog(extraction, inventory)
+        except (TypeError, ValueError):
+            raise EditorialEnrichmentRevisionConflictError(conflict_message) from None
+        if stored_hash is None or stored_hash == current_hash:
+            return current_catalog, current_hash
+
         diagnostics = base_artifact.metadata.get("source_figure_provenance_diagnostics")
         if (
             base_artifact.metadata.get("source_figure_provenance_version")
@@ -573,59 +607,168 @@ class ProductionEditorialEnrichmentRevisionService:
                 raise EditorialEnrichmentRevisionConflictError(conflict_message)
             admitted[figure_id] = record
 
-        current_by_id = {str(figure.figure_id): figure for figure in inventory.figures}
-        if not set(admitted).issubset(discovered_ids) or not set(admitted).issubset(current_by_id):
+        current_by_id = {str(entry.figure.figure_id): entry for entry in current_catalog}
+        if not set(admitted).issubset(discovered_ids):
             raise EditorialEnrichmentRevisionConflictError(conflict_message)
-        for figure_id in admitted:
-            if diagnostic_signature(diagnostics, figure_id) != diagnostic_signature(
-                [record.to_json() for record in inventory.provenance_diagnostics], figure_id
+
+        inventory_diagnostics = base_artifact.metadata.get("source_figure_inventory_diagnostics")
+        inventory_diagnostics_valid = (
+            base_artifact.metadata.get("source_figure_inventory_diagnostics_version")
+            == SOURCE_FIGURE_INVENTORY_DIAGNOSTICS_VERSION
+            and isinstance(inventory_diagnostics, dict)
+            and inventory_diagnostics.get("version")
+            == SOURCE_FIGURE_INVENTORY_DIAGNOSTICS_VERSION
+        )
+        inventory_rows_by_id: dict[str, list[dict[str, Any]]] = {}
+        if inventory_diagnostics_valid:
+            assert isinstance(inventory_diagnostics, dict)
+            for decision in ("accepted", "pending", "rejected"):
+                rows = inventory_diagnostics.get(decision)
+                if not isinstance(rows, list):
+                    raise EditorialEnrichmentRevisionConflictError(conflict_message)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise EditorialEnrichmentRevisionConflictError(conflict_message)
+                    figure_id = row.get("figure_id")
+                    if isinstance(figure_id, str):
+                        inventory_rows_by_id.setdefault(figure_id, []).append(row)
+
+        def pending_upgrade_entry(
+            figure_id: str, expected: dict[str, Any]
+        ) -> Any | None:
+            if (
+                not inventory_diagnostics_valid
+                or expected.get("reason_code") not in _SOURCE_FIGURE_ARCHIVE_UPGRADE_REASONS
             ):
+                return None
+            rows = inventory_rows_by_id.get(figure_id, [])
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            if (
+                row.get("handle") != expected.get("figure_handle")
+                or row.get("source_document_id") != expected.get("source_document_id")
+            ):
+                return None
+            locator_values = (
+                row.get("page"),
+                row.get("section"),
+                row.get("figure_label"),
+                row.get("archived_location"),
+            )
+            if not any(value is not None and value != "" for value in locator_values):
+                return None
+            matches = [
+                entry
+                for entry in current_catalog
+                if str(entry.figure.source_document_id) == expected.get("source_document_id")
+                and entry.figure.locator.page == row.get("page")
+                and entry.figure.locator.section == row.get("section")
+                and entry.figure.locator.figure_label == row.get("figure_label")
+                and _safe_asset_prompt_url(entry.figure.locator.original_asset_url)
+                == row.get("archived_location")
+                and entry.figure.decision is SourceFigureDecision.ACCEPTED
+                and entry.figure.blob_id is not None
+                and isinstance(entry.figure.sha256, str)
+                and len(entry.figure.sha256) == 64
+                and all(
+                    character in "0123456789abcdef"
+                    for character in entry.figure.sha256
+                )
+            ]
+            return matches[0] if len(matches) == 1 else None
+
+        current_provenance = [record.to_json() for record in inventory.provenance_diagnostics]
+        retained_handles: dict[str, str] = {}
+        used_current_ids: set[str] = set()
+        for figure_id, expected in admitted.items():
+            entry = current_by_id.get(figure_id)
+            upgraded = False
+            if entry is None:
+                entry = pending_upgrade_entry(figure_id, expected)
+                upgraded = entry is not None
+            if entry is None:
                 raise EditorialEnrichmentRevisionConflictError(conflict_message)
 
-        admitted_ids = set(admitted)
-        scoped_inventory = replace(
-            inventory,
-            figures=tuple(
-                figure for figure in inventory.figures if str(figure.figure_id) in admitted_ids
-            ),
-            catalog_metadata={
-                figure_id: metadata
-                for figure_id, metadata in inventory.catalog_metadata.items()
-                if str(figure_id) in admitted_ids
-            },
-        )
-        figure_catalog = build_editorial_figure_catalog(extraction, scoped_inventory)
-        current_catalog = {str(entry.figure.figure_id): entry for entry in figure_catalog}
-        if set(current_catalog) != admitted_ids:
-            raise EditorialEnrichmentRevisionConflictError(conflict_message)
+            if (
+                expected.get("blob_id") is None
+                and entry.figure.decision is SourceFigureDecision.ACCEPTED
+            ):
+                matching_upgrade = pending_upgrade_entry(figure_id, expected)
+                if (
+                    matching_upgrade is None
+                    or matching_upgrade.figure.figure_id != entry.figure.figure_id
+                ):
+                    raise EditorialEnrichmentRevisionConflictError(conflict_message)
+                entry = matching_upgrade
+                upgraded = True
 
-        for figure_id, expected in admitted.items():
-            entry = current_catalog[figure_id]
             figure = entry.figure
+            current_figure_id = str(figure.figure_id)
             expected_blob_id = expected.get("blob_id")
             expected_sha256 = expected.get("sha256")
+            expected_reason = expected.get("reason_code")
             if (
-                entry.handle != expected["figure_handle"]
-                or str(figure.source_document_id) != expected["source_document_id"]
+                str(figure.source_document_id) != expected["source_document_id"]
+                or not isinstance(expected.get("figure_handle"), str)
                 or (expected_blob_id is None) != (expected_sha256 is None)
+                or current_figure_id in used_current_ids
             ):
                 raise EditorialEnrichmentRevisionConflictError(conflict_message)
+
             if expected_blob_id is not None:
                 if (
-                    figure.decision.value != "accepted"
+                    figure.decision is not SourceFigureDecision.ACCEPTED
                     or str(figure.blob_id) != expected_blob_id
                     or figure.sha256 != expected_sha256
                 ):
                     raise EditorialEnrichmentRevisionConflictError(conflict_message)
-            elif figure.decision.value == "accepted" or figure.decision_reason != expected.get(
-                "reason_code"
+            elif figure.decision is SourceFigureDecision.ACCEPTED:
+                if (
+                    expected_reason not in _SOURCE_FIGURE_ARCHIVE_UPGRADE_REASONS
+                    or figure.blob_id is None
+                    or not isinstance(figure.sha256, str)
+                    or len(figure.sha256) != 64
+                    or any(character not in "0123456789abcdef" for character in figure.sha256)
+                ):
+                    raise EditorialEnrichmentRevisionConflictError(conflict_message)
+                upgraded = True
+            elif (
+                figure.decision is not SourceFigureDecision.PENDING
+                or figure.blob_id is not None
+                or figure.decision_reason != expected_reason
             ):
                 raise EditorialEnrichmentRevisionConflictError(conflict_message)
 
-        # Legacy provenance v1 stores per-figure events but not a snapshot of the
-        # inventory hash inputs. Keep the base catalog fenced: every admitted
-        # figure and its archive decision must remain unchanged.
-        return figure_catalog, stored_hash
+            if not upgraded and diagnostic_signature(
+                diagnostics, figure_id
+            ) != diagnostic_signature(current_provenance, current_figure_id):
+                raise EditorialEnrichmentRevisionConflictError(conflict_message)
+            used_current_ids.add(current_figure_id)
+            retained_handles[current_figure_id] = cast(str, expected["figure_handle"])
+
+        if len(set(retained_handles.values())) != len(retained_handles):
+            raise EditorialEnrichmentRevisionConflictError(conflict_message)
+
+        # Keep the base's handles and order stable. New figures are appended with
+        # unused handles so they cannot renumber an already admitted figure.
+        preserved_entries = [
+            replace(current_by_id[current_id], handle=retained_handles[current_id])
+            for current_id in retained_handles
+        ]
+        used_handles = set(retained_handles.values())
+        next_handle = 1
+        added_entries: list[Any] = []
+        for entry in current_catalog:
+            if str(entry.figure.figure_id) in used_current_ids:
+                continue
+            while f"F{next_handle:03d}" in used_handles:
+                next_handle += 1
+            handle = f"F{next_handle:03d}"
+            next_handle += 1
+            used_handles.add(handle)
+            added_entries.append(replace(entry, handle=handle))
+        return tuple((*preserved_entries, *added_entries)), current_hash
 
     async def preview_targeted(
         self, request: TargetedEditorialRevisionRequest
