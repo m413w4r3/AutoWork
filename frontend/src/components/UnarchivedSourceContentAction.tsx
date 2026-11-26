@@ -1,7 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { archiveManualSourceContent } from "../api/collection";
+import {
+  archiveManualSourceContent,
+  type CollectedSource,
+} from "../api/collection";
 import { ApiError } from "../api/editions";
 
 export function UnarchivedSourceContentAction({
@@ -16,11 +19,14 @@ export function UnarchivedSourceContentAction({
   const [file, setFile] = useState<File | null>(null);
   const [archived, setArchived] = useState(false);
   const upload = useMutation({
-    mutationFn: (content: File) =>
-      archiveManualSourceContent(subjectId, collectionId, {
+    mutationFn: async (content: File) => {
+      const source = await archiveManualSourceContent(subjectId, collectionId, {
         content,
         declaredMimeType: content.type || "text/html",
-      }),
+      });
+      assertArchiveSucceeded(source);
+      return source;
+    },
     onSuccess: async () => {
       setArchived(true);
       setOpen(false);
@@ -96,11 +102,24 @@ export function UnarchivedSourceContentAction({
             <p className="error-message" role="alert">
               {upload.error instanceof ApiError
                 ? `${upload.error.message} (${upload.error.code})`
-                : String(upload.error)}
+                : upload.error instanceof Error
+                  ? upload.error.message
+                  : String(upload.error)}
             </p>
           ) : null}
         </form>
       )}
     </div>
+  );
+}
+
+function assertArchiveSucceeded(source: CollectedSource): void {
+  if (["archived", "extracted", "completed"].includes(source.state)) return;
+  const reason = (source.error_reason ?? "Erreur inconnue")
+    .replace(/[\p{Cc}\s]+/gu, " ")
+    .trim()
+    .slice(0, 400);
+  throw new Error(
+    `Le fichier n’a pas pu être lu : ${reason}. Essayez une version HTML de la page ou un PDF plus léger.`,
   );
 }

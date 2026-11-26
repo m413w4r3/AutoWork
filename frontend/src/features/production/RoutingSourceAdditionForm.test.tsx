@@ -312,7 +312,11 @@ describe("RoutingSourceAdditionForm", () => {
   });
 
   it("archives an existing collection then rebuilds references without source addition calls", async () => {
-    vi.mocked(archiveManualSourceContent).mockResolvedValue({} as never);
+    vi.mocked(archiveManualSourceContent).mockResolvedValue({
+      id: "collection-1",
+      state: "archived",
+      error_reason: null,
+    } as never);
     vi.mocked(rebuildSubjectReferences).mockResolvedValue({
       references_artifact_id: "artifact-refs",
       changed: true,
@@ -371,6 +375,44 @@ describe("RoutingSourceAdditionForm", () => {
     expect(invalidateQueriesSpy).toHaveBeenCalledWith({
       queryKey: ["production-repairs", "subject-1"],
     });
+  });
+
+  it("does not rebuild references when manual content was not readable", async () => {
+    vi.mocked(archiveManualSourceContent).mockResolvedValue({
+      id: "collection-1",
+      state: "failed_terminal",
+      error_reason: "PDF parsing exceeded its time limit",
+    } as never);
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RoutingSourceAdditionForm
+          subjectId="subject-1"
+          productionRunId="run-1"
+          initialUrl="https://example.test/page"
+          mode="content"
+          collectionId="collection-1"
+          requireManualFile
+        />
+      </QueryClientProvider>,
+    );
+    await user.upload(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+      new File(["pdf"], "page.pdf", { type: "application/pdf" }),
+    );
+    fireEvent.submit(
+      screen
+        .getByRole("button", { name: "Envoyer le contenu" })
+        .closest("form")!,
+    );
+
+    expect(
+      await screen.findByText(/Le fichier n’a pas pu être lu/),
+    ).toBeInTheDocument();
+    expect(rebuildSubjectReferences).not.toHaveBeenCalled();
+    expect(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+    ).toBeInTheDocument();
   });
 
   it("keeps the URL after a collection refusal and retries with a new request id and file", async () => {
