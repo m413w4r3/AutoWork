@@ -1,4 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { ApiError } from "../../api/editions";
 import type {
@@ -6,6 +7,8 @@ import type {
   ProductionRoutingSource,
 } from "../../api/production";
 import {
+  getSubjectProductionRepairs,
+  rebuildSubjectReferences,
   useDecideSubjectProductionRepair,
   useRedecideSubjectProductionRouting,
 } from "../../api/production";
@@ -223,15 +226,73 @@ function actionForReason(reasonCode: string | null): string {
   }
 }
 
+function apiErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = error.details?.message;
+    const code = error.details?.code;
+    const value =
+      typeof message === "string"
+        ? message
+        : typeof code === "string"
+          ? code
+          : error.message;
+    return value.replace(/\p{Cc}/gu, " ").slice(0, 400);
+  }
+  return error instanceof Error
+    ? error.message.replace(/\p{Cc}/gu, " ").slice(0, 400)
+    : "La production n’a pas pu être effectuée.";
+}
+
+function RebuildSubjectReferencesAction({ subjectId }: { subjectId: string }) {
+  const queryClient = useQueryClient();
+  const [status, setStatus] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function rebuild() {
+    setPending(true);
+    setStatus(null);
+    try {
+      const result = await rebuildSubjectReferences(subjectId, {
+        resume: true,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["production", subjectId] }),
+        queryClient.invalidateQueries({
+          queryKey: ["production-repairs", subjectId],
+        }),
+      ]);
+      setStatus(
+        result.resume_error
+          ? "Page archivée et références reconstruites, mais la reprise a échoué : relancez la production."
+          : "Page archivée ; références reconstruites, la production reprend à l’extraction.",
+      );
+    } catch (error) {
+      setStatus(apiErrorMessage(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="button"
+        disabled={pending}
+        onClick={() => void rebuild()}
+      >
+        {pending
+          ? "Reconstruction…"
+          : "Reconstruire les références et reprendre"}
+      </button>
+      {status ? <p role="status">{status}</p> : null}
+    </>
+  );
+}
+
 function ProductionRoutingSourceList({
-  sources,
-  reasonCode,
   subjectId,
-  productionRunId,
-  redecidePending = false,
-  onWaiverSuccess,
-  onRowFormOpen,
-  warning = false,
+  ...props
 }: {
   sources: ProductionRoutingSource[];
   reasonCode: string | null;
@@ -241,6 +302,66 @@ function ProductionRoutingSourceList({
   onWaiverSuccess?: () => Promise<string>;
   onRowFormOpen?: () => void;
   warning?: boolean;
+}) {
+  return subjectId ? (
+    <ProductionRoutingSourceListWithRepairs {...props} subjectId={subjectId} />
+  ) : (
+    <ProductionRoutingSourceListContent {...props} />
+  );
+}
+
+function ProductionRoutingSourceListWithRepairs({
+  subjectId,
+  ...props
+}: {
+  sources: ProductionRoutingSource[];
+  reasonCode: string | null;
+  subjectId: string;
+  productionRunId?: string;
+  redecidePending?: boolean;
+  onWaiverSuccess?: () => Promise<string>;
+  onRowFormOpen?: () => void;
+  warning?: boolean;
+}) {
+  const repairs = useQuery({
+    queryKey: ["production-repairs", subjectId],
+    queryFn: () => getSubjectProductionRepairs(subjectId),
+    staleTime: 30_000,
+  });
+  return (
+    <ProductionRoutingSourceListContent
+      {...props}
+      subjectId={subjectId}
+      repairIssues={repairs.data?.supplemental_source_issues}
+    />
+  );
+}
+
+function ProductionRoutingSourceListContent({
+  sources,
+  reasonCode,
+  subjectId,
+  productionRunId,
+  redecidePending = false,
+  onWaiverSuccess,
+  onRowFormOpen,
+  warning = false,
+  repairIssues,
+}: {
+  sources: ProductionRoutingSource[];
+  reasonCode: string | null;
+  subjectId?: string;
+  productionRunId?: string;
+  redecidePending?: boolean;
+  onWaiverSuccess?: () => Promise<string>;
+  onRowFormOpen?: () => void;
+  warning?: boolean;
+  repairIssues?: Array<{
+    repair_key: string;
+    collection_id: string | null;
+    repair_state: string;
+    recommended_action: string;
+  }>;
 }) {
   const [openAddition, setOpenAddition] = useState<{
     sourceKey: string;
@@ -267,6 +388,11 @@ function ProductionRoutingSourceList({
             : "primary";
         const additionMode =
           openAddition?.sourceKey === sourceKey ? openAddition.mode : null;
+        const repairIssue = source.repair_key
+          ? repairIssues?.find(
+              (issue) => issue.repair_key === source.repair_key,
+            )
+          : undefined;
         return (
           <li key={sourceKey}>
             {link.href ? (
@@ -314,17 +440,33 @@ function ProductionRoutingSourceList({
                               }
                             }}
                           />
-                          <button
-                            type="button"
-                            className="button button--secondary"
-                            onClick={() => {
-                              onRowFormOpen?.();
-                              setOpenWaiver(null);
-                              setOpenAddition({ sourceKey, mode: "content" });
-                            }}
-                          >
-                            Fournir le contenu de cette page
-                          </button>
+                          {repairIssue?.recommended_action ===
+                          "rebuild_references" ? (
+                            <>
+                              <p>
+                                Le contenu de cette page est archivé ; il reste
+                                à reconstruire les références.
+                              </p>
+                              <RebuildSubjectReferencesAction
+                                subjectId={subjectId}
+                              />
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="button button--secondary"
+                              disabled={
+                                !repairIssue || !repairIssue.collection_id
+                              }
+                              onClick={() => {
+                                onRowFormOpen?.();
+                                setOpenWaiver(null);
+                                setOpenAddition({ sourceKey, mode: "content" });
+                              }}
+                            >
+                              Fournir le contenu de cette page
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="button button--secondary"
@@ -367,6 +509,7 @@ function ProductionRoutingSourceList({
                         : "primary"
                     }
                     requireManualFile={additionMode === "content"}
+                    collectionId={repairIssue?.collection_id ?? undefined}
                     mode={additionMode}
                     onCancel={() => setOpenAddition(null)}
                   />
@@ -510,10 +653,7 @@ function ProductionRoutingRepairForm({
     return <p>{successMessage ?? "Décision enregistrée."}</p>;
   }
 
-  const errorMessage =
-    repair.error instanceof ApiError && repair.error.status === 409
-      ? "La situation a changé, rechargez la page."
-      : repair.error?.message;
+  const errorMessage = repair.error ? apiErrorMessage(repair.error) : null;
 
   return (
     <div>
@@ -656,12 +796,7 @@ function RoutingReviewWithSubject({
       if (showInReview) setRedecisionMessage(message);
       return message;
     } catch (error) {
-      const message =
-        error instanceof ApiError && error.status === 409
-          ? "La situation a changé, rechargez la page."
-          : error instanceof Error
-            ? error.message
-            : "La production n’a pas pu être effectuée.";
+      const message = apiErrorMessage(error);
       if (showInReview) setRedecisionMessage(message);
       return message;
     }

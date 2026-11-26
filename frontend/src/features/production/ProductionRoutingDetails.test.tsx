@@ -37,6 +37,7 @@ function routingSource(
     criticality: "critical",
     criticality_reason: "required_source_missing",
     policy_version: "source-policy-v1",
+    repair_key: "repair-1",
     editorial_role: "primary",
     acquisition_method: "http",
     collection_state: "blocked",
@@ -61,6 +62,17 @@ function renderWithSubjectId(
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(["production-repairs", "subject-1"], {
+    subject_id: "subject-1",
+    supplemental_source_issues: [
+      {
+        repair_key: source.repair_key ?? "repair-1",
+        collection_id: "collection-1",
+        repair_state: "unarchived",
+        recommended_action: "archive_manual_content",
+      },
+    ],
   });
   return render(
     <QueryClientProvider client={client}>
@@ -175,6 +187,52 @@ describe("ProductionRoutingDetails", () => {
     expect(
       screen.getByRole("button", { name: "Remplacer par une autre source" }),
     ).toBeInTheDocument();
+  });
+
+  it("offers reference rebuilding when the matching issue is already archived", () => {
+    const source = routingSource({ repair_key: "repair-archived" });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(["production-repairs", "subject-1"], {
+      subject_id: "subject-1",
+      supplemental_source_issues: [
+        {
+          repair_key: "repair-archived",
+          collection_id: "collection-1",
+          repair_state: "archived_pending_references",
+          recommended_action: "rebuild_references",
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ProductionRoutingDetails
+          subjectId="subject-1"
+          routing={routing({
+            status: "needs_review",
+            publication_kind: null,
+            reason_code: "critical_source_inaccessible",
+            sources: [source],
+          })}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByText(
+        "Le contenu de cette page est archivé ; il reste à reconstruire les références.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "Reconstruire les références et reprendre",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Fournir le contenu de cette page",
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps only one inline source form open at a time", async () => {
@@ -467,7 +525,7 @@ describe("ProductionRoutingDetails", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("maps a stale redecision conflict to the reload message", async () => {
+  it("shows the stale redecision API detail", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
@@ -489,9 +547,7 @@ describe("ProductionRoutingDetails", () => {
       screen.getByRole("button", { name: "Relancer le routage" }),
     );
 
-    expect(
-      await screen.findByText("La situation a changé, rechargez la page."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Stale routing")).toBeInTheDocument();
   });
 
   it("automatically redecides once after recording a waiver", async () => {
@@ -544,7 +600,7 @@ describe("ProductionRoutingDetails", () => {
   });
 
   it.each([
-    [409, "Conflit côté API", "La situation a changé, rechargez la page."],
+    [409, "Conflit côté API", "Conflit côté API"],
     [422, "Raison refusée", "Raison refusée"],
   ])(
     "shows the appropriate API error for status %s",
