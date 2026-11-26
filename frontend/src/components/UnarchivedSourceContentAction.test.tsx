@@ -61,4 +61,48 @@ describe("UnarchivedSourceContentAction", () => {
       "Contenu archivé",
     );
   });
+
+  it("shows a read error and keeps the form open for a terminal archive failure", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: COLLECTION_ID,
+          state: "failed_terminal",
+          error_reason: "PDF parsing exceeded its time limit\n",
+        }),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <UnarchivedSourceContentAction
+          subjectId={SUBJECT_ID}
+          collectionId={COLLECTION_ID}
+        />
+      </QueryClientProvider>,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Fournir le contenu" }),
+    );
+    await user.upload(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+      new File(["pdf"], "page.pdf", { type: "application/pdf" }),
+    );
+    fireEvent.submit(
+      screen.getByRole("button", { name: "Envoyer" }).closest("form")!,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Le fichier n’a pas pu être lu : PDF parsing exceeded its time limit. Essayez une version HTML de la page ou un PDF plus léger.",
+    );
+    expect(
+      screen.getByLabelText("Page enregistrée (HTML ou PDF)"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
 });

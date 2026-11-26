@@ -2,7 +2,10 @@ import { useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { ApiError } from "../../api/editions";
-import { archiveManualSourceContent } from "../../api/collection";
+import {
+  archiveManualSourceContent,
+  type CollectedSource,
+} from "../../api/collection";
 import {
   acquireSourceAddition,
   recordSourceAdditionCandidate,
@@ -41,6 +44,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error
     ? error.message
     : "La source n’a pas pu être ajoutée.";
+}
+
+function assertArchiveSucceeded(source: CollectedSource): void {
+  if (["archived", "extracted", "completed"].includes(source.state)) return;
+  const reason = (source.error_reason ?? "Erreur inconnue")
+    .replace(/[\p{Cc}\s]+/gu, " ")
+    .trim()
+    .slice(0, 400);
+  throw new Error(
+    `Le fichier n’a pas pu être lu : ${reason}. Essayez une version HTML de la page ou un PDF plus léger.`,
+  );
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -136,11 +150,16 @@ export function RoutingSourceAdditionForm({
           setStatus("Le fichier ou la collection à réparer est indisponible.");
           return;
         }
-        await archiveManualSourceContent(currentSubjectId, collectionId, {
-          content: manualFile,
-          declaredMimeType: manualFile.type || "text/html",
-          finalUrl: candidateUrl,
-        });
+        const archived = await archiveManualSourceContent(
+          currentSubjectId,
+          collectionId,
+          {
+            content: manualFile,
+            declaredMimeType: manualFile.type || "text/html",
+            finalUrl: candidateUrl,
+          },
+        );
+        assertArchiveSucceeded(archived);
         const rebuilt = await rebuildSubjectReferences(currentSubjectId, {
           resume: true,
         });

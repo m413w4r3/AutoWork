@@ -1168,7 +1168,11 @@ function ProductionRoutingDetailsContent({
       id="production-routing-card"
       aria-labelledby="production-routing-heading"
     >
-      <h3 id="production-routing-heading">Sources bloquant le routage</h3>
+      <h3 id="production-routing-heading">
+        {routing?.status === "needs_review"
+          ? "Sources bloquant le routage"
+          : "Format de publication"}
+      </h3>
       {subjectId && pendingRebuildIssues.length ? (
         <PendingReferenceRebuildNotice
           subjectId={subjectId}

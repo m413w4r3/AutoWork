@@ -291,7 +291,11 @@ describe("ProductionRoutingDetails", () => {
     const user = userEvent.setup();
     const archive = vi
       .spyOn(collectionApi, "archiveManualSourceContent")
-      .mockResolvedValue({} as never);
+      .mockResolvedValue({
+        id: "collection-q2",
+        state: "archived",
+        error_reason: null,
+      } as never);
     const rebuild = vi
       .spyOn(productionApi, "rebuildSubjectReferences")
       .mockResolvedValue({
@@ -942,6 +946,9 @@ describe("ProductionRoutingDetails", () => {
     );
 
     expect(screen.getByText(`Format : ${label}`)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Sources bloquant le routage" }),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Détail diagnostic"));
     expect(screen.getByText("subject_ioc_confirmed")).toBeInTheDocument();
     expect(screen.getByText("routing-policy-v1")).toBeInTheDocument();
