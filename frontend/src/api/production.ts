@@ -247,9 +247,22 @@ export interface SubjectProductionRepairIssue {
   source_url?: string | null;
 }
 
+export interface SubjectProductionQ2RepairIssue {
+  repair_key: string;
+  kind: string;
+  collection_id?: string | null;
+  content_replaceable?: boolean;
+  repair_state?: string;
+  recommended_action?: string;
+  source_url?: string | null;
+  rebuild_required?: boolean;
+  resolved?: boolean;
+}
+
 export interface SubjectProductionRepairs {
   subject_id: string;
   supplemental_source_issues: SubjectProductionRepairIssue[];
+  issues?: SubjectProductionQ2RepairIssue[];
   has_more?: boolean;
 }
 
