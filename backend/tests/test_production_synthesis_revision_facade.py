@@ -181,3 +181,29 @@ def test_synthesis_target_resolution_uses_registry_occurrence(
     assert all(len(payload["sections"][0]["paragraphs"]) == 2 for payload in resolved_inputs)
     for payload, target in zip(resolved_inputs, (first.target, second.target), strict=True):
         assert target.parent_id == canonical_content_sha256(payload["sections"][0])
+
+
+def test_strict_wire_patch_accepts_reply_without_end_marker() -> None:
+    from cti_app.application.editorial_synthesis.patch_validation import _parse_wire_patch
+
+    raw = "\n".join(
+        [
+            "@@TARGET@@",
+            "synthesis/sections/2/paragraphs/3",
+            "@@ACTION@@",
+            "create_diagram",
+            "@@BASE_ARTIFACT_HASH@@",
+            "a" * 64,
+            "@@BEFORE_HASH@@",
+            "b" * 64,
+            "@@AFTER@@",
+            '{"diagrams": []}',
+            "@@RATIONALE@@",
+            "Le prompt ne demande pas de marqueur de fin.",
+        ]
+    )
+
+    patch = _parse_wire_patch(raw, strict=True)
+
+    assert patch.action.value == "create_diagram"
+    assert patch.rationale == "Le prompt ne demande pas de marqueur de fin."

@@ -99,8 +99,7 @@ def _parse_wire_patch(
             # Bridge preambles are tolerated; the dedicated markers remain authoritative.
             if strict:
                 raise TargetedSynthesisRevisionValidationError("revision_wire_unexpected_text")
-    if strict and not ended:
-        raise TargetedSynthesisRevisionValidationError("revision_wire_end_missing")
+    # The prompt never asks for @@END@@: the end of the reply closes the last block.
     if "REFUSAL" in blocks:
         if strict and set(blocks) != {"REFUSAL"}:
             raise TargetedSynthesisRevisionValidationError("revision_wire_refusal_shape_invalid")
