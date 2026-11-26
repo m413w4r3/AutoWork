@@ -1211,9 +1211,16 @@ async def test_enrichment_adoption_uses_parsed_base_and_production_candidate_cor
     from tests.test_production_enrichment_candidate_core import _validated_table_patch
 
     gateway = _RecordingGateway(AssertionError("revision and adoption must not call the model"))
+    diagram_anchor = (
+        "ExampleRAT downloads a payload; the payload installs a service, the service connects "
+        "to the command server, and the payload also reports to that server."
+        if diagram_create
+        else None
+    )
     harness = await _revision_harness(
         monkeypatch,
         gateway,
+        anchor=diagram_anchor,
     )
     if synthesis_rebase:
         from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
@@ -1395,19 +1402,20 @@ async def test_enrichment_adoption_uses_parsed_base_and_production_candidate_cor
         evidence_handle = next(
             str(record["handle"])
             for record in harness.evidence_pack.narrative_evidence
-            if isinstance(record.get("handle"), str)
+            if record.get("value") == diagram_anchor and isinstance(record.get("handle"), str)
         )
         diagram_wire = _diagram_wire_for_quality(
             (
-                ("loader", "Loader", "unknown"),
-                ("payload", "Payload", "unknown"),
-                ("execution", "Execution", "unknown"),
-                ("configuration", "Configuration", "unknown"),
+                ("rat", "ExampleRAT", "unknown"),
+                ("payload", "payload", "unknown"),
+                ("service", "service", "unknown"),
+                ("c2", "command server", "unknown"),
             ),
             (
-                ("loader", "payload", "downloads"),
-                ("loader", "execution", "starts"),
-                ("execution", "configuration", "writes"),
+                ("rat", "payload", "downloads"),
+                ("payload", "service", "installs"),
+                ("service", "c2", "connects"),
+                ("payload", "c2", "reports"),
             ),
             evidence_handle=evidence_handle,
             key="bridge_created_adoption_flow",
