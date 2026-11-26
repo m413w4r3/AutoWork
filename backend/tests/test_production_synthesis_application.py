@@ -11367,6 +11367,8 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
         status=ProductionArtifactStatus.VERIFIED,
         canonical_blob_id=artifact_store.add_json(production_synthesis_to_json(revised)),
     )
+    # Production persists the revised synthesis before attempting enrichment rebase.
+    repository.artifacts.append(revised_artifact)
     service = ProductionSynthesisRevisionService(
         synthesis_service=SimpleNamespace(
             _uow_factory=uow_factory,
