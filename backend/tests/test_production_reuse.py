@@ -44,6 +44,7 @@ from cti_app.application.production_synthesis import (
     build_synthesis_timeline,
     canonical_extraction_hash,
     extraction_evidence_elements,
+    render_synthesis_markdown,
     synthesis_input_hash,
 )
 from cti_app.application.production_workflow import (
@@ -2647,6 +2648,104 @@ async def test_brief_synthesis_requires_a_complete_date_literal_in_source_quote(
 ) -> None:
     _assume_brief_route_feasible(monkeypatch)
     world = _brief_synthesis_world(source_quote="Le 2026-07-020, la campagne commence.")
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "needs_review"
+    assert result["error_code"] == "brief_chronology_unavailable"
+    assert result["details"]["diagnostic"] == (
+        "brief_timeline_requires_1_to_4_source_dated_entries"
+    )
+    assert world.gateway.requests == []
+    assert world.artifacts.appended == []
+
+
+@pytest.mark.parametrize(
+    ("source_date_text", "source_quote"),
+    (
+        ("April 2026", "The campaign began in April 2026."),
+        ("avril 2026", "La campagne a commencé en avril 2026."),
+        ("March and April 2026", "Activity continued in March and April 2026."),
+        ("mars\u2013avril 2026", "L'activité s'est poursuivie en mars\u2013avril 2026."),
+    ),
+)
+@pytest.mark.asyncio
+async def test_brief_synthesis_accepts_source_grounded_month_precision_and_keeps_label(
+    source_date_text: str,
+    source_quote: str,
+) -> None:
+    world = _brief_synthesis_world(
+        source_date_text=source_date_text,
+        source_quote=source_quote,
+    )
+    world.gateway.proposal["lead"][0]["text"] = "Le rapport identifie FooRAT."
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "success"
+    synthesis = production_synthesis_from_json(
+        await world.store.read_json(world.artifacts.appended[-1].canonical_blob_id)
+    )
+    assert len(synthesis.timeline) == 1
+    assert synthesis.timeline[0].event_date is None
+    assert synthesis.timeline[0].date_text == source_date_text
+    rendered = render_synthesis_markdown(synthesis, world.extraction)
+    assert f"- {source_date_text}: " in rendered
+    assert "1 April 2026" not in rendered
+    assert "1 avril 2026" not in rendered
+
+
+def test_brief_timeline_orders_day_precision_before_month_precision_in_same_month() -> None:
+    world = _brief_synthesis_world()
+    source = world.extraction.sources[0]
+    event = source.events[0]
+    day_event = replace(
+        event,
+        event_date=date(2026, 4, 20),
+        date_text="April 20, 2026",
+        text="The report records a precise event.",
+        evidence_quote="The report describes an event on April 20, 2026.",
+    )
+    month_event = replace(
+        event,
+        event_date=date(2026, 4, 1),
+        date_text="April 2026",
+        text="The report records activity across the month.",
+        evidence_quote="The report describes activity in April 2026.",
+    )
+    extraction = replace(
+        world.extraction,
+        sources=(replace(source, events=(month_event, day_event)),),
+    )
+
+    timeline = brief_timeline_from_extraction(extraction, build_synthesis_timeline(extraction))
+
+    assert timeline is not None
+    assert [entry.text for entry in timeline] == [
+        "The report records a precise event.",
+        "The report records activity across the month.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_date_text", "source_quote"),
+    (
+        ("April", "The campaign began in April."),
+        ("April 2026", "The April introduction of FooRAT."),
+        ("April 2026", "The event happened in May 2026."),
+    ),
+)
+@pytest.mark.asyncio
+async def test_brief_synthesis_rejects_month_without_matching_month_and_year_quote(
+    monkeypatch: pytest.MonkeyPatch,
+    source_date_text: str,
+    source_quote: str,
+) -> None:
+    _assume_brief_route_feasible(monkeypatch)
+    world = _brief_synthesis_world(
+        source_date_text=source_date_text,
+        source_quote=source_quote,
+    )
 
     result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
 

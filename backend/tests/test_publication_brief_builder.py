@@ -8,6 +8,7 @@ from uuid import UUID
 import pytest
 
 from cti_app.application.brief_publication_builder import (
+    BRIEF_ASSEMBLY_POLICY_VERSION,
     build_brief_publication_document_v5,
     wrap_publication_document_v7,
 )
@@ -22,12 +23,15 @@ from cti_app.application.production_references import (
     production_reference_corpus_to_json,
 )
 from cti_app.application.production_relevance import build_relevance_projection
-from cti_app.application.production_synthesis import canonical_extraction_hash
+from cti_app.application.production_synthesis import (
+    build_synthesis_timeline,
+    canonical_extraction_hash,
+)
 from cti_app.application.publication_qa import qa_publication_v7
 from cti_app.application.typst_rendering import project_publication_to_typst_model
 from cti_app.domain.classification import TLP
 from cti_app.domain.discovery import SourceRole
-from cti_app.domain.production import ProductionInputSource
+from cti_app.domain.production import ProductionEvidenceBasis, ProductionInputSource
 from cti_app.domain.production_editorial_enrichment import (
     EditorialAnalyticPurposeV1,
     EnrichmentPlacementKind,
@@ -40,6 +44,7 @@ from cti_app.domain.production_editorial_enrichment import (
     TableRowV1,
     TableSpecV1,
 )
+from cti_app.domain.production_extraction import ExtractionEventV1
 from cti_app.domain.production_synthesis import (
     EvidenceKind,
     SynthesisParagraphV1,
@@ -371,7 +376,7 @@ def test_single_metadata_derived_brief_date_stays_in_references_without_chronolo
     render_model = project_publication_to_typst_model(
         publication,
         include_brief_chronology=True,
-        brief_timeline_policy_version="brief-assembly-v4-m19-publication-events",
+        brief_timeline_policy_version=BRIEF_ASSEMBLY_POLICY_VERSION,
     )
     section_types = [item["type"] for item in render_model.content_sections]
     references_section = render_model.content_sections[0]
@@ -407,7 +412,7 @@ def test_brief_timeline_excludes_context_source_and_hides_single_publication_dat
     render_model = project_publication_to_typst_model(
         publication,
         include_brief_chronology=True,
-        brief_timeline_policy_version="brief-assembly-v4-m19-publication-events",
+        brief_timeline_policy_version=BRIEF_ASSEMBLY_POLICY_VERSION,
     )
 
     # The second archived source is editorial context, so only the core
@@ -417,3 +422,61 @@ def test_brief_timeline_excludes_context_source_and_hides_single_publication_dat
         "references",
         "synthesis",
     ]
+
+
+def test_brief_builder_preserves_month_precision_through_typst_projection() -> None:
+    snapshot, references, extraction, synthesis = _canonical_inputs()
+    source = extraction.sources[0]
+    month_event = ExtractionEventV1(
+        event_date=date(2026, 4, 1),
+        date_text="April 2026",
+        text="The report describes campaign activity.",
+        context="Campaign activity during the month.",
+        evidence_quote="The report describes campaign activity in April 2026.",
+        evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+        source_document_ids=(source.source_document_id,),
+    )
+    extraction = replace(
+        extraction,
+        sources=(replace(source, events=(month_event,)),),
+    )
+    relevance = build_relevance_projection(snapshot, extraction)
+    timeline = brief_timeline_from_extraction(
+        extraction,
+        build_synthesis_timeline(extraction),
+        snapshot=snapshot,
+        projection=relevance,
+    )
+    assert timeline is not None
+    synthesis = replace(
+        synthesis,
+        extraction_hash=canonical_extraction_hash(extraction),
+        timeline=timeline,
+    )
+
+    brief = build_brief_publication_document_v5(
+        snapshot=snapshot,
+        references=references,
+        extraction=extraction,
+        relevance_projection=relevance,
+        synthesis=synthesis,
+    )
+    publication = wrap_publication_document_v7(
+        brief,
+        base_publication_artifact_id=UUID(int=5201),
+        publication_kind=PublicationKind.BRIEF,
+        routing_decision_hash="f" * 64,
+        routing_policy_version="routing-policy-v1",
+    )
+    render_model = project_publication_to_typst_model(
+        publication,
+        include_brief_chronology=True,
+        brief_timeline_policy_version=BRIEF_ASSEMBLY_POLICY_VERSION,
+    )
+    chronology = next(
+        section for section in render_model.content_sections if section["type"] == "chronology"
+    )
+
+    assert brief.document.timeline[0].event_date is None
+    assert brief.document.timeline[0].date_text == "April 2026"
+    assert chronology["timeline"][0]["display_date"] == "April 2026"

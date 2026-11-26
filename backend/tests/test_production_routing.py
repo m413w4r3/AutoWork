@@ -516,6 +516,31 @@ def test_no_subject_ioc_with_source_verified_dated_event_is_a_brief():
     assert decision.reason_code is RoutingReasonCode.NO_SUBJECT_IOC
 
 
+def test_no_subject_ioc_with_source_verified_month_precision_event_is_a_brief():
+    extraction = _extraction()
+    source = extraction.sources[0]
+    month_event = replace(
+        _dated_event(date(2026, 4, 1)),
+        date_text="April 2026",
+        evidence_quote="The report describes activity in April 2026.",
+        source_document_ids=(source.source_document_id,),
+    )
+    extraction = replace(extraction, sources=(replace(source, events=(month_event,)),))
+    projection = _projection(extraction)
+
+    feasibility = compute_brief_routing_feasibility(
+        extraction=extraction,
+        projection=projection,
+        snapshot=None,
+    )
+    decision = _inputs(extraction, projection, brief_feasibility=feasibility)
+
+    assert feasibility.dated_entry_count == 1
+    assert decision.status is RoutingStatus.DECIDED
+    assert decision.publication_kind is PublicationKind.BRIEF
+    assert decision.reason_code is RoutingReasonCode.NO_SUBJECT_IOC
+
+
 def test_no_subject_ioc_with_eligible_snapshot_publication_date_is_a_brief():
     extraction = _extraction()
     snapshot = _snapshot_for_extraction(extraction, published_at=date(2026, 10, 20))

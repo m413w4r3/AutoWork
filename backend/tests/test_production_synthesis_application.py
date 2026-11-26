@@ -2042,7 +2042,7 @@ def test_brief_prompt_and_input_hash_are_versioned_independently_from_article(
         publication_kind=PublicationKind.ARTICLE,
         **routing_identity,
     )
-    assert brief_hash == "16271e7377f12a6ca8ba3bdb4e19430dc9df73d7f26157a00415daff14723781"
+    assert brief_hash == "ea91513052b5e8bc1e855d6669f93c97a04156be30b9604c9b344d88e4f264ac"
     assert article_hash != article_v14_hash
     assert article_hash != "d5639be5170bdbeaa54d1da8c52e92e108adba015a834887bdd1509d6597878c"
 

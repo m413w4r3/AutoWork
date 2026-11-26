@@ -34,6 +34,7 @@ from cti_app.application.opinion_note_proposals import (
     validate_note_content_blocks,
 )
 from cti_app.application.pdf_mapping import MAPPING_RENDERER_VERSION, target_descriptor
+from cti_app.application.production_brief_synthesis import brief_month_precision_date
 from cti_app.application.production_normalization import (
     display_indicator_value,
     display_publication_indicator_value,
@@ -138,6 +139,10 @@ _RENDER_DATA_SCHEMA_VERSION_ADOPTED_FIGURE = (
 )
 _RENDER_DATA_SCHEMA_VERSION_V10 = "typst-publication-model-v44-source-figure-provenance"
 _BRIEF_PUBLICATION_EVENTS_POLICY_VERSION = "brief-assembly-v4-m19-publication-events"
+_BRIEF_MONTH_PRECISION_POLICY_VERSION = "brief-assembly-v5-month-precision-timeline"
+_BRIEF_PUBLICATION_EVENT_POLICIES = frozenset(
+    {_BRIEF_PUBLICATION_EVENTS_POLICY_VERSION, _BRIEF_MONTH_PRECISION_POLICY_VERSION}
+)
 _PUBLICATION_RENDERER_MANIFEST = "renderer-manifest.json"
 _FRENCH_MONTH_NAMES = (
     "janvier",
@@ -1484,10 +1489,19 @@ def publication_content_section_types(
     elif brief_document:
         brief_selector = (
             select_publication_timeline_key_events_v3
-            if brief_timeline_policy_version == _BRIEF_PUBLICATION_EVENTS_POLICY_VERSION
+            if brief_timeline_policy_version in _BRIEF_PUBLICATION_EVENT_POLICIES
             else select_publication_timeline_key_events_v2
         )
-        has_legacy_chronology = bool(brief_selector(timeline_entries, document.sources))
+        has_month_precision_events = (
+            brief_timeline_policy_version == _BRIEF_MONTH_PRECISION_POLICY_VERSION
+            and any(
+                entry.event_date is None and brief_month_precision_date(entry.date_text) is not None
+                for entry in timeline_entries
+            )
+        )
+        has_legacy_chronology = bool(
+            brief_selector(timeline_entries, document.sources) or has_month_precision_events
+        )
     else:
         has_legacy_chronology = bool(
             select_publication_timeline_key_events_v2(timeline_entries, document.sources)
@@ -3458,7 +3472,7 @@ def project_publication_to_typst_model(
                 timeline_row["semantic_spans"] = spans
             timeline.append(timeline_row)
     elif brief_document:
-        if brief_timeline_policy_version == _BRIEF_PUBLICATION_EVENTS_POLICY_VERSION:
+        if brief_timeline_policy_version in _BRIEF_PUBLICATION_EVENT_POLICIES:
             selected_timeline = select_publication_timeline_key_events_v3(
                 source_timeline_entries,
                 document.sources,
@@ -3473,8 +3487,8 @@ def project_publication_to_typst_model(
         source_anchor_by_event = {
             (entry.event_date, entry.text): timeline_anchor(index)
             for index, entry in enumerate(document.timeline, start=1)
-            if entry.event_date is not None
         }
+        rendered_timeline: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
         for source_event in selected_timeline:
             anchor = source_anchor_by_event.get((source_event.event_date, source_event.text), "")
             display_text, spans = project_text(anchor, source_event.text)
@@ -3488,7 +3502,43 @@ def project_publication_to_typst_model(
             }
             if spans is not None:
                 timeline_row["semantic_spans"] = spans
-            timeline.append(timeline_row)
+            rendered_timeline.append(
+                (
+                    _brief_render_timeline_sort_key(source_event.event_date, None),
+                    timeline_row,
+                )
+            )
+        if brief_timeline_policy_version == _BRIEF_MONTH_PRECISION_POLICY_VERSION:
+            for entry in source_timeline_entries:
+                if (
+                    entry.event_date is not None
+                    or brief_month_precision_date(entry.date_text) is None
+                ):
+                    continue
+                anchor = source_anchor_by_event.get((entry.event_date, entry.text), "")
+                display_text, spans = project_text(anchor, entry.text)
+                timeline_row = {
+                    "display_date": _display_date(entry.date_text, entry.event_date),
+                    "text": display_text,
+                    "source_urls": _timeline_source_urls(entry.evidence_refs, sources_by_id),
+                    "source_document_ids": [
+                        str(reference.source_document_id) for reference in entry.evidence_refs
+                    ],
+                }
+                if spans is not None:
+                    timeline_row["semantic_spans"] = spans
+                rendered_timeline.append(
+                    (
+                        _brief_render_timeline_sort_key(
+                            entry.event_date,
+                            entry.date_text,
+                        ),
+                        timeline_row,
+                    )
+                )
+        timeline.extend(
+            row for _sort_key, row in sorted(rendered_timeline, key=lambda item: item[0])
+        )
     else:
         selected_timeline = select_publication_timeline_key_events_v2(
             source_timeline_entries,
@@ -4946,6 +4996,21 @@ def _display_date(date_text: str | None, event_date: date | None) -> str:
     # The render-data contract requires text, and blank preserves the absence
     # of a date instead of inventing one.
     return ""
+
+
+def _brief_render_timeline_sort_key(
+    event_date: date | None,
+    date_text: str | None,
+) -> tuple[int, int, int, int]:
+    month_date = brief_month_precision_date(date_text) if event_date is None else None
+    sort_date = event_date or month_date or date.max
+    month_only = month_date is not None
+    return (
+        sort_date.year,
+        sort_date.month,
+        int(month_only),
+        0 if month_only else sort_date.day,
+    )
 
 
 def _timeline_source_urls(

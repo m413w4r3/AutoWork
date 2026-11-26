@@ -31,9 +31,7 @@ from cti_app.domain.production_synthesis import (
 from cti_app.domain.wire_markers import contains_wire_marker_line
 
 BRIEF_SYNTHESIS_PROMPT_VERSION = "brief-synthesis-v2-lead-evidence-menu"
-BRIEF_TIMELINE_POLICY_VERSION = (
-    "brief-timeline-v4-narrative-cited-relevance-ranked-publication-fallback"
-)
+BRIEF_TIMELINE_POLICY_VERSION = "brief-timeline-v5-month-precision-source-grounded"
 BRIEF_CHRONOLOGY_SOURCE_PUBLICATION_FALLBACK_WARNING = (
     "brief_chronology_source_publication_fallback"
 )
@@ -58,6 +56,43 @@ _TIMELINE_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _TIMELINE_ARTICLES = frozenset({"le", "la", "les", "un", "une", "l", "the", "an"})
 _TIMELINE_DEDUPE_MIN_WORDS = 7
 _TIMELINE_DEDUPE_SEQUENCE_OVERLAP = 0.88
+_MONTH_NAME_NUMBERS = {
+    name: month
+    for month, names in enumerate(
+        (
+            ("janvier", "janv", "january", "jan"),
+            ("février", "fevrier", "févr", "fevr", "february", "feb"),
+            ("mars", "march", "mar"),
+            ("avril", "avr", "april", "apr"),
+            ("mai", "may"),
+            ("juin", "june", "jun"),
+            ("juillet", "juil", "july", "jul"),
+            ("août", "aout", "august", "aug"),
+            ("septembre", "sept", "september", "sep"),
+            ("octobre", "oct", "october"),
+            ("novembre", "nov", "november"),
+            ("décembre", "decembre", "déc", "dec", "december"),
+        ),
+        start=1,
+    )
+    for name in names
+}
+_MONTH_NAME_PATTERN = (
+    "(?:"
+    + "|".join(re.escape(name) for name in sorted(_MONTH_NAME_NUMBERS, key=len, reverse=True))
+    + ")"
+)
+_MONTH_RANGE_SEPARATOR = r"\s*(?:,|and|et|&|/|to|à|[-\u2010\u2011\u2012\u2013\u2014])\s*"
+_MONTH_YEAR_PATTERN = re.compile(
+    rf"(?<!\w)(?P<months>{_MONTH_NAME_PATTERN}(?:{_MONTH_RANGE_SEPARATOR}"
+    rf"{_MONTH_NAME_PATTERN})*)\s+(?P<year>\d{{4}})(?!\d)",
+    re.IGNORECASE,
+)
+_DAY_PRECISION_MONTH_PATTERN = re.compile(
+    rf"(?<!\w)(?:{_MONTH_NAME_PATTERN}\s+\d{{1,2}}(?:st|nd|rd|th|er)?[,]?\s+\d{{4}}|"
+    rf"\d{{1,2}}(?:er)?\s+(?:of\s+)?{_MONTH_NAME_PATTERN}\s+\d{{4}})(?!\d)",
+    re.IGNORECASE,
+)
 
 
 def build_brief_synthesis_prompt(
@@ -169,7 +204,11 @@ def brief_timeline_from_extraction(
     }
     grounded: list[SynthesisTimelineEntryV1] = []
     for entry in entries:
-        if entry.event_date is None or not entry.evidence_refs:
+        month_date = (
+            brief_month_precision_date(entry.date_text) if entry.event_date is None else None
+        )
+        grounding_date = entry.event_date or month_date
+        if grounding_date is None or not entry.evidence_refs:
             continue
         supporting_refs: list[ExtractionEvidenceRefV1] = []
         for ref in entry.evidence_refs:
@@ -186,10 +225,17 @@ def brief_timeline_from_extraction(
             source_values = [evidence_quote]
             if isinstance(source_date_text, str) and source_date_text.strip():
                 source_values.append(source_date_text)
-            if all(
-                isinstance(value, str) and _source_contains_date(value, entry.event_date)
-                for value in source_values
-            ):
+            if month_date is not None:
+                date_is_grounded = all(
+                    isinstance(value, str) and _source_contains_month(value, month_date)
+                    for value in source_values
+                )
+            else:
+                date_is_grounded = all(
+                    isinstance(value, str) and _source_contains_date(value, grounding_date)
+                    for value in source_values
+                )
+            if date_is_grounded:
                 supporting_refs.append(ref)
         if supporting_refs:
             grounded.append(replace(entry, evidence_refs=tuple(supporting_refs)))
@@ -218,7 +264,7 @@ def brief_timeline_from_extraction(
         if any(ref in cited_refs for ref in entry.evidence_refs)
     ]
     if cited_grounded:
-        return tuple(sorted(cited_grounded, key=lambda entry: entry.event_date or date.max)[:4])
+        return tuple(sorted(cited_grounded, key=_brief_timeline_sort_key)[:4])
 
     relevance_ranked: list[tuple[tuple[int, int, int], SynthesisTimelineEntryV1]] = []
     for entry in deduplicated:
@@ -239,18 +285,19 @@ def brief_timeline_from_extraction(
         if not direct_refs:
             continue
         ranked_entry = replace(entry, evidence_refs=tuple(direct_refs))
-        assert ranked_entry.event_date is not None
-        period_distance = _brief_period_distance(ranked_entry.event_date, snapshot)
+        event_date = ranked_entry.event_date or brief_month_precision_date(ranked_entry.date_text)
+        assert event_date is not None
+        period_distance = _brief_period_distance(event_date, snapshot)
         rank = (
             0 if subject_matched_primary else 1,
             period_distance,
-            -ranked_entry.event_date.toordinal(),
+            -event_date.toordinal(),
         )
         relevance_ranked.append((rank, ranked_entry))
 
     if relevance_ranked:
         selected = [entry for _, entry in sorted(relevance_ranked, key=lambda item: item[0])[:4]]
-        return tuple(sorted(selected, key=lambda entry: entry.event_date or date.max))
+        return tuple(sorted(selected, key=_brief_timeline_sort_key))
 
     fallback = _core_primary_publication_timeline_entry(extraction, payload_by_ref)
     if fallback is not None:
@@ -278,12 +325,10 @@ def brief_core_primary_sources_without_source_verified_date(
         for source in extraction.sources
         for event in source.events
         if event.evidence_basis is ProductionEvidenceBasis.SOURCE_VERIFIED
-        and event.event_date is not None
-        and _source_contains_date(event.evidence_quote, event.event_date)
-        and (
-            event.date_text is None
-            or not event.date_text.strip()
-            or _source_contains_date(event.date_text, event.event_date)
+        and _source_event_date_is_grounded(
+            event.event_date,
+            event.date_text,
+            event.evidence_quote,
         )
     }
     return tuple(
@@ -411,21 +456,37 @@ def _core_primary_publication_timeline_entry(
         text = payload.get("text")
         date_text = payload.get("date_text")
         if (
-            not isinstance(raw_date, str)
-            or payload.get("evidence_basis") != ProductionEvidenceBasis.SOURCE_VERIFIED.value
+            payload.get("evidence_basis") != ProductionEvidenceBasis.SOURCE_VERIFIED.value
             or not isinstance(evidence_quote, str)
             or not isinstance(text, str)
             or _PUBLICATION_EVENT_TEXT.search(text) is None
         ):
             continue
-        event_date = date.fromisoformat(raw_date)
-        if not _source_contains_date(evidence_quote, event_date):
+        event_date = date.fromisoformat(raw_date) if isinstance(raw_date, str) else None
+        month_date = (
+            brief_month_precision_date(date_text)
+            if event_date is None and isinstance(date_text, str)
+            else None
+        )
+        grounding_date = event_date or month_date
+        if grounding_date is None:
+            continue
+        date_is_grounded = (
+            _source_contains_month(evidence_quote, grounding_date)
+            if month_date is not None
+            else _source_contains_date(evidence_quote, grounding_date)
+        )
+        if not date_is_grounded:
             continue
         display_date_text = (
             date_text
             if isinstance(date_text, str)
             and date_text.strip()
-            and _source_contains_date(date_text, event_date)
+            and (
+                _source_contains_month(date_text, grounding_date)
+                if month_date is not None
+                else _source_contains_date(date_text, grounding_date)
+            )
             else None
         )
         return SynthesisTimelineEntryV1(
@@ -442,7 +503,19 @@ def _same_brief_timeline_event(
     right: SynthesisTimelineEntryV1,
 ) -> bool:
     """Match same-date entries only when their content words are unchanged."""
-    if left.event_date is None or left.event_date != right.event_date:
+    left_month_date = (
+        brief_month_precision_date(left.date_text) if left.event_date is None else None
+    )
+    right_month_date = (
+        brief_month_precision_date(right.date_text) if right.event_date is None else None
+    )
+    left_date = left.event_date or left_month_date
+    right_date = right.event_date or right_month_date
+    if (
+        left_date is None
+        or left_date != right_date
+        or (left_month_date is not None) != (right_month_date is not None)
+    ):
         return False
     left_words = tuple(
         word.casefold()
@@ -546,6 +619,79 @@ def _source_contains_date(value: str, event_date: date) -> bool:
     )
 
 
+def brief_month_precision_date(value: str | None) -> date | None:
+    """Return the first month of an explicit month/year phrase or range.
+
+    A range such as ``March and April 2026`` or a French month range with a shared year uses its
+    first month as a sorting approximation while callers retain the original
+    text for display. Day-precision dates are deliberately excluded.
+    """
+    if not value or _DAY_PRECISION_MONTH_PATTERN.search(value):
+        return None
+    for match in _MONTH_YEAR_PATTERN.finditer(value):
+        month_match = re.search(_MONTH_NAME_PATTERN, match.group("months"), re.IGNORECASE)
+        if month_match is None:
+            continue
+        month_number = _MONTH_NAME_NUMBERS.get(month_match.group().casefold())
+        if month_number is None:
+            continue
+        try:
+            return date(int(match.group("year")), month_number, 1)
+        except ValueError:
+            return None
+    return None
+
+
+def _source_contains_month(value: str, event_month: date) -> bool:
+    """Require a literal month name and matching four-digit year in the source."""
+    for match in _MONTH_YEAR_PATTERN.finditer(value):
+        if int(match.group("year")) != event_month.year:
+            continue
+        month_numbers = {
+            _MONTH_NAME_NUMBERS[month_match.group().casefold()]
+            for month_match in re.finditer(
+                _MONTH_NAME_PATTERN,
+                match.group("months"),
+                re.IGNORECASE,
+            )
+            if month_match.group().casefold() in _MONTH_NAME_NUMBERS
+        }
+        if event_month.month in month_numbers:
+            return True
+    return False
+
+
+def _source_event_date_is_grounded(
+    event_date: date | None,
+    date_text: str | None,
+    evidence_quote: str,
+) -> bool:
+    """Match source-verified day or month precision without inventing a day."""
+    month_date = brief_month_precision_date(date_text) if event_date is None else None
+    grounding_date = event_date or month_date
+    if grounding_date is None:
+        return False
+    matcher = _source_contains_month if month_date is not None else _source_contains_date
+    values = [evidence_quote]
+    if date_text is not None and date_text.strip():
+        values.append(date_text)
+    return all(matcher(value, grounding_date) for value in values)
+
+
+def _brief_timeline_sort_key(
+    entry: SynthesisTimelineEntryV1,
+) -> tuple[int, int, int, int]:
+    month_date = brief_month_precision_date(entry.date_text) if entry.event_date is None else None
+    sort_date = entry.event_date or month_date or date.max
+    month_only = month_date is not None
+    return (
+        sort_date.year,
+        sort_date.month,
+        int(month_only),
+        0 if month_only else sort_date.day,
+    )
+
+
 __all__ = [
     "BRIEF_CHRONOLOGY_METADATA_PUBLICATION_FALLBACK_WARNING",
     "BRIEF_CHRONOLOGY_SOURCE_PUBLICATION_FALLBACK_WARNING",
@@ -553,6 +699,7 @@ __all__ = [
     "BRIEF_TIMELINE_POLICY_VERSION",
     "brief_core_primary_sources_without_source_verified_date",
     "brief_metadata_publication_fallback_entry",
+    "brief_month_precision_date",
     "brief_timeline_from_extraction",
     "build_brief_synthesis_prompt",
     "validate_brief_narrative",

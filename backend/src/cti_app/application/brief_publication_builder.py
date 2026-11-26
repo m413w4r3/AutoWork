@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from types import MappingProxyType
 from uuid import UUID
 
 from cti_app.application.production_brief_synthesis import (
     BRIEF_CHRONOLOGY_METADATA_PUBLICATION_FALLBACK_WARNING,
+    brief_month_precision_date,
     brief_timeline_from_extraction,
 )
 from cti_app.application.production_editorial_enrichment import (
@@ -71,8 +73,8 @@ from cti_app.domain.semantic_annotation import (
     SemanticTextV1,
 )
 
-# M19 changes reader references and source-date timelines; this invalidates old brief assemblies.
-BRIEF_ASSEMBLY_POLICY_VERSION = "brief-assembly-v4-m19-publication-events"
+# Month-precision chronology entries change the reader projection and assembly identity.
+BRIEF_ASSEMBLY_POLICY_VERSION = "brief-assembly-v5-month-precision-timeline"
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,7 +346,7 @@ def build_brief_publication_document_v5_with_anchor_map(
             evidence_refs=entry.evidence_refs,
         )
         for entry in full_narrative.timeline
-        if entry.event_date is not None
+        if entry.event_date is not None or brief_month_precision_date(entry.date_text) is not None
     )
     additional_source_ids = {item.source_document_id for item in reference_entries}
     additional_source_ids.update(
@@ -368,7 +370,7 @@ def build_brief_publication_document_v5_with_anchor_map(
     selected_timeline = select_publication_timeline_key_events_v3(source_timeline, sources)
     # Apply the two-distinct-date gate after merging cited events and archived
     # source publication dates. A lone source date remains visible in Références.
-    timeline = tuple(
+    timeline_entries = [
         PublicationTimelineEntryV1(
             event_date=event.event_date,
             date_text=None,
@@ -376,7 +378,14 @@ def build_brief_publication_document_v5_with_anchor_map(
             evidence_refs=event.evidence_refs,
         )
         for event in selected_timeline
+    ]
+    timeline_entries.extend(
+        entry
+        for entry in source_timeline
+        if entry.event_date is None and brief_month_precision_date(entry.date_text) is not None
     )
+    timeline_entries.sort(key=_brief_publication_timeline_sort_key)
+    timeline = tuple(timeline_entries)
     ordered_references = order_publication_references(reference_entries, sources)
     document = PublicationDocumentV4(
         schema_version=PUBLICATION_DOCUMENT_V4_SCHEMA_VERSION,
@@ -414,6 +423,20 @@ def build_brief_publication_document_v5_with_anchor_map(
             references=ordered_references,
         ),
         anchor_map,
+    )
+
+
+def _brief_publication_timeline_sort_key(
+    entry: PublicationTimelineEntryV1,
+) -> tuple[int, int, int, int]:
+    month_date = brief_month_precision_date(entry.date_text) if entry.event_date is None else None
+    sort_date = entry.event_date or month_date or date.max
+    month_only = month_date is not None
+    return (
+        sort_date.year,
+        sort_date.month,
+        int(month_only),
+        0 if month_only else sort_date.day,
     )
 
 
