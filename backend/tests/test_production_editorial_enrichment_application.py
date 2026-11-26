@@ -6013,6 +6013,12 @@ async def _revision_harness(
                     inventory, figure_catalog, enrichment
                 )
             ),
+            "source_figure_inventory_diagnostics_version": (
+                enrichment_module.SOURCE_FIGURE_INVENTORY_DIAGNOSTICS_VERSION
+            ),
+            "source_figure_inventory_diagnostics": build_source_figure_inventory_diagnostics(
+                inventory, figure_catalog, enrichment
+            ),
             "generator_version": (
                 "model-text-blocks-v8-editorial-tables"
                 if legacy_v8_identity
@@ -9141,6 +9147,206 @@ async def test_common_revision_accepts_archived_upgrade_and_additive_inventory(
         str(expanded_inventory.figures[1].figure_id): "F002",
     }
     assert stored_inventory_hash != result.artifact.metadata["source_figure_inventory_hash"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_reconciles_pending_figure_to_unique_archived_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    archived_inventory = _install_pending_archive_upgrade_base(harness)
+    accepted = archived_inventory.figures[0]
+    rejected_id = source_figure_id(
+        source_document_id=accepted.source_document_id,
+        sha256="c" * 64,
+        source=accepted.source,
+        locator=accepted.locator,
+    )
+    rejected = accepted.model_copy(
+        update={
+            "figure_id": rejected_id,
+            "blob_id": None,
+            "sha256": "c" * 64,
+            "decision": SourceFigureDecision.REJECTED,
+            "decision_reason": "duplicate_perceptual_hash",
+        }
+    )
+    current_inventory = replace(
+        archived_inventory,
+        figures=(rejected,),
+        catalog_metadata={
+            rejected_id: archived_inventory.catalog_metadata[accepted.figure_id]
+        },
+        provenance_diagnostics=(
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.DISCOVERED,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected_id,
+            ),
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.REJECTED_EDITORIAL,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected_id,
+                reason_code="duplicate_perceptual_hash",
+            ),
+        ),
+    )
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=harness.base,
+        extraction=harness.world.extraction,
+        inventory=current_inventory,
+    )
+
+    assert current_hash == current_inventory.functional_hash()
+    assert len(catalog) == 1
+    assert catalog[0].figure.figure_id == rejected_id
+    assert catalog[0].figure.decision is SourceFigureDecision.REJECTED
+    assert catalog[0].handle == "F001"
+
+
+@pytest.mark.asyncio
+async def test_catalog_preserves_same_id_pending_figure_rejected_for_same_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    _install_pending_archive_upgrade_base(harness, pending_reason="navigation_landmark")
+    pending_inventory = harness.inventory_state.value
+    pending = pending_inventory.figures[0]
+    rejected = pending.model_copy(
+        update={
+            "decision": SourceFigureDecision.REJECTED,
+            "decision_reason": "navigation_landmark",
+        }
+    )
+    current_inventory = replace(
+        pending_inventory,
+        figures=(rejected,),
+        provenance_diagnostics=(
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.DISCOVERED,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+            ),
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.REJECTED_EDITORIAL,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+                reason_code="navigation_landmark",
+            ),
+        ),
+    )
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=harness.base,
+        extraction=harness.world.extraction,
+        inventory=current_inventory,
+    )
+
+    assert current_hash == current_inventory.functional_hash()
+    assert len(catalog) == 1
+    assert catalog[0].figure.figure_id == pending.figure_id
+    assert catalog[0].figure.decision is SourceFigureDecision.REJECTED
+    assert catalog[0].handle == "F001"
+
+
+@pytest.mark.parametrize("changed_field", ["blob_id", "sha256"])
+@pytest.mark.asyncio
+async def test_catalog_conflicts_when_an_admitted_figure_blob_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    changed_field: str,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+        include_figure=True,
+    )
+    inventory = harness.inventory_state.value
+    admitted = inventory.figures[0]
+    if changed_field == "blob_id":
+        changed = admitted.model_copy(update={"blob_id": uuid4()})
+    else:
+        changed_sha256 = "e" * 64
+        changed_id = source_figure_id(
+            source_document_id=admitted.source_document_id,
+            sha256=changed_sha256,
+            source=admitted.source,
+            locator=admitted.locator,
+        )
+        changed = admitted.model_copy(
+            update={"figure_id": changed_id, "sha256": changed_sha256}
+        )
+    current_inventory = replace(
+        inventory,
+        figures=(changed,),
+        catalog_metadata={changed.figure_id: inventory.catalog_metadata[admitted.figure_id]},
+    )
+
+    with pytest.raises(revision_module.EditorialEnrichmentRevisionConflictError):
+        ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+            base_artifact=harness.base,
+            extraction=harness.world.extraction,
+            inventory=current_inventory,
+        )
+
+
+@pytest.mark.asyncio
+async def test_catalog_falls_back_through_verified_enrichment_rebases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cti_app.application.editorial_enrichment_diagnostics import (
+        SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS,
+    )
+
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    source_inventory = harness.inventory_state.value
+    root_artifact = harness.base
+    missing_diagnostics = {
+        key: value
+        for key, value in root_artifact.metadata.items()
+        if key not in SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS
+    }
+    intermediate = replace(
+        root_artifact,
+        id=uuid4(),
+        version=root_artifact.version + 1,
+        metadata={
+            **missing_diagnostics,
+            "revision_rebase": {"from_artifact_id": str(root_artifact.id)},
+        },
+    )
+    rebased = replace(
+        intermediate,
+        id=uuid4(),
+        version=intermediate.version + 1,
+        metadata={
+            **intermediate.metadata,
+            "revision_rebase": {"from_artifact_id": str(intermediate.id)},
+        },
+    )
+    expanded_inventory = _inventory_with_second_figure(source_inventory)
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=rebased,
+        extraction=harness.world.extraction,
+        inventory=expanded_inventory,
+        provenance_source_artifacts=(intermediate, root_artifact),
+    )
+
+    assert current_hash == expanded_inventory.functional_hash()
+    assert catalog[0].figure.figure_id == source_inventory.figures[0].figure_id
+    assert catalog[0].handle == "F001"
+    assert catalog[1].figure.figure_id == expanded_inventory.figures[1].figure_id
+    assert catalog[1].handle == "F002"
 
 
 @pytest.mark.parametrize("change", ["modified", "disappeared"])
