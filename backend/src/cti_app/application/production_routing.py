@@ -30,6 +30,7 @@ from cti_app.domain.production import (
     ProductionRepairDecision,
     ProductionRepairIssueKind,
     ProductionRun,
+    ProductionRunStatus,
 )
 from cti_app.domain.production_extraction import (
     ProductionExtractionOmissionReason,
@@ -51,6 +52,7 @@ from cti_app.domain.production_relevance import (
     relevance_projection_from_json,
 )
 from cti_app.domain.production_routing import (
+    ROUTING_POLICY_VERSION,
     BriefRoutingFeasibilityV1,
     ProductionRoutingArtifactInputV1,
     ProductionRoutingDecisionV1,
@@ -470,6 +472,136 @@ async def source_loss_route_matches_current_inputs(
         and effective.id == diagnostic.repair_decision_id
         for diagnostic in consumed_diagnostics
     )
+
+
+async def re_adopt_source_loss_route_for_generation(
+    *,
+    uow_factory: ProductionUnitOfWorkFactory,
+    artifact_store: ProductionArtifactStore,
+    run: ProductionRun,
+    decision: ProductionRoutingDecisionV1,
+) -> ProductionRoutingDecisionV1 | None:
+    """Carry a verified source-loss route into a retry generation without REFERENCES.
+
+    This only re-adopts the same policy result after checking the exact current
+    extraction, relevance projection, and effective repair decisions. The
+    current routing policy is re-evaluated over the persisted diagnostics so
+    the new generation receives its normal identity and hash.
+    """
+    async with uow_factory() as uow:
+        get_for_update = getattr(uow.production_runs, "get_for_update", None)
+        latest = (
+            await get_for_update(run.id)
+            if callable(get_for_update)
+            else await uow.production_runs.get(run.id)
+        )
+        if (
+            latest is None
+            or latest.status is ProductionRunStatus.CANCELLED
+            or latest.pipeline_generation != run.pipeline_generation
+            or latest.routing_decision_id != decision.decision_id
+            or decision.production_run_id != latest.id
+            or decision.pipeline_generation >= latest.pipeline_generation
+            or decision.policy_version != ROUTING_POLICY_VERSION
+            or decision.status is not RoutingStatus.DECIDED
+            or decision.publication_kind is None
+        ):
+            return None
+
+        current = await uow.production_routing_decisions.get(decision.decision_id)
+        if current is None or current.decision_hash != decision.decision_hash:
+            return None
+        extraction_artifact = await uow.production_artifacts.get_current(
+            latest.id, ProductionArtifactStage.EXTRACTION.value
+        )
+        relevance_artifact = await uow.production_artifacts.get_current(
+            latest.id, ProductionArtifactStage.RELEVANCE_PROJECTION.value
+        )
+        if not await source_loss_route_matches_current_inputs(
+            uow=uow,
+            artifact_store=artifact_store,
+            run=latest,
+            decision=current,
+            extraction_artifact=extraction_artifact,
+            relevance_artifact=relevance_artifact,
+        ):
+            return None
+
+        extraction_input, _ = await _load_extraction_input(
+            uow=uow,
+            artifact_store=artifact_store,
+            run_id=latest.id,
+            artifact=extraction_artifact,
+        )
+        relevance_input = await _load_relevance_input(
+            uow=uow,
+            artifact_store=artifact_store,
+            run_id=latest.id,
+            artifact=relevance_artifact,
+        )
+        snapshot = await uow.production_input_snapshots.get_by_run(latest.id)
+        snapshot_provenance_mismatch = (
+            snapshot is not None
+            and isinstance(extraction_input.payload, ProductionExtractionV1)
+            and not _snapshot_matches_extraction(snapshot, extraction_input.payload)
+        )
+        if snapshot_provenance_mismatch:
+            extraction_input = replace(
+                extraction_input,
+                validation_error=RoutingReasonCode.PROVENANCE_MISMATCH,
+            )
+        if (
+            isinstance(extraction_input.payload, ProductionExtractionV1)
+            and isinstance(relevance_input.payload, RelevanceProjectionV1)
+            and not snapshot_provenance_mismatch
+        ):
+            try:
+                brief_feasibility = compute_brief_routing_feasibility(
+                    extraction=extraction_input.payload,
+                    projection=relevance_input.payload,
+                    snapshot=snapshot,
+                )
+            except (KeyError, TypeError, ValueError):
+                brief_feasibility = BriefRoutingFeasibilityV1(
+                    dated_entry_count=0,
+                    reason="brief_feasibility_inputs_unavailable",
+                    needs=("verified extraction and relevance artifacts",),
+                )
+        else:
+            brief_feasibility = BriefRoutingFeasibilityV1(
+                dated_entry_count=0,
+                reason="brief_feasibility_inputs_unavailable",
+                needs=("verified extraction and relevance artifacts",),
+            )
+
+        rebound = decide_publication_routing(
+            production_run_id=latest.id,
+            subject_id=latest.subject_id,
+            pipeline_generation=latest.pipeline_generation,
+            extraction_input=extraction_input,
+            relevance_input=relevance_input,
+            legitimate_services=load_legitimate_services(),
+            decided_at=datetime.now(UTC),
+            brief_feasibility=brief_feasibility,
+            critical_source_diagnostics=current.critical_source_diagnostics,
+        )
+        original_identity = replace(
+            rebound,
+            decision_id=current.decision_id,
+            pipeline_generation=current.pipeline_generation,
+            input_hash=current.input_hash,
+            decided_at=current.decided_at,
+            decision_hash=current.decision_hash,
+        )
+        if original_identity != current:
+            return None
+
+        adopted = await uow.production_routing_decisions.append_and_adopt(
+            rebound,
+            expected_version=latest.version,
+        )
+        await uow.commit()
+        return adopted
 
 
 async def _resolve_source_repair_dispositions(

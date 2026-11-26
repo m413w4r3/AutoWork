@@ -36,6 +36,7 @@ from cti_app.application.production_references import (
     production_reference_corpus_from_json,
 )
 from cti_app.application.production_relevance import build_relevance_projection
+from cti_app.application.production_routing import compute_brief_routing_feasibility
 from cti_app.application.production_stages import ReferenceResearchService
 from cti_app.application.production_synthesis import (
     ProductionSynthesisExecution,
@@ -81,6 +82,8 @@ from cti_app.domain.production_extraction import (
     ExtractionIndicatorStatus,
     ExtractionIndicatorV1,
     ExtractionReuseState,
+    ProductionExtractionOmissionReason,
+    ProductionExtractionOmissionV1,
     ProductionExtractionV1,
     ProductionSourceExtractionV1,
     production_extraction_hashes,
@@ -107,6 +110,7 @@ from cti_app.domain.production_synthesis import (
 )
 from cti_app.domain.publication import ArtifactType
 from cti_app.domain.publication_kind import PublicationKind
+from cti_app.infrastructure.legitimate_services import load_legitimate_services
 from tests.editorial_enrichment_support import build_empty_editorial_enrichment
 from tests.test_production_synthesis_storage import canonical_pair
 
@@ -1434,6 +1438,9 @@ class _SynthesisRuns:
     async def get_for_update(self, run_id: UUID) -> ProductionRun | None:
         return self.runs.get(run_id)
 
+    async def save(self, run: ProductionRun) -> None:
+        self.runs[run.id] = run
+
 
 class _SynthesisSnapshots:
     def __init__(self, snapshots: dict[UUID, ProductionInputSnapshot]) -> None:
@@ -2037,6 +2044,45 @@ def _install_source_loss_route(world: SimpleNamespace, repair_decision_id: UUID)
             }
         ]
     }
+    world.extraction = replace(
+        world.extraction,
+        omitted_sources=(
+            ProductionExtractionOmissionV1(
+                canonical_url=source_url,
+                tier=ProductionReferenceTier.SUPPORTING,
+                collection_state=CollectionState.FAILED_TERMINAL,
+                reason=ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED,
+                error_code="extraction_timeout",
+            ),
+        ),
+    )
+    extraction_blob_id = world.store.put(
+        ProductionArtifactStore.canonical_json_bytes(
+            production_extraction_to_json(world.extraction)
+        )
+    )
+    world.extraction_artifact = replace(
+        world.extraction_artifact,
+        canonical_blob_id=extraction_blob_id,
+    )
+    world.artifacts.items = [
+        world.extraction_artifact if item.id == world.extraction_artifact.id else item
+        for item in world.artifacts.items
+    ]
+    world.extraction_blob_id = extraction_blob_id
+    world.projection = build_relevance_projection(world.snapshot, world.extraction)
+    projection_blob_id = world.store.put(
+        ProductionArtifactStore.canonical_json_bytes(relevance_projection_to_json(world.projection))
+    )
+    world.projection_artifact = replace(
+        world.projection_artifact,
+        input_hash=world.projection.input_hash,
+        canonical_blob_id=projection_blob_id,
+    )
+    world.artifacts.items = [
+        world.projection_artifact if item.id == world.projection_artifact.id else item
+        for item in world.artifacts.items
+    ]
     diagnostic = production_routing_domain.RoutingCriticalSourceDiagnosticV1(
         source_id=None,
         source_url=source_url,
@@ -2057,25 +2103,30 @@ def _install_source_loss_route(world: SimpleNamespace, repair_decision_id: UUID)
         ),
         human_waiver_path=production_routing_domain.RoutingHumanWaiverPath.CONSUMED_BY_ROUTING,
     )
-    route = production_routing_domain.ProductionRoutingDecisionV1(
-        decision_id=uuid4(),
+    extraction_input = production_routing_domain.ProductionRoutingArtifactInputV1(
+        artifact=world.extraction_artifact,
+        artifact_hash=production_extraction_hashes(world.extraction)[0],
+        payload=world.extraction,
+    )
+    relevance_input = production_routing_domain.ProductionRoutingArtifactInputV1(
+        artifact=world.projection_artifact,
+        artifact_hash=world.projection.projection_hash,
+        payload=world.projection,
+    )
+    route = production_routing_domain.decide_publication_routing(
         production_run_id=world.run.id,
+        subject_id=world.run.subject_id,
         pipeline_generation=world.run.pipeline_generation,
-        extraction_artifact_id=world.extraction_artifact.id,
-        extraction_artifact_hash=production_extraction_hashes(world.extraction)[0],
-        relevance_artifact_id=world.projection_artifact.id,
-        relevance_artifact_hash=world.projection.projection_hash,
-        input_hash="c" * 64,
-        policy_version=production_routing_domain.ROUTING_POLICY_VERSION,
-        status=production_routing_domain.RoutingStatus.DECIDED,
-        publication_kind=PublicationKind.ARTICLE,
-        reason_code=production_routing_domain.RoutingReasonCode.CRITICAL_SOURCE_MISSING,
-        confirmed_ioc_count=1,
-        contextual_ioc_count=0,
-        ambiguous_ioc_count=0,
-        critical_source_diagnostics=(diagnostic,),
+        extraction_input=extraction_input,
+        relevance_input=relevance_input,
+        legitimate_services=load_legitimate_services(),
         decided_at=datetime.now(UTC),
-        decision_hash="d" * 64,
+        brief_feasibility=compute_brief_routing_feasibility(
+            extraction=world.extraction,
+            projection=world.projection,
+            snapshot=world.snapshot,
+        ),
+        critical_source_diagnostics=(diagnostic,),
     )
     world.run.routing_decision_id = route.decision_id
     world.uow.production_routing_decisions.decisions[route.decision_id] = route
@@ -2162,6 +2213,103 @@ async def test_synthesis_accepts_source_loss_route_when_artifacts_and_repair_dec
     assert len(world.gateway.requests) == 1
     assert len(world.artifacts.appended) == 1
     assert all(stage != "references" for _, stage in world.artifacts.requested)
+
+
+@pytest.mark.asyncio
+async def test_synthesis_retry_re_adopts_valid_source_loss_route_for_downstream_stages() -> None:
+    world = _synthesis_world()
+    original_generation = world.run.pipeline_generation
+    repair_decision_id = uuid4()
+    original_route, repair_key = _install_source_loss_route(world, repair_decision_id)
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=repair_decision_id, repair_key=repair_key),
+    )
+    world.run.pipeline_generation += 1
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "success", result
+    assert world.run.routing_decision_id != original_route.decision_id
+    rebound = world.uow.production_routing_decisions.decisions[world.run.routing_decision_id]
+    assert rebound.pipeline_generation == original_generation + 1
+    assert rebound.critical_source_diagnostics[0].repair_decision_id == repair_decision_id
+    assert (
+        rebound.critical_source_diagnostics[0].observed_pipeline_generation == original_generation
+    )
+    assert len(world.gateway.requests) == 1
+    assert len(world.artifacts.appended) == 1
+    assert all(stage != "references" for _, stage in world.artifacts.requested)
+
+    editorial_route = await world.orchestrator._ensure_current_routing_decision(world.run)
+    assert editorial_route == rebound
+    assembly_result = await _complete_assembly_after_qa(
+        world.uow,
+        run_id=world.run.id,
+        captured_route=rebound,
+        qa_result={"passed": True},
+    )
+    assert assembly_result["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["artifact", "repair_decision"])
+async def test_synthesis_retry_rejects_source_loss_route_if_inputs_or_waiver_changed(
+    change: str,
+) -> None:
+    world = _synthesis_world()
+    consumed_decision_id = uuid4()
+    route, repair_key = _install_source_loss_route(world, consumed_decision_id)
+    effective_decision_id = consumed_decision_id
+    if change == "artifact":
+        world.artifacts.items.append(replace(world.extraction_artifact, id=uuid4(), version=2))
+    else:
+        effective_decision_id = uuid4()
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=effective_decision_id, repair_key=repair_key),
+    )
+    world.run.pipeline_generation += 1
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "needs_review"
+    assert result["error_code"] == "production_routing_decision_stale"
+    assert world.run.routing_decision_id == route.decision_id
+    assert len(world.uow.production_routing_decisions.decisions) == 1
+    assert world.gateway.requests == []
+    assert world.artifacts.appended == []
+    assert all(stage != "references" for _, stage in world.artifacts.requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["artifact", "repair_decision"])
+async def test_downstream_rejects_re_adopted_route_after_input_or_waiver_changes(
+    change: str,
+) -> None:
+    world = _synthesis_world()
+    repair_decision_id = uuid4()
+    _route, repair_key = _install_source_loss_route(world, repair_decision_id)
+    world.uow.production_repair_decisions.decisions = (
+        SimpleNamespace(id=repair_decision_id, repair_key=repair_key),
+    )
+    world.run.pipeline_generation += 1
+
+    synthesis = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert synthesis["status"] == "success", synthesis
+    if change == "artifact":
+        world.artifacts.items.append(replace(world.extraction_artifact, id=uuid4(), version=2))
+    else:
+        world.uow.production_repair_decisions.decisions = (
+            SimpleNamespace(id=uuid4(), repair_key=repair_key),
+        )
+
+    assembly = await world.orchestrator._execute_assembly_stage(
+        world.run,
+        snapshot=world.snapshot,
+    )
+
+    assert assembly["status"] == "needs_review"
+    assert assembly["error_code"] == "production_routing_decision_stale"
 
 
 def test_brief_prompt_is_french_and_treats_word_count_as_a_target() -> None:
