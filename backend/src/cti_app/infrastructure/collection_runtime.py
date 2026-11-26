@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from cti_app.application.blob_storage import BlobStore
 from cti_app.application.collection import SubjectCollectionService
+from cti_app.application.extraction import PdfParsingPolicy
 from cti_app.application.http_collection import (
     CollectionPolicy,
     SafeHttpCollector,
@@ -15,6 +16,16 @@ from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.workspace import SubjectWorkspaceMaterializer
 from cti_app.config import Settings
 from cti_app.infrastructure.http import AsyncioPinnedHttpTransport
+
+
+def pdf_parsing_policy_from_settings(settings: Settings) -> PdfParsingPolicy:
+    return PdfParsingPolicy(
+        max_document_bytes=settings.pdf_max_document_bytes,
+        max_pages=settings.pdf_max_pages,
+        timeout_seconds=settings.pdf_parse_timeout_seconds,
+        max_text_chars=settings.pdf_max_text_chars,
+        max_metadata_length=settings.pdf_max_metadata_length,
+    )
 
 
 def create_subject_collection_service(
@@ -72,6 +83,7 @@ def create_subject_collection_service(
         third_party_provider_enabled=settings.collection_third_party_provider_enabled,
         ocr_command=settings.collection_ocr_command,
         newsletter_archive_endpoint=settings.collection_official_newsletter_archive_endpoint,
+        pdf_parsing_policy=pdf_parsing_policy_from_settings(settings),
         source_media_max_images_per_subject=source_media_max_images_per_subject,
         stop_on_source_media_policy_block=stop_on_source_media_policy_block,
     )

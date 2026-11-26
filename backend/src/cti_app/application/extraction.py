@@ -54,7 +54,7 @@ class DocumentParsingError(ValueError):
 class PdfParsingPolicy:
     max_document_bytes: int = 25 * 1024 * 1024
     max_pages: int = 200
-    timeout_seconds: float = 15.0
+    timeout_seconds: float = 90.0
     max_text_chars: int = 2_000_000
     max_metadata_length: int = 16_384
 

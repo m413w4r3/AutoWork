@@ -334,6 +334,10 @@ def test_pdf_timeout_is_explicit() -> None:
     assert failure.value.code == "pdf_timeout"
 
 
+def test_pdf_parsing_policy_timeout_defaults_to_ninety_seconds() -> None:
+    assert PdfParsingPolicy().timeout_seconds == 90.0
+
+
 def test_pdf_worker_sets_address_space_limit_before_parsing_and_types_memory_error(
     monkeypatch,
 ) -> None:

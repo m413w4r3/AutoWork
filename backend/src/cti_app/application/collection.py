@@ -45,7 +45,11 @@ from cti_app.application.collection_errors import (
     CollectionItemNotFoundError,
     CollectionNotAllowedError,
 )
-from cti_app.application.extraction import DocumentParsingError, parse_document
+from cti_app.application.extraction import (
+    DocumentParsingError,
+    PdfParsingPolicy,
+    parse_document,
+)
 from cti_app.application.http_collection import (
     CollectedResponse,
     CollectionError,
@@ -528,12 +532,14 @@ class SubjectCollectionService:
         third_party_provider_enabled: bool = False,
         ocr_command: str = "",
         newsletter_archive_endpoint: str = "",
+        pdf_parsing_policy: PdfParsingPolicy | None = None,
         source_media_max_images_per_subject: int | None = None,
         stop_on_source_media_policy_block: bool = False,
     ) -> None:
         self._uow_factory = uow_factory
         self._collector = collector
         self._blob_store = blob_store
+        self._pdf_parsing_policy = pdf_parsing_policy or PdfParsingPolicy()
         self._catalog = BlobCatalogService(blob_store, uow_factory)
         self._source_media_archiver = SourceMediaArchiveService(
             uow_factory,
@@ -1340,7 +1346,9 @@ class SubjectCollectionService:
                     position[1],
                     f"Archivage de la source {position[0]}/{position[1]}",
                 )
-        processing_failure = _pdf_processing_failure(collection.requested_url, response)
+        processing_failure = _pdf_processing_failure(
+            collection.requested_url, response, self._pdf_parsing_policy
+        )
         await self._archive(
             collection.id,
             started_at,
@@ -1469,7 +1477,9 @@ class SubjectCollectionService:
                 content_encoding="identity",
                 acquired_at=datetime.now(UTC),
             )
-            processing_failure = _pdf_processing_failure(collection.requested_url, response)
+            processing_failure = _pdf_processing_failure(
+                collection.requested_url, response, self._pdf_parsing_policy
+            )
             receipt = await self._archive(
                 collection_id,
                 started_at,
@@ -2536,6 +2546,7 @@ class SubjectCollectionService:
             publisher=candidate.publisher if candidate else collection.publisher,
             attempted_strategy_urls=frozenset(attempted_strategy_urls),
             min_text_chars=self._fallback_min_text_chars,
+            pdf_parse_timeout_seconds=self._pdf_parsing_policy.timeout_seconds,
             expected_languages=edition.languages if edition is not None else (),
             policy=policy,
         )
@@ -4272,7 +4283,9 @@ def _same_site_host(first: str, second: str) -> bool:
 
 
 def _pdf_processing_failure(
-    requested_url: str, response: CollectedResponse
+    requested_url: str,
+    response: CollectedResponse,
+    pdf_policy: PdfParsingPolicy | None = None,
 ) -> tuple[CollectionFailureReason, str] | None:
     path = urlsplit(requested_url).path.casefold()
     declared_as_pdf = response.declared_content_type == DetectedMimeType.PDF.value
@@ -4302,7 +4315,7 @@ def _pdf_processing_failure(
             f"{response.declared_content_type or 'unknown'})",
         )
     try:
-        parse_document(response.decoded_body, DetectedMimeType.PDF)
+        parse_document(response.decoded_body, DetectedMimeType.PDF, pdf_policy)
     except DocumentParsingError as exc:
         if exc.code == "pdf_timeout":
             return (CollectionFailureReason.TIMEOUT, str(exc))

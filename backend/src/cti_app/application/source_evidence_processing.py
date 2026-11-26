@@ -191,9 +191,12 @@ class SourceEvidenceProcessingService:
         self,
         uow_factory: UnitOfWorkFactory,
         blob_catalog: BlobCatalogService,
+        *,
+        pdf_parsing_policy: PdfParsingPolicy | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._blob_catalog = blob_catalog
+        self._pdf_parsing_policy = pdf_parsing_policy or PdfParsingPolicy()
 
     async def read_derived_text(self, blob_id: UUID) -> str:
         """Read a persisted derived-text snapshot for downstream deterministic work."""
@@ -353,7 +356,7 @@ class SourceEvidenceProcessingService:
             decoded_blob_id,
             max_bytes=MAX_DECODED_DOCUMENT_BYTES,
         )
-        parsed = parse_document(content, detected_mime_type)
+        parsed = parse_document(content, detected_mime_type, self._pdf_parsing_policy)
         text_blob = await self._blob_catalog.ingest(
             BytesIO(parsed.text.encode("utf-8")),
             logical_bucket=DERIVED_TEXT_BUCKET,
