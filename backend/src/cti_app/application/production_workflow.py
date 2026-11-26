@@ -784,6 +784,9 @@ class ProductionWorkflowOrchestrator:
                     else None
                 ),
                 resource_search_enabled=get_settings().production_editorial_resource_search_enabled,
+                source_media_archive_enabled=(
+                    get_settings().production_source_media_archive_enabled
+                ),
             )
             if self._model_gateway is not None and artifact_store is not None
             else None
@@ -2190,7 +2193,12 @@ class ProductionWorkflowOrchestrator:
             run = replace(run, routing_decision_id=decision.decision_id)
         try:
             execution = await service.execute(
-                run, snapshot, extraction_artifact, synthesis_artifact, projection_artifact
+                run,
+                snapshot,
+                extraction_artifact,
+                synthesis_artifact,
+                projection_artifact,
+                cancellation_check=lambda: self._check_cancellation(run.id, context),
             )
         except JobCancelledError:
             raise

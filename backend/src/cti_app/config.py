@@ -146,6 +146,10 @@ class Settings(BaseSettings):
     production_model_jitter_min_seconds: float = Field(default=8.0, ge=0)
     production_model_jitter_max_seconds: float = Field(default=20.0, ge=0)
     production_relevance_classifier_enabled: bool = True
+    # The repository owner explicitly authorized fetching images referenced by
+    # already archived source pages as part of the production pipeline.
+    production_source_media_archive_enabled: bool = True
+    production_source_media_max_images_per_subject: int = Field(default=200, ge=1, le=200)
     # External web search from Editorial Enrichment is an explicit operator opt-in.
     production_editorial_resource_search_enabled: bool = False
     editorial_proposal_accept_enabled: bool = True

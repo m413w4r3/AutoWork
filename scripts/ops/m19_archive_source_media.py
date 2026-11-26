@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Archive image candidates from already archived production sources."""
+"""Backfill or repair image candidates from already archived production sources."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
+
+from minio import Minio
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from cti_app.application.blobs import BlobCatalogService
 from cti_app.application.collection import SubjectCollectionService
@@ -46,8 +49,6 @@ from cti_app.infrastructure.database.session import (
     create_session_factory,
 )
 from cti_app.infrastructure.database.uow import SqlAlchemyUnitOfWork
-from minio import Minio
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 DEFAULT_MAX_IMAGES_PER_SUBJECT = 200
 DEFAULT_DELAY_SECONDS = 5.0
@@ -95,12 +96,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="preview archived sources and existing records without collecting (default)",
     )
     parser.add_argument(
-        "--execute", action="store_true", help="fetch and archive image candidates"
+        "--execute",
+        action="store_true",
+        help=(
+            "manually backfill candidates from archived sources; "
+            "the production pipeline does this automatically"
+        ),
     )
     parser.add_argument(
         "--i-confirm-user-authorized-image-fetch",
         action="store_true",
-        help="confirm that image fetching was explicitly authorized",
+        help=(
+            "confirm authorization for this manual backfill of images "
+            "referenced by archived sources"
+        ),
     )
     parser.add_argument(
         "--max-images-per-subject",
@@ -202,6 +211,7 @@ async def _latest_verified_extraction(
         raise NoVerifiedExtractionError(
             f"subject {subject_id} has no verified extraction artifact"
         )
+    assert selected.canonical_blob_id is not None
     payload = await artifact_store.read_json(selected.canonical_blob_id)
     extraction = production_extraction_from_json(payload)
     if extraction.subject_id != subject_id:
@@ -397,7 +407,7 @@ async def process_subjects(
                 f"ERROR: subject={subject_id} stopped by collection access/SSRF policy"
             )
             return 1
-        except Exception as exc:  # noqa: BLE001 - suppress source data in operator diagnostics
+        except Exception as exc:
             print(
                 f"ERROR: subject={subject_id} failed ({type(exc).__name__}); "
                 "details omitted to avoid exposing source data"

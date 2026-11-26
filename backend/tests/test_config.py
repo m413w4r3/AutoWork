@@ -85,6 +85,27 @@ def test_webai_defaults_keep_the_verified_gemini_model() -> None:
     assert settings.webai_model == "gemini-3-flash"
 
 
+def test_production_source_media_archive_is_enabled_and_bounded_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PRODUCTION_SOURCE_MEDIA_ARCHIVE_ENABLED", raising=False)
+    monkeypatch.delenv("PRODUCTION_SOURCE_MEDIA_MAX_IMAGES_PER_SUBJECT", raising=False)
+    settings = Settings(_env_file=None)
+
+    assert settings.production_source_media_archive_enabled is True
+    assert settings.production_source_media_max_images_per_subject == 200
+
+    monkeypatch.setenv("PRODUCTION_SOURCE_MEDIA_ARCHIVE_ENABLED", "false")
+    monkeypatch.setenv("PRODUCTION_SOURCE_MEDIA_MAX_IMAGES_PER_SUBJECT", "75")
+    settings = Settings(_env_file=None)
+    assert settings.production_source_media_archive_enabled is False
+    assert settings.production_source_media_max_images_per_subject == 75
+
+    monkeypatch.setenv("PRODUCTION_SOURCE_MEDIA_MAX_IMAGES_PER_SUBJECT", "201")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
 def test_editorial_resource_search_is_explicitly_disabled_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

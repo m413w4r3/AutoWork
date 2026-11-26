@@ -6,6 +6,7 @@ import math
 import re
 import struct
 import zlib
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from io import BytesIO
@@ -130,10 +131,16 @@ class SourceMediaArchiveService:
     def policy_sha256(self) -> str:
         return self.policy.sha256
 
+    @property
+    def max_images_per_subject(self) -> int | None:
+        return self._max_images_per_subject
+
     async def collect(
         self,
         subject_id: UUID,
         sources: tuple[SourceMediaSource, ...],
+        *,
+        cancellation_check: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[SourceMediaRecord, ...]:
         observations = extract_source_media_observations(
             sources,
@@ -152,6 +159,28 @@ class SourceMediaArchiveService:
             )
         by_id = {record.id: record for record in existing}
         resolved: list[SourceMediaRecord] = []
+        stored: list[SourceMediaRecord] = []
+
+        async def persist_resolved() -> None:
+            if not resolved:
+                return
+            async with self._uow_factory() as uow:
+                for record in resolved:
+                    stored.append(await uow.source_media_candidates.add_if_absent(record))
+                await uow.commit()
+            resolved.clear()
+
+        async def check_cancelled() -> None:
+            if cancellation_check is None:
+                return
+            try:
+                await cancellation_check()
+            except Exception:
+                # Keep completed candidates paired with their catalogued blobs
+                # before propagating the workflow cancellation.
+                await persist_resolved()
+                raise
+
         exact_hashes: dict[str, SourceMediaRecord] = {
             record.sha256: record
             for record in existing
@@ -163,6 +192,7 @@ class SourceMediaArchiveService:
             if record.perceptual_hash and record.status is SourceMediaStatus.ACCEPTED_FOR_REVIEW
         ]
         for observation in observations:
+            await check_cancelled()
             candidate_id = _candidate_id(observation, self.policy.sha256)
             prior = by_id.get(candidate_id)
             if prior is not None:
@@ -250,6 +280,7 @@ class SourceMediaArchiveService:
                         observation.requested_url,
                         allow_images=True,
                     )
+                    await check_cancelled()
                 except CollectionError as exc:
                     reason = _collection_reason(exc)
                     resolved.append(
@@ -454,11 +485,7 @@ class SourceMediaArchiveService:
                     if perceptual_hash is not None:
                         perceptual_hashes.append((perceptual_hash, record))
             resolved.append(record)
-        async with self._uow_factory() as uow:
-            stored: list[SourceMediaRecord] = []
-            for record in resolved:
-                stored.append(await uow.source_media_candidates.add_if_absent(record))
-            await uow.commit()
+        await persist_resolved()
         return tuple(stored)
 
     def _base_record(

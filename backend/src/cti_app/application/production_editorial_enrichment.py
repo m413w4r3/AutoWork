@@ -7,7 +7,7 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -7253,6 +7253,7 @@ class ProductionEditorialEnrichmentService:
         diagram_compiler: DiagramCompiler | None = None,
         chart_compiler: AnalyticChartCompiler | None = None,
         source_media_archiver: SourceMediaArchiveService | None = None,
+        source_media_archive_enabled: bool = False,
         source_figure_limit: int = MAX_SOURCE_FIGURES,
         resource_search_enabled: bool = False,
     ) -> None:
@@ -7268,6 +7269,7 @@ class ProductionEditorialEnrichmentService:
         self._diagram_compiler = diagram_compiler
         self._chart_compiler = chart_compiler
         self._source_media_archiver = source_media_archiver
+        self._source_media_archive_enabled = source_media_archive_enabled
         if (
             type(source_figure_limit) is not int
             or not 1 <= source_figure_limit <= MAX_SOURCE_FIGURES
@@ -7283,6 +7285,7 @@ class ProductionEditorialEnrichmentService:
         extraction_artifact: ProductionArtifact,
         synthesis_artifact: ProductionArtifact,
         projection_artifact: ProductionArtifact | None = None,
+        cancellation_check: Callable[[], Awaitable[None]] | None = None,
     ) -> ProductionEditorialEnrichmentExecution:
         try:
             extraction = await self._load_extraction(run, snapshot, extraction_artifact)
@@ -7352,6 +7355,9 @@ class ProductionEditorialEnrichmentService:
                 resource_search_enabled = (
                     self._resource_search_enabled and publication_kind is not PublicationKind.BRIEF
                 )
+                collect_source_media = (
+                    self._source_media_archive_enabled and self._source_media_archiver is not None
+                )
                 source_figure_inventory = await load_archived_source_figure_inventory(
                     subject_id=snapshot.subject_id,
                     extraction_sources=extraction.sources,
@@ -7359,13 +7365,23 @@ class ProductionEditorialEnrichmentService:
                     blob_repository=uow.blobs,
                     artifact_store=self._artifact_store,
                     inventory=SourceFigureInventory(max_figures=self._source_figure_limit),
-                    source_media_repository=uow.source_media_candidates,
+                    source_media_repository=(
+                        None if collect_source_media else uow.source_media_candidates
+                    ),
                     media_policy_sha256=(
                         self._source_media_archiver.policy_sha256
-                        if self._source_media_archiver is not None
+                        if self._source_media_archiver is not None and not collect_source_media
                         else None
                     ),
+                    media_archiver=(
+                        self._source_media_archiver if collect_source_media else None
+                    ),
+                    cancellation_check=(
+                        cancellation_check if collect_source_media else None
+                    ),
                 )
+                if collect_source_media and cancellation_check is not None:
+                    await cancellation_check()
             await self._ingest_source_figures(source_figure_inventory)
             figure_catalog = build_editorial_figure_catalog(extraction, source_figure_inventory)
             evidence_pack = build_editorial_enrichment_evidence_pack(
