@@ -1024,6 +1024,7 @@ async def test_waived_source_that_is_finally_archived_owes_a_references_rebuild(
         canonical_url=SOURCE_URL,
         state=CollectionState.FAILED_TERMINAL,
         error_reason="collector_failed",
+        failure_reason_code="access_blocked",
         attempt_count=3,
     )
     collections = [collection]
@@ -1040,6 +1041,7 @@ async def test_waived_source_that_is_finally_archived_owes_a_references_rebuild(
     issues = ProductionRepairIssueService(_factory_with_collections, store)
     service = ProductionRepairAdjudicationService(_factory_with_collections, issues)
     issue = (await issues.list_supplemental_source_issues(EDITION_ID, SUBJECT_ID))[0]
+    assert issue.failure_code == "access_blocked"
 
     waiver = await service.decide_current_issue(
         edition_id=EDITION_ID,
@@ -1052,6 +1054,7 @@ async def test_waived_source_that_is_finally_archived_owes_a_references_rebuild(
         actor_id="analyst",
         reason="published without this source",
     )
+    assert waiver.failure_code == "access_blocked"
     waived = (await issues.list_supplemental_source_issues(EDITION_ID, SUBJECT_ID))[0]
     assert waived.recommended_action == "continue_without_source"
     assert not waived.rebuild_required
