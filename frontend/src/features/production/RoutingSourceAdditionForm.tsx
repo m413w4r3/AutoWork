@@ -1,0 +1,284 @@
+import { useState, type FormEvent } from "react";
+
+import { ApiError } from "../../api/editions";
+import {
+  acquireSourceAddition,
+  recordSourceAdditionCandidate,
+  usePromoteSubjectSourceAdditions,
+  useRedecideSubjectProductionRouting,
+  selectSourceAddition,
+  type SubjectProductionRoutingRedecisionRequest,
+} from "../../api/production";
+
+type SourceTier = "core" | "supporting" | "technical";
+type EditorialRole =
+  "primary" | "corroboration" | "context" | "counter_analysis";
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.status === 409) {
+    return "La situation a changé, rechargez la page.";
+  }
+  return error instanceof Error
+    ? error.message
+    : "La source n’a pas pu être ajoutée.";
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") {
+        reject(new Error("Le fichier n’a pas pu être lu."));
+        return;
+      }
+      const separator = reader.result.indexOf(",");
+      if (separator < 0) {
+        reject(new Error("Le fichier n’a pas pu être encodé."));
+        return;
+      }
+      resolve(reader.result.slice(separator + 1));
+    };
+    reader.onerror = () =>
+      reject(reader.error ?? new Error("Le fichier n’a pas pu être lu."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function RoutingSourceAdditionForm({
+  subjectId,
+  productionRunId,
+}: {
+  subjectId?: string;
+  productionRunId?: string;
+}) {
+  const [url, setUrl] = useState("");
+  const [tier, setTier] = useState<SourceTier>("core");
+  const [editorialRole, setEditorialRole] = useState<EditorialRole>("primary");
+  const [manualFile, setManualFile] = useState<File | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [resumeRequest, setResumeRequest] =
+    useState<SubjectProductionRoutingRedecisionRequest | null>(null);
+
+  const currentSubjectId = subjectId ?? "";
+  const promoteMutation = usePromoteSubjectSourceAdditions(currentSubjectId);
+  const redecideMutation =
+    useRedecideSubjectProductionRouting(currentSubjectId);
+  if (!subjectId) return null;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const candidateUrl = url.trim();
+    if (!isHttpUrl(candidateUrl)) {
+      setStatus("Saisissez une URL http ou https valide.");
+      return;
+    }
+    const runId = productionRunId;
+    if (!runId) {
+      setStatus("L’identifiant du run est indisponible.");
+      return;
+    }
+
+    const requestId = crypto.randomUUID();
+    const role = tier === "core" ? "primary" : editorialRole;
+    const request = {
+      production_run_id: runId,
+      request_id: requestId,
+      url: candidateUrl,
+    };
+    setPending(true);
+    setStatus("Enregistrement de la source…");
+    try {
+      await recordSourceAdditionCandidate(currentSubjectId, {
+        ...request,
+        origin: manualFile ? "manual_archive" : "operator_url",
+        kind: tier === "technical" ? "technical_resource" : "publication",
+        tier,
+        editorial_role: role,
+      });
+      setStatus("Source enregistrée. Sélection…");
+      await selectSourceAddition(currentSubjectId, {
+        ...request,
+        criterion: "Source de remplacement fournie par l’opérateur",
+      });
+      setStatus("Source sélectionnée. Collecte…");
+      const acquired = await acquireSourceAddition(currentSubjectId, {
+        ...request,
+        ...(manualFile
+          ? {
+              manual_content_base64: await fileToBase64(manualFile),
+              declared_mime_type: manualFile.type || "text/html",
+              final_url: candidateUrl,
+            }
+          : {}),
+      });
+      if (acquired.refusal) {
+        setStatus(`${acquired.refusal.code} — ${acquired.refusal.reason}`);
+        return;
+      }
+      const plan = acquired.promotion_plan;
+      if (!plan) {
+        setStatus("Source acquise, extraction en attente.");
+        return;
+      }
+      setStatus("Source acquise. Relance du routage…");
+      const promoted = await promoteMutation.mutateAsync({
+        production_run_id: runId,
+        request_id: requestId,
+        expected_pipeline_generation: plan.pipeline_generation,
+        base_artifacts: plan.base_artifacts.map(
+          ({ stage, artifact_id, canonical_sha256 }) => ({
+            stage,
+            artifact_id,
+            canonical_sha256,
+          }),
+        ),
+        manifest_hash: plan.source_additions_hash,
+      });
+      const dispatchFailed = promoted.resume?.status === "dispatch_failed";
+      const routing = promoted.routing;
+      const retryRequest =
+        routing?.decision_id &&
+        routing.decision_hash &&
+        routing.pipeline_generation !== undefined &&
+        routing.run_version !== undefined
+          ? {
+              expected_routing_decision_id: routing.decision_id,
+              expected_decision_hash: routing.decision_hash,
+              expected_pipeline_generation: routing.pipeline_generation,
+              expected_run_version: routing.run_version,
+            }
+          : null;
+      setResumeRequest(dispatchFailed ? retryRequest : null);
+      setStatus(
+        dispatchFailed
+          ? "Routage débloqué, mais la reprise n'a pas pu être lancée."
+          : routing?.status === "decided"
+            ? "Source ajoutée, routage débloqué."
+            : "Source ajoutée ; le routage reste bloqué : écartez ou remplacez les sources restantes.",
+      );
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function retryResume() {
+    if (!resumeRequest) return;
+    setPending(true);
+    setStatus("Relance de la reprise…");
+    try {
+      const result = await redecideMutation.mutateAsync(resumeRequest);
+      const dispatchFailed = result.resume?.status === "dispatch_failed";
+      const routing = result.routing;
+      const nextRequest =
+        routing.decision_id &&
+        routing.decision_hash &&
+        routing.pipeline_generation !== undefined &&
+        routing.run_version !== undefined
+          ? {
+              expected_routing_decision_id: routing.decision_id,
+              expected_decision_hash: routing.decision_hash,
+              expected_pipeline_generation: routing.pipeline_generation,
+              expected_run_version: routing.run_version,
+            }
+          : null;
+      setResumeRequest(dispatchFailed ? nextRequest : null);
+      setStatus(
+        dispatchFailed
+          ? "Routage débloqué, mais la reprise n'a pas pu être lancée."
+          : "La production reprend.",
+      );
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <details>
+      <summary>Ajouter une source de remplacement</summary>
+      <form onSubmit={(event) => void submit(event)}>
+        <label>
+          URL
+          <input
+            required
+            type="url"
+            value={url}
+            onChange={(event) => setUrl(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          Niveau
+          <select
+            value={tier}
+            onChange={(event) => {
+              const nextTier = event.currentTarget.value as SourceTier;
+              setTier(nextTier);
+              if (nextTier === "core") setEditorialRole("primary");
+            }}
+          >
+            <option value="core">CORE</option>
+            <option value="supporting">SUPPORTING</option>
+            <option value="technical">TECHNICAL</option>
+          </select>
+        </label>
+        <label>
+          Rôle éditorial
+          <select
+            disabled={tier === "core"}
+            value={tier === "core" ? "primary" : editorialRole}
+            onChange={(event) =>
+              setEditorialRole(event.currentTarget.value as EditorialRole)
+            }
+          >
+            <option value="primary">PRIMARY</option>
+            <option value="corroboration">CORROBORATION</option>
+            <option value="context">CONTEXT</option>
+            <option value="counter_analysis">COUNTER_ANALYSIS</option>
+          </select>
+        </label>
+        <label>
+          Contenu fourni manuellement
+          <input
+            type="file"
+            accept=".html,.htm,.txt,.md,.pdf,.json"
+            onChange={(event) =>
+              setManualFile(event.currentTarget.files?.[0] ?? null)
+            }
+          />
+        </label>
+        {manualFile ? (
+          <p>
+            {manualFile.name} —{" "}
+            {new Intl.NumberFormat("fr-FR").format(manualFile.size)} octets
+          </p>
+        ) : null}
+        <button type="submit" disabled={pending}>
+          Ajouter la source
+        </button>
+      </form>
+      {status ? <p role="status">{status}</p> : null}
+      {resumeRequest ? (
+        <button
+          type="button"
+          disabled={pending}
+          onClick={() => void retryResume()}
+        >
+          Relancer la reprise
+        </button>
+      ) : null}
+    </details>
+  );
+}

@@ -50,7 +50,11 @@ export function PipelineTab({
   return (
     <>
       <SubjectProduction subjectId={subjectId} editionId={editionId} />
-      <ProductionRoutingDetails routing={production.data?.routing} />
+      <ProductionRoutingDetails
+        routing={production.data?.routing}
+        subjectId={subjectId}
+        productionRunId={production.data?.run_id}
+      />
       {sourceFailure ? (
         <SourceContentPanel
           subjectId={subjectId}
