@@ -18,6 +18,12 @@ const ATTACHMENT_A_URL =
 const ATTACHMENT_B_URL =
   "https://www.whisper.security/attachment-b-live-server.csv";
 
+function fetchInputUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
 function extractionProgress(
   sources: ExtractionProgress["sources"],
 ): ExtractionProgress {
@@ -1026,6 +1032,44 @@ describe("SubjectProduction retry from stage", () => {
 });
 
 describe("SubjectProduction warnings", () => {
+  it("hides a stale supplemental warning when repairs show no current unarchived source", async () => {
+    const staleWarning =
+      "supplemental_collection_failed:url=https://example.test/archived-source";
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/production/repairs")) {
+        return Promise.resolve(
+          Response.json({
+            subject_id: SUBJECT_ID,
+            supplemental_source_issues: [],
+            has_more: false,
+          }),
+        );
+      }
+      if (url.endsWith("/production/runs")) {
+        return Promise.resolve(Response.json([]));
+      }
+      return Promise.resolve(
+        Response.json({ ...status("ready"), warnings: [staleWarning] }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderProduction();
+
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([input]) =>
+          fetchInputUrl(input).endsWith("/production/repairs"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Source supplémentaire non archivée"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it("groups identical generic warning text with occurrence counts", async () => {
     vi.stubGlobal(
       "fetch",

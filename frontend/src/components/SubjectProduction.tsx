@@ -1,6 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import {
+  getSubjectProductionRepairs,
   getSubjectProductionRuns,
   resumeProduction,
   retryProductionStage,
@@ -295,6 +296,12 @@ export function SubjectProduction({
     queryKey: ["production-runs", subjectId],
     queryFn: () => getSubjectProductionRuns(subjectId),
   });
+  const repairs = useQuery({
+    queryKey: ["production-repairs", subjectId],
+    queryFn: () => getSubjectProductionRepairs(subjectId),
+    enabled: Boolean(status),
+    staleTime: 30_000,
+  });
   const [startIdempotencyKey, setStartIdempotencyKey] = useState<string | null>(
     null,
   );
@@ -464,9 +471,25 @@ export function SubjectProduction({
       .map((source) => source.source_url),
   );
   const skippedSources = getSkippedSources(safeExtractionProgress);
+  const currentSupplementalIssues = repairs.data?.supplemental_source_issues;
+  const currentSupplementalUrls =
+    currentSupplementalIssues && repairs.data?.has_more !== true
+      ? new Set(
+          currentSupplementalIssues.flatMap((issue) =>
+            issue.source_url ? [issue.source_url] : [],
+          ),
+        )
+      : null;
   const presentedWarnings = warnings
     .map((warning) =>
       formatProductionWarning(warning, blockingRoutingSourceUrls),
+    )
+    .filter(
+      (warning) =>
+        warning.code !== "supplemental_collection_failed" ||
+        !warning.url ||
+        currentSupplementalUrls === null ||
+        currentSupplementalUrls.has(warning.url),
     )
     .map((warning) => ({
       ...warning,

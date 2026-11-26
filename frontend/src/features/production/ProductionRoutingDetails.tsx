@@ -295,7 +295,7 @@ type RoutingRepairIssue = {
   collection_id: string | null;
   repair_state: string;
   recommended_action: string;
-  source_url?: string;
+  source_url?: string | null;
   rebuild_required?: boolean;
   resolved?: boolean;
 };

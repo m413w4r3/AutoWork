@@ -244,11 +244,13 @@ export interface SubjectProductionRepairIssue {
   collection_id: string | null;
   repair_state: string;
   recommended_action: string;
+  source_url?: string | null;
 }
 
 export interface SubjectProductionRepairs {
   subject_id: string;
   supplemental_source_issues: SubjectProductionRepairIssue[];
+  has_more?: boolean;
 }
 
 export interface RebuildSubjectReferencesResult {
