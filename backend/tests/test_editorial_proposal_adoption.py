@@ -1229,6 +1229,9 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
     )
     original_inventory = harness.inventory_state.value
     if synthesis_rebase:
+        from cti_app.application.editorial_enrichment_diagnostics import (
+            SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS,
+        )
         from cti_app.application.editorial_workspace.service import EditorialWorkspaceService
 
         async with harness.service._enrichment._uow_factory() as old_workspace_uow:
@@ -1236,6 +1239,29 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
                 uow_factory=harness.service._enrichment._uow_factory,
                 artifact_store=harness.world.store,
             ).snapshot_record_in_uow(old_workspace_uow, harness.world.snapshot.subject_id)
+        diagnostic_source_artifact = harness.base
+        diagnostic_source_metadata = {
+            key: diagnostic_source_artifact.metadata[key]
+            for key in SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS
+        }
+        intermediate_metadata = {
+            key: value
+            for key, value in diagnostic_source_artifact.metadata.items()
+            if key not in SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS
+        }
+        intermediate_artifact = replace(
+            diagnostic_source_artifact,
+            id=uuid4(),
+            version=diagnostic_source_artifact.version + 1,
+            metadata={
+                **intermediate_metadata,
+                "revision_rebase": {
+                    "from_artifact_id": str(diagnostic_source_artifact.id)
+                },
+            },
+        )
+        harness.artifacts.artifacts.append(intermediate_artifact)
+        harness.base = intermediate_artifact
         old_synthesis = harness.world.synthesis
         old_synthesis_artifact = harness.world.synthesis_artifact
         revised_synthesis = replace(old_synthesis, title=f"Revised {old_synthesis.title}")
@@ -1295,6 +1321,13 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
             await uow.commit()
         assert revision_artifact is not None and rebased_enrichment is not None
         assert "revision_rebase" in revision_artifact.metadata
+        assert all(
+            revision_artifact.metadata[key] == diagnostic_source_metadata[key]
+            for key in SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS
+        )
+        assert revision_artifact.metadata["revision_rebase"]["from_artifact_id"] == str(
+            intermediate_artifact.id
+        )
         harness.base = revision_artifact
         harness.base_payload = await harness.world.store.read_json(
             revision_artifact.canonical_blob_id

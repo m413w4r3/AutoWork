@@ -14,6 +14,11 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from cti_app.application.editorial_enrichment_diagnostics import (
+    SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS,
+    has_valid_source_figure_diagnostics,
+    verified_source_figure_diagnostics_chain,
+)
 from cti_app.application.editorial_revision_effects import (
     EditorialRevisionEffects,
     EditorialRevisionEffectsError,
@@ -3293,6 +3298,22 @@ class ProductionSynthesisRevisionService:
             )
             return None, None
 
+        if has_valid_source_figure_diagnostics(enrichment_artifact.metadata):
+            diagnostics_source = enrichment_artifact
+        else:
+            diagnostics_chain = await verified_source_figure_diagnostics_chain(
+                uow=uow, base_artifact=enrichment_artifact
+            )
+            diagnostics_source = diagnostics_chain[-1] if diagnostics_chain else None
+        diagnostic_metadata = (
+            {
+                key: diagnostics_source.metadata[key]
+                for key in SOURCE_FIGURE_DIAGNOSTIC_METADATA_KEYS
+            }
+            if diagnostics_source is not None
+            else {}
+        )
+
         rebased_artifact = await self._enrichment_persistence.store_editorial_enrichment_result(
             run_id=context.run.id,
             subject_id=context.snapshot.subject_id,
@@ -3313,6 +3334,7 @@ class ProductionSynthesisRevisionService:
                 str(inventory_hash) if inventory_hash is not None else None
             ),
             metadata_extra={
+                **diagnostic_metadata,
                 "revision_rebase": {
                     "from_artifact_id": str(enrichment_artifact.id),
                     "synthesis_artifact_id": str(synthesis_artifact.id),
