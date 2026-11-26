@@ -164,8 +164,10 @@ export function EditorialConversation({
         }
         reconcile={lifecycle.reconcileState}
         startSession={lifecycle.startSessionState}
+        abandon={lifecycle.abandonState}
         onReconcile={lifecycle.reconcile}
         onStartSession={lifecycle.startNewSession}
+        onAbandon={lifecycle.abandon}
       />
       {lifecycle.threadQuery.data &&
       lifecycle.threadQuery.data.kind !== "unopened" ? (

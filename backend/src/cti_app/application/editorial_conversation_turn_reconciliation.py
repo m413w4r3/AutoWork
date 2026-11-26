@@ -64,10 +64,11 @@ async def reconcile_editorial_turn(
                 turn_id=turn.id,
             )
 
+    relay_resolution: str | None = None
     if run.status is ModelRunStatus.NEEDS_REVIEW:
         # This gateway operation only reads the exact persisted Bridge run.
         # A provider 404 is deliberately left as unknown by the gateway.
-        await service._gateway.reconcile_bridge_submission(run.id)
+        relay_resolution = await service._gateway.reconcile_bridge_submission(run.id)
         async with service._uow_factory() as uow:
             conversation = await uow.model_conversations.get(conversation_id)
             service._ensure_visible(conversation, context_subject_id)
@@ -157,6 +158,12 @@ async def reconcile_editorial_turn(
                     turn_id=turn.id,
                 )
         return EditorialTurnReconciliation(outcome, turn_id=turn.id)
+
+    if relay_resolution == "terminal_no_reply":
+        return EditorialTurnReconciliation(
+            EditorialThreadReconciliationOutcome.SESSION_LOST,
+            turn_id=turn.id,
+        )
 
     return EditorialTurnReconciliation(
         EditorialThreadReconciliationOutcome.STILL_UNKNOWN,

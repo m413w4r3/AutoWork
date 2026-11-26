@@ -67,6 +67,7 @@ from cti_app.integrations.models import (
     OpenAIStructuredAdapter,
     QwenAdapter,
     ResponsesTransport,
+    _responses_result,
     create_coordinated_http_responses_transport,
 )
 from tests.job_support import InMemoryJobUnitOfWorkFactory
@@ -92,6 +93,31 @@ def test_structured_output_capability_is_opt_in() -> None:
         ).capabilities.structured_output
         is False
     )
+
+
+def test_terminal_needs_review_result_never_exposes_unverified_text() -> None:
+    recovered = _responses_result(
+        {
+            "id": "response-terminal-incomplete",
+            "status": "needs_review",
+            "error": {"code": "external_turn_identity_unavailable"},
+            "output_text": "A terminal response that can still be displayed.",
+        },
+        ModelProvider.OPENAI,
+    )
+    empty = _responses_result(
+        {
+            "id": "response-terminal-empty",
+            "status": "needs_review",
+            "error": {"code": "external_turn_identity_unavailable"},
+        },
+        ModelProvider.OPENAI,
+    )
+
+    assert recovered.status is AdapterResultStatus.NEEDS_REVIEW
+    assert recovered.output_text is None
+    assert empty.status is AdapterResultStatus.NEEDS_REVIEW
+    assert empty.output_text is None
 
 
 class SequencedResponsesTransport:

@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
@@ -29,6 +29,7 @@ from cti_app.application.editorial_workspace import EditorialWorkspaceService
 from cti_app.application.model_conversations import ModelConversationService
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.domain.editorial_bridge_generation_slot import BridgeGenerationSlotState
 from cti_app.domain.editorial_thread import (
     EditorialBindingState,
     EditorialBridgeStatus,
@@ -72,6 +73,17 @@ class EditorialThreadTimelineItem:
 
 
 @dataclass(frozen=True, slots=True)
+class EditorialBridgeCapacityHolder:
+    subject_id: UUID
+    thread_id: UUID
+    occurrence_id: UUID
+    acquired_at: datetime
+    held_unknown: bool
+    attention_due_at: datetime | None
+    attention_required: bool
+
+
+@dataclass(frozen=True, slots=True)
 class UnopenedThreadRead:
     kind: Literal["unopened"]
     binding: EditorialThreadBinding
@@ -96,6 +108,7 @@ class OpenThreadRead:
     etag: str
     not_modified: bool = False
     previous_sessions: tuple[int, ...] = ()
+    bridge_capacity_holder: EditorialBridgeCapacityHolder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +141,10 @@ class EditorialThreadService:
         enqueue_job: Callable[[UUID], None] | None = None,
         proposal_service: EditorialProposalService | None = None,
         discussion_context_builder: EditorialDiscussionContextBuilder | None = None,
+        unknown_slot_attention_timeout_seconds: int = 1800,
     ) -> None:
+        if unknown_slot_attention_timeout_seconds < 1:
+            raise ValueError("unknown_slot_attention_timeout_seconds must be positive")
         self._uow_factory = uow_factory
         self._workspace = workspace_service
         self._artifact_store = artifact_store
@@ -136,6 +152,7 @@ class EditorialThreadService:
         self._enqueue_job = enqueue_job
         self._proposal_service = proposal_service
         self._discussion_context_builder = discussion_context_builder
+        self._unknown_slot_attention_timeout_seconds = unknown_slot_attention_timeout_seconds
 
     async def read(
         self,
@@ -202,6 +219,40 @@ class EditorialThreadService:
                 if record is not None
                 else None
             )
+            capacity_holder = None
+            # Only a thread actually queued behind the global gate needs the holder.
+            slot = (
+                await uow.bridge_generation_slots.get()
+                if latest_job is not None
+                and latest_job.state is EditorialThreadJobState.WAITING_FOR_CAPACITY
+                else None
+            )
+            if (
+                slot is not None
+                and slot.state is not BridgeGenerationSlotState.FREE
+                and slot.holder_thread_id is not None
+                and slot.acquired_at is not None
+            ):
+                holder_record = await uow.editorial_threads.get(slot.holder_thread_id)
+                if holder_record is not None:
+                    held_unknown = slot.state is BridgeGenerationSlotState.HELD_UNKNOWN
+                    attention_due_at = (
+                        slot.acquired_at
+                        + timedelta(seconds=self._unknown_slot_attention_timeout_seconds)
+                        if held_unknown
+                        else None
+                    )
+                    capacity_holder = EditorialBridgeCapacityHolder(
+                        subject_id=holder_record.thread.origin.subject_id,
+                        thread_id=holder_record.thread.id,
+                        occurrence_id=holder_record.thread.origin.occurrence_id,
+                        acquired_at=slot.acquired_at,
+                        held_unknown=held_unknown,
+                        attention_due_at=attention_due_at,
+                        attention_required=(
+                            attention_due_at is not None and attention_due_at <= datetime.now(UTC)
+                        ),
+                    )
 
         if record is None:
             unopened_result = UnopenedThreadRead(
@@ -259,6 +310,7 @@ class EditorialThreadService:
             timeline=(),
             etag="",
             previous_sessions=await self._previous_sessions(thread),
+            bridge_capacity_holder=capacity_holder,
         )
 
         open_result = replace(open_result, etag=_read_etag(open_result, after_sequence, events))
@@ -307,6 +359,32 @@ class EditorialThreadService:
             subject_id,
             occurrence_id,
             actor_id=actor_id,
+            idempotency_key=idempotency_key,
+        )
+
+    async def abandon(
+        self,
+        subject_id: UUID,
+        occurrence_id: UUID,
+        *,
+        actor_id: UUID,
+        reason: str,
+        idempotency_key: str,
+    ) -> EditorialThreadReconciliationResult:
+        if self._model_conversations is None:
+            raise EditorialThreadApplicationError("reconciliation_required")
+        return await EditorialThreadReconciliation(
+            uow_factory=self._uow_factory,
+            workspace_service=self._workspace,
+            artifact_store=self._artifact_store,
+            model_conversations=self._model_conversations,
+            proposal_service=self._proposal_service,
+            discussion_context_builder=self._discussion_context_builder,
+        ).abandon(
+            subject_id,
+            occurrence_id,
+            actor_id=actor_id,
+            reason=reason,
             idempotency_key=idempotency_key,
         )
 
@@ -443,6 +521,23 @@ def _read_etag(
         "current": _binding_json(result.current),
         "binding_state": str(getattr(result, "binding_state", "valid")),
         "bridge_status": result.bridge_status.value,
+        "bridge_capacity_holder": (
+            {
+                "subject_id": str(result.bridge_capacity_holder.subject_id),
+                "thread_id": str(result.bridge_capacity_holder.thread_id),
+                "occurrence_id": str(result.bridge_capacity_holder.occurrence_id),
+                "acquired_at": result.bridge_capacity_holder.acquired_at.isoformat(),
+                "held_unknown": result.bridge_capacity_holder.held_unknown,
+                "attention_due_at": (
+                    result.bridge_capacity_holder.attention_due_at.isoformat()
+                    if result.bridge_capacity_holder.attention_due_at is not None
+                    else None
+                ),
+                "attention_required": result.bridge_capacity_holder.attention_required,
+            }
+            if isinstance(result, OpenThreadRead) and result.bridge_capacity_holder is not None
+            else None
+        ),
         "event_sequence": version,
         "after_sequence": after_sequence,
         "events": [

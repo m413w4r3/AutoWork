@@ -1608,7 +1608,8 @@ main:has(> .editorial-route-state) > .app-header {
 }
 
 .editorial-conversation__reconcile,
-.editorial-conversation__new-session {
+.editorial-conversation__new-session,
+.editorial-conversation__abandon {
   min-height: 44px;
   margin-top: 0.5rem;
   padding: 0.55rem 0.85rem;
@@ -1626,10 +1627,33 @@ main:has(> .editorial-route-state) > .app-header {
   background: var(--editorial-brand);
 }
 
+.editorial-conversation__abandon-reason {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.75rem;
+  font-size: 0.82rem;
+}
+
+.editorial-conversation__abandon-reason textarea {
+  min-height: 4rem;
+  padding: 0.5rem;
+  border: 1px solid var(--editorial-control-border);
+  border-radius: 0.35rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-white);
+  font: inherit;
+}
+
+.editorial-conversation__capacity-holder {
+  margin: 0.65rem 0 0;
+  font-size: 0.82rem;
+}
+
 .editorial-conversation__send:disabled,
 .editorial-conversation__propose:disabled,
 .editorial-conversation__reconcile:disabled,
 .editorial-conversation__new-session:disabled,
+.editorial-conversation__abandon:disabled,
 .editorial-conversation__suggestions button:disabled {
   border-color: var(--editorial-control-border);
   color: var(--editorial-muted);
