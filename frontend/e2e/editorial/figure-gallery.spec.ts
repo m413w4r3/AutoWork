@@ -102,6 +102,9 @@ const snapshot: EditorialWorkspaceSnapshot = {
       text: "Paragraphe synthétique utilisé pour ouvrir l’inspecteur.",
       evidence_refs: [
         {
+          source_document_id: "00000000-0000-4000-8000-000000000001",
+          kind: "fact",
+          evidence_key: "a".repeat(64),
           source_title: "Rapport public synthétique",
           passage: "Preuve synthétique.",
         },

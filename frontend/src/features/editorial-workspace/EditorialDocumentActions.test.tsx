@@ -54,7 +54,13 @@ const snapshot: EditorialWorkspaceSnapshot = {
       parent_block_id: headingId,
       position: 2,
       text: "Synthetic paragraph body.",
-      evidence_refs: [{ label: "Synthetic source" }],
+      evidence_refs: [
+        {
+          source_document_id: "44444444-4444-4444-8444-444444444444",
+          kind: "fact",
+          evidence_key: "e".repeat(64),
+        },
+      ],
       chart: null,
       revision_target: { block_id: paragraphId, legacy_target_id: null },
       before_hash: "d".repeat(64),

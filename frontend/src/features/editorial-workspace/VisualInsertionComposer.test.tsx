@@ -35,6 +35,11 @@ const anchor: EditorialWorkspaceBlock = {
       source_title: "Source synthétique",
       passage: "Un fait vérifiable est rapporté.",
     },
+    {
+      ...evidence,
+      source_title: "Source synthétique",
+      passage: "Un fait vérifiable est rapporté.",
+    },
   ],
   table: null,
   chart: null,
@@ -345,8 +350,21 @@ describe("VisualInsertionComposer", () => {
         target: { value: "Confirmé" },
       },
     );
+    const evidenceGroup = screen.getByRole("group", {
+      name: "Preuves ligne 1",
+    });
+    expect(
+      within(evidenceGroup).getAllByRole("checkbox", {
+        name: /Source synthétique — fact/,
+      }),
+    ).toHaveLength(1);
+    expect(
+      within(evidenceGroup).getByText(": Un fait vérifiable est rapporté."),
+    ).toBeVisible();
     fireEvent.click(
-      screen.getByRole("checkbox", { name: /Source synthétique/ }),
+      within(evidenceGroup).getByRole("checkbox", {
+        name: /Source synthétique — fact/,
+      }),
     );
     fireEvent.click(
       screen.getByRole("button", { name: "Ajouter une colonne" }),

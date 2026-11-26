@@ -9,6 +9,7 @@ import type {
   EditorialProposalState,
   EditorialThreadRead,
   EditorialVisualRevisionPatch,
+  EditorialEvidenceReference,
   EditorialWorkspaceBlock,
   EditorialWorkspaceSnapshot,
 } from "../../../src/api/editorialWorkspace";
@@ -56,6 +57,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function recordArray(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+function syntheticEvidence(sourceTitle: string): EditorialEvidenceReference {
+  return {
+    source_document_id: "00000000-0000-4000-8000-000000000001",
+    kind: "fact",
+    evidence_key: "a".repeat(64),
+    source_title: sourceTitle,
+  };
 }
 
 function paragraphNumber(anchorBlockId: string): number | null {
@@ -146,7 +156,7 @@ export class VisualEditorialFixture {
       parent_block_id: null,
       position: 0,
       text: ELEMENT_TITLE[key],
-      evidence_refs: [{ label: `Source de ${ELEMENT_TITLE[key]}` }],
+      evidence_refs: [syntheticEvidence(`Source de ${ELEMENT_TITLE[key]}`)],
       chart: null,
       revision_target: {
         block_id: this.elementBlockId(key),
@@ -267,7 +277,7 @@ export class VisualEditorialFixture {
         parent_block_id: null,
         position: index,
         text: `Paragraphe ${index} du document synthétique.`,
-        evidence_refs: [{ label: `Source du paragraphe ${index}` }],
+        evidence_refs: [syntheticEvidence(`Source du paragraphe ${index}`)],
         chart: null,
         revision_target: {
           block_id: this.paragraphBlockId(index),

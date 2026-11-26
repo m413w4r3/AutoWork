@@ -10,6 +10,11 @@ import {
   type EditorialWorkspaceSnapshot,
 } from "../../api/editorialWorkspace";
 import { BLOCK_KIND_LABELS } from "./blockKindLabels";
+import {
+  evidenceReferenceLabel,
+  evidenceReferencePassage,
+  uniqueEvidenceReferences,
+} from "./evidenceDisplay";
 import { CaptionEditor } from "./CaptionEditor";
 import { InlineTextEditor } from "./InlineTextEditor";
 import type { InlineTextEditorProps } from "./InlineTextEditor";
@@ -385,11 +390,12 @@ function blockContent(
           points={block.chart.points.map((point) => ({
             label: point.label,
             value: point.value,
-            evidence: point.evidence_refs.map((reference) => ({
-              label: `Source ${reference.source_document_id} · ${reference.kind}`,
-              passage: null,
-              detail: `${reference.source_document_id} · ${reference.kind} · ${reference.evidence_key}`,
-            })),
+            evidence: uniqueEvidenceReferences(point.evidence_refs).map(
+              (reference) => ({
+                label: evidenceReferenceLabel(reference),
+                passage: evidenceReferencePassage(reference),
+              }),
+            ),
           }))}
         />
       </section>
@@ -440,12 +446,19 @@ function blockContent(
             >
               <summary>Preuves de la ligne {rowIndex + 1}</summary>
               <ul>
-                {row.evidence_refs.map((reference, referenceIndex) => (
-                  <li key={`${reference.evidence_key}-${referenceIndex}`}>
-                    Source {reference.source_document_id} · {reference.kind} ·{" "}
-                    <code>{reference.evidence_key}</code>
-                  </li>
-                ))}
+                {uniqueEvidenceReferences(row.evidence_refs).map(
+                  (reference) => {
+                    const passage = evidenceReferencePassage(reference);
+                    return (
+                      <li
+                        key={`${reference.source_document_id}:${reference.kind}:${reference.evidence_key}`}
+                      >
+                        <strong>{evidenceReferenceLabel(reference)}</strong>
+                        {passage ? <p>: {passage}</p> : null}
+                      </li>
+                    );
+                  },
+                )}
               </ul>
             </details>
           ) : null,

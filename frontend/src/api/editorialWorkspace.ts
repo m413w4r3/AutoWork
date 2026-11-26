@@ -194,7 +194,7 @@ export interface EditorialWorkspaceBlock {
   parent_block_id: string | null;
   position: number;
   text: string | null;
-  evidence_refs: Record<string, unknown>[];
+  evidence_refs: EditorialEvidenceReference[];
   table?: EditorialWorkspaceTable | null;
   chart: EditorialWorkspaceBarChart | null;
   figure?: EditorialWorkspaceFigure | null;
@@ -509,6 +509,10 @@ export interface EditorialEvidenceReference {
   kind:
     "fact" | "event" | "source_metadata" | "indicator" | "rule" | "uncertainty";
   evidence_key: string;
+  source_title?: string;
+  canonical_url?: string;
+  source_url?: string;
+  passage?: string;
 }
 
 export interface EditorialTableColumn {

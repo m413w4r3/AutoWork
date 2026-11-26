@@ -38,7 +38,22 @@ function block(
     parent_block_id: null,
     position: 0,
     text,
-    evidence_refs: [{ label: "Synthetic source" }],
+    evidence_refs: [
+      {
+        source_document_id: "33333333-3333-4333-8333-333333333333",
+        kind: "fact" as const,
+        evidence_key: "f".repeat(64),
+        source_title: "Synthetic source",
+        passage: "Synthetic evidence quote.",
+      },
+      {
+        source_document_id: "33333333-3333-4333-8333-333333333333",
+        kind: "fact" as const,
+        evidence_key: "f".repeat(64),
+        source_title: "Synthetic source",
+        passage: "Synthetic evidence quote.",
+      },
+    ],
     chart: null,
     revision_target: { block_id: blockId, legacy_target_id: null },
     before_hash: "a".repeat(64),
@@ -175,6 +190,8 @@ describe("EditorialInspector tabs", () => {
     expect(
       screen.getByRole("heading", { name: "Sources et preuves" }),
     ).toBeVisible();
+    expect(screen.getAllByText("Synthetic source — fact")).toHaveLength(1);
+    expect(screen.getByText(": Synthetic evidence quote.")).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "Discussion Bridge" }));
     expect(screen.getByTestId("conversation-panel")).toBeVisible();
   });

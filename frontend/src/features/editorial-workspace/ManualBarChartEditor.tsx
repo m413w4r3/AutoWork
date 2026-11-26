@@ -43,7 +43,6 @@ function previewEvidence(item: AdmittedEvidence): BarChartPreviewEvidence {
   return {
     label: item.label,
     passage: item.passage,
-    detail: `${item.reference.source_document_id} · ${item.reference.kind} · ${item.reference.evidence_key}`,
   };
 }
 
@@ -190,7 +189,7 @@ export function ManualBarChartEditor({
                     />
                     <span>
                       <strong>{item.label}</strong>
-                      {item.passage ? <small>{item.passage}</small> : null}
+                      {item.passage ? <small>: {item.passage}</small> : null}
                     </span>
                   </label>
                 ))

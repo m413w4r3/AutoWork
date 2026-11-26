@@ -35,6 +35,11 @@ const anchor: EditorialWorkspaceBlock = {
       source_title: "Source synthétique",
       passage: "Valeur vérifiable décrite dans la source.",
     },
+    {
+      ...evidence,
+      source_title: "Source synthétique",
+      passage: "Valeur vérifiable décrite dans la source.",
+    },
   ],
   table: null,
   chart: null,
@@ -213,11 +218,23 @@ function fillChart() {
       target: { value: "4" },
     },
   );
-  fireEvent.click(
-    within(screen.getByRole("group", { name: "Preuves du point 1" })).getByRole(
-      "checkbox",
-      { name: /Source synthétique/ },
+  const firstPointEvidence = screen.getByRole("group", {
+    name: "Preuves du point 1",
+  });
+  expect(
+    within(firstPointEvidence).getAllByRole("checkbox", {
+      name: /Source synthétique — fact/,
+    }),
+  ).toHaveLength(1);
+  expect(
+    within(firstPointEvidence).getByText(
+      /Valeur vérifiable décrite dans la source\./,
     ),
+  ).toBeVisible();
+  fireEvent.click(
+    within(firstPointEvidence).getByRole("checkbox", {
+      name: /Source synthétique — fact/,
+    }),
   );
   fireEvent.change(
     screen.getByRole("textbox", { name: "Libellé du point 2" }),
@@ -267,7 +284,7 @@ describe("VisualInsertionComposer bar chart", () => {
     expect(screen.getByRole("button", { name: "Proposer" })).toBeDisabled();
     expect(screen.getByText("Aperçu du graphique")).toBeVisible();
     expect(
-      screen.getAllByText("Valeur vérifiable décrite dans la source."),
+      screen.getAllByText(/Valeur vérifiable décrite dans la source\./),
     ).toHaveLength(2);
 
     fillChart();

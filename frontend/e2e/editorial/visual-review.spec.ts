@@ -250,6 +250,9 @@ function makeSnapshot(
     {
       evidence_refs: [
         {
+          source_document_id: "00000000-0000-4000-8000-000000000001",
+          kind: "fact",
+          evidence_key: "a".repeat(64),
           source_title: "Source synthétique",
           passage: "Passage de démonstration sans donnée réelle.",
         },
