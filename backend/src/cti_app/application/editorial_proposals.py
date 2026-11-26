@@ -4356,7 +4356,7 @@ class EditorialProposalService:
             try:
                 typed_proposal = EditorialEnrichmentProposalV1.model_validate(
                     _parse_editorial_patch_payload(
-                        patch.after, exact_chart_numbers=typed_bar_chart_patch
+                        _after_json_text(patch.after), exact_chart_numbers=typed_bar_chart_patch
                     )
                 )
             except (TypeError, ValueError):
@@ -4692,7 +4692,10 @@ class EditorialProposalService:
         create_source_figure = (
             preparation.operation is TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE
         )
-        raw = _parse_editorial_patch_payload(patch.after, exact_chart_numbers=create_bar_chart)
+        # Bridge replies may wrap AFTER in a fence preceded by a copied "JSON" label.
+        raw = _parse_editorial_patch_payload(
+            _after_json_text(patch.after), exact_chart_numbers=create_bar_chart
+        )
 
         if create_source_figure:
             target = preparation.target
