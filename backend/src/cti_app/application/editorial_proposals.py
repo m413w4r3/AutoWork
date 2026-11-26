@@ -1572,7 +1572,18 @@ def _manual_table_validation_diagnostics(
         preparation.origin is not EditorialProposalOrigin.MANUAL_PATCH
         or preparation.operation is not TargetedEditorialRevisionOperation.CREATE_TABLE
     ):
-        return {"code": code}
+        if error is None:
+            return {"code": code}
+        # Keep the closed validator verdict and origin frame inspectable for
+        # Bridge drafts too (no free text, no CTI content).
+        origin_frame = getattr(error, "frame", None) or _exception_origin_frame(error)
+        details: dict[str, object] = {
+            "code": code,
+            "validator_code": _manual_table_validator_code(error, fallback=code),
+        }
+        if isinstance(origin_frame, str):
+            details["frame"] = origin_frame
+        return details
     table_reason = _manual_table_error_reason(code)
     frame = (
         getattr(error, "frame", None) or _exception_origin_frame(error)

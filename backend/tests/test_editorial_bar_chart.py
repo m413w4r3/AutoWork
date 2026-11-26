@@ -593,6 +593,7 @@ def test_paragraph_enrichment_proposal_pins_follow_synthesis_anchor(
     assert paragraph_enrichment_operations == {
         "create_table",
         "create_bar_chart",
+        "create_diagram",
         "create_source_figure",
     }
     assert resolved_target.target.element_kind is expected_element_kind
@@ -608,7 +609,7 @@ def test_paragraph_enrichment_proposal_pins_follow_synthesis_anchor(
         paragraph_validation_ready=False,
         enrichment_validation_ready=True,
         bar_chart_validation_ready=True,
-    ) == ("create_table", "create_bar_chart")
+    ) == ("create_table", "create_bar_chart", "create_diagram")
 
 
 @pytest.mark.asyncio
