@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
 import zlib
 from collections.abc import AsyncIterator
@@ -31,15 +32,25 @@ from cti_app.application.editorial_figure_catalog import (
 from cti_app.application.editorial_workspace.registry import project_blocks
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.application.production_extraction import extraction_input_hash
 from cti_app.config import Settings
 from cti_app.domain.blobs import BlobDescriptor, BlobRecord
 from cti_app.domain.classification import TLP
 from cti_app.domain.editorial_workspace import bootstrap_block_registry
+from cti_app.domain.production import (
+    ProductionArtifact,
+    ProductionArtifactStage,
+    ProductionArtifactStatus,
+    ProductionRun,
+)
 from cti_app.domain.production_editorial_enrichment import (
     ResolvedSourceFigureV1,
     SourceFigureDecision,
     SourceFigureLocatorV1,
     source_figure_id,
+)
+from cti_app.domain.production_extraction import (
+    production_extraction_to_json,
 )
 from cti_app.infrastructure.blob_storage.filesystem import FilesystemBlobStore
 from cti_app.infrastructure.figure_thumbnails import (
@@ -257,6 +268,108 @@ async def test_figure_proposal_route_builds_real_catalog_without_lifespan(
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "editorial_figure_not_found"
     assert isinstance(app.state.production_artifact_store, ProductionArtifactStore)
+
+
+@pytest.mark.asyncio
+async def test_catalog_accepts_stage_specific_extraction_input_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_publication_builder_v4 import _canonical_inputs
+
+    production_input, _references, extraction, _synthesis = _canonical_inputs()
+    subject_id = production_input.subject_id
+    run_id = production_input.production_run_id
+    blob_id = uuid4()
+    production_input_hash = production_input.input_hash
+    payload = json.dumps(production_extraction_to_json(extraction)).encode("utf-8")
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
+    extraction_artifact = ProductionArtifact(
+        production_run_id=run_id,
+        subject_id=subject_id,
+        stage=ProductionArtifactStage.EXTRACTION,
+        version=1,
+        input_hash=extraction_input_hash(
+            references_corpus_hash=extraction.references_corpus_hash
+        ),
+        status=ProductionArtifactStatus.VERIFIED,
+        canonical_blob_id=blob_id,
+    )
+    assert extraction_artifact.input_hash != production_input_hash
+
+    class _Subjects:
+        async def get(self, value_id: UUID) -> object | None:
+            if value_id != subject_id:
+                return None
+            return SimpleNamespace(id=subject_id, tlp=TLP.CLEAR)
+
+    class _Runs:
+        async def get_current_for_subject(self, value_id: UUID) -> ProductionRun | None:
+            return run if value_id == subject_id else None
+
+    class _InputSnapshots:
+        async def get_by_run(self, value_id: UUID) -> object | None:
+            return production_input if value_id == run_id else None
+
+    class _Artifacts:
+        async def get_current(self, value_id: UUID, stage: str) -> ProductionArtifact | None:
+            if value_id == run_id and stage == ProductionArtifactStage.EXTRACTION.value:
+                return extraction_artifact
+            return None
+
+    class _Documents:
+        async def list_for_subject(self, _subject_id: UUID) -> tuple[object, ...]:
+            return ()
+
+    class _Blobs:
+        async def get(self, value_id: UUID) -> BlobRecord | None:
+            return blob if value_id == blob_id else None
+
+    class _ArtifactStore:
+        async def read_bytes(self, value_id: UUID, *, max_bytes: int | None = None) -> bytes:
+            assert value_id == blob_id
+            assert max_bytes is None or len(payload) <= max_bytes
+            return payload
+
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=production_input.edition_id,
+        id=run_id,
+    )
+    blob = BlobRecord(
+        descriptor=BlobDescriptor(
+            sha256=payload_sha256,
+            size=len(payload),
+            mime_type="application/json",
+            logical_bucket="figure-catalog-test",
+        ),
+        id=blob_id,
+    )
+    uow = SimpleNamespace(
+        subjects=_Subjects(),
+        production_runs=_Runs(),
+        production_input_snapshots=_InputSnapshots(),
+        production_artifacts=_Artifacts(),
+        source_documents=_Documents(),
+        source_collections=SimpleNamespace(),
+        blobs=_Blobs(),
+    )
+
+    @asynccontextmanager
+    async def uow_factory() -> AsyncIterator[UnitOfWork]:
+        yield cast(UnitOfWork, uow)
+
+    async def access_policy(*_args: object, **_kwargs: object) -> object:
+        return SimpleNamespace(effective_tlp=TLP.CLEAR)
+
+    monkeypatch.setattr(
+        editorial_figure_catalog_module, "build_synthesis_access_policy", access_policy
+    )
+    service = EditorialFigureCatalogService(
+        uow_factory=cast(UnitOfWorkFactory, uow_factory),
+        artifact_store=cast(ProductionArtifactStore, _ArtifactStore()),
+    )
+
+    assert await service._load_current(subject_id, use_cache=False) == ()
 
 
 def test_opaque_figure_id_is_scoped_to_subject_and_current_run() -> None:
