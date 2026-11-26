@@ -665,7 +665,10 @@ export function SubjectProduction({
           </a>
           {routing?.status === "needs_review" &&
           issueCode === "publication_routing_needs_review" ? (
-            <a href="#production-routing-card">Corriger les sources ↓</a>
+            <>
+              {" · "}
+              <a href="#production-routing-card">Corriger les sources ↓</a>
+            </>
           ) : null}
         </div>
       )}
