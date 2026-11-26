@@ -13,6 +13,7 @@ from cti_app.application.editorial_conversation_turns import (
     EditorialDiscussionContext,
     EditorialDiscussionObjective,
     EditorialParagraphEvidenceContext,
+    bound_editorial_discussion_history,
 )
 from cti_app.application.editorial_thread_common import decode_thread_request
 from cti_app.application.editorial_threads import EditorialThreadApplicationError
@@ -687,6 +688,9 @@ class EditorialDiscussionContextBuilder:
         section_title = base.section_title
         target_text = base.block_text
         adjacent = base.adjacent_paragraphs
+        bounded_history = bound_editorial_discussion_history(
+            tuple((item.speaker, item.text) for item in history)
+        )
         access_policy = base.access_policy
         current_subject_tlp = base.current_subject_tlp
         admitted_payloads = list(base.admitted_evidence)
@@ -709,7 +713,7 @@ class EditorialDiscussionContextBuilder:
             "block_text": target_text,
             "adjacent_paragraphs": adjacent,
             "admitted_evidence": admitted_payloads,
-            "history": [(item.speaker, item.text) for item in history],
+            "history": bounded_history,
             "evidence_pack_hash": evidence_hash,
             "access_policy_hash": synthesis_access_policy_hash(access_policy),
             "current_subject_tlp": current_subject_tlp.value,
@@ -760,7 +764,7 @@ class EditorialDiscussionContextBuilder:
                 json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 for item in admitted_payloads
             ),
-            history=tuple((item.speaker, item.text) for item in history),
+            history=bounded_history,
             evidence_pack_hash=evidence_hash,
             context_sha256=context_sha256,
             effective_tlp=effective_tlp,

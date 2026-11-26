@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
@@ -19,6 +20,12 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from cti_app.api import editorial_workspace as editorial_workspace_api
 from cti_app.application.diagnostics import DiagnosticsLog
 from cti_app.application.editorial_bridge_gate import EditorialBridgeGate
+from cti_app.application.editorial_conversation_turns import (
+    MAX_EDITORIAL_HISTORY_CHARS,
+    MAX_EDITORIAL_HISTORY_MESSAGES,
+    bound_editorial_discussion_history,
+)
+from cti_app.application.editorial_synthesis.patch_validation import parse_wire_patch_strict
 from cti_app.application.editorial_thread_common import encode_thread_request
 from cti_app.application.editorial_thread_job_completion import (
     EditorialThreadJobCompletion,
@@ -86,7 +93,7 @@ from cti_app.domain.model_runs import (
 from cti_app.domain.production import ProductionArtifactStage, ProductionArtifactStatus
 from cti_app.domain.production_extraction import production_extraction_to_json
 from cti_app.domain.production_synthesis import extraction_evidence_refs_v1
-from cti_app.integrations.models import BridgeTransportError
+from cti_app.integrations.models import BridgeTransportError, OpenAIResearchAdapter
 from cti_app.workers.editorial_threads import EditorialThreadWorker
 from tests.test_model_conversations import _build_service, _ScriptedBridgeAdapter
 from tests.test_production_synthesis_application import (
@@ -2689,6 +2696,7 @@ async def test_message_context_is_rebuilt_and_policy_checked_before_gateway() ->
     assert context.evidence_pack_hash != NO_EVIDENCE_PACK_HASH
     assert len(context.context_sha256) == 64
     assert context.effective_tlp is TLP.CLEAR
+    assert model_conversations.add_arguments["stateless_external"] is True
     assert model_conversations.source_docs.requested
     assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
 
@@ -2721,6 +2729,36 @@ async def test_message_context_keeps_a_bridge_reply_that_matches_the_request_env
     context = model_conversations.add_arguments["editorial_context"]
     assert isinstance(context, EditorialDiscussionContext)
     assert context.history[-1] == ("Bridge", bridge_reply.decode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_worker_continues_statelessly_without_parent_external_turn_identity() -> None:
+    worker, repository, _store, model_conversations, _message = make_worker_runtime()
+    conversation_id = model_conversations.conversation.id
+    parent = ModelConversationTurn(
+        conversation_id=conversation_id,
+        sequence=1,
+        model_run_id=uuid4(),
+        input_blob_reference="blob://prior-input",
+        input_sha256="a" * 64,
+        output_blob_reference="blob://prior-output",
+        output_sha256="b" * 64,
+        idempotency_key="prior-stateless-turn",
+        correlation_id="prior-stateless-turn-correlation",
+        status=ConversationTurnStatus.SUCCEEDED,
+        external_turn_id=None,
+    )
+    model_conversations.conversation.head_turn_id = parent.id
+    model_conversations.uow.turns[parent.id] = parent
+    job_id = next(iter(repository.jobs))
+
+    await worker.process(job_id)
+
+    assert model_conversations.add_calls == 1
+    assert model_conversations.add_arguments is not None
+    assert model_conversations.add_arguments["mode"] is ConversationMode.CONTINUE
+    assert model_conversations.add_arguments["stateless_external"] is True
+    assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
 
 
 @pytest.mark.asyncio
@@ -3196,7 +3234,7 @@ def test_editorial_prompt_encodes_all_untrusted_fields_inside_nonce_envelope() -
     end_marker = f"<<<END_EDITORIAL_DATA:{nonce}>>>"
     payload = prompt.split(start_marker, 1)[1].split(end_marker, 1)[0].strip()
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "6"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "7"
     assert prompt.count(marker) == 1
     assert prompt.count("<<<END_EDITORIAL_DATA:") == 1
     assert "\nPREUVES ADMISES:" not in prompt
@@ -3211,7 +3249,7 @@ def test_editorial_prompt_encodes_all_untrusted_fields_inside_nonce_envelope() -
     }
 
 
-def make_private_model_conversation(tmp_path: Path, adapter: _ScriptedBridgeAdapter):
+def make_private_model_conversation(tmp_path: Path, adapter: Any):
     subject_id, thread_id, conversation_id = uuid4(), uuid4(), uuid4()
     origin = EditorialThreadBinding(
         subject_id=subject_id,
@@ -3234,7 +3272,9 @@ def make_private_model_conversation(tmp_path: Path, adapter: _ScriptedBridgeAdap
             EditorialThreadRecord(thread, ()) if requested_id == thread_id else None
         )
     )
-    service, state = _build_service(adapter, tmp_path, known_subject_ids={subject_id})
+    service, state = _build_service(  # type: ignore[arg-type]
+        adapter, tmp_path, known_subject_ids={subject_id}
+    )
     state.conversations[conversation_id] = ModelConversation(
         id=conversation_id,
         provider=ModelProvider.OPENAI,
@@ -3277,6 +3317,94 @@ def editorial_message_arguments(subject_id: UUID, thread_id: UUID, context):
         "editorial_objective": EditorialDiscussionObjective.MESSAGE,
         "editorial_context": context,
     }
+
+
+@pytest.mark.asyncio
+async def test_editorial_stateless_turn_payloads_omit_conversation_and_bound_history(
+    tmp_path: Path,
+) -> None:
+    class RecordingResponsesTransport:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, Any]] = []
+
+        async def create(
+            self,
+            payload: dict[str, Any],
+            *,
+            idempotency_key: str | None = None,
+            timeout_seconds: float | None = None,
+            bridge_external_effect_binding=None,
+        ) -> dict[str, Any]:
+            del idempotency_key, timeout_seconds, bridge_external_effect_binding
+            self.payloads.append(payload)
+            return {
+                "id": f"stateless-response-{len(self.payloads)}",
+                "status": "completed",
+                "model": "chatgpt-web",
+                "output_text": f"Stateless reply {len(self.payloads)}.",
+            }
+
+        async def retrieve(self, response_id: str) -> dict[str, Any]:
+            raise AssertionError(f"Unexpected response retrieval: {response_id}")
+
+    transport = RecordingResponsesTransport()
+    adapter = OpenAIResearchAdapter(transport, model="chatgpt-web")
+    service, state, subject_id, thread_id, conversation_id, context = (
+        make_private_model_conversation(tmp_path, adapter)
+    )
+    first_arguments = editorial_message_arguments(subject_id, thread_id, context)
+    first_arguments.update(
+        stateless_external=True,
+        idempotency_key="editorial-stateless-first-key",
+        correlation_id="editorial-stateless-first-correlation",
+    )
+
+    first = await service.add_turn(conversation_id, **first_arguments)
+
+    history = tuple(
+        (f"speaker-{index}", f"history-{index}:" + "x" * 1_000)
+        for index in range(MAX_EDITORIAL_HISTORY_MESSAGES + 4)
+    )
+    expected_history = bound_editorial_discussion_history(history)
+    assert len(expected_history) <= MAX_EDITORIAL_HISTORY_MESSAGES
+    assert sum(len(text) for _speaker, text in expected_history) <= MAX_EDITORIAL_HISTORY_CHARS
+    assert expected_history[-1] == history[-1]
+    assert len(expected_history) < len(history)
+
+    followup_arguments = editorial_message_arguments(
+        subject_id,
+        thread_id,
+        replace(context, history=history),
+    )
+    followup_arguments.update(
+        mode=ConversationMode.CONTINUE,
+        stateless_external=True,
+        idempotency_key="editorial-stateless-followup-key",
+        correlation_id="editorial-stateless-followup-correlation",
+    )
+    followup = await service.add_turn(conversation_id, **followup_arguments)
+
+    assert first.status is ConversationTurnStatus.SUCCEEDED
+    assert first.external_turn_id is None
+    assert followup.status is ConversationTurnStatus.SUCCEEDED
+    assert followup.external_turn_id is None
+    assert followup.parent_turn_id == first.id
+    assert state.conversations[conversation_id].head_turn_id == followup.id
+    assert len(transport.payloads) == 2
+    assert all("conversation" not in payload for payload in transport.payloads)
+    assert all("bridge_profile" not in payload for payload in transport.payloads)
+    assert all("bridge_ui_model" not in payload for payload in transport.payloads)
+
+    def prompt_data(payload: dict[str, Any]) -> dict[str, Any]:
+        prompt = payload["input"][0]["content"]
+        start = prompt.index(">>>\n") + len(">>>\n")
+        end = prompt.index("\n<<<END_EDITORIAL_DATA:", start)
+        return json.loads(prompt[start:end])
+
+    assert prompt_data(transport.payloads[0])["history"] == []
+    assert prompt_data(transport.payloads[1])["history"] == [
+        {"speaker": speaker, "text": text} for speaker, text in expected_history
+    ]
 
 
 @pytest.mark.asyncio
@@ -3497,7 +3625,7 @@ async def test_worker_replay_attaches_durable_model_output_and_closes_job(
     completed_turn = state.turns[running_turn.id]
     assert completed_turn.status is ConversationTurnStatus.SUCCEEDED
     assert completed_turn.output_blob_reference == succeeded_run.output_references[0]
-    assert completed_turn.external_turn_id == "bridge-turn-1"
+    assert completed_turn.external_turn_id is None
     assert len(adapter.calls) == 1
     assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
     reply = next(
@@ -3510,6 +3638,102 @@ async def test_worker_replay_attaches_durable_model_output_and_closes_job(
     assert artifact_store.payloads[reply.payload_blob_ref] == (
         b"Recovered worker reply after durable ModelRun success"
     )
+
+
+@pytest.mark.asyncio
+async def test_completed_stateless_proposal_reply_is_adopted_and_parsed(tmp_path: Path) -> None:
+    worker, repository, _artifact_store, _fake_conversations, _message = make_worker_runtime(
+        objective=EditorialDiscussionObjective.PROPOSAL
+    )
+    thread = repository.record.thread
+    assert thread.model_conversation_id is not None
+    job_id = next(iter(repository.jobs))
+    prepared = await worker._context_builder.prepare_job(job_id)
+    proposal_context = prepared.context
+    assert proposal_context.proposal_target_path is not None
+    assert proposal_context.proposal_before_hash is not None
+    assert proposal_context.proposal_base_sha256 is not None
+    assert proposal_context.proposal_operations
+    operation = proposal_context.proposal_operations[0]
+    proposal_reply = (
+        f"@@ TARGET @@\n{proposal_context.proposal_target_path}\n"
+        f"@@ ACTION @@\n{operation}\n"
+        f"@@ BASE_ARTIFACT_HASH @@\n{proposal_context.proposal_base_sha256}\n"
+        f"@@ BEFORE_HASH @@\n{proposal_context.proposal_before_hash}\n"
+        "@@ AFTER @@\nTitre proposé depuis une réponse stateless\n"
+        "@@ RATIONALE @@\nReformulation proposée\n@@ END @@"
+    )
+
+    class RecordingResponsesTransport:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, Any]] = []
+
+        async def create(self, payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            self.payloads.append(payload)
+            return {
+                "id": "stateless-editorial-proposal-response",
+                "status": "completed",
+                "model": "chatgpt-web",
+                "output_text": proposal_reply,
+            }
+
+        async def retrieve(self, response_id: str) -> dict[str, Any]:
+            raise AssertionError(f"Unexpected response retrieval: {response_id}")
+
+    transport = RecordingResponsesTransport()
+    adapter = OpenAIResearchAdapter(transport, model="chatgpt-web")
+    service, state = _build_service(  # type: ignore[arg-type]
+        adapter, tmp_path, known_subject_ids={thread.origin.subject_id}
+    )
+    state.conversations[thread.model_conversation_id] = ModelConversation(
+        id=thread.model_conversation_id,
+        provider=ModelProvider.OPENAI,
+        transport=ConversationTransport.CHATGPT_BRIDGE,
+        purpose=ConversationPurpose.EDITORIAL_DISCUSSION,
+        title="Synthetic editorial discussion",
+        subject_id=thread.origin.subject_id,
+    )
+    base_uow_factory = service._uow_factory
+
+    def editorial_uow_factory():
+        uow = base_uow_factory()
+        uow.editorial_threads = repository
+        uow.bridge_generation_slots = repository.bridge_generation_slots
+        return uow
+
+    service._uow_factory = editorial_uow_factory
+    worker._model_conversations = service
+    worker._bridge_gate = EditorialBridgeGate(editorial_uow_factory)
+    parsed_proposals: list[tuple[str, str, str]] = []
+
+    class ProposalService:
+        async def prepare_thread_turn(self, **values):
+            parsed = parse_wire_patch_strict(values["raw_response"])
+            assert parsed.target == proposal_context.proposal_target_path
+            assert parsed.action.value == operation
+            parsed_proposals.append(
+                (parsed.target, parsed.action.value, parsed.after)
+            )
+            return SimpleNamespace(state="proposed")
+
+    worker._proposal_service = ProposalService()
+
+    await worker.process(job_id)
+
+    turn = next(iter(state.turns.values()))
+    run = state.model_runs[turn.model_run_id]
+    assert turn.status is ConversationTurnStatus.SUCCEEDED
+    assert turn.external_turn_id is None
+    assert run.status is ModelRunStatus.SUCCEEDED
+    assert parsed_proposals == [
+        (
+            proposal_context.proposal_target_path,
+            operation,
+            "Titre proposé depuis une réponse stateless",
+        )
+    ]
+    assert "conversation" not in transport.payloads[0]
+    assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
 
 
 @pytest.mark.asyncio
