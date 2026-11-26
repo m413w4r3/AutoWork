@@ -998,6 +998,19 @@ def build_source_evidence_document(
     return SourceEvidenceDocument(parsed_text=parsed.text)
 
 
+def has_unreadable_source_text_omission(
+    extraction: ProductionExtractionV1, canonical_url: str
+) -> bool:
+    """Whether this extraction omitted this exact URL because archived text was unreadable."""
+
+    return any(
+        omission.canonical_url == canonical_url
+        and omission.reason is ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED
+        and omission.error_code == ExtractionFailureCode.SOURCE_TEXT_UNREADABLE.value
+        for omission in extraction.omitted_sources
+    )
+
+
 def _detected_mime_type(mime_type: str | None) -> DetectedMimeType:
     if mime_type:
         try:

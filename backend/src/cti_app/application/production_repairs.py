@@ -43,6 +43,7 @@ from cti_app.application.production_editorial_enrichment import (
 from cti_app.application.production_extraction import (
     MAX_ARCHIVED_SOURCE_BYTES,
     extraction_compatibility_view,
+    has_unreadable_source_text_omission,
 )
 from cti_app.application.production_normalization import canonical_indicator_key
 from cti_app.application.production_parsers import (
@@ -1208,6 +1209,8 @@ class SourceExtractionFailureIssue:
     observed_artifact_id: UUID
     observed_artifact_version: int
     observed_pipeline_generation: int
+    collection_id: UUID | None = None
+    content_replaceable: bool = False
     effective_decision: ProductionRepairDecision | None = None
     subject_id: UUID | None = None
     criticality_policy_version: str = PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION
@@ -2085,6 +2088,23 @@ class ProductionRepairIssueService:
             extraction_by_run = await _current_artifacts_by_run(
                 uow, edition_id, ProductionArtifactStage.EXTRACTION.value, current_runs
             )
+            collection_repository = getattr(uow, "source_collections", None)
+            collections_by_subject: dict[UUID, tuple[Any, ...]] = {}
+            bulk_collections = getattr(collection_repository, "list_for_subjects", None)
+            if callable(bulk_collections):
+                for collection in await bulk_collections(
+                    tuple(run.subject_id for run in current_runs)
+                ):
+                    collections_by_subject.setdefault(collection.subject_id, ())
+                    collections_by_subject[collection.subject_id] = (
+                        *collections_by_subject[collection.subject_id],
+                        collection,
+                    )
+            elif collection_repository is not None:
+                for current_subject_id in {run.subject_id for run in current_runs}:
+                    collections_by_subject[current_subject_id] = tuple(
+                        await collection_repository.list_for_subject(current_subject_id)
+                    )
             decisions = await _effective_decisions_for_reader(uow, edition_id, subject_id)
 
         decisions_by_key = {
@@ -2129,6 +2149,9 @@ class ProductionRepairIssueService:
                 if corpus is not None
                 else {}
             )
+            collections_by_url: dict[str, Any] = {}
+            for collection in collections_by_subject.get(run.subject_id, ()):
+                collections_by_url.setdefault(str(collection.canonical_url), collection)
 
             for omission in extraction.omitted_sources:
                 if (
@@ -2138,6 +2161,17 @@ class ProductionRepairIssueService:
                 ):
                     continue
                 source = sources_by_url.get(omission.canonical_url)
+                collection = collections_by_url.get(omission.canonical_url)
+                content_replaceable = bool(
+                    _enum_value(extraction_artifact.status)
+                    == ProductionArtifactStatus.VERIFIED.value
+                    and getattr(extraction_artifact, "production_run_id", run.id) == run.id
+                    and extraction.subject_id == run.subject_id
+                    and collection is not None
+                    and _is_archived_collection(collection)
+                    and getattr(collection, "source_document_id", None) is not None
+                    and has_unreadable_source_text_omission(extraction, omission.canonical_url)
+                )
                 if source is None or corpus is None:
                     criticality = ProductionSourceCriticality.CRITICAL
                     criticality_reason = ProductionSourceCriticalityReason.COVERAGE_UNKNOWN
@@ -2191,6 +2225,8 @@ class ProductionRepairIssueService:
                         observed_artifact_id=extraction_artifact.id,
                         observed_artifact_version=extraction_artifact.version,
                         observed_pipeline_generation=run.pipeline_generation,
+                        collection_id=(collection.id if collection is not None else None),
+                        content_replaceable=content_replaceable,
                         effective_decision=_decision_for_current_source_issue(
                             decisions_by_key.get((run.subject_id, repair_key)),
                             run,

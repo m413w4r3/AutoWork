@@ -4,10 +4,13 @@ import asyncio
 import calendar
 import gzip
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -60,6 +63,18 @@ from cti_app.domain.discovery_cumulative import (
 )
 from cti_app.domain.editions import Edition
 from cti_app.domain.entities import Subject
+from cti_app.domain.production import ProductionArtifactStage, ProductionArtifactStatus
+from cti_app.domain.production_extraction import (
+    EXTRACTION_PROFILE_POLICY_VERSION,
+    ExtractionProfile,
+    ExtractionReuseState,
+    ProductionExtractionOmissionReason,
+    ProductionExtractionOmissionV1,
+    ProductionExtractionV1,
+    ProductionSourceExtractionV1,
+    production_extraction_to_json,
+)
+from cti_app.domain.production_references import ProductionReferenceKind, ProductionReferenceTier
 from cti_app.domain.selection import SubjectDiscoveryOrigin
 from cti_app.infrastructure.blob_storage.filesystem import FilesystemBlobStore
 from tests.collection_support import (
@@ -304,6 +319,35 @@ def service(
         SafeHttpCollector(transport, Resolver()),
         FilesystemBlobStore(root),
     )
+
+
+class CurrentExtractionFactory:
+    """Attach mutable current-run artifacts to the collection test UOW."""
+
+    def __init__(self, base: InMemoryCollectionUnitOfWorkFactory) -> None:
+        self.base = base
+        self.current_run: SimpleNamespace | None = None
+        self.current_artifact: SimpleNamespace | None = None
+
+    def __call__(self) -> object:
+        uow = self.base()
+        uow.production_runs = SimpleNamespace(get_current_for_subject=self._current_run_for_subject)
+        uow.production_artifacts = SimpleNamespace(get_current=self._current_artifact_for_run)
+        return uow
+
+    async def _current_run_for_subject(self, subject_id: UUID) -> SimpleNamespace | None:
+        if self.current_run is None or self.current_run.subject_id != subject_id:
+            return None
+        return self.current_run
+
+    async def _current_artifact_for_run(self, run_id: UUID, stage: str) -> SimpleNamespace | None:
+        if (
+            self.current_artifact is None
+            or self.current_artifact.production_run_id != run_id
+            or stage != ProductionArtifactStage.EXTRACTION.value
+        ):
+            return None
+        return self.current_artifact
 
 
 async def _run_one_attempt(
@@ -604,6 +648,145 @@ async def test_manual_content_refuses_an_already_archived_source(tmp_path: Path)
             declared_mime_type="text/html",
             actor_id="analyst-1",
         )
+
+
+@pytest.mark.parametrize(
+    ("failure_code", "artifact_status", "expected_replaceable"),
+    (
+        (None, None, False),
+        (
+            "extraction_source_output_invalid",
+            ProductionArtifactStatus.VERIFIED,
+            False,
+        ),
+        (
+            "extraction_source_text_unreadable",
+            ProductionArtifactStatus.STALE,
+            False,
+        ),
+        (
+            "extraction_source_text_unreadable",
+            ProductionArtifactStatus.VERIFIED,
+            True,
+        ),
+    ),
+)
+async def test_manual_content_replaces_only_currently_omitted_unreadable_archive(
+    tmp_path: Path,
+    failure_code: str | None,
+    artifact_status: ProductionArtifactStatus | None,
+    expected_replaceable: bool,
+) -> None:
+    base = InMemoryCollectionUnitOfWorkFactory()
+    subject = selected_subject(base, ("https://one.example/report",))
+    factory = CurrentExtractionFactory(base)
+    app = SubjectCollectionService(
+        factory,
+        SafeHttpCollector(Transport([]), Resolver()),
+        FilesystemBlobStore(tmp_path / "blobs"),
+    )
+    source = (await app.initialize(subject.id))[0]
+    original, _receipt = cast(
+        tuple[SourceCollection, ManualArchiveReceipt],
+        await app.archive_manual_content(
+            source.id,
+            content=HTML,
+            declared_mime_type="text/html",
+            actor_id="analyst-1",
+            return_receipt=True,
+        ),
+    )
+    old_document_id = original.source_document_id
+    assert old_document_id is not None
+
+    if failure_code is not None:
+        run_id = uuid4()
+        factory.current_run = SimpleNamespace(id=run_id, subject_id=subject.id)
+        extraction = ProductionExtractionV1(
+            schema_version=1,
+            subject_id=subject.id,
+            production_input_hash="a" * 64,
+            references_corpus_hash="b" * 64,
+            profile_policy_version=EXTRACTION_PROFILE_POLICY_VERSION,
+            sources=(
+                ProductionSourceExtractionV1(
+                    source_document_id=uuid4(),
+                    canonical_url="https://other.example/report",
+                    content_sha256="c" * 64,
+                    tier=ProductionReferenceTier.SUPPORTING,
+                    kind=ProductionReferenceKind.PUBLICATION,
+                    role=SourceRole.INDEPENDENT,
+                    profile=ExtractionProfile.IOC_RULES,
+                    checkpoint_id=uuid4(),
+                    reuse_state=ExtractionReuseState.FRESH,
+                    facts=(),
+                    events=(),
+                    indicators=(),
+                    rules=(),
+                    uncertainties=(),
+                ),
+            ),
+            omitted_sources=(
+                ProductionExtractionOmissionV1(
+                    canonical_url=source.canonical_url,
+                    tier=ProductionReferenceTier.SUPPORTING,
+                    collection_state=CollectionState.ARCHIVED,
+                    reason=ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED,
+                    error_code=failure_code,
+                ),
+            ),
+            warnings=(),
+        )
+        payload = json.dumps(production_extraction_to_json(extraction)).encode("utf-8")
+        artifact_blob = await app._catalog.ingest(
+            BytesIO(payload),
+            logical_bucket="production-artifacts-canonical",
+            mime_type="application/json",
+        )
+        factory.current_artifact = SimpleNamespace(
+            id=uuid4(),
+            production_run_id=run_id,
+            stage=ProductionArtifactStage.EXTRACTION,
+            status=artifact_status,
+            canonical_blob_id=artifact_blob.id,
+        )
+
+    replacement = b"<html><body>Readable analyst supplied report.</body></html>"
+    if expected_replaceable:
+        archived, _receipt = cast(
+            tuple[SourceCollection, ManualArchiveReceipt],
+            await app.archive_manual_content(
+                source.id,
+                content=replacement,
+                declared_mime_type="text/html",
+                actor_id="analyst-2",
+                return_receipt=True,
+            ),
+        )
+        assert archived.source_document_id != old_document_id
+        assert old_document_id in base.documents
+        replacement_event = next(
+            event
+            for event in reversed(base.provenance)
+            if event.event_type == "source.archived_manually"
+            and event.payload.get("source_document_id") == str(archived.source_document_id)
+        )
+        assert replacement_event.payload["replaced_source_document_id"] == str(old_document_id)
+        assert replacement_event.payload["replaced_unreadable_archive"] is True
+        assert replacement_event.payload["replacement_reason"] == (
+            "extraction_source_text_unreadable"
+        )
+        assert replacement_event.payload["replacement_authorization_artifact_id"] == str(
+            factory.current_artifact.id
+        )
+    else:
+        with pytest.raises(ManualContentAlreadyArchivedError, match="source_already_archived"):
+            await app.archive_manual_content(
+                source.id,
+                content=replacement,
+                declared_mime_type="text/html",
+                actor_id="analyst-2",
+            )
 
 
 async def test_completed_source_relaunch_is_idempotent(tmp_path: Path) -> None:

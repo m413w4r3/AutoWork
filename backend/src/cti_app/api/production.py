@@ -1106,6 +1106,8 @@ def _source_extraction_failure_issue_view(issue: Any) -> dict[str, Any]:
         "source_title": issue.source_title,
         "source_url": issue.source_url,
         "publisher": issue.publisher,
+        "collection_id": str(issue.collection_id) if issue.collection_id is not None else None,
+        "content_replaceable": bool(issue.content_replaceable),
         "failure_code": issue.failure_code,
         "extraction_warnings": list(issue.extraction_warnings),
         "source_criticality": issue.source_criticality.value,
