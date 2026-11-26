@@ -7,11 +7,12 @@ import hashlib
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
 
+from cti_app.application import production_routing as production_routing_app
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_extraction import (
     ExtractionExecutionStatus,
@@ -26,6 +27,7 @@ from cti_app.application.production_source_additions import (
     SourceAdditionConflictError,
     SourceAdditionPromotionBlockedError,
     SourceAdditionRefusalCode,
+    SourceAdditionResult,
     SourceAdditionService,
     _merge_additive_extraction,
     _rebase_relevance_projection,
@@ -41,6 +43,7 @@ from cti_app.domain.collection import (
     SourceOriginKind,
 )
 from cti_app.domain.discovery import SourceRole
+from cti_app.domain.jobs import Job, JobEvent, JobStatus
 from cti_app.domain.production import (
     EXTRACTION_PROFILE_POLICY_VERSION,
     ExtractionProfile,
@@ -251,6 +254,72 @@ class _ArchiveUow:
         return self._document_row
 
 
+class _InlineJobRepository:
+    def __init__(self) -> None:
+        self.jobs: dict[UUID, Job] = {}
+        self.by_key: dict[str, UUID] = {}
+
+    async def add_if_absent(self, job: Job) -> bool:
+        if job.idempotency_key in self.by_key:
+            return False
+        self.jobs[job.id] = job
+        self.by_key[job.idempotency_key] = job.id
+        return True
+
+    async def get_by_idempotency_key(self, key: str) -> Job | None:
+        job_id = self.by_key.get(key)
+        return self.jobs.get(job_id) if job_id is not None else None
+
+    async def get_for_update(self, job_id: UUID) -> Job | None:
+        return self.jobs.get(job_id)
+
+    async def save(self, job: Job) -> None:
+        self.jobs[job.id] = job
+
+
+class _InlineJobEventRepository:
+    def __init__(self) -> None:
+        self.events: list[JobEvent] = []
+
+    async def append(self, event: JobEvent) -> None:
+        self.events.append(event)
+
+
+class _InlineJobUow(_ArchiveUow):
+    def __init__(
+        self,
+        run: ProductionRun,
+        collection: SourceCollection,
+        document: object,
+    ) -> None:
+        super().__init__(run, collection, document)
+        self.jobs = _InlineJobRepository()
+        self.job_events = _InlineJobEventRepository()
+        self.commits = 0
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class _OperatorCollectionService:
+    def __init__(self, collection: SourceCollection, document: object) -> None:
+        self.collection = collection
+        self.document = document
+        self.policy_snapshot = SimpleNamespace(id="policy-v1")
+        self.job_ids: list[UUID] = []
+
+    async def ensure_supplemental_source(self, _subject_id: UUID, _source: object):
+        return self.collection
+
+    async def archive_one(self, _collection_id: UUID, job_id: UUID) -> CollectionState:
+        self.job_ids.append(job_id)
+        self.collection.state = CollectionState.ARCHIVED
+        self.collection.failure_reason_code = None
+        self.collection.source_document_id = self.document.id
+        self.collection.fetch_policy_snapshot_id = "policy-v1"
+        return CollectionState.ARCHIVED
+
+
 def _service(
     uow_factory: object,
     collection_service: object | None = None,
@@ -262,6 +331,127 @@ def _service(
         extraction_service=None,  # type: ignore[arg-type]
         artifact_store=artifact_store,  # type: ignore[arg-type]
     )
+
+
+def _operator_acquire_scenario():
+    subject_id = uuid4()
+    request_id = uuid4()
+    run = ProductionRun(
+        subject_id=subject_id,
+        edition_id=uuid4(),
+        status=ProductionRunStatus.READY,
+        current_stage=ProductionStage.ASSEMBLY,
+        research_date=date(2026, 8, 1),
+    )
+    addition = SourceAdditionV1(
+        addition_id=uuid4(),
+        request_id=request_id,
+        production_run_id=run.id,
+        subject_id=subject_id,
+        state=SourceAdditionState.SELECTED,
+        origin=SourceAdditionOrigin.OPERATOR_URL,
+        canonical_url="https://example.test/added",
+        selection_criterion="Adds current-case evidence",
+        selection_criterion_version="criterion-v1",
+        selected_by="analyst@example.test",
+    )
+    collection = SourceCollection(
+        subject_id=subject_id,
+        edition_id=run.edition_id,
+        requested_url=addition.canonical_url,
+        canonical_url=addition.canonical_url,
+        proposed_role=SourceRole.UNKNOWN,
+        origin_kind=SourceOriginKind.REFERENCE_RESEARCH,
+        state=CollectionState.FAILED_RETRYABLE,
+        source_tlp=TLP.AMBER,
+        do_not_submit=False,
+        external_llm_allowed=True,
+    )
+    document = SimpleNamespace(
+        id=uuid4(),
+        subject_id=subject_id,
+        final_url=addition.canonical_url,
+        title="Operator source",
+        publisher="Example publisher",
+        published_at=date(2026, 7, 31),
+        tlp=TLP.AMBER,
+        do_not_submit=False,
+        external_llm_allowed=True,
+        encoded_sha256="a" * 64,
+        decoded_sha256="b" * 64,
+    )
+    collection_service = _OperatorCollectionService(collection, document)
+    uow = _InlineJobUow(run, collection, document)
+    service = _service(_Factory(uow), collection_service)
+    entry = SourceAdditionJournalEntryV1(addition=addition, version=1)
+    service._latest_entry = lambda *_args: _async_value(entry)
+    service._load_run = lambda *_args: _async_value(run)
+
+    async def save_transition(**kwargs: Any) -> SourceAdditionJournalEntryV1:
+        return SourceAdditionJournalEntryV1(addition=kwargs["addition"], version=2)
+
+    async def prepare_prospective(**kwargs: Any) -> SourceAdditionResult:
+        saved_entry = kwargs["entry"]
+        return SourceAdditionResult(addition=saved_entry.addition)
+
+    service._save_transition = save_transition
+    service._prepare_prospective = prepare_prospective
+    return service, addition, collection, collection_service, uow
+
+
+@pytest.mark.asyncio
+async def test_operator_source_acquire_creates_and_reuses_a_durable_collection_job() -> None:
+    service, addition, collection, collection_service, uow = _operator_acquire_scenario()
+
+    result = await service.acquire(
+        production_run_id=addition.production_run_id,
+        request_id=addition.request_id,
+        url=addition.canonical_url,
+    )
+
+    assert result.addition.state is SourceAdditionState.ARCHIVED
+    assert len(uow.jobs.jobs) == 1
+    job = next(iter(uow.jobs.jobs.values()))
+    assert collection_service.job_ids == [job.id]
+    assert job.aggregate_type == "source_collection"
+    assert job.aggregate_id == collection.id
+    assert job.status is JobStatus.SUCCEEDED
+    assert uow.commits == 3
+    assert [event.event_type for event in uow.job_events.events] == [
+        "job.submitted",
+        "job.started",
+        "job.succeeded",
+    ]
+
+    collection.state = CollectionState.FAILED_RETRYABLE
+    replay = await service.acquire(
+        production_run_id=addition.production_run_id,
+        request_id=addition.request_id,
+        url=addition.canonical_url,
+    )
+
+    assert replay.addition.state is SourceAdditionState.ARCHIVED
+    assert len(uow.jobs.jobs) == 1
+    assert collection_service.job_ids == [job.id, job.id]
+    assert uow.jobs.jobs[job.id].status is JobStatus.SUCCEEDED
+
+
+@pytest.mark.asyncio
+async def test_operator_source_acquire_keeps_an_explicit_job_id_unchanged() -> None:
+    service, addition, _collection, collection_service, uow = _operator_acquire_scenario()
+    explicit_job_id = uuid4()
+
+    result = await service.acquire(
+        production_run_id=addition.production_run_id,
+        request_id=addition.request_id,
+        url=addition.canonical_url,
+        job_id=explicit_job_id,
+    )
+
+    assert result.addition.state is SourceAdditionState.ARCHIVED
+    assert collection_service.job_ids == [explicit_job_id]
+    assert uow.jobs.jobs == {}
+    assert uow.job_events.events == []
 
 
 def _ready_addition(
@@ -421,6 +611,227 @@ def test_intent_url_is_canonical_and_selection_replay_is_idempotent() -> None:
     asyncio.run(exercise())
     entries = next(iter(uow.production_source_additions.rows.values()))
     assert [entry.version for entry in entries] == [1, 2]
+
+
+def test_source_addition_candidate_can_be_core_primary_for_a_replacement() -> None:
+    run = ProductionRun(
+        subject_id=uuid4(),
+        edition_id=uuid4(),
+        status=ProductionRunStatus.READY,
+        current_stage=ProductionStage.ASSEMBLY,
+    )
+    uow = _JournalUow(run)
+    service = _service(_Factory(uow))
+    request_id = uuid4()
+
+    async def exercise() -> SourceAdditionV1:
+        candidate = await service.record_candidate(
+            production_run_id=run.id,
+            request_id=request_id,
+            url="https://replacement.example/report",
+            origin=SourceAdditionOrigin.OPERATOR_URL,
+            kind=ProductionReferenceKind.PUBLICATION,
+            tier=ProductionReferenceTier.CORE,
+            role=SourceRole.PRIMARY,
+            editorial_role=ProductionEditorialRole.PRIMARY,
+        )
+        replay = await service.record_candidate(
+            production_run_id=run.id,
+            request_id=request_id,
+            url="https://replacement.example/report",
+            origin=SourceAdditionOrigin.OPERATOR_URL,
+            kind=ProductionReferenceKind.PUBLICATION,
+            tier=ProductionReferenceTier.CORE,
+            role=SourceRole.PRIMARY,
+            editorial_role=ProductionEditorialRole.PRIMARY,
+        )
+        assert replay == candidate
+        return cast(SourceAdditionV1, candidate)
+
+    candidate = asyncio.run(exercise())
+    assert candidate.kind is ProductionReferenceKind.PUBLICATION
+    assert candidate.tier is ProductionReferenceTier.CORE
+    assert candidate.role is SourceRole.PRIMARY
+    assert candidate.editorial_role is ProductionEditorialRole.PRIMARY
+
+
+@pytest.mark.asyncio
+async def test_route_promotion_appends_fenced_references_extraction_and_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run, _snapshot_value, corpus, entry, base_artifacts, store = _promotion_scenario()
+    factory = _TransactionFactory(run, entry, base_artifacts, _snapshot_value)
+    service = _service(factory, artifact_store=store)
+    service._read_references = lambda _artifact: _async_value(corpus)
+    service._critical_source_blockers = lambda *_args: _async_value(())
+    service._effective_repair_decisions = lambda *_args: _async_value(())
+    routing_calls: list[UUID] = []
+
+    async def decide_route(**kwargs):
+        routing_calls.append(kwargs["run"].id)
+        return SimpleNamespace(
+            decision_id=uuid4(),
+            decision_hash="d" * 64,
+            status=SimpleNamespace(value="decided"),
+        )
+
+    monkeypatch.setattr(production_routing_app, "decide_production_routing_in_uow", decide_route)
+    plan = entry.promotion_plan
+    assert plan is not None
+    fences = {
+        fence.stage: (fence.artifact_id, fence.canonical_sha256) for fence in plan.base_artifacts
+    }
+
+    promoted, route = await service.promote_for_routing(
+        production_run_id=run.id,
+        request_id=entry.addition.request_id,
+        expected_pipeline_generation=run.pipeline_generation,
+        expected_base_artifacts=fences,
+        manifest_hash=plan.source_additions_hash,
+    )
+    assert not promoted.already_promoted
+    assert {artifact.stage for artifact in promoted.artifacts} == {
+        ProductionArtifactStage.REFERENCES,
+        ProductionArtifactStage.EXTRACTION,
+        ProductionArtifactStage.RELEVANCE_PROJECTION,
+    }
+    assert route.status.value == "decided"
+    assert len(routing_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_route_promotion_replay_is_idempotent_and_stale_base_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run, snapshot, corpus, entry, base_artifacts, store = _promotion_scenario()
+    factory = _TransactionFactory(run, entry, base_artifacts, snapshot)
+    service = _service(factory, artifact_store=store)
+    service._read_references = lambda _artifact: _async_value(corpus)
+    service._critical_source_blockers = lambda *_args: _async_value(())
+    service._effective_repair_decisions = lambda *_args: _async_value(())
+    routing_calls: list[UUID] = []
+
+    async def decide_route(**kwargs):
+        routing_calls.append(kwargs["run"].id)
+        return SimpleNamespace(
+            decision_id=uuid4(),
+            decision_hash="d" * 64,
+            status=SimpleNamespace(value="decided"),
+        )
+
+    monkeypatch.setattr(production_routing_app, "decide_production_routing_in_uow", decide_route)
+    plan = entry.promotion_plan
+    assert plan is not None
+    fences = {
+        fence.stage: (fence.artifact_id, fence.canonical_sha256) for fence in plan.base_artifacts
+    }
+    first, _route = await service.promote_for_routing(
+        production_run_id=run.id,
+        request_id=entry.addition.request_id,
+        expected_pipeline_generation=run.pipeline_generation,
+        expected_base_artifacts=fences,
+        manifest_hash=plan.source_additions_hash,
+    )
+    assert not first.already_promoted
+    assert len(routing_calls) == 1
+
+    run.status = ProductionRunStatus.RUNNING
+    run.current_stage = ProductionStage.RELEVANCE_PROJECTION
+    run.version += 1
+    replay, _route = await service.promote_for_routing(
+        production_run_id=run.id,
+        request_id=entry.addition.request_id,
+        expected_pipeline_generation=run.pipeline_generation,
+        expected_base_artifacts=fences,
+        manifest_hash=plan.source_additions_hash,
+    )
+    assert replay.already_promoted
+    assert len(routing_calls) == 2
+
+    stale_fences = dict(fences)
+    first_stage = next(iter(stale_fences))
+    stale_fences[first_stage] = (uuid4(), stale_fences[first_stage][1])
+    with pytest.raises(SourceAdditionConflictError, match="base_artifact_mismatch"):
+        await service.promote_for_routing(
+            production_run_id=run.id,
+            request_id=entry.addition.request_id,
+            expected_pipeline_generation=run.pipeline_generation,
+            expected_base_artifacts=stale_fences,
+            manifest_hash=plan.source_additions_hash,
+        )
+    assert len(routing_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_route_promotion_rejects_first_promotion_after_resume_as_409() -> None:
+    run, snapshot, _corpus, entry, base_artifacts, store = _promotion_scenario()
+    run.status = ProductionRunStatus.RUNNING
+    factory = _TransactionFactory(run, entry, base_artifacts, snapshot)
+    service = _service(factory, artifact_store=store)
+    plan = entry.promotion_plan
+    assert plan is not None
+    fences = {
+        fence.stage: (fence.artifact_id, fence.canonical_sha256) for fence in plan.base_artifacts
+    }
+
+    with pytest.raises(SourceAdditionConflictError, match="source_addition_fence_conflict"):
+        await service.promote_for_routing(
+            production_run_id=run.id,
+            request_id=entry.addition.request_id,
+            expected_pipeline_generation=run.pipeline_generation,
+            expected_base_artifacts=fences,
+            manifest_hash=plan.source_additions_hash,
+        )
+
+    assert factory.committed_artifacts == list(base_artifacts)
+
+
+@pytest.mark.asyncio
+async def test_acquire_ready_replay_returns_plan_only_when_request_is_fully_ready() -> None:
+    run, _snapshot, _corpus, entry, _base_artifacts, _store = _promotion_scenario()
+    request_id = entry.addition.request_id
+    assert entry.promotion_plan is not None
+    ready_uow = _JournalUow(run)
+    await ready_uow.production_source_additions.append(entry)
+    ready_factory = _Factory(ready_uow)
+    ready_service = _service(ready_factory)
+    ready_service._latest_entry = lambda *_args: _async_value(entry)
+
+    ready_result = await ready_service.acquire(
+        production_run_id=run.id,
+        request_id=request_id,
+        url=entry.addition.canonical_url,
+    )
+
+    assert ready_result.promotion_plan == entry.promotion_plan
+    assert len(ready_result.promotion_plan.base_artifacts) == 3
+    assert ready_result.promotion_plan.source_additions_hash == source_additions_hash(
+        (entry.addition,)
+    )
+
+    selected_addition = replace(
+        entry.addition,
+        addition_id=uuid4(),
+        canonical_url="https://example.test/not-ready",
+        final_url="https://example.test/not-ready",
+        state=SourceAdditionState.SELECTED,
+    )
+    partial_uow = _JournalUow(run)
+    await partial_uow.production_source_additions.append(entry)
+    await partial_uow.production_source_additions.append(
+        SourceAdditionJournalEntryV1(addition=selected_addition, version=1)
+    )
+    partial_factory = _Factory(partial_uow)
+    partial_service = _service(partial_factory)
+    partial_service._latest_entry = lambda *_args: _async_value(entry)
+
+    partial_result = await partial_service.acquire(
+        production_run_id=run.id,
+        request_id=request_id,
+        url=entry.addition.canonical_url,
+    )
+
+    assert partial_result.promotion_plan is None
 
 
 def test_bounded_editorial_resource_proposal_becomes_candidate_not_evidence() -> None:

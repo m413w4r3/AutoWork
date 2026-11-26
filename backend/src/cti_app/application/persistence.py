@@ -1628,6 +1628,7 @@ class EditionProductionBatchItemRepository(Protocol):
 
 class ProductionUnitOfWork(Protocol):
     jobs: JobRepository
+    job_events: JobEventRepository
     publication_renders: PublicationRenderRepository
     model_runs: ModelRunRepository
     editions: EditionRepository

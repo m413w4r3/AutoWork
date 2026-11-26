@@ -5,6 +5,34 @@ Statut : accepté — 2026-11-05 (amende ADR-0006 sur les points ci-dessous)
 La décision du point 4 sur le saut de `EDITORIAL_ENRICHMENT` pour BRIEF est
 amendée par ADR-0009; consulter cette décision pour le pipeline courant.
 
+### Amendement — dispositions humaines sur les sources — accepté, 2026-11-25
+
+Une décision de routage reste déterministe à partir des artifacts canoniques
+actuels et peut aussi prendre en compte une disposition humaine de source
+uniquement lorsque cette disposition correspond à une issue Q1/Q2 courante et
+exacte. `continue_without_source` exige une raison d'analyste et les mêmes
+identités de run, génération, artifact observé, source, code d'échec et version
+de la politique de criticité. Cette disposition ne modifie ni les artifacts ni
+la criticité calculée; elle lève seulement le blocage de cette source dans le
+routage. Aucune correspondance par URL d'affichage ni dérogation générale au
+routage n'est permise.
+
+Le diagnostic JSONB immuable conserve la clé de réparation, les fences de
+l'observation et, quand la décision est consommée, l'identité de la décision,
+l'acteur, la raison et `human_waiver_path=consumed_by_routing`. Ces champs font
+partie des hashes de décision. La politique correspondante est
+`subject-publication-routing-v6-source-disposition-v1`. Ils restent dans le
+JSONB existant, sans migration.
+
+La re-décision relit les artifacts et décisions effectifs actuels puis append
+et adopte sous CAS sur l'identité/hash de la décision attendue, la génération
+et la version du run. Une décision historique, y compris une décision v2
+`critical_source_missing`, sert uniquement de fence de départ : son diagnostic
+n'est pas réutilisé pour la nouvelle décision. Si le nouveau routage décide
+ARTICLE ou BRIEF après un arrêt de revue dû au routage, le run reprend à
+`RELEVANCE_PROJECTION` dans la même génération, après validation des fences de
+batch, afin de conserver les fences des décisions humaines.
+
 ## Contexte
 
 ADR-0006 fait de V4 le contrat unique, rejette un branchement « brève » et fige

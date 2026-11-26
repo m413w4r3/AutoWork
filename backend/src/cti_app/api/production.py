@@ -38,7 +38,12 @@ from cti_app.application.jobs import (
     JobDispatcher,
     JobService,
 )
-from cti_app.application.persistence import UnitOfWorkFactory
+from cti_app.application.persistence import (
+    ProductionRoutingDecisionConflictError,
+    StaleProductionRoutingGenerationError,
+    StaleProductionRunVersionError,
+    UnitOfWorkFactory,
+)
 from cti_app.application.production_artifact_resolver import current_publication_artifact
 from cti_app.application.production_artifact_store import ProductionReuseStorageUnavailableError
 from cti_app.application.production_editorial_enrichment import (
@@ -103,10 +108,15 @@ from cti_app.application.production_resume import (
     plan_production_resume,
 )
 from cti_app.application.production_review_recovery import ReviewRecoveryConflictError
-from cti_app.application.production_routing import get_adopted_production_routing_decision
+from cti_app.application.production_routing import (
+    ProductionRoutingRedecisionConflictError,
+    get_adopted_production_routing_decision,
+    redecide_production_routing,
+)
 from cti_app.application.production_source_additions import (
     SourceAdditionConflictError,
     SourceAdditionError,
+    SourceAdditionPromotionBlockedError,
     SourceAdditionService,
 )
 from cti_app.application.production_stage_status import (
@@ -183,15 +193,21 @@ from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionTransportError,
 )
 from cti_app.domain.production_pipeline import production_artifact_stages
-from cti_app.domain.production_references import ProductionReferenceKind
+from cti_app.domain.production_references import (
+    ProductionEditorialRole,
+    ProductionReferenceKind,
+    ProductionReferenceTier,
+)
 from cti_app.domain.production_routing import (
     RoutingHumanWaiverPath,
     RoutingReasonCode,
     RoutingRemainingControlCode,
     RoutingStatus,
+    RoutingWaiverUnavailableReason,
 )
 from cti_app.domain.production_source_additions import (
     SourceAdditionOrigin,
+    promotion_plan_to_json,
     source_addition_to_json,
 )
 from cti_app.domain.publication import is_publication_ioc_artifact_type
@@ -389,7 +405,9 @@ class SourceAdditionCandidateRequest(BaseModel):
     publisher: StrictStr | None = None
     published_at: date | None = None
     kind: ProductionReferenceKind = ProductionReferenceKind.TECHNICAL_RESOURCE
+    tier: ProductionReferenceTier | None = None
     role: SourceRole = SourceRole.UNKNOWN
+    editorial_role: ProductionEditorialRole = ProductionEditorialRole.CONTEXT
     extraction_intent: SourceAdditionExtractionIntent = (
         SourceAdditionExtractionIntent.INDICATORS_ONLY
     )
@@ -415,6 +433,43 @@ class SourceAdditionAcquireRequest(BaseModel):
     manual_content_base64: StrictStr | None = None
     declared_mime_type: StrictStr | None = None
     final_url: StrictStr | None = None
+
+
+class SourceAdditionBaseArtifactFenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stage: Literal["references", "extraction", "relevance_projection"]
+    artifact_id: UUID
+    canonical_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SourceAdditionPromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    production_run_id: UUID
+    request_id: UUID
+    expected_pipeline_generation: StrictInt = Field(ge=0)
+    base_artifacts: list[SourceAdditionBaseArtifactFenceRequest] = Field(min_length=3, max_length=3)
+    manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def require_all_base_stages_once(self) -> SourceAdditionPromotionRequest:
+        if {item.stage for item in self.base_artifacts} != {
+            "references",
+            "extraction",
+            "relevance_projection",
+        }:
+            raise ValueError("source_addition_base_artifact_fences_incomplete")
+        return self
+
+
+class ProductionRoutingRedecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_routing_decision_id: UUID
+    expected_decision_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_pipeline_generation: StrictInt = Field(ge=0)
+    expected_run_version: StrictInt = Field(ge=1)
 
 
 class TargetedEditorialRevisionResponse(BaseModel):
@@ -607,6 +662,14 @@ class ProductionRoutingSourceView(BaseModel):
     acquisition_method: str | None = None
     collection_state: str | None = None
     error_code: str | None = None
+    repair_key: str | None = None
+    observed_artifact_id: UUID | None = None
+    observed_pipeline_generation: int | None = None
+    expected_effective_decision_id: UUID | None = None
+    repair_decision_id: UUID | None = None
+    repair_decision_actor_id: str | None = None
+    repair_decision_reason: str | None = None
+    waiver_unavailable_reason: RoutingWaiverUnavailableReason | None = None
     remaining_control_code: str = RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED.value
     human_waiver_path: str = RoutingHumanWaiverPath.NOT_CONSUMED_BY_ROUTING.value
 
@@ -618,6 +681,10 @@ class ProductionRoutingView(BaseModel):
     """The current persisted route and its verification inputs for one run."""
 
     status: Literal["decided", "needs_review", "not_yet"]
+    decision_id: UUID | None = None
+    decision_hash: str | None = None
+    pipeline_generation: int = 0
+    run_version: int = 0
     publication_kind: PublicationKind | None
     reason_code: RoutingReasonCode | None
     policy_version: str | None
@@ -1246,9 +1313,14 @@ def _run_view(run: ProductionRun, edition_id: UUID, *, job_id: UUID | None) -> d
 
 def _not_yet_production_routing_view(
     extraction_state: ProductionRoutingExtractionState = "not_yet",
+    *,
+    pipeline_generation: int = 0,
+    run_version: int = 0,
 ) -> ProductionRoutingView:
     return ProductionRoutingView(
         status="not_yet",
+        pipeline_generation=pipeline_generation,
+        run_version=run_version,
         publication_kind=None,
         reason_code=None,
         policy_version=None,
@@ -1293,10 +1365,18 @@ async def _production_routing_view(uow: Any, run: ProductionRun) -> ProductionRo
             decision = await get_decision(run.routing_decision_id)
 
     if decision is None:
-        return _not_yet_production_routing_view(extraction_state)
+        return _not_yet_production_routing_view(
+            extraction_state,
+            pipeline_generation=run.pipeline_generation,
+            run_version=run.version,
+        )
 
     return ProductionRoutingView(
         status=("decided" if decision.status is RoutingStatus.DECIDED else "needs_review"),
+        decision_id=getattr(decision, "decision_id", None),
+        decision_hash=getattr(decision, "decision_hash", None),
+        pipeline_generation=getattr(decision, "pipeline_generation", run.pipeline_generation),
+        run_version=run.version,
         publication_kind=decision.publication_kind,
         reason_code=decision.reason_code,
         policy_version=decision.policy_version,
@@ -1317,6 +1397,26 @@ async def _production_routing_view(uow: Any, run: ProductionRun) -> ProductionRo
                 acquisition_method=_enum_value(diagnostic.acquisition_method),
                 collection_state=_enum_value(diagnostic.omission_collection_state),
                 error_code=diagnostic.omission_error_code,
+                repair_key=getattr(diagnostic, "repair_key", None),
+                observed_artifact_id=getattr(diagnostic, "observed_artifact_id", None),
+                observed_pipeline_generation=getattr(
+                    diagnostic, "observed_pipeline_generation", None
+                ),
+                expected_effective_decision_id=getattr(
+                    diagnostic, "expected_effective_decision_id", None
+                ),
+                repair_decision_id=getattr(diagnostic, "repair_decision_id", None),
+                repair_decision_actor_id=getattr(diagnostic, "repair_decision_actor_id", None),
+                repair_decision_reason=getattr(diagnostic, "repair_decision_reason", None),
+                waiver_unavailable_reason=getattr(
+                    diagnostic,
+                    "waiver_unavailable_reason",
+                    (
+                        RoutingWaiverUnavailableReason.NO_CURRENT_REPAIR_ISSUE
+                        if getattr(diagnostic.criticality, "value", None) == "critical"
+                        else None
+                    ),
+                ),
                 remaining_control_code=diagnostic.remaining_control_code.value,
                 human_waiver_path=diagnostic.human_waiver_path.value,
             )
@@ -2873,6 +2973,187 @@ async def apply_subject_production_repairs(
     return response
 
 
+async def _resume_routing_blocked_run(
+    request: Request,
+    *,
+    run_id: UUID,
+    decision: Any,
+    expected_generation: int,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Continue a route-blocked run on its existing generation when routing clears."""
+    uow_factory, jobs, dispatcher = _runtime(request)
+    async with uow_factory() as uow:
+        current = await uow.production_runs.get(run_id)
+        blocked_for_routing = (
+            current is not None
+            and current.status is ProductionRunStatus.NEEDS_REVIEW
+            and current.error_code == "publication_routing_needs_review"
+        )
+        recovering_dispatch = (
+            current is not None
+            and current.status is ProductionRunStatus.RUNNING
+            and current.current_stage is ProductionStage.RELEVANCE_PROJECTION
+            and current.error_code is None
+            and current.routing_decision_id == decision.decision_id
+        )
+    if (
+        current is None
+        or not (blocked_for_routing or recovering_dispatch)
+        or decision.status is not RoutingStatus.DECIDED
+    ):
+        return False, None
+    try:
+        resumed_run = await SubjectProductionService(uow_factory).resume_after_routing_decision(
+            run_id,
+            expected_decision_id=decision.decision_id,
+            expected_decision_hash=decision.decision_hash,
+            expected_pipeline_generation=expected_generation,
+            expected_run_version=current.version,
+        )
+    except (ReviewRecoveryConflictError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": str(getattr(exc, "reason", None) or exc)},
+        ) from exc
+
+    stage = resumed_run.current_stage
+    parameters = ProductionStageParameters(
+        run_id=resumed_run.id,
+        expected_stage=stage.value,
+        pipeline_generation=resumed_run.pipeline_generation,
+    )
+    idempotency_key = f"production-routing-resume-{resumed_run.id}-{decision.decision_id}"
+    try:
+        try:
+            job = await jobs.submit(
+                kind=stage_job_kind(stage),
+                aggregate_type="subject",
+                aggregate_id=resumed_run.subject_id,
+                idempotency_key=idempotency_key,
+                correlation_id=get_correlation_id(),
+                input_parameters=parameters.model_dump(mode="json"),
+                max_attempts=PRODUCTION_STAGE_MAX_ATTEMPTS,
+                actor_id=await _actor_id(request),
+            )
+        except DuplicateJobError as exc:
+            job = await jobs.get(exc.existing_job_id)
+        if job.status not in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
+            await dispatcher.dispatch(
+                job.id,
+                delay_ms=_production_pacing(request).model_delay_ms(stage),
+            )
+        return True, {
+            "status": job.status.value,
+            "stage": stage.value,
+            "pipeline_generation": resumed_run.pipeline_generation,
+            "job_id": str(job.id),
+        }
+    except Exception as exc:
+        return True, {
+            "status": "dispatch_failed",
+            "stage": stage.value,
+            "pipeline_generation": resumed_run.pipeline_generation,
+            "code": str(getattr(exc, "code", None) or type(exc).__name__),
+        }
+
+
+@router.post("/subjects/{subject_id}/production/routing/redecide")
+async def redecide_subject_production_routing(
+    subject_id: UUID,
+    payload: ProductionRoutingRedecisionRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Recompute routing from current artifacts and audited source decisions."""
+    uow_factory, _, _ = _runtime(request)
+    recovery_decision: Any | None = None
+    async with uow_factory() as uow:
+        run = await uow.production_runs.get_current_for_subject(subject_id)
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "production_run_not_found"},
+            )
+        run_id = run.id
+        generation = run.pipeline_generation
+        should_resume = (
+            run.status is ProductionRunStatus.NEEDS_REVIEW
+            and run.error_code == "publication_routing_needs_review"
+        )
+        should_recover_dispatch = (
+            run.status is ProductionRunStatus.RUNNING
+            and run.current_stage is ProductionStage.RELEVANCE_PROJECTION
+            and run.error_code is None
+            and run.routing_decision_id == payload.expected_routing_decision_id
+            and run.pipeline_generation == payload.expected_pipeline_generation
+            and run.version == payload.expected_run_version
+        )
+        if should_recover_dispatch:
+            candidate = await uow.production_routing_decisions.get(
+                payload.expected_routing_decision_id
+            )
+            if (
+                candidate is not None
+                and candidate.production_run_id == run.id
+                and candidate.pipeline_generation == run.pipeline_generation
+                and candidate.decision_hash == payload.expected_decision_hash
+                and candidate.status is RoutingStatus.DECIDED
+                and candidate.publication_kind is not None
+            ):
+                recovery_decision = candidate
+            else:
+                should_recover_dispatch = False
+
+    if recovery_decision is not None:
+        decision = recovery_decision
+    else:
+        try:
+            decision = await redecide_production_routing(
+                uow_factory=uow_factory,
+                artifact_store=request.app.state.production_artifact_store,
+                production_run_id=run_id,
+                expected_routing_decision_id=payload.expected_routing_decision_id,
+                expected_decision_hash=payload.expected_decision_hash,
+                expected_pipeline_generation=payload.expected_pipeline_generation,
+                expected_run_version=payload.expected_run_version,
+            )
+        except (
+            ProductionRoutingRedecisionConflictError,
+            StaleProductionRoutingGenerationError,
+            StaleProductionRunVersionError,
+            ProductionRoutingDecisionConflictError,
+        ) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "production_routing_redecision_stale"},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": str(exc) or "production_routing_redecision_conflict"},
+            ) from exc
+
+    resumed, resume = (
+        await _resume_routing_blocked_run(
+            request,
+            run_id=run_id,
+            decision=decision,
+            expected_generation=generation,
+        )
+        if should_resume or should_recover_dispatch
+        else (False, None)
+    )
+
+    async with uow_factory() as uow:
+        current = await uow.production_runs.get(run_id)
+        if current is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "production_routing_run_missing_after_decision"},
+            )
+        routing = await _production_routing_view(uow, current)
+    return {"routing": routing.model_dump(mode="json"), "resumed": resumed, "resume": resume}
+
+
 @router.post("/subjects/{subject_id}/production/retry")
 async def retry_production_stage(
     subject_id: UUID,
@@ -3554,7 +3835,9 @@ async def record_source_addition_candidate(
             publisher=payload.publisher,
             published_at=payload.published_at,
             kind=payload.kind,
+            tier=payload.tier,
             role=payload.role,
+            editorial_role=payload.editorial_role,
             extraction_intent=payload.extraction_intent,
         )
     except SourceAdditionConflictError as exc:
@@ -3637,6 +3920,7 @@ async def acquire_source_addition(
         "addition": source_addition_to_json(result.addition),
         "model_calls": result.model_calls,
         "reused_checkpoints": result.reused_checkpoints,
+        "promotion_plan": promotion_plan_to_json(result.promotion_plan),
         "refusal": (
             {
                 "code": result.refusal.code.value,
@@ -3651,6 +3935,111 @@ async def acquire_source_addition(
             if result.refusal is not None
             else None
         ),
+    }
+
+
+@router.post("/subjects/{subject_id}/production/source-additions/promote")
+async def promote_source_additions_for_routing(
+    subject_id: UUID,
+    payload: SourceAdditionPromotionRequest,
+    request: Request,
+) -> dict[str, Any]:
+    await _require_current_source_addition_run(request, subject_id, payload.production_run_id)
+    uow_factory = request.app.state.uow_factory
+    async with uow_factory() as uow:
+        initial = await uow.production_runs.get_current_for_subject(subject_id)
+        if initial is None or initial.id != payload.production_run_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "source_addition_run_not_current"},
+            )
+        should_resume = (
+            initial.status is ProductionRunStatus.NEEDS_REVIEW
+            and initial.error_code == "publication_routing_needs_review"
+        )
+
+    expected_base_artifacts = {
+        ProductionArtifactStage(item.stage): (item.artifact_id, item.canonical_sha256)
+        for item in payload.base_artifacts
+    }
+    try:
+        promoted, decision = await _production_source_addition_service(request).promote_for_routing(
+            production_run_id=payload.production_run_id,
+            request_id=payload.request_id,
+            expected_pipeline_generation=payload.expected_pipeline_generation,
+            expected_base_artifacts=expected_base_artifacts,
+            manifest_hash=payload.manifest_hash,
+        )
+    except SourceAdditionPromotionBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": exc.code,
+                "blockers": [
+                    {
+                        "repair_key": item.repair_key or None,
+                        "criticality": item.criticality.value,
+                        "criticality_reason": item.criticality_reason.value,
+                        "failure_code": item.failure_code,
+                    }
+                    for item in exc.blockers
+                ],
+            },
+        ) from exc
+    except SourceAdditionConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except (SourceAdditionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": str(exc) or "source_addition_promotion_invalid"},
+        ) from exc
+
+    resumed, resume = (
+        await _resume_routing_blocked_run(
+            request,
+            run_id=payload.production_run_id,
+            decision=decision,
+            expected_generation=payload.expected_pipeline_generation,
+        )
+        if should_resume
+        else (False, None)
+    )
+    plan = promoted.promotion_plan
+    if plan is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "source_addition_promotion_plan_missing"},
+        )
+    projected_by_stage = {item.stage: item for item in plan.projected_artifacts}
+    async with uow_factory() as uow:
+        current = await uow.production_runs.get(payload.production_run_id)
+        if current is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "source_addition_run_missing_after_promotion"},
+            )
+        routing = await _production_routing_view(uow, current)
+    return {
+        "production_run_id": str(payload.production_run_id),
+        "request_id": str(payload.request_id),
+        "source_additions_hash": promoted.source_additions_hash,
+        "already_promoted": promoted.already_promoted,
+        "artifacts": [
+            {
+                "stage": artifact.stage.value,
+                "artifact_id": str(artifact.id),
+                "version": artifact.version,
+                "input_hash": artifact.input_hash,
+                "canonical_sha256": projected_by_stage[artifact.stage].canonical_sha256,
+            }
+            for artifact in promoted.artifacts
+        ],
+        "routing": routing.model_dump(mode="json"),
+        "resumed": resumed,
+        "resume": resume,
     }
 
 

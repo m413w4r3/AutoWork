@@ -27,6 +27,7 @@ from cti_app.domain.production_routing import (
     RoutingReasonCode,
     RoutingRemainingControlCode,
     RoutingStatus,
+    RoutingWaiverUnavailableReason,
 )
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.infrastructure.database.models.production import (
@@ -232,6 +233,30 @@ def _decision_from_row(row: ProductionRoutingDecisionRow) -> ProductionRoutingDe
                 else None
             ),
             omission_error_code=item.get("error_code"),
+            repair_key=item.get("repair_key"),
+            observed_artifact_id=(
+                UUID(item["observed_artifact_id"])
+                if item.get("observed_artifact_id") is not None
+                else None
+            ),
+            observed_pipeline_generation=item.get("observed_pipeline_generation"),
+            expected_effective_decision_id=(
+                UUID(item["expected_effective_decision_id"])
+                if item.get("expected_effective_decision_id") is not None
+                else None
+            ),
+            repair_decision_id=(
+                UUID(item["repair_decision_id"])
+                if item.get("repair_decision_id") is not None
+                else None
+            ),
+            repair_decision_actor_id=item.get("repair_decision_actor_id"),
+            repair_decision_reason=item.get("repair_decision_reason"),
+            waiver_unavailable_reason=(
+                RoutingWaiverUnavailableReason(item["waiver_unavailable_reason"])
+                if item.get("waiver_unavailable_reason") is not None
+                else None
+            ),
             remaining_control_code=RoutingRemainingControlCode(
                 item.get(
                     "remaining_control_code",

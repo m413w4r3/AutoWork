@@ -350,6 +350,62 @@ class SubjectProductionService:
         self._uow_factory = uow_factory
         self._pacing = pacing or ProductionPacingPolicy.zero()
 
+    async def resume_after_routing_decision(
+        self,
+        run_id: UUID,
+        *,
+        expected_decision_id: UUID,
+        expected_decision_hash: str,
+        expected_pipeline_generation: int,
+        expected_run_version: int,
+    ) -> ProductionRun:
+        """Resume a routing-blocked run without invalidating its source decision fences."""
+        async with self._uow_factory() as uow:
+            initial = await uow.production_runs.get(run_id)
+            if initial is None:
+                raise ProductionRunNotFoundError(str(run_id))
+            if uow.editions is not None:
+                get_edition_for_update = getattr(uow.editions, "get_for_update", None)
+                edition = (
+                    await get_edition_for_update(initial.edition_id)
+                    if callable(get_edition_for_update)
+                    else await uow.editions.get(initial.edition_id)
+                )
+                if edition is None:
+                    raise ValueError("edition_not_found")
+                if edition.state is EditionStatus.ARCHIVED:
+                    raise ValueError("production_edition_archived")
+                await prepare_batch_for_recovery(uow, initial, reopen=True)
+
+            get_for_update = getattr(uow.production_runs, "get_for_update", None)
+            run = (
+                await get_for_update(run_id)
+                if callable(get_for_update)
+                else await uow.production_runs.get(run_id)
+            )
+            if run is None:
+                raise ProductionRunNotFoundError(str(run_id))
+            if (
+                run.version != expected_run_version
+                or run.pipeline_generation != expected_pipeline_generation
+            ):
+                raise ValueError("production_routing_resume_stale")
+            route = await uow.production_routing_decisions.get(expected_decision_id)
+            if (
+                run.routing_decision_id != expected_decision_id
+                or route is None
+                or route.production_run_id != run.id
+                or route.pipeline_generation != run.pipeline_generation
+                or route.decision_hash != expected_decision_hash
+                or route.status is not RoutingStatus.DECIDED
+                or route.publication_kind is None
+            ):
+                raise ValueError("production_routing_resume_stale")
+            run.resume_after_routing_decision(expected_decision_id=expected_decision_id)
+            await uow.production_runs.save(run)
+            await uow.commit()
+            return run
+
     async def create_run(
         self,
         subject_id: UUID,

@@ -44,7 +44,7 @@ from cti_app.domain.publication import ArtifactType
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.subject_ioc_eligibility import is_subject_ioc_eligible
 
-ROUTING_POLICY_VERSION = "subject-publication-routing-v5-validation-hash-v1"
+ROUTING_POLICY_VERSION = "subject-publication-routing-v6-source-disposition-v1"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _DECISION_NAMESPACE = UUID("484713e4-12ca-5e67-b18a-cafdad6ee989")
 
@@ -61,6 +61,13 @@ class RoutingRemainingControlCode(StrEnum):
 
 class RoutingHumanWaiverPath(StrEnum):
     NOT_CONSUMED_BY_ROUTING = "not_consumed_by_routing"
+    CONSUMED_BY_ROUTING = "consumed_by_routing"
+
+
+class RoutingWaiverUnavailableReason(StrEnum):
+    NO_CURRENT_REPAIR_ISSUE = "no_current_repair_issue"
+    REPAIR_ISSUE_STALE = "repair_issue_stale"
+    REPAIR_ISSUE_IDENTITY_MISMATCH = "repair_issue_identity_mismatch"
 
 
 class RoutingReasonCode(StrEnum):
@@ -126,6 +133,14 @@ class RoutingCriticalSourceDiagnosticV1:
     acquisition_method: SourceAcquisitionMethod | None = None
     omission_collection_state: CollectionState | None = None
     omission_error_code: str | None = None
+    repair_key: str | None = None
+    observed_artifact_id: UUID | None = None
+    observed_pipeline_generation: int | None = None
+    expected_effective_decision_id: UUID | None = None
+    repair_decision_id: UUID | None = None
+    repair_decision_actor_id: str | None = None
+    repair_decision_reason: str | None = None
+    waiver_unavailable_reason: RoutingWaiverUnavailableReason | None = None
     remaining_control_code: RoutingRemainingControlCode = (
         RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED
     )
@@ -168,12 +183,67 @@ class RoutingCriticalSourceDiagnosticV1:
             not isinstance(self.omission_error_code, str) or not self.omission_error_code.strip()
         ):
             raise ValueError("omission_error_code must be non-empty text or None")
+        if self.repair_key is not None and _SHA256.fullmatch(self.repair_key) is None:
+            raise ValueError("repair_key must be a lowercase SHA-256 or None")
+        if self.observed_artifact_id is not None and not isinstance(
+            self.observed_artifact_id, UUID
+        ):
+            raise ValueError("observed_artifact_id must be a UUID or None")
+        if self.observed_pipeline_generation is not None and (
+            type(self.observed_pipeline_generation) is not int
+            or self.observed_pipeline_generation < 0
+        ):
+            raise ValueError("observed_pipeline_generation must be non-negative or None")
+        for field_name in (
+            "expected_effective_decision_id",
+            "repair_decision_id",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and not isinstance(value, UUID):
+                raise ValueError(f"{field_name} must be a UUID or None")
+        if self.repair_decision_actor_id is not None and not self.repair_decision_actor_id.strip():
+            raise ValueError("repair_decision_actor_id must be non-empty text or None")
+        if self.repair_decision_reason is not None and not self.repair_decision_reason.strip():
+            raise ValueError("repair_decision_reason must be non-empty text or None")
+        if self.waiver_unavailable_reason is not None and not isinstance(
+            self.waiver_unavailable_reason, RoutingWaiverUnavailableReason
+        ):
+            raise ValueError("waiver_unavailable_reason is invalid")
         if not isinstance(self.remaining_control_code, RoutingRemainingControlCode):
             raise ValueError("remaining_control_code is invalid")
         if not isinstance(self.human_waiver_path, RoutingHumanWaiverPath):
             raise ValueError("human_waiver_path is invalid")
+        if (
+            self.criticality is ProductionSourceCriticality.CRITICAL
+            and self.human_waiver_path is RoutingHumanWaiverPath.NOT_CONSUMED_BY_ROUTING
+            and self.waiver_unavailable_reason is None
+            and self.repair_key is None
+        ):
+            object.__setattr__(
+                self,
+                "waiver_unavailable_reason",
+                RoutingWaiverUnavailableReason.NO_CURRENT_REPAIR_ISSUE,
+            )
+        if self.human_waiver_path is RoutingHumanWaiverPath.CONSUMED_BY_ROUTING and any(
+            value is None
+            for value in (
+                self.repair_key,
+                self.observed_artifact_id,
+                self.observed_pipeline_generation,
+                self.expected_effective_decision_id,
+                self.repair_decision_id,
+                self.repair_decision_actor_id,
+                self.repair_decision_reason,
+            )
+        ):
+            raise ValueError("a consumed waiver requires its complete audit identity")
+        if (
+            self.human_waiver_path is RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
+            and self.remaining_control_code is not RoutingRemainingControlCode.NO_ROUTING_BLOCK
+        ):
+            raise ValueError("a consumed waiver cannot remain a routing block")
 
-    def to_json(self) -> dict[str, str | None]:
+    def to_json(self) -> dict[str, object]:
         return {
             "source_id": self.source_id,
             "source_url": self.source_url,
@@ -190,6 +260,26 @@ class RoutingCriticalSourceDiagnosticV1:
             if self.omission_collection_state
             else None,
             "error_code": self.omission_error_code,
+            "repair_key": self.repair_key,
+            "observed_artifact_id": (
+                str(self.observed_artifact_id) if self.observed_artifact_id is not None else None
+            ),
+            "observed_pipeline_generation": self.observed_pipeline_generation,
+            "expected_effective_decision_id": (
+                str(self.expected_effective_decision_id)
+                if self.expected_effective_decision_id is not None
+                else None
+            ),
+            "repair_decision_id": (
+                str(self.repair_decision_id) if self.repair_decision_id is not None else None
+            ),
+            "repair_decision_actor_id": self.repair_decision_actor_id,
+            "repair_decision_reason": self.repair_decision_reason,
+            "waiver_unavailable_reason": (
+                self.waiver_unavailable_reason.value
+                if self.waiver_unavailable_reason is not None
+                else None
+            ),
             "remaining_control_code": self.remaining_control_code.value,
             "human_waiver_path": self.human_waiver_path.value,
         }
@@ -282,7 +372,7 @@ def _canonical_json(payload: object) -> bytes:
 
 def _diagnostic_json(
     diagnostics: tuple[RoutingCriticalSourceDiagnosticV1, ...],
-) -> list[dict[str, str | None]]:
+) -> list[dict[str, object]]:
     return [item.to_json() for item in diagnostics]
 
 
@@ -509,9 +599,13 @@ def decide_publication_routing(
                 omission_collection_state=omitted_by_url[diagnostic.source_url].collection_state,
                 omission_error_code=omitted_by_url[diagnostic.source_url].error_code,
                 remaining_control_code=(
-                    RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED
-                    if diagnostic.criticality is ProductionSourceCriticality.CRITICAL
-                    else RoutingRemainingControlCode.NO_ROUTING_BLOCK
+                    RoutingRemainingControlCode.NO_ROUTING_BLOCK
+                    if (
+                        diagnostic.criticality is ProductionSourceCriticality.SECONDARY
+                        or diagnostic.human_waiver_path
+                        is RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
+                    )
+                    else RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED
                 ),
             )
             if diagnostic.source_url in omitted_by_url
@@ -583,6 +677,8 @@ def decide_publication_routing(
                     omitted_by_url[diagnostic.source_url]
                     for diagnostic in diagnostics
                     if diagnostic.criticality is ProductionSourceCriticality.CRITICAL
+                    and diagnostic.human_waiver_path
+                    is not RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
                     and diagnostic.source_url in omitted_by_url
                 )
                 if any(

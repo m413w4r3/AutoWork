@@ -87,7 +87,10 @@ from cti_app.application.production_repairs import (
     repair_key_for_rejection,
 )
 from cti_app.application.production_resume import EXTRACTION_PROGRESS_COMPLETED_STATUSES
-from cti_app.application.production_routing import decide_and_adopt_production_routing
+from cti_app.application.production_routing import (
+    decide_and_adopt_production_routing,
+    source_loss_route_matches_current_inputs,
+)
 from cti_app.application.production_stages import (
     EditorialEnrichmentService,
     ExtractionService,
@@ -106,6 +109,7 @@ from cti_app.application.publication_qa import ProductionQAService
 from cti_app.config import get_settings
 from cti_app.domain.collection import CollectionState
 from cti_app.domain.production import (
+    PRODUCTION_ROUTING_REVIEW_ERROR_CODE,
     DetectionRuleType,
     ExtractionProfile,
     ProductionArtifact,
@@ -822,6 +826,18 @@ class ProductionWorkflowOrchestrator:
                 return None
             return await repository.get(run.routing_decision_id)
 
+    @staticmethod
+    def _has_source_loss_diagnostics(artifact: ProductionArtifact) -> bool:
+        """Whether route recomputation would need the REFERENCES repair context."""
+        metadata = getattr(artifact, "metadata", {})
+        if not isinstance(metadata, dict):
+            return True
+        verification = metadata.get("deterministic_verification", {})
+        if not isinstance(verification, dict):
+            return True
+        diagnostics = verification.get("source_loss_diagnostics", [])
+        return not isinstance(diagnostics, list) or bool(diagnostics)
+
     async def _ensure_current_routing_decision(
         self, run: ProductionRun
     ) -> ProductionRoutingDecisionV1 | None:
@@ -873,7 +889,7 @@ class ProductionWorkflowOrchestrator:
         return {
             "stage": stage.value,
             "status": "needs_review",
-            "error_code": "publication_routing_needs_review",
+            "error_code": PRODUCTION_ROUTING_REVIEW_ERROR_CODE,
             "error": "La décision de format de publication requiert une revue.",
             "details": {
                 "routing_decision_id": str(decision.decision_id),
@@ -1821,14 +1837,62 @@ class ProductionWorkflowOrchestrator:
             projection_artifact = await uow.production_artifacts.get_current(
                 run.id, ProductionArtifactStage.RELEVANCE_PROJECTION.value
             )
-        decision = await self._ensure_current_routing_decision(run)
-        if decision is None:
-            return {
-                "stage": "synthesis",
-                "status": "needs_review",
-                "error_code": "publication_routing_decision_missing",
-                "error": "La décision de format de publication est indisponible.",
-            }
+        if extraction_artifact is not None and self._has_source_loss_diagnostics(
+            extraction_artifact
+        ):
+            # Source repair keys bind to the exact REFERENCES artifact. Their
+            # disposition was resolved when the route was adopted; synthesis
+            # verifies that persisted route instead of recomputing it here.
+            decision = await self._routing_decision(run)
+            if decision is None:
+                return {
+                    "stage": "synthesis",
+                    "status": "needs_review",
+                    "error_code": (
+                        "publication_routing_decision_missing"
+                        if run.routing_decision_id is None
+                        else PRODUCTION_ROUTING_DECISION_STALE_CODE
+                    ),
+                    "error": "La décision de format de publication est indisponible.",
+                }
+            route_is_stale = (
+                decision.decision_id != run.routing_decision_id
+                or decision.production_run_id != run.id
+                or decision.pipeline_generation != run.pipeline_generation
+                or decision.policy_version != ROUTING_POLICY_VERSION
+            )
+            if not route_is_stale:
+                async with self._uow_factory() as route_uow:
+                    route_is_stale = not await source_loss_route_matches_current_inputs(
+                        uow=route_uow,
+                        artifact_store=self._artifact_store,
+                        run=run,
+                        decision=decision,
+                        extraction_artifact=extraction_artifact,
+                        relevance_artifact=projection_artifact,
+                    )
+            if route_is_stale:
+                return {
+                    "stage": "synthesis",
+                    "status": "needs_review",
+                    "error_code": PRODUCTION_ROUTING_DECISION_STALE_CODE,
+                    "error": "The persisted publication route is stale.",
+                    "details": {
+                        "routing_decision_id": str(decision.decision_id),
+                        "routing_decision_hash": decision.decision_hash,
+                    },
+                }
+        else:
+            # With no source-loss dispositions to consume, a policy refresh can
+            # be computed from EXTRACTION and its RELEVANCE_PROJECTION alone.
+            decision = await self._ensure_current_routing_decision(run)
+            if decision is None:
+                return {
+                    "stage": "synthesis",
+                    "status": "needs_review",
+                    "error_code": "publication_routing_decision_missing",
+                    "error": "La décision de format de publication est indisponible.",
+                }
         if decision.status is RoutingStatus.NEEDS_REVIEW:
             return await self._mark_route_review(decision, stage=ProductionStage.SYNTHESIS)
         if (

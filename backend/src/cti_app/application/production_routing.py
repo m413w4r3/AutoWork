@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from cti_app.application.persistence import ProductionUnitOfWork, ProductionUnitOfWorkFactory
@@ -15,20 +15,34 @@ from cti_app.application.production_brief_synthesis import (
     brief_core_primary_sources_without_source_verified_date,
     brief_timeline_from_extraction,
 )
+from cti_app.application.production_references import production_reference_corpus_from_json
+from cti_app.application.production_repair_keys import (
+    repair_key_for_source_extraction_failure,
+    repair_key_for_supplemental_source,
+)
 from cti_app.domain.production import (
     ProductionArtifact,
     ProductionArtifactStage,
+    ProductionArtifactStatus,
     ProductionInputSnapshot,
+    ProductionRepairAction,
+    ProductionRepairDecision,
+    ProductionRepairIssueKind,
     ProductionRun,
 )
 from cti_app.domain.production_extraction import (
+    ProductionExtractionOmissionReason,
     ProductionExtractionV1,
     production_extraction_from_json,
     production_extraction_hashes,
 )
 from cti_app.domain.production_references import (
+    PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION,
     ProductionEditorialRole,
+    ProductionReferenceCorpusV1,
     ProductionSourceCriticality,
+    ProductionSourceCriticalityReason,
+    production_source_criticality,
 )
 from cti_app.domain.production_relevance import (
     RELEVANCE_PROJECTION_SCHEMA_VERSION,
@@ -40,11 +54,20 @@ from cti_app.domain.production_routing import (
     ProductionRoutingArtifactInputV1,
     ProductionRoutingDecisionV1,
     RoutingCriticalSourceDiagnosticV1,
+    RoutingHumanWaiverPath,
     RoutingReasonCode,
+    RoutingRemainingControlCode,
     RoutingStatus,
+    RoutingWaiverUnavailableReason,
     decide_publication_routing,
 )
 from cti_app.infrastructure.legitimate_services import load_legitimate_services
+
+
+class ProductionRoutingRedecisionConflictError(RuntimeError):
+    """A caller's route or run fence no longer names the adopted decision."""
+
+    code = "production_routing_redecision_stale"
 
 
 async def get_adopted_production_routing_decision(
@@ -153,82 +176,511 @@ async def decide_and_adopt_production_routing(
         run = await uow.production_runs.get(production_run_id)
         if run is None:
             raise ValueError("production routing run does not exist")
-        extraction_input, diagnostics = await _load_extraction_input(
+        stored = await decide_production_routing_in_uow(
             uow=uow,
             artifact_store=artifact_store,
-            run_id=run.id,
-        )
-        relevance_input = await _load_relevance_input(
-            uow=uow,
-            artifact_store=artifact_store,
-            run_id=run.id,
-        )
-        snapshot = await uow.production_input_snapshots.get_by_run(run.id)
-        snapshot_provenance_mismatch = False
-        if snapshot is not None and (
-            not isinstance(snapshot, ProductionInputSnapshot)
-            or snapshot.production_run_id != run.id
-            or snapshot.subject_id != run.subject_id
-        ):
-            snapshot_provenance_mismatch = True
-            snapshot = None
-        if (
-            isinstance(snapshot, ProductionInputSnapshot)
-            and isinstance(extraction_input.payload, ProductionExtractionV1)
-            and not _snapshot_matches_extraction(snapshot, extraction_input.payload)
-        ):
-            snapshot_provenance_mismatch = True
-            snapshot = None
-        if snapshot_provenance_mismatch and extraction_input.validation_error is None:
-            extraction_input = replace(
-                extraction_input,
-                validation_error=RoutingReasonCode.PROVENANCE_MISMATCH,
-            )
-        if isinstance(extraction_input.payload, ProductionExtractionV1) and isinstance(
-            relevance_input.payload, RelevanceProjectionV1
-        ):
-            if snapshot_provenance_mismatch:
-                brief_feasibility = BriefRoutingFeasibilityV1(
-                    dated_entry_count=0,
-                    reason="brief_feasibility_inputs_unavailable",
-                    needs=("a production input snapshot matching the canonical extraction",),
-                )
-            else:
-                try:
-                    brief_feasibility = compute_brief_routing_feasibility(
-                        extraction=extraction_input.payload,
-                        projection=relevance_input.payload,
-                        snapshot=snapshot,
-                    )
-                except (KeyError, TypeError, ValueError):
-                    brief_feasibility = BriefRoutingFeasibilityV1(
-                        dated_entry_count=0,
-                        reason="brief_feasibility_inputs_unavailable",
-                        needs=("verified extraction and relevance artifacts",),
-                    )
-        else:
-            brief_feasibility = BriefRoutingFeasibilityV1(
-                dated_entry_count=0,
-                reason="brief_feasibility_inputs_unavailable",
-                needs=("verified extraction and relevance artifacts",),
-            )
-        decision = decide_publication_routing(
-            production_run_id=run.id,
-            subject_id=run.subject_id,
-            pipeline_generation=run.pipeline_generation,
-            extraction_input=extraction_input,
-            relevance_input=relevance_input,
-            legitimate_services=load_legitimate_services(),
-            decided_at=now,
-            brief_feasibility=brief_feasibility,
-            critical_source_diagnostics=diagnostics,
-        )
-        stored = await uow.production_routing_decisions.append_and_adopt(
-            decision,
+            run=run,
             expected_version=expected_version,
+            decided_at=now,
         )
         await uow.commit()
         return stored
+
+
+async def redecide_production_routing(
+    *,
+    uow_factory: ProductionUnitOfWorkFactory,
+    artifact_store: ProductionArtifactStore,
+    production_run_id: UUID,
+    expected_routing_decision_id: UUID,
+    expected_decision_hash: str,
+    expected_pipeline_generation: int,
+    expected_run_version: int,
+    decided_at: datetime | None = None,
+) -> ProductionRoutingDecisionV1:
+    """Recompute current routing behind route, generation, and run-version CAS fences."""
+    now = decided_at or datetime.now(UTC)
+    async with uow_factory() as uow:
+        get_for_update = getattr(uow.production_runs, "get_for_update", None)
+        if callable(get_for_update):
+            run = await get_for_update(production_run_id)
+        else:
+            run = await uow.production_runs.get(production_run_id)
+        if run is None:
+            raise ValueError("production routing run does not exist")
+        if (
+            run.version != expected_run_version
+            or run.pipeline_generation != expected_pipeline_generation
+            or run.routing_decision_id != expected_routing_decision_id
+        ):
+            raise ProductionRoutingRedecisionConflictError
+        current = await uow.production_routing_decisions.get(expected_routing_decision_id)
+        if (
+            current is None
+            or current.production_run_id != run.id
+            or current.pipeline_generation != expected_pipeline_generation
+            or current.decision_hash != expected_decision_hash
+        ):
+            raise ProductionRoutingRedecisionConflictError
+        decision = await decide_production_routing_in_uow(
+            uow=uow,
+            artifact_store=artifact_store,
+            run=run,
+            expected_version=expected_run_version,
+            decided_at=now,
+        )
+        await uow.commit()
+        return decision
+
+
+async def decide_production_routing_in_uow(
+    *,
+    uow: Any,
+    artifact_store: ProductionArtifactStore,
+    run: ProductionRun,
+    expected_version: int,
+    decided_at: datetime | None = None,
+) -> ProductionRoutingDecisionV1:
+    """Compute and append a route within a caller-owned transaction."""
+    now = decided_at or datetime.now(UTC)
+    extraction_input, diagnostics = await _load_extraction_input(
+        uow=uow,
+        artifact_store=artifact_store,
+        run_id=run.id,
+    )
+    relevance_input = await _load_relevance_input(
+        uow=uow,
+        artifact_store=artifact_store,
+        run_id=run.id,
+    )
+    if diagnostics:
+        references_artifact, reference_corpus = await _load_reference_corpus(
+            uow=uow,
+            artifact_store=artifact_store,
+            run_id=run.id,
+        )
+    else:
+        references_artifact, reference_corpus = None, None
+    effective_decisions = await _effective_source_repair_decisions(uow, run)
+    diagnostics = await _resolve_source_repair_dispositions(
+        uow=uow,
+        run=run,
+        extraction_input=extraction_input,
+        references_artifact=references_artifact,
+        reference_corpus=reference_corpus,
+        diagnostics=diagnostics,
+        effective_decisions=effective_decisions,
+    )
+    snapshot = await uow.production_input_snapshots.get_by_run(run.id)
+    snapshot_provenance_mismatch = False
+    if snapshot is not None and (
+        not isinstance(snapshot, ProductionInputSnapshot)
+        or snapshot.production_run_id != run.id
+        or snapshot.subject_id != run.subject_id
+    ):
+        snapshot_provenance_mismatch = True
+        snapshot = None
+    if (
+        isinstance(snapshot, ProductionInputSnapshot)
+        and isinstance(extraction_input.payload, ProductionExtractionV1)
+        and not _snapshot_matches_extraction(snapshot, extraction_input.payload)
+    ):
+        snapshot_provenance_mismatch = True
+        snapshot = None
+    if snapshot_provenance_mismatch and extraction_input.validation_error is None:
+        extraction_input = replace(
+            extraction_input,
+            validation_error=RoutingReasonCode.PROVENANCE_MISMATCH,
+        )
+    if isinstance(extraction_input.payload, ProductionExtractionV1) and isinstance(
+        relevance_input.payload, RelevanceProjectionV1
+    ):
+        if snapshot_provenance_mismatch:
+            brief_feasibility = BriefRoutingFeasibilityV1(
+                dated_entry_count=0,
+                reason="brief_feasibility_inputs_unavailable",
+                needs=("a production input snapshot matching the canonical extraction",),
+            )
+        else:
+            try:
+                brief_feasibility = compute_brief_routing_feasibility(
+                    extraction=extraction_input.payload,
+                    projection=relevance_input.payload,
+                    snapshot=snapshot,
+                )
+            except (KeyError, TypeError, ValueError):
+                brief_feasibility = BriefRoutingFeasibilityV1(
+                    dated_entry_count=0,
+                    reason="brief_feasibility_inputs_unavailable",
+                    needs=("verified extraction and relevance artifacts",),
+                )
+    else:
+        brief_feasibility = BriefRoutingFeasibilityV1(
+            dated_entry_count=0,
+            reason="brief_feasibility_inputs_unavailable",
+            needs=("verified extraction and relevance artifacts",),
+        )
+    decision = decide_publication_routing(
+        production_run_id=run.id,
+        subject_id=run.subject_id,
+        pipeline_generation=run.pipeline_generation,
+        extraction_input=extraction_input,
+        relevance_input=relevance_input,
+        legitimate_services=load_legitimate_services(),
+        decided_at=now,
+        brief_feasibility=brief_feasibility,
+        critical_source_diagnostics=diagnostics,
+    )
+    return cast(
+        ProductionRoutingDecisionV1,
+        await uow.production_routing_decisions.append_and_adopt(
+            decision,
+            expected_version=expected_version,
+        ),
+    )
+
+
+async def _load_reference_corpus(
+    *,
+    uow: Any,
+    artifact_store: ProductionArtifactStore,
+    run_id: UUID,
+) -> tuple[ProductionArtifact | None, ProductionReferenceCorpusV1 | None]:
+    if getattr(uow, "production_artifacts", None) is None:
+        return None, None
+    artifact, payload, _error = await _load_artifact_payload(
+        uow=uow,
+        artifact_store=artifact_store,
+        run_id=run_id,
+        stage=ProductionArtifactStage.REFERENCES,
+    )
+    if artifact is None or payload is None:
+        return artifact, None
+    try:
+        return artifact, production_reference_corpus_from_json(payload)
+    except (KeyError, TypeError, ValueError):
+        return artifact, None
+
+
+async def _effective_source_repair_decisions(
+    uow: Any, run: ProductionRun
+) -> tuple[ProductionRepairDecision, ...]:
+    repository = getattr(uow, "production_repair_decisions", None)
+    if repository is None:
+        return ()
+    getter = getattr(repository, "effective_decisions", None)
+    if callable(getter):
+        return tuple(await getter(run.edition_id, run.subject_id))
+    listing = getattr(repository, "list_for_edition", None)
+    if callable(listing):
+        history = await listing(run.edition_id, run.subject_id)
+        latest: dict[str, ProductionRepairDecision] = {}
+        for item in history:
+            latest[item.repair_key] = item
+        return tuple(latest.values())
+    return ()
+
+
+async def source_loss_route_matches_current_inputs(
+    *,
+    uow: Any,
+    artifact_store: ProductionArtifactStore | None,
+    run: ProductionRun,
+    decision: ProductionRoutingDecisionV1,
+    extraction_artifact: ProductionArtifact | None,
+    relevance_artifact: ProductionArtifact | None,
+) -> bool:
+    """Check a persisted source-loss route against the exact inputs synthesis loaded.
+
+    This deliberately reads only EXTRACTION and RELEVANCE_PROJECTION. Recomputing
+    the route would also load REFERENCES to resolve its repair context.
+    """
+    if artifact_store is None:
+        return False
+    if (
+        extraction_artifact is None
+        or extraction_artifact.production_run_id != run.id
+        or extraction_artifact.subject_id != run.subject_id
+        or extraction_artifact.stage is not ProductionArtifactStage.EXTRACTION
+        or extraction_artifact.status is not ProductionArtifactStatus.VERIFIED
+        or relevance_artifact is None
+        or relevance_artifact.production_run_id != run.id
+        or relevance_artifact.subject_id != run.subject_id
+        or relevance_artifact.stage is not ProductionArtifactStage.RELEVANCE_PROJECTION
+        or relevance_artifact.status is not ProductionArtifactStatus.VERIFIED
+    ):
+        return False
+
+    extraction_input, _diagnostics = await _load_extraction_input(
+        uow=uow,
+        artifact_store=artifact_store,
+        run_id=run.id,
+        artifact=extraction_artifact,
+    )
+    relevance_input = await _load_relevance_input(
+        uow=uow,
+        artifact_store=artifact_store,
+        run_id=run.id,
+        artifact=relevance_artifact,
+    )
+    if (
+        extraction_input.artifact is None
+        or extraction_input.artifact_hash is None
+        or relevance_input.artifact is None
+        or relevance_input.artifact_hash is None
+        or decision.extraction_artifact_id != extraction_artifact.id
+        or decision.extraction_artifact_hash != extraction_input.artifact_hash
+        or decision.relevance_artifact_id != relevance_artifact.id
+        or decision.relevance_artifact_hash != relevance_input.artifact_hash
+    ):
+        return False
+
+    consumed_diagnostics: list[RoutingCriticalSourceDiagnosticV1] = []
+    for diagnostic in decision.critical_source_diagnostics:
+        consumed = diagnostic.human_waiver_path is RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
+        if diagnostic.repair_decision_id is not None and not consumed:
+            return False
+        if consumed:
+            if (
+                diagnostic.repair_key is None
+                or diagnostic.repair_decision_id is None
+                or diagnostic.expected_effective_decision_id != diagnostic.repair_decision_id
+            ):
+                return False
+            consumed_diagnostics.append(diagnostic)
+
+    if not consumed_diagnostics:
+        return True
+
+    effective_by_key = {
+        item.repair_key: item for item in await _effective_source_repair_decisions(uow, run)
+    }
+    return all(
+        (effective := effective_by_key.get(diagnostic.repair_key or "")) is not None
+        and effective.id == diagnostic.repair_decision_id
+        for diagnostic in consumed_diagnostics
+    )
+
+
+async def _resolve_source_repair_dispositions(
+    *,
+    uow: Any,
+    run: ProductionRun,
+    extraction_input: ProductionRoutingArtifactInputV1,
+    references_artifact: ProductionArtifact | None,
+    reference_corpus: ProductionReferenceCorpusV1 | None,
+    diagnostics: tuple[RoutingCriticalSourceDiagnosticV1, ...],
+    effective_decisions: tuple[ProductionRepairDecision, ...],
+) -> tuple[RoutingCriticalSourceDiagnosticV1, ...]:
+    """Bind each blocking diagnostic to an exact current Q1 or Q2 source issue."""
+    extraction = extraction_input.payload
+    extraction_artifact = extraction_input.artifact
+    if not isinstance(extraction, ProductionExtractionV1):
+        return tuple(
+            replace(
+                diagnostic,
+                waiver_unavailable_reason=(
+                    RoutingWaiverUnavailableReason.NO_CURRENT_REPAIR_ISSUE
+                    if diagnostic.criticality is ProductionSourceCriticality.CRITICAL
+                    else None
+                ),
+            )
+            for diagnostic in diagnostics
+        )
+
+    decisions_by_key = {item.repair_key: item for item in effective_decisions}
+    references_by_url = (
+        {source.canonical_url: source for source in reference_corpus.sources}
+        if reference_corpus is not None
+        else {}
+    )
+    covered_urls = (
+        frozenset(source.canonical_url for source in extraction.sources)
+        if extraction_artifact is not None and extraction_artifact.status.value == "verified"
+        else frozenset()
+    )
+    extraction_omissions = {
+        omission.canonical_url: omission for omission in extraction.omitted_sources
+    }
+    resolved: list[RoutingCriticalSourceDiagnosticV1] = []
+    for diagnostic in diagnostics:
+        if diagnostic.criticality is not ProductionSourceCriticality.CRITICAL:
+            resolved.append(diagnostic)
+            continue
+
+        key: str | None = None
+        issue_kind: ProductionRepairIssueKind | None = None
+        observed_artifact: ProductionArtifact | None = None
+        issue_failure_code: str | None = None
+        issue_criticality: ProductionSourceCriticality = diagnostic.criticality
+        issue_criticality_reason = diagnostic.criticality_reason
+
+        omission = extraction_omissions.get(diagnostic.source_url)
+        if (
+            omission is not None
+            and omission.reason is ProductionExtractionOmissionReason.SOURCE_EXTRACTION_FAILED
+            and omission.error_code == diagnostic.failure_code
+            and extraction_artifact is not None
+        ):
+            key = repair_key_for_source_extraction_failure(
+                edition_id=run.edition_id,
+                subject_id=run.subject_id,
+                source_url=omission.canonical_url,
+                observed_artifact_id=extraction_artifact.id,
+                observed_references_artifact_id=(
+                    references_artifact.id if references_artifact is not None else None
+                ),
+                failure_code=omission.error_code,
+            )
+            issue_kind = ProductionRepairIssueKind.SOURCE_EXTRACTION_FAILED
+            observed_artifact = extraction_artifact
+            issue_failure_code = omission.error_code
+            source = references_by_url.get(omission.canonical_url)
+            if source is None:
+                issue_criticality = ProductionSourceCriticality.CRITICAL
+                issue_criticality_reason = ProductionSourceCriticalityReason.COVERAGE_UNKNOWN.value
+            else:
+                issue_criticality, reason = production_source_criticality(
+                    source,
+                    sources=tuple(
+                        candidate
+                        for candidate in reference_corpus.sources
+                        if candidate.canonical_url in covered_urls
+                    )
+                    if reference_corpus is not None
+                    else (),
+                )
+                issue_criticality_reason = reason.value
+        elif references_artifact is not None and reference_corpus is not None:
+            source = references_by_url.get(diagnostic.source_url)
+            if source is not None and not source.eligible_for_extraction:
+                collection_repository = getattr(uow, "source_collections", None)
+                lookup_collection = getattr(collection_repository, "get_by_canonical_url", None)
+                collection = (
+                    await lookup_collection(run.subject_id, source.canonical_url)
+                    if callable(lookup_collection)
+                    else None
+                )
+                collection_failure = getattr(collection, "failure_reason_code", None)
+                issue_failure_code = getattr(
+                    collection_failure, "value", collection_failure
+                ) or getattr(collection, "error_reason", None)
+                if issue_failure_code == diagnostic.failure_code:
+                    key = repair_key_for_supplemental_source(
+                        edition_id=run.edition_id,
+                        subject_id=run.subject_id,
+                        source_url=source.canonical_url,
+                    )
+                    issue_kind = ProductionRepairIssueKind.SUPPLEMENTAL_SOURCE_UNARCHIVED
+                    observed_artifact = references_artifact
+                    issue_criticality, reason = production_source_criticality(
+                        source,
+                        sources=tuple(
+                            candidate
+                            for candidate in reference_corpus.sources
+                            if candidate.canonical_url in covered_urls
+                        ),
+                    )
+                    issue_criticality_reason = reason.value
+
+        if key is None or issue_kind is None or observed_artifact is None:
+            resolved.append(
+                replace(
+                    diagnostic,
+                    observed_artifact_id=(
+                        extraction_artifact.id if extraction_artifact is not None else None
+                    ),
+                    observed_pipeline_generation=run.pipeline_generation,
+                    expected_effective_decision_id=None,
+                    waiver_unavailable_reason=(
+                        RoutingWaiverUnavailableReason.NO_CURRENT_REPAIR_ISSUE
+                    ),
+                )
+            )
+            continue
+
+        decision = decisions_by_key.get(key)
+        observed_decision = decision is not None and (
+            decision.production_run_id == run.id
+            and decision.edition_id == run.edition_id
+            and decision.subject_id == run.subject_id
+            and decision.issue_kind is issue_kind
+            and decision.observed_artifact_id == observed_artifact.id
+            and decision.observed_pipeline_generation == run.pipeline_generation
+        )
+        expected_effective_id = decision.id if decision is not None and observed_decision else None
+        identity_matches = (
+            issue_failure_code == diagnostic.failure_code
+            and issue_criticality is diagnostic.criticality
+            and issue_criticality_reason == diagnostic.criticality_reason
+        )
+        if not identity_matches:
+            resolved.append(
+                replace(
+                    diagnostic,
+                    repair_key=key,
+                    observed_artifact_id=observed_artifact.id,
+                    observed_pipeline_generation=run.pipeline_generation,
+                    expected_effective_decision_id=expected_effective_id,
+                    waiver_unavailable_reason=(
+                        RoutingWaiverUnavailableReason.REPAIR_ISSUE_IDENTITY_MISMATCH
+                    ),
+                )
+            )
+            continue
+
+        waiver_matches = (
+            observed_decision
+            and decision is not None
+            and decision.action is ProductionRepairAction.CONTINUE_WITHOUT_SOURCE
+            and bool((decision.reason or "").strip())
+            and decision.failure_code == diagnostic.failure_code
+            and decision.source_criticality is diagnostic.criticality
+            and decision.criticality_reason is not None
+            and decision.criticality_reason.value == diagnostic.criticality_reason
+            and decision.criticality_policy_version == diagnostic.policy_version
+            and diagnostic.policy_version == PRODUCTION_SOURCE_CRITICALITY_POLICY_VERSION
+        )
+        resolved.append(
+            replace(
+                diagnostic,
+                repair_key=key,
+                observed_artifact_id=observed_artifact.id,
+                observed_pipeline_generation=run.pipeline_generation,
+                expected_effective_decision_id=expected_effective_id,
+                repair_decision_id=decision.id if waiver_matches and decision is not None else None,
+                repair_decision_actor_id=(
+                    decision.actor_id if waiver_matches and decision is not None else None
+                ),
+                repair_decision_reason=(
+                    decision.reason if waiver_matches and decision is not None else None
+                ),
+                remaining_control_code=(
+                    RoutingRemainingControlCode.NO_ROUTING_BLOCK
+                    if waiver_matches
+                    else RoutingRemainingControlCode.HUMAN_REVIEW_REQUIRED
+                ),
+                human_waiver_path=(
+                    RoutingHumanWaiverPath.CONSUMED_BY_ROUTING
+                    if waiver_matches
+                    else RoutingHumanWaiverPath.NOT_CONSUMED_BY_ROUTING
+                ),
+                waiver_unavailable_reason=(
+                    None
+                    if waiver_matches
+                    else (
+                        RoutingWaiverUnavailableReason.REPAIR_ISSUE_IDENTITY_MISMATCH
+                        if observed_decision
+                        else (
+                            RoutingWaiverUnavailableReason.REPAIR_ISSUE_STALE
+                            if decision is not None
+                            else None
+                        )
+                    )
+                ),
+            )
+        )
+    return tuple(resolved)
 
 
 async def _load_artifact_payload(
@@ -237,8 +689,10 @@ async def _load_artifact_payload(
     artifact_store: ProductionArtifactStore,
     run_id: UUID,
     stage: ProductionArtifactStage,
+    artifact: ProductionArtifact | None = None,
 ) -> tuple[ProductionArtifact | None, dict[str, Any] | None, RoutingReasonCode | None]:
-    artifact = await uow.production_artifacts.get_current(run_id, stage.value)
+    if artifact is None:
+        artifact = await uow.production_artifacts.get_current(run_id, stage.value)
     if artifact is None:
         return None, None, None
     if artifact.canonical_blob_id is None:
@@ -287,12 +741,14 @@ async def _load_extraction_input(
     uow: Any,
     artifact_store: ProductionArtifactStore,
     run_id: UUID,
+    artifact: ProductionArtifact | None = None,
 ) -> tuple[ProductionRoutingArtifactInputV1, tuple[RoutingCriticalSourceDiagnosticV1, ...]]:
     artifact, payload, error = await _load_artifact_payload(
         uow=uow,
         artifact_store=artifact_store,
         run_id=run_id,
         stage=ProductionArtifactStage.EXTRACTION,
+        artifact=artifact,
     )
     if artifact is None or payload is None:
         return ProductionRoutingArtifactInputV1(artifact, None, None, error), ()
@@ -326,12 +782,14 @@ async def _load_relevance_input(
     uow: Any,
     artifact_store: ProductionArtifactStore,
     run_id: UUID,
+    artifact: ProductionArtifact | None = None,
 ) -> ProductionRoutingArtifactInputV1:
     artifact, payload, error = await _load_artifact_payload(
         uow=uow,
         artifact_store=artifact_store,
         run_id=run_id,
         stage=ProductionArtifactStage.RELEVANCE_PROJECTION,
+        artifact=artifact,
     )
     if artifact is None or payload is None:
         return ProductionRoutingArtifactInputV1(artifact, None, None, error)

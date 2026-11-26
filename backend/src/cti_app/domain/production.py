@@ -284,6 +284,7 @@ class RepairIssueExecutionState:
 
 
 PRODUCTION_RECONCILIATION_ERROR_CODE = "model_submission_reconciliation_required"
+PRODUCTION_ROUTING_REVIEW_ERROR_CODE = "publication_routing_needs_review"
 
 # A repair invalidated an output the run had already delivered. READY means
 # "assembly complete and QA passed", so a run whose PUBLICATION was staled and
@@ -1120,6 +1121,35 @@ class ProductionRun:
             raise ValueError("production_reconciliation_run_not_reviewable")
         if self.error_code != PRODUCTION_RECONCILIATION_ERROR_CODE:
             raise ValueError("production_reconciliation_error_changed")
+        self.status = ProductionRunStatus.RUNNING
+        self.error_code = None
+        self.error_message = None
+        self.error_details = None
+        self.finished_at = None
+        self.updated_at = datetime.now(UTC)
+        self.version += 1
+
+    def resume_after_routing_decision(self, *, expected_decision_id: UUID) -> None:
+        """Resume the stopped relevance stage in the same generation after routing clears."""
+        if self.status is ProductionRunStatus.CANCELLED:
+            raise ValueError("production_run_cancelled")
+        if self.status is ProductionRunStatus.RUNNING and self.error_code is None:
+            if self.routing_decision_id != expected_decision_id:
+                raise ValueError("production_routing_decision_changed")
+            # Claim a fenced dispatch-recovery attempt. If the process dies
+            # after this commit, a caller can reload the new version and try
+            # again; concurrent calls with the old version cannot both enqueue.
+            self.updated_at = datetime.now(UTC)
+            self.version += 1
+            return
+        if self.status is not ProductionRunStatus.NEEDS_REVIEW:
+            raise ValueError("production_routing_run_not_reviewable")
+        if self.error_code != PRODUCTION_ROUTING_REVIEW_ERROR_CODE:
+            raise ValueError("production_routing_review_reason_changed")
+        if self.current_stage is not ProductionStage.RELEVANCE_PROJECTION:
+            raise ValueError("production_routing_resume_stage_changed")
+        if self.routing_decision_id != expected_decision_id:
+            raise ValueError("production_routing_decision_changed")
         self.status = ProductionRunStatus.RUNNING
         self.error_code = None
         self.error_message = None

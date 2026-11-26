@@ -114,12 +114,33 @@ class ProductionReferenceProposal:
     relevance_reason: str
     editorial_role: ProductionEditorialRole = ProductionEditorialRole.CONTEXT
     proposed_by_model: bool = True
+    requested_tier: ProductionReferenceTier | None = None
 
     @property
     def tier(self) -> ProductionReferenceTier:
-        if self.kind is ProductionReferenceKind.PUBLICATION:
-            return ProductionReferenceTier.SUPPORTING
-        return ProductionReferenceTier.TECHNICAL
+        tier = self.requested_tier
+        if tier is None:
+            return (
+                ProductionReferenceTier.SUPPORTING
+                if self.kind is ProductionReferenceKind.PUBLICATION
+                else ProductionReferenceTier.TECHNICAL
+            )
+        if not isinstance(tier, ProductionReferenceTier):
+            raise ValueError("Reference proposal tier is invalid")
+        if self.kind is ProductionReferenceKind.TECHNICAL_RESOURCE and (
+            tier is not ProductionReferenceTier.TECHNICAL
+        ):
+            raise ValueError("Technical resources must retain the technical tier")
+        if self.kind is ProductionReferenceKind.PUBLICATION and tier not in {
+            ProductionReferenceTier.CORE,
+            ProductionReferenceTier.SUPPORTING,
+        }:
+            raise ValueError("Publications must use the core or supporting tier")
+        if tier is ProductionReferenceTier.CORE and (
+            self.editorial_role is not ProductionEditorialRole.PRIMARY
+        ):
+            raise ValueError("CORE reference proposals must retain primary editorial authority")
+        return tier
 
 
 @dataclass(frozen=True, slots=True)
