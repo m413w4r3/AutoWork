@@ -1655,3 +1655,12 @@ async def test_bridge_diagram_insertion_requires_admitted_nontrivial_evidence(
             "diagram_dropped_by_validation",
         }
         assert diagnostics["rejections"]
+
+
+def test_after_json_text_strips_copied_label_and_plain_fence() -> None:
+    from cti_app.application.editorial_proposals import _after_json_text
+
+    after = '\nJSON\n\n```\n{"diagrams": []}\n```\n'
+
+    assert _after_json_text(after) == '{"diagrams": []}'
+    assert _after_json_text('{"tables": []}') == '{"tables": []}'
