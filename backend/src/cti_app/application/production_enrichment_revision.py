@@ -786,19 +786,15 @@ class ProductionEditorialEnrichmentRevisionService:
                     upgraded = transition == "accepted"
                     reconciled_rejection = transition == "rejected"
             if (
-                not reconciled_rejection
-                and stored_decision == "pending"
-                and expected.get("blob_id") is None
+                expected.get("blob_id") is None
                 and expected.get("sha256") is None
-                and entry is not None
-                and str(entry.figure.figure_id) == figure_id
-                and entry.figure.decision is SourceFigureDecision.REJECTED
-                and entry.figure.blob_id is None
-                and entry.figure.decision_reason == expected.get("reason_code")
+                and stored_decision != "accepted"
+                and not upgraded
+                and not reconciled_rejection
             ):
-                # A same-ID rejection with the same reason remains nonselectable and
-                # carries no bytes. Preserve it without weakening archive matching.
-                reconciled_rejection = True
+                # This figure could not have appeared in the base document. Keep it
+                # out of base identity checks unless the archive locator reconciled it.
+                continue
             if entry is None:
                 raise EditorialEnrichmentRevisionConflictError(conflict_message)
 

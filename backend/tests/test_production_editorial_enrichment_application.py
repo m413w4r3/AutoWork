@@ -9256,6 +9256,155 @@ async def test_catalog_preserves_same_id_pending_figure_rejected_for_same_reason
     assert catalog[0].handle == "F001"
 
 
+@pytest.mark.asyncio
+async def test_catalog_ignores_unarchived_pending_figure_when_pending_reason_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    _install_pending_archive_upgrade_base(
+        harness, pending_reason="image_not_in_local_archive"
+    )
+    pending_inventory = harness.inventory_state.value
+    pending = pending_inventory.figures[0]
+    current = pending.model_copy(
+        update={
+            "decision_reason": "collection_failed",
+        }
+    )
+    current_inventory = replace(pending_inventory, figures=(current,))
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=harness.base,
+        extraction=harness.world.extraction,
+        inventory=current_inventory,
+    )
+
+    assert current_hash == current_inventory.functional_hash()
+    assert len(catalog) == 1
+    assert catalog[0].figure.figure_id == pending.figure_id
+    assert catalog[0].figure.decision is SourceFigureDecision.PENDING
+    assert catalog[0].figure.decision_reason == "collection_failed"
+
+
+@pytest.mark.asyncio
+async def test_catalog_ignores_unarchived_figure_without_locator_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    _install_pending_archive_upgrade_base(
+        harness, pending_reason="image_not_in_local_archive"
+    )
+    pending_inventory = harness.inventory_state.value
+    pending = pending_inventory.figures[0]
+    changed_locator = SourceFigureLocatorV1(
+        page=pending.locator.page,
+        section="Changed source section",
+        figure_label=pending.locator.figure_label,
+        original_asset_url=pending.locator.original_asset_url,
+    )
+    rejected = pending.model_copy(
+        update={
+            "figure_id": source_figure_id(
+                source_document_id=pending.source_document_id,
+                sha256=pending.sha256,
+                source=pending.source,
+                locator=changed_locator,
+            ),
+            "locator": changed_locator,
+            "decision": SourceFigureDecision.REJECTED,
+            "decision_reason": "related_content_card",
+        }
+    )
+    metadata = dict(pending_inventory.catalog_metadata)
+    metadata[rejected.figure_id] = metadata.pop(pending.figure_id)
+    current_inventory = replace(
+        pending_inventory,
+        figures=(rejected,),
+        catalog_metadata=metadata,
+        provenance_diagnostics=(
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.DISCOVERED,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+            ),
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.REJECTED_EDITORIAL,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+                reason_code="related_content_card",
+            ),
+        ),
+    )
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=harness.base,
+        extraction=harness.world.extraction,
+        inventory=current_inventory,
+    )
+
+    assert current_hash == current_inventory.functional_hash()
+    assert len(catalog) == 1
+    assert catalog[0].figure.figure_id == rejected.figure_id
+    assert catalog[0].figure.decision is SourceFigureDecision.REJECTED
+    assert catalog[0].figure.decision_reason == "related_content_card"
+
+
+@pytest.mark.asyncio
+async def test_catalog_ignores_unarchived_figure_rejected_for_new_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _revision_harness(
+        monkeypatch,
+        _RecordingGateway(lambda request: _succeeded_text(request, _table_revision_wire())),
+    )
+    _install_pending_archive_upgrade_base(
+        harness, pending_reason="image_not_in_local_archive"
+    )
+    pending_inventory = harness.inventory_state.value
+    pending = pending_inventory.figures[0]
+    rejected = pending.model_copy(
+        update={
+            "decision": SourceFigureDecision.REJECTED,
+            "decision_reason": "navigation_landmark",
+        }
+    )
+    current_inventory = replace(
+        pending_inventory,
+        figures=(rejected,),
+        provenance_diagnostics=(
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.DISCOVERED,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+            ),
+            SourceFigureProvenanceDiagnostic(
+                stage=SourceFigureProvenanceStage.REJECTED_EDITORIAL,
+                source_document_id=rejected.source_document_id,
+                figure_id=rejected.figure_id,
+                reason_code="navigation_landmark",
+            ),
+        ),
+    )
+
+    catalog, current_hash = ProductionEditorialEnrichmentRevisionService._catalog_for_base_artifact(
+        base_artifact=harness.base,
+        extraction=harness.world.extraction,
+        inventory=current_inventory,
+    )
+
+    assert current_hash == current_inventory.functional_hash()
+    assert len(catalog) == 1
+    assert catalog[0].figure.figure_id == pending.figure_id
+    assert catalog[0].figure.decision is SourceFigureDecision.REJECTED
+    assert catalog[0].figure.decision_reason == "navigation_landmark"
+
+
 @pytest.mark.parametrize("changed_field", ["blob_id", "sha256"])
 @pytest.mark.asyncio
 async def test_catalog_conflicts_when_an_admitted_figure_blob_changes(
