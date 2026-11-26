@@ -40,6 +40,7 @@ from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_routing import get_adopted_production_routing_decision
 from cti_app.application.subject_content import resolve_publication_kind
+from cti_app.domain.collection import CollectionState
 from cti_app.domain.editorial_proposal_impact import (
     project_editorial_impact_status,
     project_editorial_pdf_preview,
@@ -69,6 +70,8 @@ from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionOperation,
     TargetedEditorialRevisionTarget,
 )
+from cti_app.domain.production_extraction import production_extraction_from_json
+from cti_app.domain.production_synthesis import extraction_evidence_elements
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationPreviewStatus
 from cti_app.domain.typst_render import TypstRenderStatus
@@ -130,6 +133,116 @@ def _figure_insertion_available(
     return True
 
 
+_EVIDENCE_TEXT_COLLECTION_STATES = frozenset(
+    {CollectionState.ARCHIVED, CollectionState.EXTRACTED, CollectionState.COMPLETED}
+)
+_MAX_EVIDENCE_DISPLAY_CHARS = 280
+
+
+def _evidence_identity(value: Mapping[str, object]) -> tuple[str, str, str] | None:
+    source_document_id = value.get("source_document_id")
+    kind = value.get("kind")
+    evidence_key = value.get("evidence_key")
+    if (
+        not isinstance(source_document_id, str)
+        or not source_document_id
+        or not isinstance(kind, str)
+        or not kind
+        or not isinstance(evidence_key, str)
+        or not evidence_key
+    ):
+        return None
+    return source_document_id, kind, evidence_key
+
+
+def _bounded_evidence_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    if not normalized:
+        return None
+    if len(normalized) <= _MAX_EVIDENCE_DISPLAY_CHARS:
+        return normalized
+    return f"{normalized[: _MAX_EVIDENCE_DISPLAY_CHARS - 1].rstrip()}…"
+
+
+def _evidence_excerpt(kind: str, payload: Mapping[str, Any]) -> str | None:
+    if kind == "fact":
+        primary = payload.get("value")
+    elif kind == "event":
+        primary = payload.get("text")
+    else:
+        return None
+    parts = [
+        text
+        for value in (primary, payload.get("evidence_quote"))
+        if (text := _bounded_evidence_text(value))
+    ]
+    if not parts:
+        return None
+    return _bounded_evidence_text(" — ".join(dict.fromkeys(parts)))
+
+
+def _collect_evidence_identities(value: object, identities: set[tuple[str, str, str]]) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _collect_evidence_identities(item, identities)
+        return
+    if not isinstance(value, dict):
+        return
+    refs = value.get("evidence_refs")
+    if isinstance(refs, list):
+        for reference in refs:
+            if isinstance(reference, Mapping):
+                identity = _evidence_identity(reference)
+                if identity is not None:
+                    identities.add(identity)
+    for key, child in value.items():
+        if key != "evidence_refs":
+            _collect_evidence_identities(child, identities)
+
+
+def _decorate_evidence_refs(
+    value: object,
+    *,
+    evidence_payloads: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    source_titles: Mapping[str, str],
+) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _decorate_evidence_refs(
+                item,
+                evidence_payloads=evidence_payloads,
+                source_titles=source_titles,
+            )
+        return
+    if not isinstance(value, dict):
+        return
+    refs = value.get("evidence_refs")
+    if isinstance(refs, list):
+        for reference in refs:
+            if not isinstance(reference, dict):
+                continue
+            identity = _evidence_identity(reference)
+            if identity is None:
+                continue
+            source_title = source_titles.get(identity[0])
+            payload = evidence_payloads.get(identity)
+            if source_title is None or payload is None:
+                continue
+            reference["source_title"] = source_title
+            excerpt = _evidence_excerpt(identity[1], payload)
+            if excerpt is not None:
+                reference["passage"] = excerpt
+    for key, child in value.items():
+        if key != "evidence_refs":
+            _decorate_evidence_refs(
+                child,
+                evidence_payloads=evidence_payloads,
+                source_titles=source_titles,
+            )
+
+
 def advance_workspace_registry(
     *,
     base_registry: tuple[BlockRegistryEntry, ...],
@@ -165,7 +278,9 @@ class EditorialWorkspaceService:
         self._figure_catalog_service = figure_catalog_service
 
     async def snapshot(self, subject_id: UUID) -> dict[str, object]:
-        result, _record, _synthesis = await self._load_current(subject_id)
+        result, _record, _synthesis = await self._load_current(
+            subject_id, include_evidence_display_metadata=True
+        )
         return result
 
     async def snapshot_record_in_uow(
@@ -330,6 +445,7 @@ class EditorialWorkspaceService:
         uow: UnitOfWork | None = None,
         lock_creation: bool = True,
         commit_snapshot: bool = True,
+        include_evidence_display_metadata: bool = False,
     ) -> tuple[dict[str, object], WorkspaceSnapshotRecord, Mapping[str, Any]]:
         figure_catalog_page: EditorialFigureCatalogPage | None = None
         figure_catalog_run_id: UUID | None = None
@@ -579,6 +695,14 @@ class EditorialWorkspaceService:
                 catalog_figure_ids=catalog_figure_ids,
                 catalog_figure_captions=catalog_figure_captions,
             )
+            if include_evidence_display_metadata:
+                await self._add_evidence_display_metadata(
+                    uow=uow,
+                    subject_id=subject.id,
+                    production_run_id=run.id,
+                    blocks=blocks,
+                    enrichments=enrichments,
+                )
             if read_only_reason is not None:
                 reason = read_only_reason.value
                 for block in (*blocks, *enrichments):
@@ -863,6 +987,124 @@ class EditorialWorkspaceService:
         if not isinstance(payload, dict):
             raise EditorialWorkspaceError("editorial_snapshot_stale")
         return payload, canonical_sha
+
+    async def _add_evidence_display_metadata(
+        self,
+        *,
+        uow: UnitOfWork,
+        subject_id: UUID,
+        production_run_id: UUID,
+        blocks: list[dict[str, object]],
+        enrichments: list[dict[str, object]],
+    ) -> None:
+        """Project bounded display hints from exact, currently accessible evidence."""
+        requested_identities: set[tuple[str, str, str]] = set()
+        for block in (*blocks, *enrichments):
+            _collect_evidence_identities(block, requested_identities)
+        if not requested_identities:
+            return
+
+        snapshots = getattr(uow, "production_input_snapshots", None)
+        source_documents = getattr(uow, "source_documents", None)
+        source_collections = getattr(uow, "source_collections", None)
+        if snapshots is None or source_documents is None:
+            return
+
+        try:
+            input_snapshot = await snapshots.get_by_run(production_run_id)
+            extraction_artifact = await uow.production_artifacts.get_current(
+                production_run_id, ProductionArtifactStage.EXTRACTION.value
+            )
+            if (
+                input_snapshot is None
+                or input_snapshot.subject_id != subject_id
+                or input_snapshot.production_run_id != production_run_id
+                or extraction_artifact is None
+                or extraction_artifact.stage is not ProductionArtifactStage.EXTRACTION
+                or extraction_artifact.production_run_id != production_run_id
+                or extraction_artifact.subject_id != subject_id
+                or extraction_artifact.status is not ProductionArtifactStatus.VERIFIED
+                or extraction_artifact.canonical_blob_id is None
+            ):
+                return
+            payload = json.loads(
+                await self._artifact_store.read_bytes(extraction_artifact.canonical_blob_id)
+            )
+            extraction = production_extraction_from_json(payload)
+            if (
+                extraction.subject_id != subject_id
+                or extraction.production_input_hash != input_snapshot.input_hash
+            ):
+                return
+        except Exception:
+            # These fields are optional display metadata. Any incomplete or
+            # unreadable provenance fails closed while the snapshot remains usable.
+            return
+
+        source_titles: dict[str, str] = {}
+        requested_source_ids = {identity[0] for identity in requested_identities}
+        for source in extraction.sources:
+            if str(source.source_document_id) not in requested_source_ids:
+                continue
+            try:
+                document = await source_documents.get(source.source_document_id)
+                if (
+                    document is None
+                    or document.id != source.source_document_id
+                    or document.subject_id != subject_id
+                ):
+                    continue
+                collection = None
+                collection_id = document.source_collection_id
+                if collection_id is not None:
+                    if source_collections is None:
+                        continue
+                    collection = await source_collections.get(collection_id)
+                    if (
+                        collection is None
+                        or collection.id != collection_id
+                        or collection.subject_id != subject_id
+                        or collection.state not in _EVIDENCE_TEXT_COLLECTION_STATES
+                        or (
+                            collection.source_document_id is not None
+                            and collection.source_document_id != document.id
+                        )
+                    ):
+                        continue
+                bounded_title = _bounded_evidence_text(getattr(document, "title", None))
+                if bounded_title is None and collection is not None:
+                    bounded_title = _bounded_evidence_text(getattr(collection, "title", None))
+                if bounded_title is None:
+                    bounded_title = _bounded_evidence_text(source.canonical_url)
+                if bounded_title is not None:
+                    source_titles[str(source.source_document_id)] = bounded_title
+            except Exception:
+                continue
+
+        if not source_titles:
+            return
+        evidence_payloads: dict[tuple[str, str, str], Mapping[str, Any]] = {
+            (
+                str(reference.source_document_id),
+                reference.kind.value,
+                reference.evidence_key,
+            ): record
+            for reference, record in extraction_evidence_elements(extraction)
+            if reference.kind.value in {"fact", "event"}
+            and str(reference.source_document_id) in source_titles
+            and (
+                str(reference.source_document_id),
+                reference.kind.value,
+                reference.evidence_key,
+            )
+            in requested_identities
+        }
+        for block in (*blocks, *enrichments):
+            _decorate_evidence_refs(
+                block,
+                evidence_payloads=evidence_payloads,
+                source_titles=source_titles,
+            )
 
     @staticmethod
     def _assert_record_matches_current(

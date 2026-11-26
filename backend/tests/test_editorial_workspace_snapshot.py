@@ -23,6 +23,8 @@ from cti_app.application.editorial_workspace.service import (
     EditorialWorkspaceService,
     advance_workspace_registry,
 )
+from cti_app.domain.collection import CollectionState
+from cti_app.domain.discovery import SourceRole
 from cti_app.domain.editorial_proposal_impact import (
     EditorialProposalImpact,
     EditorialProposalImpactState,
@@ -37,10 +39,26 @@ from cti_app.domain.editorial_workspace import (
     canonical_content_sha256,
     workspace_pin_hash,
 )
-from cti_app.domain.production import ProductionArtifactStatus
+from cti_app.domain.production import (
+    ExtractionProfile,
+    ProductionArtifactStage,
+    ProductionArtifactStatus,
+    ProductionEvidenceBasis,
+)
 from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionOperation,
 )
+from cti_app.domain.production_extraction import (
+    EXTRACTION_PROFILE_POLICY_VERSION,
+    ExtractionEventV1,
+    ExtractionFactV1,
+    ExtractionReuseState,
+    ProductionExtractionV1,
+    ProductionSourceExtractionV1,
+    production_extraction_to_json,
+)
+from cti_app.domain.production_references import ProductionReferenceKind, ProductionReferenceTier
+from cti_app.domain.production_synthesis import extraction_evidence_elements
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationRender
 from cti_app.domain.typst_render import TypstRenderFormat, TypstRenderStatus
@@ -103,6 +121,152 @@ def test_registry_contains_no_text_or_evidence() -> None:
     assert "private synthetic prose" not in encoded
     assert "evidence_refs" not in encoded
     assert "text" not in encoded
+
+
+def test_snapshot_projects_bounded_evidence_hints_only_for_accessible_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_document_id = uuid4()
+    source_url = "https://example.test/reports/summary"
+    fact = ExtractionFactV1(
+        category="malware",
+        value="12 endpoints",
+        attack_id=None,
+        context="",
+        evidence_quote="The report documents 12 endpoints. " + ("supporting detail " * 30),
+        evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+        source_document_ids=(source_document_id,),
+    )
+    event = ExtractionEventV1(
+        event_date=None,
+        date_text=None,
+        text="A deployment was observed",
+        context="",
+        evidence_quote="The report states that a deployment was observed.",
+        evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+        source_document_ids=(source_document_id,),
+    )
+    extraction = ProductionExtractionV1(
+        schema_version=1,
+        subject_id=uuid4(),
+        production_input_hash="a" * 64,
+        references_corpus_hash="b" * 64,
+        profile_policy_version=EXTRACTION_PROFILE_POLICY_VERSION,
+        sources=(
+            ProductionSourceExtractionV1(
+                source_document_id=source_document_id,
+                canonical_url=source_url,
+                content_sha256=hashlib.sha256(b"synthetic source").hexdigest(),
+                tier=ProductionReferenceTier.CORE,
+                kind=ProductionReferenceKind.PUBLICATION,
+                role=SourceRole.PRIMARY,
+                profile=ExtractionProfile.FULL,
+                checkpoint_id=None,
+                reuse_state=ExtractionReuseState.FRESH,
+                facts=(fact,),
+                events=(event,),
+                indicators=(),
+                rules=(),
+                uncertainties=(),
+            ),
+        ),
+        omitted_sources=(),
+        warnings=(),
+    )
+    evidence = [
+        {
+            "source_document_id": str(reference.source_document_id),
+            "kind": reference.kind.value,
+            "evidence_key": reference.evidence_key,
+        }
+        for reference, _record in extraction_evidence_elements(extraction)
+        if reference.kind.value in {"fact", "event"}
+    ]
+    synthesis = _synthesis((_paragraph("Synthetic paragraph with cited evidence"),))
+    synthesis["sections"][0]["paragraphs"][0]["evidence_refs"] = evidence  # type: ignore[index]
+
+    service, subject_id, _repository, artifacts, artifact_store = _workspace_service(
+        synthesis, monkeypatch
+    )
+    run_id = artifacts.current["synthesis"].production_run_id
+    extraction = replace(extraction, subject_id=subject_id)
+    extraction_artifact = _make_artifact(
+        ProductionArtifactStage.EXTRACTION.value,
+        production_extraction_to_json(extraction),
+        production_run_id=run_id,
+    )
+    extraction_artifact.stage = ProductionArtifactStage.EXTRACTION
+    extraction_artifact.subject_id = subject_id
+    artifacts.current[ProductionArtifactStage.EXTRACTION.value] = extraction_artifact
+    artifact_store.write(extraction_artifact)
+
+    collection_id = uuid4()
+    collection = SimpleNamespace(
+        id=collection_id,
+        subject_id=subject_id,
+        source_document_id=source_document_id,
+        state=CollectionState.ARCHIVED,
+        title=None,
+    )
+    document = SimpleNamespace(
+        id=source_document_id,
+        subject_id=subject_id,
+        source_collection_id=collection_id,
+        title="Synthetic source report",
+    )
+    uow = service._uow_factory()
+
+    async def get_input_snapshot(_run_id: UUID) -> SimpleNamespace:
+        return SimpleNamespace(
+            subject_id=subject_id,
+            production_run_id=run_id,
+            input_hash="a" * 64,
+        )
+
+    async def get_document(_source_id: UUID) -> SimpleNamespace:
+        return document
+
+    async def get_collection(_collection_id: UUID) -> SimpleNamespace:
+        return collection
+
+    uow.production_input_snapshots = SimpleNamespace(get_by_run=get_input_snapshot)
+    uow.source_documents = SimpleNamespace(get=get_document)
+    uow.source_collections = SimpleNamespace(get=get_collection)
+
+    async def exercise() -> None:
+        snapshot = await service.snapshot(subject_id)
+        paragraph = next(
+            block
+            for block in snapshot["blocks"]
+            if block["kind"] == "paragraph"
+            and block["text"] == "Synthetic paragraph with cited evidence"
+        )
+        refs = paragraph["evidence_refs"]
+        fact_ref = next(reference for reference in refs if reference["kind"] == "fact")
+        event_ref = next(reference for reference in refs if reference["kind"] == "event")
+        assert fact_ref["source_title"] == "Synthetic source report"
+        assert fact_ref["passage"].startswith("12 endpoints — The report documents 12 endpoints.")
+        assert len(fact_ref["passage"]) <= 280
+        assert fact_ref["passage"].endswith("…")
+        assert event_ref["source_title"] == "Synthetic source report"
+        assert event_ref["passage"] == (
+            "A deployment was observed — The report states that a deployment was observed."
+        )
+
+        collection.state = CollectionState.UNAVAILABLE
+        inaccessible_snapshot = await service.snapshot(subject_id)
+        inaccessible_paragraph = next(
+            block
+            for block in inaccessible_snapshot["blocks"]
+            if block["kind"] == "paragraph"
+            and block["text"] == "Synthetic paragraph with cited evidence"
+        )
+        assert all(
+            "source_title" not in reference and "passage" not in reference
+            for reference in inaccessible_paragraph["evidence_refs"]
+        )
+
+    asyncio.run(exercise())
 
 
 def test_projection_exposes_revision_target_object_with_unique_legacy_id() -> None:
@@ -1407,6 +1571,7 @@ class _FakeProductionArtifacts:
     def __init__(self, synthesis: SimpleNamespace) -> None:
         self.current: dict[str, SimpleNamespace | None] = {
             "synthesis": synthesis,
+            "extraction": None,
             "editorial_enrichment": None,
             "publication": None,
         }

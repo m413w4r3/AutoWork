@@ -88,7 +88,13 @@ const snapshot: EditorialWorkspaceSnapshot = {
       position: 2,
       text: "Le paragraphe exact reste sélectionné.",
       evidence_refs: [
-        { source_title: "Rapport synthétique", passage: "Contexte exact." },
+        {
+          source_document_id: "66666666-6666-4666-8666-666666666666",
+          kind: "fact",
+          evidence_key: "b".repeat(64),
+          source_title: "Rapport synthétique",
+          passage: "Contexte exact.",
+        },
       ],
       chart: null,
       revision_target: { block_id: paragraphId, legacy_target_id: null },

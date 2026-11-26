@@ -181,7 +181,7 @@ export function ManualTableEditor({
                     />
                     <span>
                       <strong>{item.label}</strong>
-                      {item.passage ? <small>{item.passage}</small> : null}
+                      {item.passage ? <small>: {item.passage}</small> : null}
                     </span>
                   </label>
                 ))

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import type {
+  EditorialEvidenceReference,
   EditorialFigureCatalogItem,
   EditorialWorkspaceBlock,
   EditorialWorkspaceSnapshot,
@@ -14,6 +15,7 @@ import { ReplaceFigureDialog } from "./ReplaceFigureDialog";
 import { SourceFigureGallery } from "./SourceFigureGallery";
 import { VisualInsertionComposer } from "./VisualInsertionComposer";
 import { BLOCK_KIND_LABELS } from "./blockKindLabels";
+import { uniqueEvidenceReferences } from "./evidenceDisplay";
 import { insertionUnavailableReason } from "./insertionOperations";
 import { manualEditUnavailableReason } from "./manualEditOperation";
 import {
@@ -74,34 +76,20 @@ interface EditorialInspectorProps extends VisualActionCallbacks {
   onPendingProposalsChange?: (pending: boolean) => void;
 }
 
-function firstText(
-  reference: Record<string, unknown>,
-  keys: readonly string[],
-): string | null {
-  for (const key of keys) {
-    const value = reference[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return null;
-}
-
 function EvidenceReference({
   reference,
-  index,
 }: {
-  reference: Record<string, unknown>;
-  index: number;
+  reference: EditorialEvidenceReference;
 }) {
-  const label = firstText(reference, [
-    "source_title",
-    "source_name",
-    "title",
-    "label",
-  ]);
-  const passage = firstText(reference, ["passage", "excerpt", "quote", "text"]);
+  const source =
+    reference.source_title?.trim() ||
+    reference.canonical_url?.trim() ||
+    reference.source_url?.trim() ||
+    "Source indisponible";
+  const passage = reference.passage?.trim();
   return (
     <li className="editorial-evidence__item">
-      <strong>{label ?? `Source ${index + 1}`}</strong>
+      <strong>{`${source} — ${reference.kind}`}</strong>
       {passage ? <p>{passage}</p> : null}
     </li>
   );
@@ -729,13 +717,14 @@ export function EditorialInspector({
                 </button>
                 {block.evidence_refs.length > 0 ? (
                   <ul>
-                    {block.evidence_refs.map((reference, index) => (
-                      <EvidenceReference
-                        key={`${block.block_id}-evidence-${index}`}
-                        reference={reference}
-                        index={index}
-                      />
-                    ))}
+                    {uniqueEvidenceReferences(block.evidence_refs).map(
+                      (reference) => (
+                        <EvidenceReference
+                          key={`${reference.source_document_id}:${reference.kind}:${reference.evidence_key}`}
+                          reference={reference}
+                        />
+                      ),
+                    )}
                   </ul>
                 ) : (
                   <p>Aucune source associée à ce bloc.</p>

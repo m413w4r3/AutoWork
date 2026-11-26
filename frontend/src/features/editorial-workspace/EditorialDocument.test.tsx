@@ -172,6 +172,8 @@ describe("EditorialDocument", () => {
                 source_document_id: "source-1",
                 kind: "fact" as const,
                 evidence_key: "d".repeat(64),
+                source_title: "Synthetic report",
+                passage: "Confirmed by source.",
               },
             ],
           },
@@ -220,7 +222,8 @@ describe("EditorialDocument", () => {
     ).toBeVisible();
     expect(screen.getByText("Preuves de la ligne 1")).toBeVisible();
     fireEvent.click(screen.getByText("Preuves de la ligne 1"));
-    expect(screen.getByText("d".repeat(64))).toBeVisible();
+    expect(screen.getByText("Synthetic report — fact")).toBeVisible();
+    expect(screen.getByText(": Confirmed by source.")).toBeVisible();
   });
 
   it("renders a chart block at the position supplied by the snapshot", () => {
@@ -229,6 +232,13 @@ describe("EditorialDocument", () => {
     if (!anchorBlock || !followingBlock) {
       throw new Error("Expected the synthetic paragraph blocks");
     }
+    const chartEvidence = {
+      source_document_id: "11111111-1111-4111-8111-111111111111",
+      kind: "fact" as const,
+      evidence_key: "d".repeat(64),
+      source_title: "Synthetic report",
+      passage: "12 endpoints — The report documents 12 endpoints.",
+    };
     const insertedChart = {
       block_id: "inserted-chart-occurrence",
       kind: "chart" as const,
@@ -249,13 +259,7 @@ describe("EditorialDocument", () => {
           {
             label: "Premier",
             value: "4",
-            evidence_refs: [
-              {
-                source_document_id: "11111111-1111-4111-8111-111111111111",
-                kind: "fact" as const,
-                evidence_key: "d".repeat(64),
-              },
-            ],
+            evidence_refs: [chartEvidence, chartEvidence],
           },
           { label: "Second", value: "8", evidence_refs: [] },
         ],
@@ -316,8 +320,11 @@ describe("EditorialDocument", () => {
         ),
       ).map((axis) => axis.style.left),
     ).toEqual(["0%", "0%"]);
-    fireEvent.click(screen.getByText(/Sources du point 1/));
-    expect(screen.getByText(/d{64}/)).toBeVisible();
+    fireEvent.click(screen.getByText(/Sources du point 1 \(1\)/));
+    expect(screen.getByText("Synthetic report — fact")).toBeVisible();
+    expect(
+      screen.getByText(": 12 endpoints — The report documents 12 endpoints."),
+    ).toBeVisible();
   });
 
   it("renders included figures in the exact snapshot order with local images and provenance", () => {

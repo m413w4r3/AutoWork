@@ -144,7 +144,14 @@ function block(
 function chartBlock(): EditorialWorkspaceBlock {
   return block(chartBlockId, "chart", 4, "Graphique des volumes observés", {
     parent_block_id: null,
-    evidence_refs: [{ label: "Source synthétique du graphique" }],
+    evidence_refs: [
+      {
+        source_document_id: "00000000-0000-4000-8000-000000000001",
+        kind: "fact",
+        evidence_key: "a".repeat(64),
+        source_title: "Source synthétique du graphique",
+      },
+    ],
     allowed_operations: [
       "update_visual_caption",
       "move_enrichment_element",
@@ -184,7 +191,14 @@ function figureBlock(
 ): EditorialWorkspaceBlock {
   return block(blockId, "figure", position, caption, {
     parent_block_id: null,
-    evidence_refs: [{ label: `Source synthétique de ${caption}` }],
+    evidence_refs: [
+      {
+        source_document_id: "00000000-0000-4000-8000-000000000001",
+        kind: "fact",
+        evidence_key: "a".repeat(64),
+        source_title: `Source synthétique de ${caption}`,
+      },
+    ],
     allowed_operations: [
       "update_visual_caption",
       "move_enrichment_element",
@@ -241,6 +255,9 @@ function makeSnapshot(config: ScenarioConfig): EditorialWorkspaceSnapshot {
     block(paragraphId, "paragraph", 3, paragraphText, {
       evidence_refs: [
         {
+          source_document_id: "00000000-0000-4000-8000-000000000001",
+          kind: "fact",
+          evidence_key: "a".repeat(64),
           source_title: "Rapport public synthétique",
           passage:
             "Passage de démonstration qui étaye le paragraphe sélectionné.",

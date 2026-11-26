@@ -33,7 +33,14 @@ describe("VisualActionBar", () => {
   it("renders only the actions the snapshot allows", () => {
     const handlers = callbacks();
     const block = chartBlock({
-      evidence_refs: [{ label: "Source synthétique" }],
+      evidence_refs: [
+        {
+          source_document_id: "55555555-5555-4555-8555-555555555555",
+          kind: "fact",
+          evidence_key: "a".repeat(64),
+          source_title: "Source synthétique",
+        },
+      ],
     });
     render(
       <VisualActionBar
@@ -73,7 +80,14 @@ describe("VisualActionBar", () => {
       element_key: "chart-locked",
       chart: chartBlock().chart,
       allowed_operations: [],
-      evidence_refs: [{ label: "Source synthétique" }],
+      evidence_refs: [
+        {
+          source_document_id: "55555555-5555-4555-8555-555555555555",
+          kind: "fact",
+          evidence_key: "a".repeat(64),
+          source_title: "Source synthétique",
+        },
+      ],
     });
     render(
       <VisualActionBar

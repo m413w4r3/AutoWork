@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import type {
+  EditorialEvidenceReference,
   EditorialProposalRead,
   EditorialThreadRead,
   EditorialWorkspaceBlock,
@@ -30,7 +31,7 @@ interface BlockOptions {
   position?: number;
   parentBlockId?: string | null;
   allowedOperations?: string[];
-  evidenceRefs?: Record<string, unknown>[];
+  evidenceRefs?: EditorialEvidenceReference[];
   beforeHash?: string;
 }
 

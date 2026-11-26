@@ -3,7 +3,6 @@ import { getBarChartScale } from "./BarChartScale";
 export interface BarChartPreviewEvidence {
   label: string;
   passage: string | null;
-  detail: string;
 }
 
 export interface BarChartPreviewPoint {
@@ -111,10 +110,9 @@ export function ManualBarChartPreview({
                   </summary>
                   <ul>
                     {point.evidence.map((source, sourceIndex) => (
-                      <li key={`${source.detail}-${sourceIndex}`}>
+                      <li key={`${source.label}-${sourceIndex}`}>
                         <span>{source.label}</span>
-                        {source.passage ? <p>{source.passage}</p> : null}
-                        <code>{source.detail}</code>
+                        {source.passage ? <p>: {source.passage}</p> : null}
                       </li>
                     ))}
                   </ul>
