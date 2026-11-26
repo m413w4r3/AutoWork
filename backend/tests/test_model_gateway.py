@@ -95,7 +95,7 @@ def test_structured_output_capability_is_opt_in() -> None:
     )
 
 
-def test_terminal_needs_review_reconciliation_keeps_available_text_only() -> None:
+def test_terminal_needs_review_result_never_exposes_unverified_text() -> None:
     recovered = _responses_result(
         {
             "id": "response-terminal-incomplete",
@@ -115,7 +115,7 @@ def test_terminal_needs_review_reconciliation_keeps_available_text_only() -> Non
     )
 
     assert recovered.status is AdapterResultStatus.NEEDS_REVIEW
-    assert recovered.output_text == "A terminal response that can still be displayed."
+    assert recovered.output_text is None
     assert empty.status is AdapterResultStatus.NEEDS_REVIEW
     assert empty.output_text is None
 

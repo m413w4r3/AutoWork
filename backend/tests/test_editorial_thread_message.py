@@ -2389,7 +2389,7 @@ async def test_reconcile_returns_neutral_404_for_ambiguous_occurrence(
         ("not_found", EditorialThreadReconciliationOutcome.STILL_UNKNOWN),
         ("pre_submission", EditorialThreadReconciliationOutcome.NOT_SUBMITTED),
         ("terminal_incomplete", EditorialThreadReconciliationOutcome.SESSION_LOST),
-        ("terminal_output", EditorialThreadReconciliationOutcome.RECONCILED_REPLY),
+        ("terminal_output", EditorialThreadReconciliationOutcome.SESSION_LOST),
     ],
 )
 async def test_private_reconciliation_uses_only_exact_persisted_run_without_resubmitting(
@@ -2559,7 +2559,7 @@ async def test_private_reconciliation_uses_only_exact_persisted_run_without_resu
         "not_found": 2,
         "pre_submission": 0,
         "terminal_incomplete": 2,
-        "terminal_output": 1,
+        "terminal_output": 2,
     }[reconcile_action]
     assert len(adapter.reconcile_calls) == expected_reconcile_calls
     persisted_turn = state.turns[next(iter(state.turns))]

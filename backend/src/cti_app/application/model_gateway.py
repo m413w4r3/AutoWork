@@ -744,6 +744,10 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
             return "unknown"
         if run.response_id and result.response_id and run.response_id != result.response_id:
             return "unknown"
+        if result.status is AdapterResultStatus.NEEDS_REVIEW:
+            # Terminal but unverified (e.g. the relay could not prove which turn
+            # produced the text): never adopt it; release without resubmitting.
+            return "terminal_no_reply"
         if not result.output_text or not result.output_text.strip():
             # The exact lookup confirms a terminal response without a usable
             # reply. The editorial caller can close the browser session without

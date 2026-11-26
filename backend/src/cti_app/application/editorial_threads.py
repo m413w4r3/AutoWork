@@ -219,10 +219,17 @@ class EditorialThreadService:
                 if record is not None
                 else None
             )
-            slot = await uow.bridge_generation_slots.get()
             capacity_holder = None
+            # Only a thread actually queued behind the global gate needs the holder.
+            slot = (
+                await uow.bridge_generation_slots.get()
+                if latest_job is not None
+                and latest_job.state is EditorialThreadJobState.WAITING_FOR_CAPACITY
+                else None
+            )
             if (
-                slot.state is not BridgeGenerationSlotState.FREE
+                slot is not None
+                and slot.state is not BridgeGenerationSlotState.FREE
                 and slot.holder_thread_id is not None
                 and slot.acquired_at is not None
             ):
