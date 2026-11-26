@@ -523,6 +523,13 @@ def test_image_cap_limits_collection_per_subject() -> None:
     assert len(state.media) == 1
 
 
+def test_help_identifies_the_script_as_a_manual_backfill() -> None:
+    parser = script.build_parser()
+    execute = next(action for action in parser._actions if "--execute" in action.option_strings)
+
+    assert "the production pipeline does this automatically" in execute.help
+
+
 def test_execution_requires_explicit_confirmation() -> None:
     with pytest.raises(SystemExit):
         script.parse_args([str(SUBJECT_ID), "--execute"])

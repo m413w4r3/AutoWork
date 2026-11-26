@@ -480,6 +480,41 @@ async def test_identical_bytes_keep_two_provenances_and_one_blob_and_replay_is_i
     )
 
 
+async def test_collection_honors_workflow_cancellation_check() -> None:
+    image = _png(400, 260)
+    service, factory, store, transport = _service(
+        {
+            "https://site.example/first.png": _response(image),
+            "https://site.example/second.png": _response(_png(420, 280, seed=5)),
+        }
+    )
+    source = _source(
+        '<figure><img alt="First chart" src="/first.png"></figure>'
+        '<figure><img alt="Second chart" src="/second.png"></figure>'
+    )
+    checks = 0
+
+    async def cancel_before_second_image() -> None:
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        await service.collect(
+            SUBJECT_ID,
+            (source,),
+            cancellation_check=cancel_before_second_image,
+        )
+
+    assert checks == 3
+    assert [request.url for request in transport.requests] == [
+        "https://site.example/first.png"
+    ]
+    assert len(factory.state.media) == 1
+    assert len(store.objects) == 1
+
+
 async def test_policy_version_change_changes_candidate_identity_and_decision_hash() -> None:
     image = _png(400, 260)
     source = _source('<img alt="Traffic chart" src="/chart.png">')

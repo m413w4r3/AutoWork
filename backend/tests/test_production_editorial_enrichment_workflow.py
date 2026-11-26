@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+import cti_app.application.production_workflow as production_workflow_module
 from cti_app.application.production_editorial_enrichment import (
     EditorialEnrichmentExecutionStatus,
 )
@@ -134,8 +135,8 @@ async def test_enrichment_workflow_maps_canonical_service_result() -> None:
     calls = []
 
     class Service:
-        async def execute(self, *args):
-            calls.append(args)
+        async def execute(self, *args, **kwargs):
+            calls.append((args, kwargs))
             return execution
 
     workflow = ProductionWorkflowOrchestrator(
@@ -155,15 +156,15 @@ async def test_enrichment_workflow_maps_canonical_service_result() -> None:
 
     assert ensured == [run]
 
-    assert calls == [
-        (
-            replace(run, routing_decision_id=readopted_route_id),
-            snapshot,
-            upstream[ProductionArtifactStage.EXTRACTION],
-            upstream[ProductionArtifactStage.SYNTHESIS],
-            upstream[ProductionArtifactStage.RELEVANCE_PROJECTION],
-        )
-    ]
+    call_args, call_kwargs = calls[0]
+    assert call_args == (
+        replace(run, routing_decision_id=readopted_route_id),
+        snapshot,
+        upstream[ProductionArtifactStage.EXTRACTION],
+        upstream[ProductionArtifactStage.SYNTHESIS],
+        upstream[ProductionArtifactStage.RELEVANCE_PROJECTION],
+    )
+    assert callable(call_kwargs["cancellation_check"])
     assert result == {
         "stage": "editorial_enrichment",
         "input_hash": "b" * 64,
@@ -187,6 +188,31 @@ async def test_enrichment_workflow_maps_canonical_service_result() -> None:
             ]
         },
     }
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_production_workflow_uses_source_media_archive_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    media_archiver = object()
+    settings = SimpleNamespace(
+        production_relevance_classifier_enabled=True,
+        production_editorial_resource_search_enabled=False,
+        production_source_media_archive_enabled=enabled,
+    )
+    monkeypatch.setattr(production_workflow_module, "get_settings", lambda: settings)
+    uow = MemoryUow()
+    workflow = ProductionWorkflowOrchestrator(
+        uow_factory(uow),
+        model_gateway=object(),  # type: ignore[arg-type]
+        collection_service=SimpleNamespace(source_media_archiver=media_archiver),  # type: ignore[arg-type]
+        artifact_store=MemoryStore(),  # type: ignore[arg-type]
+    )
+
+    assert workflow._canonical_editorial_enrichment is not None
+    assert workflow._canonical_editorial_enrichment._source_media_archive_enabled is enabled
+    assert workflow._canonical_editorial_enrichment._source_media_archiver is media_archiver
 
 
 def test_empty_successful_enrichment_is_a_successful_workflow_stage() -> None:

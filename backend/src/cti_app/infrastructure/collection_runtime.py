@@ -40,7 +40,8 @@ def create_subject_collection_service(
     """Build the shared collection service from runtime settings.
 
     API and worker wiring use the same collector policy and collection options.
-    The media limits are opt-in for the bounded operator archive script.
+    The configured media cap bounds production collection; the operator backfill
+    may supply its own explicit cap.
     """
     return SubjectCollectionService(
         uow_factory,
@@ -84,6 +85,10 @@ def create_subject_collection_service(
         ocr_command=settings.collection_ocr_command,
         newsletter_archive_endpoint=settings.collection_official_newsletter_archive_endpoint,
         pdf_parsing_policy=pdf_parsing_policy_from_settings(settings),
-        source_media_max_images_per_subject=source_media_max_images_per_subject,
+        source_media_max_images_per_subject=(
+            source_media_max_images_per_subject
+            if source_media_max_images_per_subject is not None
+            else settings.production_source_media_max_images_per_subject
+        ),
         stop_on_source_media_policy_block=stop_on_source_media_policy_block,
     )

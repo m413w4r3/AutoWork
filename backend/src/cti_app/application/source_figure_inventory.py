@@ -6,7 +6,7 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 from urllib.parse import unquote_to_bytes
@@ -1179,6 +1179,8 @@ class SourceMediaArchiver(Protocol):
         self,
         subject_id: UUID,
         sources: tuple[ArchivedFigureSource, ...],
+        *,
+        cancellation_check: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[SourceMediaRecord, ...]: ...
 
 
@@ -1193,12 +1195,14 @@ async def load_archived_source_figure_inventory(
     media_archiver: SourceMediaArchiver | None = None,
     source_media_repository: SourceMediaRepository | None = None,
     media_policy_sha256: str | None = None,
+    cancellation_check: Callable[[], Awaitable[None]] | None = None,
 ) -> SourceFigureInventoryResult:
-    """Build an inventory from archived source and media blobs only.
+    """Build an inventory from archived sources and policy-approved media candidates.
 
-    If no persisted media repository is supplied, ``media_archiver`` retains its
-    historical collection behavior for callers that explicitly require it.
-    Production enrichment supplies the repository and never invokes collection.
+    If no persisted media repository is supplied, ``media_archiver`` collects
+    candidates from the already archived pages before resolving the inventory.
+    Production enrichment opts into that behavior through its runtime setting;
+    read-only callers supply the repository and never fetch image URLs.
     """
     scanner = inventory or SourceFigureInventory()
     documents = await source_document_repository.list_for_subject(subject_id)
@@ -1282,7 +1286,16 @@ async def load_archived_source_figure_inventory(
             await source_media_repository.list_for_subject_policy(subject_id, policy_sha256)
         )
     elif media_archiver is not None and archived_sources:
-        media_candidates = await media_archiver.collect(subject_id, tuple(archived_sources))
+        if cancellation_check is None:
+            media_candidates = await media_archiver.collect(
+                subject_id, tuple(archived_sources)
+            )
+        else:
+            media_candidates = await media_archiver.collect(
+                subject_id,
+                tuple(archived_sources),
+                cancellation_check=cancellation_check,
+            )
         policy_sha256 = media_archiver.policy_sha256
     for candidate in media_candidates:
         if (

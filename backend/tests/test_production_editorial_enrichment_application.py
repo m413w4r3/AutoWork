@@ -93,6 +93,7 @@ from cti_app.application.source_figure_inventory import (
     SourceFigureTruncationDiagnostic,
     load_archived_source_figure_inventory,
 )
+from cti_app.application.source_media_extraction import extract_source_media_observations
 from cti_app.domain.blobs import BlobDescriptor, BlobRecord
 from cti_app.domain.classification import TLP
 from cti_app.domain.collection import CollectionState, SourceCollection
@@ -4492,6 +4493,7 @@ async def test_bluemoon_archived_chain_is_catalogued_selected_and_published_from
         )
     )
     world = _world(_RecordingGateway(lambda request: _succeeded_text(request, article_wire)))
+    world.service._source_media_archive_enabled = False
     article_source = world.extraction.sources[0]
     image_url = "https://cdn.example.test/bluemoon-exploitation-chain.png"
     article_bytes = (
@@ -4549,7 +4551,7 @@ async def test_bluemoon_archived_chain_is_catalogued_selected_and_published_from
     assert image_url not in request.text
     assert str(world.extraction.sources[0].source_document_id) not in request.text
     assert inventory_load_arguments.get("source_media_repository") is not None
-    assert "media_archiver" not in inventory_load_arguments
+    assert inventory_load_arguments.get("media_archiver") is None
     assert result.source_figure_count == 1
     enrichment = world.writer.calls[0]["enrichment"]
     assert len(enrichment.source_figures) == 1  # type: ignore[attr-defined]
@@ -4572,7 +4574,165 @@ async def test_bluemoon_archived_chain_is_catalogued_selected_and_published_from
     assert "image_bytes" not in json.dumps(diagnostics)
 
 
+@pytest.mark.parametrize("collection_failure", [False, True])
 @pytest.mark.asyncio
+async def test_enabled_pipeline_archives_source_images_once_and_keeps_image_failures_local(
+    collection_failure: bool,
+) -> None:
+    image_url = "https://cdn.example.test/bluemoon-exploitation-chain.png"
+    figure_wire = "\n\n".join(
+        (
+            _figure_wire(caption="BlueMoon exploitation chain"),
+            "TABLE MINIMUM NOT MET\n"
+            "REASON: The fixture contains one source figure and no tabular evidence.\n"
+            "END TABLE MINIMUM NOT MET",
+            "DIAGRAM OMITTED\n"
+            "REASON: The fixture contains no evidence for a production diagram.\n"
+            "END DIAGRAM OMITTED",
+        )
+    )
+    gateway = _RecordingGateway(
+        lambda request: _succeeded_text(
+            request,
+            _empty_article_wire() if collection_failure else figure_wire,
+        )
+    )
+    world = _world(gateway)
+    article_source = world.extraction.sources[0]
+    article_bytes = (
+        "<article><h2>BlueMoon exploitation chain</h2>"
+        "<p>The lure launches the loader.</p><figure>"
+        f'<img src="{image_url}" alt="BlueMoon exploitation chain">'
+        "<figcaption>From lure to post-exploitation payloads.</figcaption>"
+        "</figure><p>The loader deploys the final payload.</p></article>"
+    ).encode()
+    source_blob_id = UUID(int=8801)
+    image_blob_id = UUID(int=8802)
+    source_document = replace(
+        _document(),
+        blob_id=source_blob_id,
+        detected_mime_type="text/html",
+        final_url=article_source.canonical_url,
+    )
+    source_documents = _MemorySourceDocuments((source_document,))
+    world.store.payloads[source_blob_id] = article_bytes
+
+    class _SourceBlobRepository:
+        async def get(self, blob_id: UUID) -> BlobRecord | None:
+            if blob_id != source_blob_id:
+                return None
+            return BlobRecord(
+                id=source_blob_id,
+                descriptor=BlobDescriptor(
+                    sha256=hashlib.sha256(article_bytes).hexdigest(),
+                    size=len(article_bytes),
+                    mime_type="text/html",
+                    logical_bucket="test",
+                ),
+            )
+
+    class _MediaUow(_Uow):
+        def __init__(self) -> None:
+            super().__init__(source_documents, workspace=world.workspace)
+            self.blobs = _SourceBlobRepository()
+
+    world.service._uow_factory = lambda: _MediaUow()  # type: ignore[assignment]
+    world.service._source_media_archive_enabled = True
+
+    class _IdempotentArchiver:
+        policy_sha256 = "b" * 64
+
+        def __init__(self) -> None:
+            self.collect_calls = 0
+            self.image_fetches = 0
+            self.record: SourceMediaRecord | None = None
+
+        async def collect(
+            self,
+            subject_id: UUID,
+            sources: tuple[ArchivedFigureSource, ...],
+            *,
+            cancellation_check: Callable[[], Any] | None = None,
+        ) -> tuple[SourceMediaRecord, ...]:
+            self.collect_calls += 1
+            if cancellation_check is not None:
+                await cancellation_check()
+            if self.record is None:
+                self.image_fetches += 1
+                (observation,) = extract_source_media_observations(sources)
+                if collection_failure:
+                    self.record = SourceMediaRecord(
+                        subject_id=subject_id,
+                        source_document_id=observation.source_document_id,
+                        policy_version="source-media-collection-v4",
+                        policy_sha256=self.policy_sha256,
+                        status=SourceMediaStatus.COLLECTION_FAILED,
+                        reason_code=SourceMediaReasonCode.COLLECTION_UNAVAILABLE,
+                        dom_locator=observation.dom_locator,
+                        requested_url=observation.requested_url,
+                    )
+                else:
+                    self.record = SourceMediaRecord(
+                        subject_id=subject_id,
+                        source_document_id=observation.source_document_id,
+                        policy_version="source-media-collection-v4",
+                        policy_sha256=self.policy_sha256,
+                        status=SourceMediaStatus.ACCEPTED_FOR_REVIEW,
+                        reason_code=SourceMediaReasonCode.ELIGIBLE_FOR_REVIEW,
+                        blob_id=image_blob_id,
+                        sha256="f" * 64,
+                        mime_type="image/png",
+                        width=640,
+                        height=400,
+                        byte_size=4096,
+                        dom_locator=observation.dom_locator,
+                        requested_url=observation.requested_url,
+                        final_url=image_url,
+                    )
+            return (self.record,)
+
+    archiver = _IdempotentArchiver()
+    world.service._source_media_archiver = archiver  # type: ignore[assignment]
+
+    async def no_ingest(_inventory: SourceFigureInventoryResult) -> None:
+        return None
+
+    world.service._ingest_source_figures = no_ingest  # type: ignore[method-assign]
+    cancellation_checks = 0
+
+    async def check_cancelled() -> None:
+        nonlocal cancellation_checks
+        cancellation_checks += 1
+
+    first = await world.service.execute(
+        world.run,
+        world.snapshot,
+        world.extraction_artifact,
+        world.synthesis_artifact,
+        cancellation_check=check_cancelled,
+    )
+    second = await world.service.execute(
+        world.run,
+        world.snapshot,
+        world.extraction_artifact,
+        world.synthesis_artifact,
+        cancellation_check=check_cancelled,
+    )
+
+    assert first.status is EditorialEnrichmentExecutionStatus.SUCCEEDED
+    assert second.status is EditorialEnrichmentExecutionStatus.SUCCEEDED
+    assert archiver.collect_calls == 2
+    assert archiver.image_fetches == 1
+    assert cancellation_checks == 4
+    if collection_failure:
+        assert first.source_figure_count == 0
+    else:
+        assert first.source_figure_count == 1
+        assert world.writer.calls[0]["enrichment"].source_figures[0].inclusion_status.value == (
+            "included"
+        )
+
+
 async def test_source_figure_inventory_reads_archived_blobs_without_collection() -> None:
     world = _world(
         _RecordingGateway(lambda request: _succeeded_text(request, _empty_article_wire()))
