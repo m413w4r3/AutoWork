@@ -1741,7 +1741,7 @@ def test_plain_text_corrective_request_keeps_brief_prompt_hash_and_base_version(
     correction_request, _fingerprint, _violation = corrective
     replay_request, _replay_fingerprint, _replay_violation = corrective_replay
     assert hashlib.sha256(request.text.encode("utf-8")).hexdigest() == (
-        "afc38a756093b0337fc5d54467f45a6b4928177e19fec7468cadd8333381bba0"
+        "809ce91cc6d34071e03e65b3f365868a2dfd83b3f68f84abffd0fb8184561d68"
     )
     assert correction_request.text.startswith(request.text)
     assert correction_request.metadata["synthesis_input_hash"] == "b" * 64
@@ -1982,7 +1982,7 @@ def test_article_structure_validation_keeps_technical_grounding_controls() -> No
     assert error.value.code is SynthesisProposalErrorCode.UNKNOWN_TECHNICAL_VALUE
 
 
-def test_brief_prompt_and_input_hash_remain_at_the_pre_article_versions(
+def test_brief_prompt_and_input_hash_are_versioned_independently_from_article(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = build_brief_synthesis_prompt(
@@ -1996,9 +1996,9 @@ def test_brief_prompt_and_input_hash_remain_at_the_pre_article_versions(
         evidence_blocks=(("@@EVIDENCE E001@@", "TEXT:", "Observation de test."),),
         reserve_blocks=(),
     )
-    assert BRIEF_SYNTHESIS_PROMPT_VERSION == "brief-synthesis-v1-french-grounded-chronology"
+    assert BRIEF_SYNTHESIS_PROMPT_VERSION == "brief-synthesis-v2-lead-evidence-menu"
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "afc38a756093b0337fc5d54467f45a6b4928177e19fec7468cadd8333381bba0"
+        "809ce91cc6d34071e03e65b3f365868a2dfd83b3f68f84abffd0fb8184561d68"
     )
     assert ARTICLE_SYNTHESIS_PROPOSAL_CONTRACT_VERSION == (
         "synthesis-article-structured-v2-overview-evidence"
@@ -2042,7 +2042,7 @@ def test_brief_prompt_and_input_hash_remain_at_the_pre_article_versions(
         publication_kind=PublicationKind.ARTICLE,
         **routing_identity,
     )
-    assert brief_hash == "38c9d023f721bc3045221bea4bdabc84bfbd3298a0c6669110c9a2bc117a75b9"
+    assert brief_hash == "16271e7377f12a6ca8ba3bdb4e19430dc9df73d7f26157a00415daff14723781"
     assert article_hash != article_v14_hash
     assert article_hash != "d5639be5170bdbeaa54d1da8c52e92e108adba015a834887bdd1509d6597878c"
 

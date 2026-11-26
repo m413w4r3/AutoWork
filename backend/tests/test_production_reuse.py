@@ -1533,17 +1533,19 @@ class _SynthesisGateway:
 
     def __init__(self, proposal: dict[str, object]) -> None:
         self.proposal = proposal
+        self.proposals: list[dict[str, object]] = []
         self.requests: list[ModelRequest] = []
         self.runs: dict[UUID, ModelRun] = {}
         self.outputs: dict[str, bytes] = {}
 
-    def _wire_text(self) -> str:
+    def _wire_text(self, proposal: dict[str, object] | None = None) -> str:
+        proposal = self.proposal if proposal is None else proposal
         lines: list[str] = []
-        title = self.proposal.get("title")
+        title = proposal.get("title")
         if isinstance(title, str):
             lines.extend(("@@TITLE@@", title, "@@END TITLE@@"))
         lines.append("@@LEAD@@")
-        lead = cast(list[dict[str, Any]], self.proposal["lead"])
+        lead = cast(list[dict[str, Any]], proposal["lead"])
         for index, claim in enumerate(lead, start=1):
             lines.extend(
                 (
@@ -1553,7 +1555,7 @@ class _SynthesisGateway:
                 )
             )
         lines.append("@@END LEAD@@")
-        sections = cast(list[dict[str, Any]], self.proposal.get("sections", []))
+        sections = cast(list[dict[str, Any]], proposal.get("sections", []))
         for section_index, section in enumerate(sections, start=1):
             section_kind = cast(str, section["kind"])
             lines.extend(
@@ -1578,7 +1580,8 @@ class _SynthesisGateway:
         self, request: ModelRequest, output_schema: object | None = None
     ) -> ModelExecution:
         self.requests.append(request)
-        text = self._wire_text()
+        proposal = self.proposals.pop(0) if self.proposals else self.proposal
+        text = self._wire_text(proposal)
         raw_bytes = text.encode("utf-8")
         run = ModelRun(
             provider=ModelProvider.OPENAI,
@@ -1876,6 +1879,7 @@ def _synthesis_world() -> SimpleNamespace:
 def _brief_synthesis_world(
     *,
     with_chronology: bool = True,
+    with_contextual_indicator: bool = False,
     external_llm_allowed: bool = True,
     source_date_text: str = "2026-07-02",
     source_quote: str = "Le 2026-07-02, la campagne commence.",
@@ -1910,7 +1914,21 @@ def _brief_synthesis_world(
             ),
         ),
         events=event_values,
-        indicators=(),
+        indicators=(
+            (
+                ExtractionIndicatorV1(
+                    value="context.example",
+                    artifact_type=ArtifactType.DOMAIN,
+                    indicator_status=ExtractionIndicatorStatus.CONTEXTUAL,
+                    context="A contextual domain mentioned in the report.",
+                    evidence_quote="The report mentions context.example as context.",
+                    evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+                    source_document_ids=(world.source_id,),
+                ),
+            )
+            if with_contextual_indicator
+            else ()
+        ),
     )
     extraction = replace(world.extraction, sources=(source,))
     extraction_blob_id = world.store.put(
@@ -2383,6 +2401,54 @@ async def test_brief_synthesis_uses_shared_gateway_and_source_dated_timeline() -
     assert canonical.sections == ()
     assert len(canonical.timeline) == 1
     assert canonical.timeline[0].event_date == date(2026, 7, 2)
+
+
+@pytest.mark.asyncio
+async def test_brief_lead_corrects_a_technical_indicator_handle() -> None:
+    world = _brief_synthesis_world(with_contextual_indicator=True)
+    indicator_handle = str(world.pack.technical_evidence[0]["handle"])
+    fact_handle = str(world.pack.narrative_evidence[0]["handle"])
+    world.gateway.proposals = [
+        {
+            "title": "[Groupe] Activité FooRAT observée",
+            "lead": [
+                {
+                    "text": "Le rapport mentionne context.example.",
+                    "evidence_handles": [indicator_handle],
+                }
+            ],
+            "sections": [],
+        },
+        {
+            "title": "[Groupe] Activité FooRAT observée",
+            "lead": [
+                {
+                    "text": "Le rapport identifie FooRAT.",
+                    "evidence_handles": [fact_handle],
+                }
+            ],
+            "sections": [],
+        },
+    ]
+
+    result = await world.orchestrator.execute_stage(world.run.id, ProductionStage.SYNTHESIS)
+
+    assert result["status"] == "success"
+    assert len(world.gateway.requests) == 2
+    initial_prompt = world.gateway.requests[0].text
+    corrective_instructions = world.gateway.requests[1].text.split(
+        "CORRECTIVE BRIEF LEAD EVIDENCE TURN", 1
+    )[1]
+    assert indicator_handle not in initial_prompt
+    assert "handles fact/event du CURRENT EVIDENCE PACK" in initial_prompt
+    assert "CURRENT EVIDENCE PACK ou les handles explicitement listés" in (corrective_instructions)
+    assert world.gateway.requests[1].metadata["synthesis_corrective_prompt_version"] == (
+        "production-brief-synthesis-corrective-v1-lead-evidence"
+    )
+    assert world.gateway.requests[0].metadata["publication_kind"] == PublicationKind.BRIEF.value
+    assert world.run.routing_decision_id is not None
+    route = world.uow.production_routing_decisions.decisions[world.run.routing_decision_id]
+    assert route.reason_code is production_routing_domain.RoutingReasonCode.NO_SUBJECT_IOC
 
 
 def _first_observation_events() -> tuple[ExtractionEventV1, ...]:
