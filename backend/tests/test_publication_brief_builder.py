@@ -480,3 +480,14 @@ def test_brief_builder_preserves_month_precision_through_typst_projection() -> N
     assert brief.document.timeline[0].event_date is None
     assert brief.document.timeline[0].date_text == "April 2026"
     assert chronology["timeline"][0]["display_date"] == "April 2026"
+    qa = qa_publication_v7(
+        snapshot=snapshot,
+        references=references,
+        extraction=extraction,
+        relevance_projection=relevance,
+        synthesis=synthesis,
+        editorial_enrichment=None,
+        publication=publication,
+    )
+    assert qa["checks"]["dated_sourced_timeline"] is True
+    assert "Brief timeline entries must have a sourced explicit date" not in qa["errors"]
