@@ -516,7 +516,6 @@ class EditorialFigureCatalogService:
                 or extraction_artifact.production_run_id != run.id
                 or extraction_artifact.stage is not ProductionArtifactStage.EXTRACTION
                 or extraction_artifact.status is not ProductionArtifactStatus.VERIFIED
-                or extraction_artifact.input_hash != production_input.input_hash
             ):
                 raise EditorialFigureCatalogError("figure_catalog_unavailable")
 
