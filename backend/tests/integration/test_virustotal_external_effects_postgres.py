@@ -18,6 +18,7 @@ from cti_app.application.blobs import BlobCatalogService
 from cti_app.application.bridge_investigator import (
     ScriptedTurnTransport,
 )
+from cti_app.application.external_effects import ConsumePolicyContext
 from cti_app.application.investigation_tools import RegistryToolDispatcher
 from cti_app.application.osint_open_policy import OsintOpenPolicyService
 from cti_app.application.production_artifact_store import ProductionArtifactStore
@@ -33,6 +34,14 @@ from cti_app.config import Settings
 from cti_app.domain.classification import TLP
 from cti_app.domain.entities import Sample, SampleState, SourceDocument
 from cti_app.domain.entities import SampleOrigin as EntitySampleOrigin
+from cti_app.domain.external_effects import (
+    EvidenceReference,
+    ExternalEffectAuthority,
+    ExternalEffectAuthorityKind,
+    FrozenWireRequest,
+    PreparedExternalRequest,
+    effect_key,
+)
 from cti_app.domain.investigation import (
     BudgetDimension,
     DisclosureBounds,
@@ -61,8 +70,12 @@ from cti_app.infrastructure.database.models.external_effects import (
 from cti_app.infrastructure.database.models.investigation import (
     SampleAssociationRow,
     SampleAssociationVersionRow,
+    ToolInvocationRow,
 )
 from cti_app.infrastructure.database.models.production import SampleAcquisitionDispatchAttemptRow
+from cti_app.infrastructure.database.repositories.virustotal_external_effects import (
+    SqlAlchemyVirusTotalPolicyGuard,
+)
 from cti_app.infrastructure.database.session import create_postgres_engine, create_session_factory
 from cti_app.infrastructure.database.uow import SqlAlchemyUnitOfWork
 from cti_app.infrastructure.investigation_runtime_ports import build_investigation_runtime_ports
@@ -2009,3 +2022,195 @@ async def test_source_document_vt_read_keeps_tlp_license_veto_but_ignores_do_not
             await result["direct_client"].aclose()
         await result["proxy_client"].aclose()
         await result["engine"].dispose()
+
+
+async def _authorize_human_g2_vt_hash_read(
+    *,
+    database_url: str,
+    tmp_path: Path,
+    include_source_document: bool = True,
+    document_tlp: TLP = TLP.CLEAR,
+    document_do_not_submit: bool = False,
+    document_license_restriction: str | None = None,
+) -> bool:
+    """Run the HUMAN_G2 source guard for one unassociated, documented hash read.
+
+    The service persists the resolved ``sample_hash`` and ``source_document``
+    references on the running invocation before the transactional gate runs.
+    This helper reproduces that exact seam without a live VT transport.
+    """
+    engine = create_postgres_engine(database_url)
+    session_factory = create_session_factory(engine)
+
+    def uow_factory() -> SqlAlchemyUnitOfWork:
+        return SqlAlchemyUnitOfWork(session_factory)
+
+    blob_store = FilesystemBlobStore(tmp_path / f"vt-human-g2-{uuid4().hex}")
+    blob_catalog = BlobCatalogService(blob_store, uow_factory)
+    artifact_store = ProductionArtifactStore(blob_catalog)
+    seeded = await seed_verified_article(
+        uow_factory,
+        artifact_store,
+        suffix=f"vt-human-g2-{uuid4().hex[:12]}",
+        include_seed=False,
+    )
+    file_hash = _synthetic_hash()
+    references = [EvidenceReference("sample_hash", file_hash, "sample-hash.v1", file_hash)]
+    try:
+        if include_source_document:
+            document_bytes = f"synthetic documented VT IOC source {uuid4()}".encode()
+            document_sha256 = hashlib.sha256(document_bytes).hexdigest()
+            document_blob_id = await artifact_store.put_bytes(
+                document_bytes,
+                bucket="vt-human-g2-source-documents",
+                mime_type="text/plain",
+            )
+            document = SourceDocument(
+                subject_id=seeded.subject.id,
+                blob_id=document_blob_id,
+                original_name="synthetic-documented-ioc.txt",
+                origin="synthetic HUMAN_G2 documented IOC fixture",
+                acquired_at=datetime.now(UTC),
+                license_restriction=document_license_restriction,
+                tlp=document_tlp,
+                do_not_submit=document_do_not_submit,
+                external_llm_allowed=True,
+            )
+            async with uow_factory() as uow:
+                await uow.source_documents.add(document)
+                await uow.commit()
+            references.append(
+                EvidenceReference(
+                    kind="source_document",
+                    id=str(document.id),
+                    version="synthetic-source-document.v1",
+                    sha256=document_sha256,
+                )
+            )
+
+        normalized_parameters = {
+            "file_hash": file_hash,
+            "_vt_external_effect_source_refs": [
+                {
+                    "kind": reference.kind,
+                    "id": reference.id,
+                    "version": reference.version,
+                    "sha256": reference.sha256,
+                }
+                for reference in references
+            ],
+        }
+        operation_key = f"vt-human-g2-read-{uuid4()}"
+        invocation_id = uuid4()
+        now = datetime.now(UTC)
+        async with session_factory() as session:
+            async with session.begin():
+                session.add(
+                    ToolInvocationRow(
+                        id=invocation_id,
+                        investigation_id=seeded.investigation.id,
+                        operation_key=operation_key,
+                        tool_name="vt.file_report",
+                        schema_version="1",
+                        normalized_parameters=normalized_parameters,
+                        purpose="Synthetic HUMAN_G2 documented IOC read.",
+                        status="running",
+                        reserved_budget={},
+                        consumed_budget={},
+                        response_refs=[],
+                        created_at=now,
+                        updated_at=now,
+                        version=1,
+                    )
+                )
+        request_path = f"/api/v3/files/{file_hash}"
+        prepared = PreparedExternalRequest.build(
+            family="vt.file_report",
+            provider="vt",
+            provider_scope="default",
+            normalizer_version="vt-read.v1",
+            canonical_request={"path": request_path},
+            application_request=FrozenWireRequest(
+                method=b"GET",
+                target=request_path.encode(),
+                headers=((b"accept", b"application/json"),),
+                body=b"",
+            ),
+            evidence_refs=tuple(references),
+        )
+        authority = ExternalEffectAuthority(
+            investigation_id=seeded.investigation.id,
+            invocation_id=invocation_id,
+            operation_key=operation_key,
+            reservation_amounts={},
+            expected_envelope_version=1,
+            approval_decision_id=uuid4(),
+            invocation_arguments_sha256=hashlib.sha256(file_hash.encode()).hexdigest(),
+            authority_kind=ExternalEffectAuthorityKind.HUMAN_G2,
+        )
+        async with session_factory() as session:
+            async with session.begin():
+                return await SqlAlchemyVirusTotalPolicyGuard().authorize_source_disclosure(
+                    ConsumePolicyContext(
+                        authority=authority,
+                        prepared=prepared,
+                        effect_key=effect_key(seeded.investigation.id, prepared),
+                        database_session=session,
+                        investigation_subject_id=seeded.subject.id,
+                    )
+                )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_human_g2_documented_vt_hash_read_is_allowed_with_source_document(
+    migrated_postgres_url: str, tmp_path: Path
+) -> None:
+    assert await _authorize_human_g2_vt_hash_read(
+        database_url=migrated_postgres_url,
+        tmp_path=tmp_path,
+        include_source_document=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_human_g2_ungrounded_vt_hash_read_without_source_document_is_refused(
+    migrated_postgres_url: str, tmp_path: Path
+) -> None:
+    assert not await _authorize_human_g2_vt_hash_read(
+        database_url=migrated_postgres_url,
+        tmp_path=tmp_path,
+        include_source_document=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("document_tlp", "document_do_not_submit", "document_license_restriction", "expected_allowed"),
+    [
+        (TLP.RED, False, None, False),
+        (TLP.CLEAR, True, None, True),
+        (TLP.CLEAR, False, "no external submission", False),
+    ],
+    ids=("tlp-red-veto", "do-not-submit-allows-metadata-read", "license-veto"),
+)
+@pytest.mark.asyncio
+async def test_human_g2_documented_vt_hash_read_keeps_document_restrictions(
+    migrated_postgres_url: str,
+    tmp_path: Path,
+    document_tlp: TLP,
+    document_do_not_submit: bool,
+    document_license_restriction: str | None,
+    expected_allowed: bool,
+) -> None:
+    assert (
+        await _authorize_human_g2_vt_hash_read(
+            database_url=migrated_postgres_url,
+            tmp_path=tmp_path,
+            include_source_document=True,
+            document_tlp=document_tlp,
+            document_do_not_submit=document_do_not_submit,
+            document_license_restriction=document_license_restriction,
+        )
+        is expected_allowed
+    )

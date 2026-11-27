@@ -52,6 +52,7 @@ from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
     InvestigationEnvelopeRepository,
     SampleAssociationRepository,
+    ToolInvocationRepository,
     WorkspaceBindingRepository,
 )
 from cti_app.application.investigation_state import InvestigationStateRepository
@@ -135,6 +136,11 @@ _RELATIONSHIP_UNITS = 4
 _BEHAVIOUR_UNITS = 4
 _DOWNLOAD_UNITS = 1
 _DEFAULT_TOOL_SECONDS = 120
+# A terminal POLICY_DENIED invocation with no consumed budget proves the call
+# was refused before any provider submission, so the same deterministic key may
+# be retried after its cause is fixed.  The cap bounds replay generations; past
+# it the last refused key is reused (its terminal result replays).
+_MAX_PRE_SEND_ATTEMPTS = 3
 
 # Framework-attested refusals that invalidate the whole envelope, not one IOC:
 # revoked/reduced authority, an admission CAS conflict, a changed reservation,
@@ -566,6 +572,7 @@ class BootstrapUnitOfWork(Protocol):
     production_runs: ProductionRunRepository
     production_routing_decisions: ProductionRoutingDecisionRepository
     evidence_observations: EvidenceObservationRepository
+    tool_invocations: ToolInvocationRepository
 
     async def __aenter__(self) -> Self: ...
 
@@ -645,15 +652,77 @@ def bootstrap_tool_operation_key(
     tool_name: str,
     arguments: Mapping[str, Any],
     purpose: str,
+    attempt: int = 1,
 ) -> str:
-    """Return the canonical operation identity used by plan and execution."""
+    """Return the canonical operation identity used by plan and execution.
+
+    ``tool_operation_key`` deliberately ignores ``purpose`` in its digest, so a
+    pre-send retry generation must be discriminated explicitly.  Attempt 1
+    keeps the historical key shape (and the identities already persisted);
+    later generations fold the attempt into the hashed payload.
+    """
     return tool_operation_key(
         investigation_id=investigation_id,
         tool_name=tool_name,
         schema_version="1",
         normalized_parameters=arguments,
         purpose=purpose,
+        cache_identity=None if attempt <= 1 else {"bootstrap_attempt": attempt},
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedToolAttempt:
+    """The attempt generation whose key and purpose the dispatcher should use."""
+
+    operation_key: str
+    purpose: str
+    attempt: int
+
+
+def _attempt_purpose(base_purpose: str, attempt: int) -> str:
+    return base_purpose if attempt <= 1 else f"{base_purpose} [tentative {attempt}]"
+
+
+async def _resolve_tool_attempt(
+    *,
+    tool_invocations: ToolInvocationRepository,
+    investigation_id: UUID,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    base_operation_key: str,
+    base_purpose: str,
+) -> _ResolvedToolAttempt:
+    """Resolve which attempt generation a bootstrap operation must use.
+
+    A durable invocation refused before submission (terminal ``POLICY_DENIED``
+    with no consumed budget, so no provider effect) must not replay forever:
+    advance to the next generation key.  Any other durable status, or a
+    consumed budget, is ambiguous or already sent, so that key is reused
+    unchanged for the normal idempotent replay.  At the cap, the last
+    generation is returned as-is and replays its terminal refusal.
+    """
+    attempt = 1
+    purpose = base_purpose
+    operation_key = base_operation_key
+    for attempt in range(1, _MAX_PRE_SEND_ATTEMPTS + 1):
+        purpose = _attempt_purpose(base_purpose, attempt)
+        if attempt > 1:
+            operation_key = bootstrap_tool_operation_key(
+                investigation_id=investigation_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                purpose=purpose,
+                attempt=attempt,
+            )
+        invocation = await tool_invocations.get_by_operation_key(operation_key)
+        if (
+            invocation is None
+            or invocation.status is not ToolInvocationStatus.POLICY_DENIED
+            or invocation.consumed_budget
+        ):
+            break
+    return _ResolvedToolAttempt(operation_key=operation_key, purpose=purpose, attempt=attempt)
 
 
 def _ioc_id(kind: BootstrapIocKind, identity: str) -> str:
@@ -1788,6 +1857,20 @@ class InvestigationBootstrapService:
                     arguments=arguments,
                     purpose=purpose,
                 )
+            # A pre-send refusal (terminal policy denial, no consumed budget)
+            # must not block the operator's retry behind its replayable key.
+            # Resolution happens after the batch-evidence key is recomputed so
+            # every generation binds the same arguments.
+            attempt = await _resolve_tool_attempt(
+                tool_invocations=uow.tool_invocations,
+                investigation_id=context.investigation.id,
+                tool_name=planned.tool_name,
+                arguments=arguments,
+                base_operation_key=operation_key,
+                base_purpose=purpose,
+            )
+            operation_key = attempt.operation_key
+            purpose = attempt.purpose
             try:
                 invocation, result, _refs, _external = await executor.execute_tool_call(
                     investigation=context.investigation,

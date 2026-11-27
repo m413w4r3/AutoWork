@@ -605,9 +605,18 @@ class SqlAlchemyVirusTotalPolicyGuard:
             )
             associated_hashes = {item.sample_sha256 for item in associations}
             ungrounded_hashes = sample_hashes - (associated_hashes | observation_hashes)
-            if ungrounded_hashes and (
-                context.authority.authority_kind is not ExternalEffectAuthorityKind.OSINT_POLICY
-                or not await self._invocation_hash_source_allowed(context, ungrounded_hashes)
+            authority_kind = context.authority.authority_kind
+            if ungrounded_hashes and not (
+                (
+                    authority_kind is ExternalEffectAuthorityKind.OSINT_POLICY
+                    and await self._invocation_hash_source_allowed(context, ungrounded_hashes)
+                )
+                or (
+                    authority_kind is ExternalEffectAuthorityKind.HUMAN_G2
+                    and await self._invocation_hash_source_allowed(
+                        context, ungrounded_hashes, require_source_document=True
+                    )
+                )
             ):
                 return False
             if (
@@ -730,11 +739,27 @@ class SqlAlchemyVirusTotalPolicyGuard:
         return True
 
     async def _invocation_hash_source_allowed(
-        self, context: ConsumePolicyContext, hashes: set[str]
+        self,
+        context: ConsumePolicyContext,
+        hashes: set[str],
+        *,
+        require_source_document: bool = False,
     ) -> bool:
         """Require the matching service-resolved ref persisted on this invocation."""
         family = context.prepared.family
         if family not in {*_VT_HASH_READ_FAMILIES, "vt.download_sample"} or len(hashes) != 1:
+            return False
+        # G2-led reads of an unassociated hash need the service-resolved
+        # article provenance, never a bare caller-supplied hash reference.
+        # Persisted refs must later equal these, so absence settles it here.
+        # Invariant (not re-checkable from the database): the only writer of the
+        # persisted refs is ``InvestigationService._trusted_vt_source_references``,
+        # which emits a ``source_document`` for a hash only when a canonical
+        # article IOC row cites that exact SHA-256.  Any new invocation writer
+        # must preserve that, or this branch would accept an arbitrary hash.
+        if require_source_document and not any(
+            reference.kind == "source_document" for reference in context.prepared.evidence_refs
+        ):
             return False
         session = context.database_session
         authority = context.authority
