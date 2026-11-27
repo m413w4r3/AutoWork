@@ -288,9 +288,7 @@ async def test_catalog_accepts_stage_specific_extraction_input_hash(
         subject_id=subject_id,
         stage=ProductionArtifactStage.EXTRACTION,
         version=1,
-        input_hash=extraction_input_hash(
-            references_corpus_hash=extraction.references_corpus_hash
-        ),
+        input_hash=extraction_input_hash(references_corpus_hash=extraction.references_corpus_hash),
         status=ProductionArtifactStatus.VERIFIED,
         canonical_blob_id=blob_id,
     )
@@ -492,6 +490,112 @@ def test_ineligible_figure_exposes_reason_and_is_not_selectable() -> None:
     assert projected.status == "ineligible"
     assert projected.selectable is False
     assert projected.exclusion_reason == "Le fichier dépasse la taille maximale autorisée."
+
+
+@pytest.mark.asyncio
+async def test_catalog_prioritizes_selectable_archived_figures_before_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_id = str(uuid4())
+
+    def item(
+        name: str, *, status: str, selectable: bool, archived: bool
+    ) -> EditorialFigureCatalogItem:
+        return EditorialFigureCatalogItem(
+            figure_id=str(uuid4()),
+            original_name=name,
+            original_caption=None,
+            alt_text=None,
+            source=FigureCatalogSource(source_id=source_id, title="Synthetic source", url=None),
+            page=None,
+            section=None,
+            context_before=None,
+            context_after=None,
+            width=320 if archived else None,
+            height=180 if archived else None,
+            mime_type="image/png" if archived else None,
+            status=status,
+            selectable=selectable,
+            exclusion_reason=None,
+            already_used=status == "already_integrated",
+            _source_figure_id=uuid4(),
+            _source_document_id=UUID(source_id),
+            _blob_id=uuid4() if archived else None,
+            _sha256="a" * 64 if archived else None,
+            _byte_size=1024 if archived else None,
+            _run_id=uuid4(),
+        )
+
+    old_order = (
+        item("ineligible first", status="ineligible", selectable=False, archived=False),
+        item("unavailable second", status="file_unavailable", selectable=False, archived=False),
+        item("available without archive", status="available", selectable=False, archived=False),
+        item("available archived first", status="available", selectable=True, archived=True),
+        item("ineligible with metadata", status="ineligible", selectable=False, archived=True),
+        item("not selected archived", status="not_selected", selectable=True, archived=True),
+        item("already integrated", status="already_integrated", selectable=False, archived=True),
+        item("available archived second", status="available", selectable=True, archived=True),
+        item("ineligible last", status="ineligible", selectable=False, archived=False),
+    )
+    service = EditorialFigureCatalogService(
+        uow_factory=cast(UnitOfWorkFactory, object()),
+        artifact_store=cast(ProductionArtifactStore, object()),
+    )
+
+    async def current_catalog(
+        _subject_id: UUID, *, use_cache: bool = True
+    ) -> tuple[EditorialFigureCatalogItem, ...]:
+        assert use_cache
+        assert _subject_id == subject_id
+        return old_order
+
+    monkeypatch.setattr(service, "_load_current", current_catalog)
+    monkeypatch.setattr(
+        editorial_workspace_api, "_figure_catalog_service", lambda _request: service
+    )
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    subject_id = uuid4()
+    path = f"/api/subjects/{subject_id}/editor/figures"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        page_responses = []
+        for offset in (0, 2, 4, 6, 8):
+            response = await client.get(path, params={"offset": offset, "limit": 2})
+            assert response.status_code == 200, response.json()
+            page_responses.append(response.json())
+        ineligible_response = await client.get(
+            path, params={"status": "ineligible", "offset": 1, "limit": 1}
+        )
+        assert ineligible_response.status_code == 200, ineligible_response.json()
+
+    assert [entry["original_name"] for page in page_responses for entry in page["items"]] == [
+        "available archived first",
+        "not selected archived",
+        "available archived second",
+        "available without archive",
+        "ineligible first",
+        "unavailable second",
+        "ineligible with metadata",
+        "already integrated",
+        "ineligible last",
+    ]
+    assert [(page["total"], page["available_count"]) for page in page_responses] == [(9, 3)] * 5
+    assert [(page["offset"], page["limit"]) for page in page_responses] == [
+        (0, 2),
+        (2, 2),
+        (4, 2),
+        (6, 2),
+        (8, 2),
+    ]
+
+    assert ineligible_response.json()["total"] == 3
+    assert ineligible_response.json()["available_count"] == 0
+    assert [entry["original_name"] for entry in ineligible_response.json()["items"]] == [
+        "ineligible with metadata"
+    ]
 
 
 def test_pending_figure_is_never_selectable() -> None:

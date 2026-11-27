@@ -425,14 +425,24 @@ class EditorialFigureCatalogService:
                 sources_by_id.values(), key=lambda item: (item.title or item.source_id).casefold()
             )
         )
+        # This stable sort preserves the source/document/page order already assigned upstream.
+        ordered = tuple(sorted(filtered, key=self._catalog_order_group))
         return EditorialFigureCatalogPage(
-            items=filtered[offset : offset + limit],
+            items=ordered[offset : offset + limit],
             sources=sources,
             total=len(filtered),
             available_count=sum(1 for item in filtered if item.selectable),
             offset=offset,
             limit=limit,
         )
+
+    @staticmethod
+    def _catalog_order_group(item: EditorialFigureCatalogItem) -> int:
+        if item.selectable and item._blob_id is not None and item.mime_type is not None:
+            return 0
+        if item.status == "available":
+            return 1
+        return 2
 
     async def resolve(self, *, subject_id: UUID, figure_id: UUID) -> EditorialFigureCatalogItem:
         items = await self._load_current(subject_id)
