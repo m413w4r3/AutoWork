@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -738,3 +740,258 @@ async def test_adoption_base_context_uses_synthesis_anchor_for_paragraph_enrichm
     assert result[0] is run
     assert result[1] is snapshot
     assert result[-1] is synthesis_artifact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "case",
+        "expected_reason",
+        "expected_rejections",
+        "expected_point_indexes",
+        "expected_missing",
+    ),
+    [
+        ("no-points", "bar_chart_no_points", [], [], ["value", "evidence"]),
+        (
+            "missing-value",
+            "bar_chart_value_missing",
+            ["bar_chart_value_missing"],
+            [0],
+            ["value"],
+        ),
+        ("missing-unit", "bar_chart_unit_missing", ["bar_chart_unit_missing"], [], ["unit"]),
+        (
+            "non-finite",
+            "bar_chart_value_not_finite",
+            ["bar_chart_value_not_finite"],
+            [0],
+            ["value"],
+        ),
+        (
+            "unevidenced",
+            "bar_chart_value_not_evidenced",
+            ["bar_chart_value_not_evidenced"],
+            [],
+            ["evidence"],
+        ),
+        (
+            "dropped",
+            "bar_chart_dropped_by_validation",
+            ["editorial_enrichment_output_invalid"],
+            [],
+            [],
+        ),
+    ],
+)
+async def test_bridge_create_bar_chart_refusal_persists_closed_diagnostics(
+    case: str,
+    expected_reason: str,
+    expected_rejections: list[str],
+    expected_point_indexes: list[int],
+    expected_missing: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cti_app.application import editorial_proposals
+    from cti_app.application.editorial_enrichment_revision import (
+        EditorialEnrichmentRevisionValidationError,
+    )
+    from cti_app.application.editorial_proposals import (
+        EditorialProposalPreparation,
+        EditorialProposalService,
+        _manual_wire_response,
+    )
+    from cti_app.domain.editorial_proposal import EditorialProposalOrigin
+    from cti_app.domain.production_editorial_enrichment import EditorialEnrichmentElementKind
+    from cti_app.domain.production_editorial_revision import (
+        TargetedEditorialRevisionMode,
+        TargetedEditorialRevisionOperation,
+        TargetedEditorialRevisionPlacement,
+        TargetedEditorialRevisionPlacementKind,
+        TargetedEditorialRevisionRequest,
+        TargetedEditorialRevisionTarget,
+        TargetedEditorialRevisionTargetKind,
+    )
+
+    anchor_id = uuid4()
+    target_path = "synthesis/sections/0/paragraphs/0"
+    target = TargetedEditorialRevisionTarget(
+        kind=TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+        element_kind=EditorialEnrichmentElementKind.CHART,
+        placement=TargetedEditorialRevisionPlacement(
+            kind=TargetedEditorialRevisionPlacementKind.AFTER_PARAGRAPH,
+            anchor_block_id=anchor_id,
+        ),
+    )
+    operation = TargetedEditorialRevisionOperation.CREATE_BAR_CHART
+    base_sha256 = "a" * 64
+    before_hash = "b" * 64
+    purpose = {
+        "question": "Which synthetic counts are documented?",
+        "available_data": "Two synthetic recorded counts.",
+        "comprehension_gain": "Compare the counts.",
+        "scope": "The two cited records.",
+        "evidence_handles": ["ev-purpose"],
+        "knowledge_limits": "No extrapolation.",
+        "placement_reason": "After the selected paragraph.",
+    }
+    points: list[dict[str, object]] = [
+        {"label": "Alpha", "series": "Endpoints", "value": "12", "evidence_handles": ["ev-1"]},
+        {"label": "Beta", "series": "Endpoints", "value": "18", "evidence_handles": ["ev-2"]},
+    ]
+    if case == "no-points":
+        points = []
+    elif case == "missing-value":
+        points[0].pop("value")
+    elif case == "non-finite":
+        points[0]["value"] = "NaN"
+
+    chart: dict[str, object] = {
+        "key": "synthetic_endpoint_counts",
+        "kind": "bar",
+        "title": "Synthetic endpoint counts",
+        "caption": "Synthetic evidence only.",
+        "placement": {"kind": "after_paragraph", "anchor_block_id": str(anchor_id)},
+        "purpose": purpose,
+        "points": points,
+        "category_axis_label": "Source record",
+        "value_axis_label": "Documented count",
+        "unit": "endpoints",
+    }
+    if case == "missing-unit":
+        chart.pop("unit")
+    payload = {
+        "tables": [],
+        "charts": [chart],
+        "diagrams": [],
+        "annotations": [],
+        "figures": [],
+        "resource_needs": [],
+    }
+    raw_response = _manual_wire_response(
+        target_path=target_path,
+        operation=operation,
+        base_sha256=base_sha256,
+        before_hash=before_hash,
+        after=json.dumps(payload, separators=(",", ":")),
+    )
+    context = {
+        "anchor_block_id": str(anchor_id),
+        "target_path": target_path,
+        "base_content": {"tables": [], "charts": [], "diagrams": [], "source_figures": []},
+        "evidence_pack": SimpleNamespace(
+            _handle_to_ref={"ev-1": object(), "ev-2": object(), "ev-purpose": object()}
+        ),
+        "extraction": object(),
+        "synthesis": object(),
+        "figure_catalog": (),
+    }
+    subject_id = uuid4()
+    request = TargetedEditorialRevisionRequest(
+        subject_id=subject_id,
+        base_artifact_id=uuid4(),
+        base_version=1,
+        base_input_hash="c" * 64,
+        base_canonical_sha256=base_sha256,
+        target=target,
+        operation=operation,
+        instruction="Create a synthetic bar chart.",
+        mode=TargetedEditorialRevisionMode.EXISTING_EVIDENCE_ONLY,
+        requester="bridge",
+        before_hash=before_hash,
+    )
+    preparation = EditorialProposalPreparation(
+        subject_id=subject_id,
+        production_run_id=uuid4(),
+        snapshot_id=uuid4(),
+        occurrence_id=anchor_id,
+        thread_id=uuid4(),
+        base_artifact_id=request.base_artifact_id,
+        base_artifact_version=request.base_version,
+        base_input_hash=request.base_input_hash,
+        base_canonical_sha256=base_sha256,
+        base_pin_hash="d" * 64,
+        routing_decision_hash=None,
+        target_id="e" * 64,
+        target=target,
+        operation=operation,
+        before_hash=before_hash,
+        base_content=context["base_content"],
+        raw_response=raw_response,
+        model_run_id=uuid4(),
+        model_turn_id=uuid4(),
+        actor_id=uuid4(),
+        idempotency_key=f"editorial-proposal-test-{uuid4().hex}",
+        request_sha256="f" * 64,
+        instruction=request.instruction,
+        enrichment_context=context,
+        strict_wire=True,
+        origin=EditorialProposalOrigin.BRIDGE_DRAFT,
+    )
+
+    if case == "unevidenced":
+
+        def reject_unproven_value(*_args: object, **_kwargs: object) -> None:
+            raise EditorialEnrichmentRevisionValidationError(
+                [
+                    {
+                        "block_id": "synthetic_endpoint_counts",
+                        "reason_code": "editorial_enrichment_unknown_technical_value",
+                        "diagnostic_code": "bar_chart_value_not_evidenced",
+                    }
+                ]
+            )
+
+        monkeypatch.setattr(
+            editorial_proposals, "validate_editorial_enrichment_patch", reject_unproven_value
+        )
+    elif case == "dropped":
+        monkeypatch.setattr(
+            editorial_proposals,
+            "validate_editorial_enrichment_patch",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                charts=(),
+                warnings=(
+                    "editorial_enrichment_validation_block_dropped:CHART:synthetic_endpoint_counts:editorial_enrichment_output_invalid",
+                    "editorial_enrichment_validation_block_diagnostic:CHART:synthetic_endpoint_counts:untrusted_value",
+                ),
+            ),
+        )
+
+    service = EditorialProposalService(uow_factory=cast(UnitOfWorkFactory, object()))
+
+    async def use_preparation(
+        prepared: EditorialProposalPreparation,
+    ) -> EditorialProposalPreparation:
+        return prepared
+
+    persisted: dict[str, object] = {}
+
+    async def capture_persisted_result(
+        _prepared: EditorialProposalPreparation,
+        *,
+        encoded_patch: bytes | None,
+        descriptor: object | None,
+        state: EditorialProposalState,
+        kind: object,
+        diagnostics: dict[str, object],
+        refusal_event: object | None = None,
+    ) -> SimpleNamespace:
+        assert encoded_patch is None
+        assert descriptor is None
+        assert refusal_event is None
+        persisted.update(diagnostics)
+        return SimpleNamespace(state=state, kind=kind, diagnostics=dict(diagnostics))
+
+    monkeypatch.setattr(service, "_resolve_authoritative_preparation", use_preparation)
+    monkeypatch.setattr(service, "_persist_prepared_result", capture_persisted_result)
+
+    proposal = await service.prepare_bridge_result(preparation)
+
+    assert proposal.state is EditorialProposalState.REFUSED
+    assert persisted["code"] == "bar_chart_insufficient_data"
+    assert proposal.diagnostics == persisted
+    assert persisted["reason"] == expected_reason
+    assert persisted["rejections"] == expected_rejections
+    assert persisted["point_indexes"] == expected_point_indexes
+    assert persisted["missing"] == expected_missing

@@ -199,7 +199,9 @@ _CLOSED_EDITORIAL_VALIDATOR_CODES = frozenset(
         "bar_chart_insufficient_data",
         "bar_chart_value_missing",
         "bar_chart_evidence_unadmitted",
+        "bar_chart_value_not_finite",
         "bar_chart_value_not_evidenced",
+        "bar_chart_unit_missing",
         "bar_chart_markup_forbidden",
         "bar_chart_raw_url_forbidden",
         "bar_chart_question_duplicate",
@@ -4801,12 +4803,40 @@ class EditorialProposalService:
                 {},
             )
 
-        def refuse_bar_chart_for_insufficient_data() -> tuple[
+        def refuse_bar_chart_for_insufficient_data(
+            reason: str,
+            *,
+            rejections: tuple[object, ...] = (),
+            point_indexes: tuple[int, ...] = (),
+            missing: tuple[str, ...] = (),
+        ) -> tuple[
             None,
             EditorialProposalState,
             EditorialProposalEventKind,
             dict[str, object],
         ]:
+            allowed_reasons = {
+                "bar_chart_no_points",
+                "bar_chart_value_missing",
+                "bar_chart_value_not_finite",
+                "bar_chart_value_not_evidenced",
+                "bar_chart_unit_missing",
+                "bar_chart_dropped_by_validation",
+            }
+            closed_rejections: list[str] = []
+            for rejection in rejections:
+                code = _closed_editorial_validator_code(rejection)
+                if code is not None and code not in closed_rejections:
+                    closed_rejections.append(code)
+                if len(closed_rejections) == 12:
+                    break
+            safe_point_indexes = tuple(
+                dict.fromkeys(index for index in point_indexes if type(index) is int and index >= 0)
+            )[:12]
+            allowed_missing = {"value", "unit", "evidence"}
+            missing_fields = tuple(
+                dict.fromkeys(field for field in missing if field in allowed_missing)
+            )
             return (
                 None,
                 EditorialProposalState.REFUSED,
@@ -4814,6 +4844,12 @@ class EditorialProposalService:
                 {
                     "code": "bar_chart_insufficient_data",
                     "message": BAR_CHART_INSUFFICIENT_DATA_MESSAGE,
+                    "reason": reason
+                    if reason in allowed_reasons
+                    else "bar_chart_dropped_by_validation",
+                    "rejections": closed_rejections,
+                    "point_indexes": list(safe_point_indexes),
+                    "missing": list(missing_fields),
                 },
             )
 
@@ -4845,19 +4881,27 @@ class EditorialProposalService:
 
         if create_bar_chart:
             raw_charts = raw.get("charts") if isinstance(raw, dict) else None
-            points = (
-                raw_charts[0].get("points")
+            raw_chart = (
+                raw_charts[0]
                 if isinstance(raw_charts, list)
                 and len(raw_charts) == 1
                 and isinstance(raw_charts[0], dict)
                 else None
             )
+            points = raw_chart.get("points") if raw_chart is not None else None
             admitted_handles = getattr(context.get("evidence_pack"), "_handle_to_ref", {})
             if not isinstance(points, list) or len(points) < 2:
-                return refuse_bar_chart_for_insufficient_data()
-            for point in points:
+                return refuse_bar_chart_for_insufficient_data(
+                    "bar_chart_no_points", missing=("value", "evidence")
+                )
+            for point_index, point in enumerate(points):
                 if not isinstance(point, Mapping):
-                    return refuse_bar_chart_for_insufficient_data()
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_missing",
+                        rejections=("bar_chart_value_missing",),
+                        point_indexes=(point_index,),
+                        missing=("value",),
+                    )
                 raw_value = point.get("value")
                 try:
                     value = (
@@ -4868,23 +4912,51 @@ class EditorialProposalService:
                 except InvalidOperation:
                     value = None
                 handles = point.get("evidence_handles")
+                if value is None:
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_missing",
+                        rejections=("bar_chart_value_missing",),
+                        point_indexes=(point_index,),
+                        missing=("value",),
+                    )
+                if not value.is_finite():
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_not_finite",
+                        rejections=("bar_chart_value_not_finite",),
+                        point_indexes=(point_index,),
+                        missing=("value",),
+                    )
                 if (
-                    value is None
-                    or not value.is_finite()
-                    or not isinstance(handles, list)
+                    not isinstance(handles, list)
                     or not handles
                     or any(
                         not isinstance(handle, str) or handle not in admitted_handles
                         for handle in handles
                     )
                 ):
-                    return refuse_bar_chart_for_insufficient_data()
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_not_evidenced",
+                        rejections=("bar_chart_value_not_evidenced",),
+                        point_indexes=(point_index,),
+                        missing=("evidence",),
+                    )
                 normalized_value = value.normalize() if value else Decimal(0)
                 if (
                     len(normalized_value.as_tuple().digits) > MAX_BAR_CHART_SIGNIFICANT_DIGITS
                     or abs(normalized_value.adjusted()) > MAX_BAR_CHART_ADJUSTED_EXPONENT
                 ):
-                    return refuse_bar_chart_for_insufficient_data()
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_dropped_by_validation",
+                        rejections=("editorial_enrichment_output_invalid",),
+                        point_indexes=(point_index,),
+                    )
+            chart_unit = raw_chart.get("unit") if raw_chart is not None else None
+            if chart_unit is None or (isinstance(chart_unit, str) and not chart_unit.strip()):
+                return refuse_bar_chart_for_insufficient_data(
+                    "bar_chart_unit_missing",
+                    rejections=("bar_chart_unit_missing",),
+                    missing=("unit",),
+                )
         table_key = None
         if create_table:
             tables = raw.get("tables") if isinstance(raw, dict) else None
@@ -4976,12 +5048,24 @@ class EditorialProposalService:
                         for rejection in error.rejections
                     ),
                 )
-            if create_bar_chart and any(
-                rejection.get("diagnostic_code")
-                in {"bar_chart_value_not_finite", "bar_chart_value_not_evidenced"}
-                for rejection in error.rejections
-            ):
-                return refuse_bar_chart_for_insufficient_data()
+            if create_bar_chart:
+                diagnostic_codes = tuple(
+                    rejection.get("diagnostic_code")
+                    for rejection in error.rejections
+                    if isinstance(rejection, Mapping)
+                )
+                if "bar_chart_value_not_finite" in diagnostic_codes:
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_not_finite",
+                        rejections=diagnostic_codes,
+                        missing=("value",),
+                    )
+                if "bar_chart_value_not_evidenced" in diagnostic_codes:
+                    return refuse_bar_chart_for_insufficient_data(
+                        "bar_chart_value_not_evidenced",
+                        rejections=diagnostic_codes,
+                        missing=("evidence",),
+                    )
             raise
         if create_table and (len(candidate.tables) != 1 or candidate.tables[0].key != table_key):
             raise EditorialProposalApplicationError(
@@ -4995,7 +5079,20 @@ class EditorialProposalService:
             or candidate.charts[0].kind is not ChartKind.BAR
             or candidate.charts[0].key != chart_key
         ):
-            return refuse_bar_chart_for_insufficient_data()
+            chart_rejections = tuple(
+                warning.rsplit(":", 1)[-1]
+                for warning in candidate.warnings
+                if warning.startswith(
+                    (
+                        "editorial_enrichment_validation_block_dropped:CHART:",
+                        "editorial_enrichment_validation_block_diagnostic:CHART:",
+                    )
+                )
+            )
+            return refuse_bar_chart_for_insufficient_data(
+                "bar_chart_dropped_by_validation",
+                rejections=chart_rejections,
+            )
         if create_diagram and (
             len(candidate.diagrams) != 1
             or candidate.diagrams[0].key != diagram_key
