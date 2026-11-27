@@ -111,16 +111,6 @@ export function ManualTableEditor({
             </button>
           </div>
         ))}
-        {rows.length < MIN_TABLE_DATA_ROWS ? (
-          <p
-            id="manual-table-minimum-rows"
-            className="editorial-visual-insertion__row-reason"
-            role="note"
-            aria-live="polite"
-          >
-            Un tableau doit contenir au moins 2 lignes de données.
-          </p>
-        ) : null}
         <button
           className="button button--secondary"
           type="button"
@@ -202,6 +192,16 @@ export function ManualTableEditor({
             </fieldset>
           </section>
         ))}
+        {rows.length < MIN_TABLE_DATA_ROWS ? (
+          <p
+            id="manual-table-minimum-rows"
+            className="editorial-visual-insertion__row-reason"
+            role="note"
+            aria-live="polite"
+          >
+            Un tableau doit contenir au moins 2 lignes de données.
+          </p>
+        ) : null}
         <button
           className="button button--secondary"
           type="button"
