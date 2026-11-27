@@ -1229,7 +1229,7 @@ _SOURCE_MARKER = re.compile(
 
 _CVE = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
 _ATTACK_ID = re.compile(r"\b(?:TA|T|G|S|C)\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
-_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?!\.\d)")
 _IPV6 = re.compile(
     r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]+"
     r"(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Fa-f:])"

@@ -112,6 +112,25 @@ def test_editorial_grounding_detects_normalized_and_defanged_literals(text: str)
     assert error.value.code == "manual_edit_new_fact_unadmitted"
 
 
+@pytest.mark.parametrize(
+    "text",
+    (
+        "Le serveur 203.0.113.77.",
+        "Le serveur (203.0.113.77).",
+        "Le serveur 203.0.113.77, puis un autre.",
+    ),
+)
+def test_editorial_grounding_detects_ipv4_before_sentence_punctuation(text: str) -> None:
+    with pytest.raises(EditorialProposalApplicationError) as error:
+        _validate_editorial_text_grounding(text, admitted_evidence_texts=())
+
+    assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert error.value.unsupported_literals is not None
+    assert [(item["kind"], item["value"]) for item in error.value.unsupported_literals] == [
+        ("ipv4", "203.0.113.77")
+    ]
+
+
 def test_editorial_grounding_matches_admitted_evidence_after_normalization() -> None:
     _validate_editorial_text_grounding(
         "The issue is CVE-2024-1234.",
