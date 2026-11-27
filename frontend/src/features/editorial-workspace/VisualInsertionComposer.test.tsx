@@ -634,9 +634,20 @@ describe("VisualInsertionComposer", () => {
       screen.getByRole("textbox", { name: "Cellule ligne 1, colonne 2" }),
       { target: { value: "Confirmé" } },
     );
-    fireEvent.click(
-      screen.getByRole("checkbox", { name: /Source synthétique/ }),
+    fireEvent.click(screen.getByRole("button", { name: "Ajouter une ligne" }));
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Cellule ligne 2, colonne 1" }),
+      { target: { value: "Autre échantillon" } },
     );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Cellule ligne 2, colonne 2" }),
+      { target: { value: "Probable" } },
+    );
+    for (const checkbox of screen.getAllByRole("checkbox", {
+      name: /Source synthétique/,
+    })) {
+      fireEvent.click(checkbox);
+    }
     const proposeButton = screen.getByRole("button", { name: "Proposer" });
     fireEvent.click(proposeButton);
     expect(await screen.findByRole("alert")).toHaveTextContent(
