@@ -870,7 +870,7 @@ async def test_manual_style_rewrite_allows_paragraph_without_admitted_references
     setup.current_snapshot.registry_hash = registry_hash(tuple(entries))
 
     async def load_current(_subject_id):
-        return {}, setup.current_snapshot, base_content
+        return {}, setup.current_snapshot, base_content, True
 
     setup.service._workspace_service._load_current = load_current
 

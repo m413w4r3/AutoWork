@@ -547,7 +547,7 @@ def _install_real_workspace_resolver(setup):
 
     class StaticWorkspaceService(EditorialWorkspaceService):
         async def _load_current(self, subject_id):
-            return {}, setup.current_snapshot, content
+            return {}, setup.current_snapshot, content, True
 
     setup.service._workspace_service = StaticWorkspaceService(
         uow_factory=None,
@@ -662,7 +662,7 @@ def _install_paragraph_proposal_context(setup):
 
     class StaticWorkspaceService(EditorialWorkspaceService):
         async def _load_current(self, subject_id):
-            return {}, setup.current_snapshot, base_content
+            return {}, setup.current_snapshot, base_content, True
 
     setup.service._workspace_service = StaticWorkspaceService(
         uow_factory=None,

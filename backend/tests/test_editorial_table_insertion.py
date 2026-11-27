@@ -1220,7 +1220,7 @@ async def test_manual_table_patch_rejects_duplicate_normalized_analytic_question
     async def load_current(*_args, **_kwargs):
         # The read-only policy guard reads the current snapshot before the context;
         # this test only needs an editable policy, not a full snapshot projection.
-        return {}, SimpleNamespace(block_registry=()), {}
+        return {}, SimpleNamespace(block_registry=()), {}, True
 
     monkeypatch.setattr(workspace_service, "_load_current", load_current)
     service = EditorialProposalService(
@@ -1338,7 +1338,7 @@ async def test_manual_table_patch_uses_registered_path_from_real_workspace_resol
     )
 
     async def load_current(*_args, **_kwargs):
-        return {}, record, synthesis
+        return {}, record, synthesis, True
 
     monkeypatch.setattr(workspace_service, "_load_current", load_current)
     resolutions: list[EditorialRevisionTargetResolution] = []
