@@ -278,16 +278,25 @@ class EditorialWorkspaceService:
         self._figure_catalog_service = figure_catalog_service
 
     async def snapshot(self, subject_id: UUID) -> dict[str, object]:
-        result, _record, _synthesis = await self._load_current(
+        result, _record, _synthesis, _publication_is_current = await self._load_current(
             subject_id, include_evidence_display_metadata=True
         )
         return result
+
+    async def snapshot_with_publication_freshness(
+        self, subject_id: UUID
+    ) -> tuple[dict[str, object], bool]:
+        """Load the public snapshot with internal publication freshness for regeneration."""
+        result, _record, _synthesis, publication_is_current = await self._load_current(
+            subject_id, include_evidence_display_metadata=True
+        )
+        return result, publication_is_current
 
     async def snapshot_record_in_uow(
         self, uow: UnitOfWork, subject_id: UUID
     ) -> WorkspaceSnapshotRecord:
         """Resolve the current pins without committing outside the caller's transaction."""
-        _snapshot, record, _synthesis = await self._load_current(
+        _snapshot, record, _synthesis, _publication_is_current = await self._load_current(
             subject_id,
             uow=uow,
             lock_creation=False,
@@ -299,14 +308,14 @@ class EditorialWorkspaceService:
         self, subject_id: UUID, occurrence_id: UUID
     ) -> WorkspaceOccurrenceResolution:
         """Resolve one occurrence against the subject's current registry snapshot."""
-        snapshot, record, _synthesis = await self._load_current(subject_id)
+        snapshot, record, _synthesis, _publication_is_current = await self._load_current(subject_id)
         return self._occurrence_with_policy(snapshot, record, occurrence_id)
 
     async def resolve_occurrence_in_uow(
         self, uow: UnitOfWork, subject_id: UUID, occurrence_id: UUID
     ) -> WorkspaceOccurrenceResolution:
         """Resolve pins within a caller's transaction while it holds the run lock."""
-        snapshot, record, _synthesis = await self._load_current(
+        snapshot, record, _synthesis, _publication_is_current = await self._load_current(
             subject_id,
             uow=uow,
             lock_creation=False,
@@ -334,7 +343,7 @@ class EditorialWorkspaceService:
         block_id: UUID,
         operation: str,
     ) -> dict[str, object]:
-        _snapshot, record, synthesis = await self._load_current(subject_id)
+        _snapshot, record, synthesis, _publication_is_current = await self._load_current(subject_id)
         if record.snapshot_id != snapshot_id:
             raise EditorialWorkspaceError("editorial_snapshot_stale")
         if record.publication_kind is None:
@@ -377,7 +386,7 @@ class EditorialWorkspaceService:
         operation: str,
     ) -> EditorialRevisionTargetResolution:
         """Resolve the exact current occurrence and its canonical revision target."""
-        snapshot, record, synthesis = await self._load_current(subject_id)
+        snapshot, record, synthesis, _publication_is_current = await self._load_current(subject_id)
         if record.snapshot_id != snapshot_id:
             raise EditorialWorkspaceError("editorial_snapshot_stale")
         if record.publication_kind is None:
@@ -448,7 +457,7 @@ class EditorialWorkspaceService:
         lock_creation: bool = True,
         commit_snapshot: bool = True,
         include_evidence_display_metadata: bool = False,
-    ) -> tuple[dict[str, object], WorkspaceSnapshotRecord, Mapping[str, Any]]:
+    ) -> tuple[dict[str, object], WorkspaceSnapshotRecord, Mapping[str, Any], bool]:
         figure_catalog_page: EditorialFigureCatalogPage | None = None
         figure_catalog_run_id: UUID | None = None
         catalog_figure_ids: dict[UUID, str] = {}
@@ -852,7 +861,8 @@ class EditorialWorkspaceService:
             )
             if should_commit and commit_snapshot:
                 await uow.commit()
-            return result, record, synthesis
+            publication_is_current = publication_artifact is not None and not publication_stale
+            return result, record, synthesis, publication_is_current
 
     @asynccontextmanager
     async def _uow_scope(self, existing_uow: UnitOfWork | None) -> AsyncIterator[UnitOfWork]:

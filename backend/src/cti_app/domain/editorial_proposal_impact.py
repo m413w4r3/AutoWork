@@ -41,6 +41,69 @@ class EditorialPdfPreviewStatus(StrEnum):
     FAILED = "FAILED"
 
 
+_EDITORIAL_PDF_GENERIC_ERROR_MESSAGE = (
+    "La génération du PDF a échoué. Vérifiez le document puis réessayez."
+)
+
+_EDITORIAL_PDF_ERROR_MESSAGES = {
+    "publication_render_media_missing": (
+        "Une image ou un schéma utilisé dans ce document ne dispose d'aucun média enregistré. "
+        "Le document ne peut pas être rendu tant que cet élément n'a pas été remplacé ou "
+        "archivé à nouveau."
+    ),
+    "publication_render_media_kind_mismatch": (
+        "Un média utilisé dans ce document ne correspond pas au type attendu. Remplacez ce "
+        "média par un fichier adapté ou archivez le document à nouveau."
+    ),
+    "publication_render_media_integrity_mismatch": (
+        "L'integrité d'un média utilisé dans ce document ne peut pas être vérifiée. Remplacez "
+        "ce média ou archivez le document à nouveau avant de générer le PDF."
+    ),
+    "publication_render_template_invalid": (
+        "Le modèle de publication est invalide. Corrigez ou remplacez le modèle avant de réessayer."
+    ),
+    "typst_template_invalid": (
+        "Le modèle de publication est invalide. Corrigez ou remplacez le modèle avant de réessayer."
+    ),
+    "publication_render_storage_failed": (
+        "Le rendu PDF n'a pas pu être enregistré. Réessayez plus tard ou contactez l'équipe "
+        "responsable du stockage."
+    ),
+    "publication_render_document_invalid": (
+        "Le contenu de la publication ne peut pas être rendu en PDF. Corrigez ou archivez le "
+        "document à nouveau avant de réessayer."
+    ),
+    "publication_render_artifact_invalid": (
+        "La publication source est invalide et ne peut pas être rendue. Vérifiez son contenu "
+        "puis archivez-la à nouveau."
+    ),
+    "publication_render_artifact_missing": (
+        "La publication source est introuvable et ne peut pas être rendue. Vérifiez son "
+        "archivage puis réessayez."
+    ),
+    "publication_render_in_progress": (
+        "La génération du PDF est déjà en cours. Attendez sa fin avant de réessayer."
+    ),
+    "typst_binary_unavailable": (
+        "Le moteur de rendu est indisponible. Réessayez plus tard ou contactez l'équipe "
+        "responsable de la configuration."
+    ),
+    "typst_output_invalid": (
+        "Le fichier PDF produit est invalide. Réessayez et contactez l'équipe responsable si "
+        "le problème persiste."
+    ),
+    "publication_render_failed": _EDITORIAL_PDF_GENERIC_ERROR_MESSAGE,
+    "publication_preview_generation_failed": _EDITORIAL_PDF_GENERIC_ERROR_MESSAGE,
+}
+
+
+def editorial_pdf_error_message(error_code: str | None) -> str:
+    """Return a closed, user-safe French message for a publication render error."""
+    if error_code is None:
+        return _EDITORIAL_PDF_GENERIC_ERROR_MESSAGE
+    return _EDITORIAL_PDF_ERROR_MESSAGES.get(error_code, _EDITORIAL_PDF_GENERIC_ERROR_MESSAGE)
+
+
 @dataclass(frozen=True, slots=True)
 class EditorialPdfPreview:
     status: EditorialPdfPreviewStatus
@@ -88,9 +151,7 @@ def project_editorial_pdf_preview(
             render_id=None,
             render_identity=None,
             error_code=generation_error_code,
-            error_message=(
-                "La génération du PDF a échoué. Vérifiez la configuration Typst puis réessayez."
-            ),
+            error_message=editorial_pdf_error_message(generation_error_code),
             pdf_url=None,
         )
     if not artifact_is_current or not render_matches or render is None:
@@ -122,16 +183,7 @@ def project_editorial_pdf_preview(
             pdf_url=None,
         )
     if render.status is TypstRenderStatus.FAILED:
-        code = render.error_code or "publication_render_failed"
-        messages = {
-            "typst_binary_unavailable": (
-                "Le moteur Typst est indisponible. Configurez TYPST_BINARY puis réessayez."
-            ),
-            "typst_template_invalid": (
-                "Le modèle Typst est invalide. Vérifiez le modèle et le jeu de polices, "
-                "puis réessayez."
-            ),
-        }
+        code = render.error_code or generation_error_code or "publication_render_failed"
         return EditorialPdfPreview(
             status=EditorialPdfPreviewStatus.FAILED,
             artifact_id=artifact_id,
@@ -141,10 +193,7 @@ def project_editorial_pdf_preview(
             render_id=render.id,
             render_identity=render.input_hash,
             error_code=code,
-            error_message=messages.get(
-                code,
-                "La génération du PDF a échoué. Vérifiez la configuration Typst puis réessayez.",
-            ),
+            error_message=editorial_pdf_error_message(code),
             pdf_url=None,
         )
     return EditorialPdfPreview(
