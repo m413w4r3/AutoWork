@@ -180,6 +180,10 @@ def _manual_path(subject_id: UUID, occurrence_id: UUID) -> str:
     return f"/api/subjects/{subject_id}/editor/blocks/{occurrence_id}/manual-edit"
 
 
+def _manual_insert_path(subject_id: UUID, occurrence_id: UUID) -> str:
+    return f"/api/subjects/{subject_id}/editor/blocks/{occurrence_id}/insert-paragraph"
+
+
 @pytest.mark.asyncio
 async def test_manual_edit_real_route_persists_replays_and_refuses_unsupported_values(
     uow_factory: UnitOfWorkFactory,
@@ -366,6 +370,106 @@ async def test_manual_edit_rewrites_one_paragraph_of_a_multi_paragraph_section(
             revised_payload["sections"][0]["paragraphs"][index]
             == before_payload["sections"][0]["paragraphs"][index]
         )
+    assert revised_payload["lead"] == before_payload["lead"]
+    assert revised_payload["title"] == before_payload["title"]
+    assert model_gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_manual_insert_paragraph_route_adopts_history_and_advances_registry(
+    uow_factory: UnitOfWorkFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        api_main,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            app_env="development",
+            api_bind_host="127.0.0.1",
+        ),
+    )
+    seeded, app, model_gateway = await _ready_for_production_route(uow_factory, article_base=True)
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "get_settings",
+        lambda: Settings(_env_file=None, editorial_proposal_accept_enabled=True),
+    )
+    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
+    before_payload = production_synthesis_to_json(seeded.synthesis)
+    original_paragraphs = before_payload["sections"][0]["paragraphs"]
+    assert len(original_paragraphs) == 3
+    inserted_text = f"{original_paragraphs[1]['text']} As described in the source."
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        snapshot = await _snapshot(client, seeded.subject.id)
+        paragraphs = [block for block in snapshot["blocks"] if block["kind"] == "paragraph"]
+        assert [block["position"] for block in paragraphs] == [0, 1, 2]
+        target = paragraphs[1]
+        assert "insert_paragraph" in target["allowed_operations"]
+        assert target["evidence_refs"]
+        original_occurrence_ids = {block["block_id"] for block in snapshot["blocks"]}
+        selected_refs = [target["evidence_refs"][0]]
+        response = await client.post(
+            _manual_insert_path(seeded.subject.id, UUID(target["block_id"])),
+            headers={"Idempotency-Key": f"manual-insert-{uuid4().hex}"},
+            json={
+                "snapshot_id": snapshot["snapshot_id"],
+                "position": "after",
+                "text": inserted_text,
+                "evidence_refs": selected_refs,
+            },
+        )
+        assert response.status_code == 200, response.text
+        accepted = response.json()
+        assert accepted["state"] == "accepted"
+        assert accepted["artifact_version"] == 2
+
+        refreshed = await _snapshot(client, seeded.subject.id)
+        refreshed_paragraphs = [
+            block for block in refreshed["blocks"] if block["kind"] == "paragraph"
+        ]
+        inserted = next(block for block in refreshed_paragraphs if block["text"] == inserted_text)
+        assert inserted["position"] == 2
+        assert inserted["evidence_refs"] == selected_refs
+        assert original_occurrence_ids <= {block["block_id"] for block in refreshed["blocks"]}
+
+        history = await client.get(
+            f"/api/subjects/{seeded.subject.id}/editor/history",
+            params={"block_id": target["block_id"]},
+        )
+        assert history.status_code == 200, history.text
+        assert any(
+            item["proposal_id"] == accepted["id"]
+            and item["operation"] == "insert_paragraph"
+            and item["state"] == EditorialProposalState.ACCEPTED.value
+            for item in history.json()["items"]
+        )
+
+    async with uow_factory() as uow:
+        artifacts = list(await uow.production_artifacts.list_for_run(seeded.run.id))
+        current = await uow.production_artifacts.get_current_for_revision(
+            seeded.run.id, ProductionArtifactStage.SYNTHESIS.value
+        )
+        stored_proposal = await uow.editorial_proposals.get_for_occurrence(
+            seeded.subject.id, UUID(target["block_id"]), UUID(accepted["id"])
+        )
+    assert stored_proposal is not None
+    assert stored_proposal.operation == "insert_paragraph"
+    assert stored_proposal.state is EditorialProposalState.ACCEPTED
+    assert sorted(
+        artifact.version
+        for artifact in artifacts
+        if artifact.stage is ProductionArtifactStage.SYNTHESIS
+    ) == [1, 2]
+    assert current is not None and current.version == 2 and current.canonical_blob_id is not None
+    revised_payload = await app.state.production_artifact_store.read_json(current.canonical_blob_id)
+    revised_paragraphs = revised_payload["sections"][0]["paragraphs"]
+    assert revised_paragraphs[2]["text"] == inserted_text
+    assert revised_paragraphs[2]["evidence_refs"] == selected_refs
+    assert [revised_paragraphs[index] for index in (0, 1, 3)] == original_paragraphs
     assert revised_payload["lead"] == before_payload["lead"]
     assert revised_payload["title"] == before_payload["title"]
     assert model_gateway.calls == []

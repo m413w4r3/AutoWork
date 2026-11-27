@@ -524,7 +524,12 @@ class EditorialDiscussionContextBuilder:
                             and (
                                 "rewrite_paragraph" in offered_operations
                                 or bool(paragraph_enrichment_insertions)
+                                or "insert_paragraph" in offered_operations
                             )
+                        )
+                        or (
+                            target.get("kind") == "section_heading"
+                            and "insert_paragraph" in offered_operations
                         )
                     )
                 )
@@ -669,7 +674,13 @@ class EditorialDiscussionContextBuilder:
         can_validate_paragraph = (
             kind in {"paragraph", "lead_paragraph"} and "rewrite_paragraph" in offered_operations
         )
-        if stage_value == "synthesis" and (can_validate_title or can_validate_paragraph):
+        can_validate_inserted_paragraph = (
+            kind in {"paragraph", "lead_paragraph", "section_heading"}
+            and "insert_paragraph" in offered_operations
+        )
+        if stage_value == "synthesis" and (
+            can_validate_title or can_validate_paragraph or can_validate_inserted_paragraph
+        ):
             if (
                 synthesis_artifact is not None
                 and synthesis_artifact.status is ProductionArtifactStatus.VERIFIED

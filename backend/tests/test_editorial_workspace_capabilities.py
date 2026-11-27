@@ -199,6 +199,31 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
     assert all("rewrite_lead" not in operations for operations in operations_by_kind.values())
     assert manual_edit_anchor_ready(blocks) is True
 
+    wired_blocks, _enrichments, _outline = project_blocks(
+        entries=entries,
+        synthesis=content,
+        enrichment=None,
+        allow_manual_paragraph_insertion=True,
+    )
+    wired_operations = {str(block["kind"]): block["allowed_operations"] for block in wired_blocks}
+    assert wired_operations["lead_paragraph"] == [
+        "rewrite_paragraph",
+        "delete_paragraph",
+        "insert_paragraph",
+    ]
+    assert wired_operations["paragraph"] == [
+        "rewrite_paragraph",
+        "delete_paragraph",
+        "insert_paragraph",
+    ]
+    assert wired_operations["section_heading"] == [
+        "rewrite_section",
+        "delete_section",
+        "split_section",
+        "rename_section",
+        "insert_paragraph",
+    ]
+
 
 def test_insertion_anchor_requires_a_real_create_operation() -> None:
     for operation in sorted(INSERTION_OPERATIONS):

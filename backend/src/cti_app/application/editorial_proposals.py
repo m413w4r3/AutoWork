@@ -121,6 +121,8 @@ from cti_app.domain.editorial_proposal import (
     HumanOverrideAudit,
     HumanOverrideLiteral,
     ManualBarChartPatch,
+    ManualInsertParagraphPatch,
+    ManualInsertParagraphPosition,
     ManualPatch,
     ManualSourceFigurePatch,
     ManualSourceFigureSelection,
@@ -1345,6 +1347,7 @@ def _manual_request_sha256(
     text: str,
     evidence_refs: tuple[ExtractionEvidenceRefV1, ...] = (),
     unsupported_override: ManualUnsupportedOverride | None = None,
+    insert_position: ManualInsertParagraphPosition | None = None,
 ) -> str:
     identity: dict[str, object] = {
         "subject_id": str(subject_id),
@@ -1358,6 +1361,8 @@ def _manual_request_sha256(
             _evidence_reference_json(reference)
             for reference in sorted(set(evidence_refs), key=evidence_ref_sort_key)
         ]
+    if insert_position is not None:
+        identity["insert_position"] = insert_position.value
     if unsupported_override is not None:
         identity["unsupported_override"] = {
             "reason": unsupported_override.reason,
@@ -1859,6 +1864,57 @@ def _manual_paragraph_wire(
             "@@CLAIM@@",
             f"EVIDENCE: {evidence_line}",
             f"TEXT: {after}",
+            "@@END CLAIM@@",
+            group_close,
+        )
+    )
+
+
+def _manual_insert_paragraph_wire(
+    *,
+    text: str,
+    target: TargetedEditorialRevisionTarget,
+    canonical_content: Mapping[str, Any],
+    evidence_context: EditorialParagraphEvidenceContext,
+) -> str:
+    handles = tuple(
+        dict.fromkeys(
+            handle
+            for reference in evidence_context.evidence_refs
+            if (handle := evidence_context.evidence_pack.handle_for(reference)) is not None
+        )
+    )
+    if not handles:
+        raise EditorialProposalApplicationError("manual_insert_evidence_required")
+    evidence_line = " AND ".join(handles)
+    if target.kind is TargetedEditorialRevisionTargetKind.LEAD:
+        group_open, group_close = "@@LEAD@@", "@@END LEAD@@"
+    elif target.kind is TargetedEditorialRevisionTargetKind.SECTION:
+        resolved = resolve_target(
+            canonical_content,
+            target,
+            TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+        )
+        sections = canonical_content.get("sections")
+        parent_index = resolved.parent_index
+        if (
+            not isinstance(sections, list)
+            or parent_index is None
+            or parent_index >= len(sections)
+            or not isinstance(sections[parent_index], Mapping)
+            or not isinstance(sections[parent_index].get("kind"), str)
+        ):
+            raise EditorialProposalApplicationError("proposal_target_mismatch")
+        group_open = f"@@SECTION {sections[parent_index]['kind']}@@"
+        group_close = "@@END SECTION@@"
+    else:
+        raise EditorialProposalApplicationError("manual_insert_anchor_invalid")
+    return "\n".join(
+        (
+            group_open,
+            "@@CLAIM C001@@",
+            f"EVIDENCE: {evidence_line}",
+            f"TEXT: {text}",
             "@@END CLAIM@@",
             group_close,
         )
@@ -3067,6 +3123,15 @@ class EditorialProposalService:
                 idempotency_key=idempotency_key,
                 typed_patch=typed_patch,
             )
+        if isinstance(typed_patch, ManualInsertParagraphPatch):
+            return await self._prepare_manual_insert_paragraph_patch(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                occurrence_id=occurrence_id,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
+                typed_patch=typed_patch,
+            )
         operation = typed_patch.operation
         received_text = typed_patch.text
         if len(received_text.encode("utf-8")) > _MAX_PATCH_BYTES:
@@ -3277,6 +3342,176 @@ class EditorialProposalService:
                 )
             ),
             human_override=human_override,
+        )
+        return await self._prepare_result(preparation, reject_invalid_manual=True)
+
+    async def _prepare_manual_insert_paragraph_patch(
+        self,
+        *,
+        subject_id: UUID,
+        snapshot_id: UUID,
+        occurrence_id: UUID,
+        actor_id: UUID,
+        idempotency_key: str,
+        typed_patch: ManualInsertParagraphPatch,
+    ) -> EditorialProposal:
+        if self._discussion_context_builder is None or self._workspace_service is None:
+            raise EditorialProposalApplicationError("proposal_base_unavailable")
+        received_text = typed_patch.text
+        if len(received_text.encode("utf-8")) > _MAX_PATCH_BYTES:
+            raise EditorialProposalApplicationError("manual_edit_request_too_large")
+        after = received_text.strip()
+        if (
+            not after
+            or _editorial_patch_text_violation(after, allow_newline_tab=True)
+            or re.search(r"(?m)^\s*@@.*@@\s*$", after)
+        ):
+            raise EditorialProposalApplicationError("manual_edit_patch_invalid")
+
+        preparation_key = _manual_idempotency_key("prepare", idempotency_key)
+        request_sha256 = _manual_request_sha256(
+            subject_id=subject_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            operation=typed_patch.operation,
+            text=received_text,
+            evidence_refs=typed_patch.evidence_refs,
+            insert_position=typed_patch.position,
+        )
+        async with self._uow_factory() as uow:
+            existing = await uow.editorial_proposals.get_by_idempotency_key(
+                subject_id, actor_id, preparation_key
+            )
+        if existing is not None:
+            if existing.request_sha256 != request_sha256:
+                raise EditorialProposalConflict("proposal_idempotency_conflict")
+            return existing
+
+        await self._refuse_read_only_context(subject_id, occurrence_id)
+        try:
+            occurrence = await self._workspace_service.resolve_occurrence(subject_id, occurrence_id)
+        except EditorialWorkspaceError as error:
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="workspace:anchor_stale"
+            ) from error
+        if occurrence.entry is None or occurrence.binding_state == "stale":
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="workspace:anchor_stale"
+            )
+        if occurrence.binding_state != "valid":
+            raise EditorialProposalApplicationError("proposal_target_ambiguous")
+        allowed_anchor_kinds = (
+            {EditorialBlockKind.PARAGRAPH, EditorialBlockKind.LEAD_PARAGRAPH}
+            if typed_patch.position
+            in {ManualInsertParagraphPosition.BEFORE, ManualInsertParagraphPosition.AFTER}
+            else {EditorialBlockKind.SECTION_HEADING, EditorialBlockKind.LEAD_PARAGRAPH}
+        )
+        if occurrence.entry.kind not in allowed_anchor_kinds:
+            raise EditorialProposalApplicationError("manual_insert_anchor_invalid")
+        try:
+            resolved = await self._workspace_service.resolve_revision_target(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                block_id=occurrence_id,
+                operation=typed_patch.operation.value,
+                insert_position=typed_patch.position.value,
+            )
+        except EditorialWorkspaceError as error:
+            read_only = _editorial_read_only_failure(error)
+            if read_only is not None:
+                raise read_only from error
+            workspace_code = _editorial_workspace_error_code(error)
+            if workspace_code == "editorial_snapshot_stale":
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="workspace:snapshot_stale"
+                ) from error
+            if workspace_code == "editorial_identity_ambiguous":
+                raise EditorialProposalApplicationError("proposal_target_ambiguous") from error
+            if workspace_code == "editorial_block_missing":
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="workspace:anchor_stale"
+                ) from error
+            raise EditorialProposalApplicationError("proposal_target_mismatch") from error
+        if resolved.target.kind not in {
+            TargetedEditorialRevisionTargetKind.LEAD,
+            TargetedEditorialRevisionTargetKind.SECTION,
+        }:
+            raise EditorialProposalApplicationError("manual_insert_anchor_invalid")
+
+        try:
+            context = await self._discussion_context_builder.build_manual(subject_id, occurrence_id)
+        except Exception as error:
+            raise EditorialProposalApplicationError("proposal_base_unavailable") from error
+        if context.proposal_snapshot_id != snapshot_id:
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="context:proposal_snapshot_id"
+            )
+        evidence_context = context.paragraph_evidence_context
+        if evidence_context is None:
+            raise EditorialProposalApplicationError("proposal_base_unavailable")
+
+        selected_handles: list[str] = []
+        for reference in typed_patch.evidence_refs:
+            handle = evidence_context.evidence_pack.handle_for(reference)
+            if handle is None:
+                raise EditorialProposalApplicationError("manual_edit_evidence_not_admitted")
+            selected_handles.append(handle)
+        evidence_context = replace(
+            evidence_context,
+            evidence_refs=typed_patch.evidence_refs,
+            evidence_handles=tuple(dict.fromkeys(selected_handles)),
+        )
+        _validate_editorial_text_grounding(
+            after,
+            admitted_evidence_texts=_admitted_evidence_texts(evidence_context),
+            allow_newline_tab=True,
+        )
+        target_resolution = resolve_target(
+            resolved.canonical_content,
+            resolved.target,
+            typed_patch.operation,
+        )
+        after_wire = _manual_insert_paragraph_wire(
+            text=after,
+            target=resolved.target,
+            canonical_content=resolved.canonical_content,
+            evidence_context=evidence_context,
+        )
+        target_path = target_resolution.path
+        raw_response = _manual_wire_response(
+            target_path=target_path,
+            operation=typed_patch.operation,
+            base_sha256=resolved.record.synthesis_canonical_sha256,
+            before_hash=resolved.before_hash,
+            after=after_wire,
+        )
+        preparation = EditorialProposalPreparation(
+            subject_id=subject_id,
+            production_run_id=resolved.record.production_run_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            thread_id=None,
+            base_artifact_id=resolved.record.synthesis_artifact_id,
+            base_artifact_version=resolved.record.synthesis_version,
+            base_input_hash=resolved.record.synthesis_input_hash,
+            base_canonical_sha256=resolved.record.synthesis_canonical_sha256,
+            base_pin_hash=resolved.record.workspace_pin_hash,
+            routing_decision_hash=resolved.record.routing_decision_hash,
+            target_id=resolved.target_id,
+            target=resolved.target,
+            operation=typed_patch.operation,
+            before_hash=resolved.before_hash,
+            base_content=resolved.canonical_content,
+            raw_response=raw_response,
+            model_run_id=None,
+            model_turn_id=None,
+            actor_id=actor_id,
+            idempotency_key=preparation_key,
+            request_sha256=request_sha256,
+            strict_wire=True,
+            paragraph_evidence_context=evidence_context,
+            origin=EditorialProposalOrigin.MANUAL_PATCH,
+            manual_patch=ManualPatch(typed_patch=typed_patch),
         )
         return await self._prepare_result(preparation, reject_invalid_manual=True)
 
@@ -4075,12 +4310,21 @@ class EditorialProposalService:
     ) -> EditorialProposalPreparation:
         if self._workspace_service is None:
             raise EditorialProposalApplicationError("proposal_workspace_unavailable")
+        typed_patch = (
+            preparation.manual_patch.typed_patch if preparation.manual_patch is not None else None
+        )
+        insert_position = (
+            typed_patch.position.value
+            if isinstance(typed_patch, ManualInsertParagraphPatch)
+            else None
+        )
         try:
             resolved = await self._workspace_service.resolve_revision_target(
                 subject_id=preparation.subject_id,
                 snapshot_id=preparation.snapshot_id,
                 block_id=preparation.occurrence_id,
                 operation=preparation.operation.value,
+                insert_position=insert_position,
             )
         except EditorialWorkspaceError as error:
             read_only = _editorial_read_only_failure(error)
@@ -4915,6 +5159,7 @@ class EditorialProposalService:
             (patch.rationale,)
             if (
                 preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH
+                or preparation.operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
                 or typed_table_patch
                 or typed_bar_chart_patch
                 or typed_diagram_patch
@@ -4950,6 +5195,8 @@ class EditorialProposalService:
             )
             if patch.target != resolved.path or resolved.before_hash != preparation.before_hash:
                 raise EditorialProposalApplicationError("proposal_target_ambiguous")
+            if preparation.operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH:
+                return self._validate_insert_paragraph_result(preparation, patch)
             if preparation.operation is not TargetedEditorialRevisionOperation.REWRITE_TITLE:
                 if preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
                     return self._validate_rewrite_paragraph_result(preparation, patch)
@@ -5039,6 +5286,117 @@ class EditorialProposalService:
                 EditorialProposalEventKind.NEEDS_REVIEW,
                 _manual_table_validation_diagnostics(preparation, error, code=str(code)),
             )
+
+    def _validate_insert_paragraph_result(
+        self, preparation: EditorialProposalPreparation, patch: Any
+    ) -> tuple[
+        dict[str, object] | None,
+        EditorialProposalState,
+        EditorialProposalEventKind,
+        dict[str, object],
+    ]:
+        context = preparation.paragraph_evidence_context
+        typed_patch = (
+            preparation.manual_patch.typed_patch if preparation.manual_patch is not None else None
+        )
+        if (
+            context is None
+            or preparation.origin is not EditorialProposalOrigin.MANUAL_PATCH
+            or not isinstance(typed_patch, ManualInsertParagraphPatch)
+            or preparation.operation is not TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
+            or preparation.target.kind
+            not in {
+                TargetedEditorialRevisionTargetKind.LEAD,
+                TargetedEditorialRevisionTargetKind.SECTION,
+            }
+        ):
+            raise EditorialProposalApplicationError("proposal_operation_unsupported")
+        parsed_after = parse_synthesis_proposal_wire(
+            patch.after,
+            require_lead=preparation.target.kind is TargetedEditorialRevisionTargetKind.LEAD,
+        )
+        if parsed_after.proposal is None or parsed_after.error_code is not None:
+            raise EditorialProposalApplicationError("manual_edit_patch_invalid")
+        claims = (
+            *parsed_after.proposal.lead,
+            *(claim for section in parsed_after.proposal.sections for claim in section.claims),
+        )
+        if len(claims) != 1 or set(claims[0].evidence_handles) != set(context.evidence_handles):
+            raise EditorialProposalApplicationError("manual_edit_patch_invalid")
+        admitted_texts = _admitted_evidence_texts(context)
+        _validate_editorial_text_grounding(
+            claims[0].text,
+            admitted_evidence_texts=admitted_texts,
+            allow_newline_tab=True,
+        )
+        admitted_handles = set(context.evidence_handles)
+        if not admitted_handles or any(
+            handle not in admitted_handles for handle in claims[0].evidence_handles
+        ):
+            raise EditorialProposalApplicationError("manual_edit_evidence_not_admitted")
+
+        base_payload = dict(preparation.base_content)
+        base_synthesis = production_synthesis_from_json(base_payload)
+        candidate = synthesis_candidate.build_candidate_from_validated_patch(
+            base_artifact=context.base_artifact,
+            base_payload=base_payload,
+            base_synthesis=base_synthesis,
+            base_canonical_sha256=preparation.base_canonical_sha256,
+            patch=patch,
+            target=preparation.target,
+            operation=preparation.operation,
+            evidence_pack=context.evidence_pack,
+            extraction=context.extraction,
+            snapshot=context.snapshot,
+            apply_patch=partial(_apply_wire_patch),
+            publication_kind=context.publication_kind,
+        )
+        if candidate.before_hash != preparation.before_hash:
+            raise TargetedEditorialRevisionConflictError("The insertion container changed")
+        target_resolution = resolve_target(
+            base_payload, preparation.target, TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
+        )
+        insertion_index = target_resolution.anchor_index
+        if insertion_index is None:
+            insertion_index = (
+                len(base_synthesis.lead)
+                if preparation.target.kind is TargetedEditorialRevisionTargetKind.LEAD
+                else len(base_synthesis.sections[target_resolution.parent_index or 0].paragraphs)
+            )
+        elif preparation.target.insert_after:
+            insertion_index += 1
+        if preparation.target.kind is TargetedEditorialRevisionTargetKind.LEAD:
+            paragraph = candidate.synthesis.lead[insertion_index]
+        else:
+            if target_resolution.parent_index is None:
+                raise EditorialProposalApplicationError("proposal_target_mismatch")
+            paragraph = candidate.synthesis.sections[target_resolution.parent_index].paragraphs[
+                insertion_index
+            ]
+        return (
+            {
+                "schema_version": "editorial-patch-v1",
+                "operation": preparation.operation.value,
+                "target": preparation.target.to_json(),
+                "target_id": preparation.target_id,
+                "occurrence_id": str(preparation.occurrence_id),
+                "before_hash": candidate.before_hash,
+                "after": patch.after,
+                "rationale": patch.rationale,
+                "evidence_refs": [
+                    {
+                        "source_document_id": str(reference.source_document_id),
+                        "kind": reference.kind.value,
+                        "evidence_key": reference.evidence_key,
+                    }
+                    for reference in paragraph.evidence_refs
+                ],
+                "insert_position": typed_patch.position.value,
+            },
+            EditorialProposalState.PROPOSED,
+            EditorialProposalEventKind.PREPARED,
+            {},
+        )
 
     def _validate_rewrite_paragraph_result(
         self, preparation: EditorialProposalPreparation, patch: Any

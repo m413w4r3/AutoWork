@@ -382,10 +382,12 @@ class EditorialWorkspaceService:
         uow_factory: UnitOfWorkFactory,
         artifact_store: ProductionArtifactStore,
         figure_catalog_service: EditorialFigureCatalogService | None = None,
+        manual_insert_paragraph_enabled: bool = False,
     ) -> None:
         self._uow_factory = uow_factory
         self._artifact_store = artifact_store
         self._figure_catalog_service = figure_catalog_service
+        self._manual_insert_paragraph_enabled = manual_insert_paragraph_enabled
 
     async def snapshot(self, subject_id: UUID) -> dict[str, object]:
         result, _record, _synthesis, _publication_is_current = await self._load_current(
@@ -494,6 +496,7 @@ class EditorialWorkspaceService:
         snapshot_id: UUID,
         block_id: UUID,
         operation: str,
+        insert_position: str | None = None,
     ) -> EditorialRevisionTargetResolution:
         """Resolve the exact current occurrence and its canonical revision target."""
         snapshot, record, synthesis, _publication_is_current = await self._load_current(subject_id)
@@ -527,6 +530,7 @@ class EditorialWorkspaceService:
             entry=occurrence.entry,
             canonical_content=synthesis,
             operation=operation,
+            insert_position=insert_position,
         )
         return EditorialRevisionTargetResolution(
             record=record,
@@ -812,6 +816,9 @@ class EditorialWorkspaceService:
                 enrichment_artifact=enrichment_artifact,
                 enrichment_read_sha256=enrichment_sha,
                 allow_operations=kind is not None,
+                allow_manual_paragraph_insertion=(
+                    kind is not None and self._manual_insert_paragraph_enabled
+                ),
                 allow_figure_insertion=kind is not None and figure_inventory_available,
                 catalog_figure_ids=catalog_figure_ids,
                 catalog_figure_captions=catalog_figure_captions,
