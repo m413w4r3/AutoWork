@@ -2,7 +2,6 @@ import { useEffect, useId } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { ApiError } from "../../api/editions";
-import { editorialRefusalMessage } from "../../api/editorialRefusalCopy";
 import {
   acceptEditorialProposal,
   getEditorialProposal,
@@ -17,6 +16,10 @@ import {
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
 import { EditorialDiffView } from "./EditorialDiffView";
+import {
+  explainProposalDiagnostics,
+  proposalDiagnosticCodes,
+} from "./editorialRefusalDetail";
 import { ManualBarChartPreview } from "./ManualBarChartPreview";
 import {
   DiagramInsertionProposalDiff,
@@ -35,6 +38,7 @@ interface EditorialProposalCardProps {
   referenceOrdinal?: number;
   anchorText?: string;
   onRequestVariant?: () => void;
+  onRequestRegeneration?: (message: string) => void;
   onStateChange?: (proposalId: string, state: EditorialProposalState) => void;
 }
 
@@ -47,10 +51,6 @@ const stateLabels: Record<EditorialProposalState, string> = {
   rejected: "Rejetée",
   stale: "Périmée",
 };
-
-function refusalLabel(code: unknown): string {
-  return editorialRefusalMessage(code);
-}
 
 function focusDocumentBlock(occurrenceId: string) {
   const block = Array.from(
@@ -171,9 +171,7 @@ function barChartFromPatch(
   };
 }
 
-function diagramFromPatch(
-  patch: EditorialProposalPatch | null,
-): unknown {
+function diagramFromPatch(patch: EditorialProposalPatch | null): unknown {
   if (patch?.operation !== "create_diagram") return null;
   const diagrams = patch.enrichment_patch?.diagrams;
   return diagrams?.length === 1 ? (diagrams[0] ?? null) : null;
@@ -405,6 +403,7 @@ export function EditorialProposalCard({
   referenceOrdinal,
   anchorText,
   onRequestVariant,
+  onRequestRegeneration,
   onStateChange,
 }: EditorialProposalCardProps) {
   const queryClient = useQueryClient();
@@ -525,6 +524,14 @@ export function EditorialProposalCard({
   }
 
   const proposal = proposalQuery.data;
+  const refusalExplanation =
+    proposal.state === "refused" || proposal.state === "needs_review"
+      ? explainProposalDiagnostics(proposal.diagnostics)
+      : null;
+  const technicalCodes = refusalExplanation
+    ? proposalDiagnosticCodes(proposal.diagnostics)
+    : [];
+  const regenerationMessage = refusalExplanation?.regenerationMessage ?? null;
   const patchDocument = proposal.patch;
   const visualProposal = isVisualRevisionProposalPatch(patchDocument)
     ? patchDocument
@@ -602,6 +609,55 @@ export function EditorialProposalCard({
       {proposal.origin === "manual_patch" ? (
         <p className="editorial-proposal-card__origin">Modification manuelle</p>
       ) : null}
+      {refusalExplanation ? (
+        <section className="editorial-proposal-card__diagnostics">
+          <p
+            className="editorial-proposal-card__status"
+            role={proposal.state === "needs_review" ? "alert" : "status"}
+            aria-live={
+              proposal.state === "needs_review" ? "assertive" : "polite"
+            }
+          >
+            {refusalExplanation.headline}
+          </p>
+          {refusalExplanation.problems.length > 0 ? (
+            <ul className="editorial-proposal-card__diagnostics-list">
+              {refusalExplanation.problems.map((problem) => (
+                <li key={problem.code}>
+                  <p>{problem.text}</p>
+                  <p>Correction : {problem.correction}</p>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {onRequestRegeneration && regenerationMessage !== null ? (
+            <div className="editorial-proposal-card__regeneration">
+              <button
+                className="button button--secondary"
+                type="button"
+                onClick={() => onRequestRegeneration(regenerationMessage)}
+              >
+                Régénérer avec Bridge
+              </button>
+              <p>Préremplit un message modifiable ; rien n’est envoyé.</p>
+            </div>
+          ) : null}
+          <details className="editorial-proposal-card__technical-details">
+            <summary>Détails techniques</summary>
+            {technicalCodes.length > 0 ? (
+              <ul>
+                {technicalCodes.map((code, index) => (
+                  <li key={`${code}-${index}`}>
+                    Code technique : <code>{code}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p>Aucun code technique fourni.</p>
+            )}
+          </details>
+        </section>
+      ) : null}
       {visualProposal ? (
         <VisualProposalDiff
           patch={visualProposal}
@@ -651,11 +707,8 @@ export function EditorialProposalCard({
             <p>{proposedText}</p>
           </div>
         )
-      ) : proposal.state === "refused" ? (
-        <p className="editorial-proposal-card__status" role="status">
-          {refusalLabel(proposal.diagnostics.code)}
-        </p>
-      ) : proposal.patch === null ? (
+      ) : proposal.state === "refused" ||
+        proposal.state === "needs_review" ? null : proposal.patch === null ? (
         <p className="editorial-proposal-card__status">
           Aucun patch éditorial n’est disponible pour cette proposition.
         </p>

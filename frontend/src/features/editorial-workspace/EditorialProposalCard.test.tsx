@@ -301,7 +301,9 @@ describe("EditorialProposalCard", () => {
       await screen.findByRole("region", { name: "Comparaison du diagramme" }),
     ).toBeVisible();
     expect(
-      screen.getAllByText("Le loader télécharge le payload puis lance son exécution."),
+      screen.getAllByText(
+        "Le loader télécharge le payload puis lance son exécution.",
+      ),
     ).toHaveLength(2);
     expect(screen.getByText("Flux documenté")).toBeVisible();
     expect(screen.getByText("Loader → Payload (downloads)")).toBeVisible();
@@ -309,7 +311,9 @@ describe("EditorialProposalCard", () => {
     expect(screen.getByText("Emplacement proposé ·")).toBeVisible();
     fireEvent.click(screen.getByText("Preuves du diagramme"));
     expect(screen.getAllByText(evidenceKey)).toHaveLength(2);
-    expect(screen.getAllByText(`Source ${sourceDocumentId} · fact`)).toHaveLength(2);
+    expect(
+      screen.getAllByText(`Source ${sourceDocumentId} · fact`),
+    ).toHaveLength(2);
   });
 
   it("makes a structured enrichment patch inspectable in the details", async () => {
@@ -374,7 +378,7 @@ describe("EditorialProposalCard", () => {
     );
   });
 
-  it("shows a bounded French reason for a Bridge refusal", async () => {
+  it("shows precise diagram refusal reasons and technical codes", async () => {
     const proposal = {
       id: "proposal-refused",
       subject_id: "subject-1",
@@ -383,14 +387,23 @@ describe("EditorialProposalCard", () => {
       thread_id: "thread-1",
       state: "refused",
       state_version: 1,
-      operation: "rewrite_title",
+      operation: "create_diagram",
       base_artifact_id: "artifact-1",
       base_artifact_version: 4,
       base_canonical_sha256: "a".repeat(64),
       base_text: null,
       patch_sha256: null,
       patch: null,
-      diagnostics: { code: "revision_not_applicable" },
+      diagnostics: {
+        code: "revision_not_applicable",
+        reason: "diagram_validation_rejected",
+        rejections: [
+          "editorial_enrichment_unknown_evidence",
+          "editorial_enrichment_diagram_trivial",
+          "revision_patch_shape_invalid",
+          "future_diagram_validator_code",
+        ],
+      },
       created_at: "2026-11-19T12:00:00Z",
     };
     vi.stubGlobal(
@@ -420,13 +433,163 @@ describe("EditorialProposalCard", () => {
 
     expect(await screen.findByText("Refus Bridge")).toBeVisible();
     expect(
+      screen.getByText("La validation du diagramme a échoué."),
+    ).toBeVisible();
+    expect(
       screen.getByText(
-        "Les données disponibles ne permettent pas de proposer cette révision.",
+        "Un identifiant de preuve cité n’existe pas dans les preuves admises.",
       ),
     ).toBeVisible();
     expect(
-      screen.queryByText(/données synthétiques insuffisantes/i),
+      screen.getByText(
+        "Le validateur a jugé le diagramme trivial ou redondant avec une assertion existante.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        "Les données disponibles ne permettent pas de proposer cette révision.",
+      ),
     ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Régénérer avec Bridge" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByText("Détails techniques"));
+    expect(screen.getByText("future_diagram_validator_code")).toBeVisible();
+  });
+
+  it("prefills a regeneration message only when a callback is provided", async () => {
+    const proposal = {
+      id: "proposal-regeneration",
+      subject_id: "subject-1",
+      production_run_id: "run-1",
+      occurrence_id: "occurrence-1",
+      thread_id: "thread-1",
+      origin: "bridge_draft",
+      state: "refused",
+      state_version: 1,
+      operation: "create_diagram",
+      base_artifact_id: "artifact-1",
+      base_artifact_version: 4,
+      base_canonical_sha256: "a".repeat(64),
+      base_text: null,
+      patch_sha256: null,
+      patch: null,
+      diagnostics: {
+        code: "revision_not_applicable",
+        reason: "diagram_purpose_missing",
+      },
+      created_at: "2026-11-19T12:00:00Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(proposal), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onRequestRegeneration = vi.fn();
+
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialProposalCard
+          subjectId="subject-1"
+          occurrenceId="occurrence-1"
+          proposalId="proposal-regeneration"
+          onRequestRegeneration={onRequestRegeneration}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(
+        "Le diagramme n’explique pas le but analytique qu’il doit servir.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Préremplit un message modifiable ; rien n’est envoyé."),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Régénérer avec Bridge" }),
+    );
+    expect(onRequestRegeneration).toHaveBeenCalledTimes(1);
+    expect(onRequestRegeneration.mock.calls[0]?.[0]).toContain(
+      "Ajoute la question, les données disponibles et les références réellement utilisées par le graphe.",
+    );
+  });
+
+  it("explains needs-review diagnostics even when a patch is present", async () => {
+    const proposal = {
+      id: "proposal-needs-review",
+      subject_id: "subject-1",
+      production_run_id: "run-1",
+      occurrence_id: "occurrence-1",
+      thread_id: "thread-1",
+      origin: "bridge_draft",
+      state: "needs_review",
+      state_version: 1,
+      operation: "rewrite_title",
+      base_artifact_id: "artifact-1",
+      base_artifact_version: 4,
+      base_canonical_sha256: "a".repeat(64),
+      base_text: "Titre actuel",
+      patch_sha256: "b".repeat(64),
+      patch: {
+        schema_version: "editorial-patch-v1",
+        operation: "rewrite_title",
+        target: { kind: "title" },
+        target_id: "target-1",
+        occurrence_id: "occurrence-1",
+        before_hash: "c".repeat(64),
+        after: "Titre proposé",
+        rationale: "Raison synthétique",
+      },
+      diagnostics: {
+        code: "revision_wire_invalid",
+        validator_code: "editorial_enrichment_table_ioc_republication",
+      },
+      created_at: "2026-11-19T12:00:00Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(proposal), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialProposalCard
+          subjectId="subject-1"
+          occurrenceId="occurrence-1"
+          proposalId="proposal-needs-review"
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "La proposition doit être corrigée avant son utilisation.",
+    );
+    expect(
+      screen.getByText(
+        "Le tableau republie des indicateurs de compromission d’une manière interdite.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Titre proposé")).toBeVisible();
   });
 
   it("shows the precise no-proof refusal instead of generic copy", async () => {
@@ -475,7 +638,7 @@ describe("EditorialProposalCard", () => {
 
     expect(
       await screen.findByText(
-        "Une valeur du graphique n’est pas étayée par un enregistrement de preuve admis. Aucun graphique quantitatif ne peut être proposé.",
+        "Une valeur du graphique n’est pas étayée par un enregistrement de preuve admis.",
       ),
     ).toBeVisible();
     expect(
