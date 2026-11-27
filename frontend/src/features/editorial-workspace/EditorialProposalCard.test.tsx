@@ -38,6 +38,25 @@ describe("EditorialProposalCard", () => {
         rationale: "Raison synthétique",
       },
       diagnostics: {},
+      human_override: {
+        actor_id: "actor-1",
+        reason: "Validation humaine après vérification indépendante.",
+        literals: [
+          {
+            kind: "ipv4",
+            value: "203.0.113.8",
+            start: 0,
+            end: 11,
+          },
+        ],
+        request_sha256: "d".repeat(64),
+        base_synthesis_artifact_id: "artifact-base",
+        base_synthesis_artifact_version: 3,
+        base_synthesis_artifact_sha256: "e".repeat(64),
+        target_occurrence_id: "occurrence-1",
+        text_sha256: "f".repeat(64),
+        created_at: "2026-11-19T12:00:00Z",
+      },
       created_at: "2026-11-19T12:00:00Z",
     };
     const fetchMock = vi.fn<typeof fetch>(() =>
@@ -65,6 +84,11 @@ describe("EditorialProposalCard", () => {
 
     expect(await screen.findByText("Titre proposé synthétique")).toBeVisible();
     expect(screen.getByText("Modification manuelle")).toBeVisible();
+    expect(screen.getByText("Dérogation humaine")).toBeVisible();
+    expect(
+      screen.getByText("Validation humaine après vérification indépendante."),
+    ).toBeVisible();
+    expect(screen.getByText("203.0.113.8")).toBeVisible();
     expect(screen.getByText("Proposition à consulter")).toBeVisible();
     expect(screen.getByText("Base canonique · version 4")).toBeVisible();
     expect(screen.getByRole("button", { name: "Accepter" })).toBeVisible();

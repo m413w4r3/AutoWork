@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -439,6 +439,243 @@ describe("InlineTextEditor unsupported literal refusal", () => {
     ).not.toBeChecked();
     expect(screen.getByRole("textbox", { name: "Texte du bloc" })).toHaveValue(
       text,
+    );
+  });
+
+  it("keeps the override form hidden until requested and gates submission on confirmations and reason length", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8";
+    const literals = unsupportedIp(text, "203.0.113.8");
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus synthétique",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        literals,
+      ),
+    );
+    save.mockResolvedValueOnce(undefined);
+    render(
+      <EditorHarness initialText={text} literals={literals} onSave={save} />,
+    );
+
+    const alert = await triggerRefusal(user);
+    expect(
+      within(alert).queryByRole("textbox", { name: "Motif de la dérogation" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Enregistrer avec une dérogation tracée…",
+      }),
+    );
+    expect(
+      within(alert).getByText(/AutoWork ne les ajoutera PAS aux preuves/),
+    ).toBeVisible();
+
+    const confirm = within(alert).getByRole("checkbox", {
+      name: "Je confirme cette valeur",
+    });
+    const reason = within(alert).getByRole("textbox", {
+      name: "Motif de la dérogation",
+    });
+    const submit = within(alert).getByRole("button", {
+      name: "Enregistrer avec dérogation",
+    });
+    expect(submit).toBeDisabled();
+    expect(reason).toHaveAttribute("minlength", "20");
+    expect(reason).toHaveAttribute("maxlength", "1000");
+
+    await user.click(confirm);
+    await user.type(reason, "a".repeat(19));
+    expect(submit).toBeDisabled();
+    expect(
+      within(alert).getByText("19 / 1000 caractères (20 minimum)"),
+    ).toBeVisible();
+    await user.type(reason, "a");
+    expect(submit).toBeEnabled();
+    expect(
+      within(alert).getByText("20 / 1000 caractères (20 minimum)"),
+    ).toBeVisible();
+    fireEvent.change(reason, { target: { value: "b".repeat(1001) } });
+    expect(submit).toBeDisabled();
+    expect(
+      within(alert).getByText("1001 / 1000 caractères (20 minimum)"),
+    ).toBeVisible();
+    fireEvent.change(reason, { target: { value: "b".repeat(1000) } });
+    expect(submit).toBeEnabled();
+    expect(
+      within(alert).getByText("1000 / 1000 caractères (20 minimum)"),
+    ).toBeVisible();
+
+    await user.click(submit);
+    await vi.waitFor(() =>
+      expect(save).toHaveBeenNthCalledWith(2, "block-1", text, {
+        unsupportedOverride: {
+          reason: "b".repeat(1000),
+          literals: [{ kind: "ipv4", value: "203.0.113.8" }],
+        },
+      }),
+    );
+    expect(screen.getByRole("textbox", { name: "Texte du bloc" })).toHaveValue(
+      text,
+    );
+  });
+
+  it("refreshes changed literals and requires every confirmation again after a mismatch", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion de 203.0.113.8 vers 198.51.100.9";
+    const initialLiterals = unsupportedIp(text, "203.0.113.8");
+    const refreshedLiteral = {
+      kind: "ipv4" as const,
+      value: "198.51.100.9",
+      start: null,
+      end: null,
+    };
+    const reasonText = "Validation après revue humaine documentée.";
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus synthétique",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        initialLiterals,
+      ),
+    );
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Les valeurs non étayées ont changé.",
+        "manual_edit_override_mismatch",
+        422,
+        null,
+        [refreshedLiteral],
+      ),
+    );
+    save.mockResolvedValueOnce(undefined);
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={initialLiterals}
+        onSave={save}
+      />,
+    );
+
+    const alert = await triggerRefusal(user);
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Enregistrer avec une dérogation tracée…",
+      }),
+    );
+    await user.click(
+      within(alert).getByRole("checkbox", {
+        name: "Je confirme cette valeur",
+      }),
+    );
+    await user.type(
+      within(alert).getByRole("textbox", { name: "Motif de la dérogation" }),
+      reasonText,
+    );
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Enregistrer avec dérogation",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Vérifiez les valeurs actualisées et confirmez-les à nouveau.",
+        {
+          exact: false,
+        },
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("198.51.100.9", { selector: "code" }),
+    ).toHaveLength(2);
+    expect(
+      screen.getByRole("checkbox", { name: "Je confirme cette valeur" }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("textbox", { name: "Motif de la dérogation" }),
+    ).toHaveValue(reasonText);
+    const refreshedSubmit = screen.getByRole("button", {
+      name: "Enregistrer avec dérogation",
+    });
+    expect(refreshedSubmit).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "Je confirme cette valeur" }),
+    );
+    expect(refreshedSubmit).toBeEnabled();
+    await user.click(refreshedSubmit);
+    await vi.waitFor(() =>
+      expect(save).toHaveBeenNthCalledWith(3, "block-1", text, {
+        unsupportedOverride: {
+          reason: reasonText,
+          literals: [{ kind: "ipv4", value: "198.51.100.9" }],
+        },
+      }),
+    );
+  });
+
+  it("offers a normal retry when the server says the override is no longer needed", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8";
+    const literals = unsupportedIp(text, "203.0.113.8");
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus synthétique",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        literals,
+      ),
+    );
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Aucune valeur non étayée ne nécessite de dérogation.",
+        "manual_edit_override_unneeded",
+        422,
+        null,
+        [],
+      ),
+    );
+    save.mockResolvedValueOnce(undefined);
+    render(
+      <EditorHarness initialText={text} literals={literals} onSave={save} />,
+    );
+
+    const alert = await triggerRefusal(user);
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Enregistrer avec une dérogation tracée…",
+      }),
+    );
+    await user.click(
+      within(alert).getByRole("checkbox", {
+        name: "Je confirme cette valeur",
+      }),
+    );
+    await user.type(
+      within(alert).getByRole("textbox", { name: "Motif de la dérogation" }),
+      "Validation après revue humaine documentée.",
+    );
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Enregistrer avec dérogation",
+      }),
+    );
+
+    expect(
+      await screen.findByText(/Réessayez avec « Enregistrer » sans dérogation/),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+    await vi.waitFor(() =>
+      expect(save).toHaveBeenNthCalledWith(3, "block-1", text),
     );
   });
 });

@@ -4,8 +4,11 @@ import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import { ApiError } from "../../api/editions";
 import {
   EditorialManualEditApiError,
+  isEditorialManualOverrideErrorCode,
   type EditorialEvidenceReference,
+  type EditorialManualEditSaveOptions,
   type EditorialManualEditOperation,
+  type EditorialManualUnsupportedOverride,
   type EditorialUnsupportedLiteral,
 } from "../../api/editorialWorkspace";
 import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
@@ -98,7 +101,7 @@ export interface InlineTextEditorProps {
   onSave?: (
     blockId: string,
     value: string,
-    evidenceRefs?: EditorialEvidenceReference[],
+    saveOptions?: EditorialEvidenceReference[] | EditorialManualEditSaveOptions,
   ) => void | Promise<number | void>;
   onAskBridge?: (message: string) => void;
   onShowSources?: () => void;
@@ -125,6 +128,11 @@ export function InlineTextEditor({
   const [announcementIsError, setAnnouncementIsError] = useState(false);
   const [unsupportedRefusal, setUnsupportedRefusal] =
     useState<UnsupportedLiteralRefusal | null>(null);
+  const [overrideFormOpen, setOverrideFormOpen] = useState(false);
+  const [overrideReason, setOverrideReason] = useState("");
+  const [confirmedOverrideLiterals, setConfirmedOverrideLiterals] = useState<
+    string[]
+  >([]);
   const [evidencePickerOpen, setEvidencePickerOpen] = useState(false);
   const [selectedEvidenceIdentities, setSelectedEvidenceIdentities] = useState<
     string[]
@@ -140,7 +148,10 @@ export function InlineTextEditor({
     editor.setSelectionRange(editor.value.length, editor.value.length);
   }, []);
 
-  const save = async (evidenceRefs?: EditorialEvidenceReference[]) => {
+  const save = async (
+    evidenceRefs?: EditorialEvidenceReference[],
+    unsupportedOverride?: EditorialManualUnsupportedOverride,
+  ) => {
     if (staleDraft) return;
     if (!onSave) {
       setAnnouncement(
@@ -158,9 +169,11 @@ export function InlineTextEditor({
     setSaving(true);
     setAnnouncement("");
     setAnnouncementIsError(false);
-    setUnsupportedRefusal(null);
+    if (!unsupportedOverride) setUnsupportedRefusal(null);
     try {
-      if (evidenceRefs === undefined) {
+      if (unsupportedOverride !== undefined) {
+        await onSave(blockId, submittedText, { unsupportedOverride });
+      } else if (evidenceRefs === undefined) {
         await onSave(blockId, submittedText);
       } else {
         await onSave(blockId, submittedText, evidenceRefs);
@@ -192,6 +205,37 @@ export function InlineTextEditor({
         setAnnouncement("");
         setAnnouncementIsError(false);
         return;
+      }
+      if (
+        error instanceof EditorialManualEditApiError &&
+        isEditorialManualOverrideErrorCode(error.code)
+      ) {
+        if (error.code === "manual_edit_override_mismatch") {
+          if (error.unsupported_literals.length > 0) {
+            setUnsupportedRefusal({
+              text: submittedText,
+              literals: error.unsupported_literals,
+            });
+          }
+          setConfirmedOverrideLiterals([]);
+          setAnnouncement(
+            error.unsupported_literals.length > 0
+              ? `${error.message} Vérifiez les valeurs actualisées et confirmez-les à nouveau. Le brouillon local est conservé.`
+              : `${error.message} La liste actualisée est indisponible ; le brouillon local est conservé.`,
+          );
+          setAnnouncementIsError(true);
+          return;
+        }
+        if (error.code === "manual_edit_override_unneeded") {
+          setUnsupportedRefusal(null);
+          setOverrideFormOpen(false);
+          setConfirmedOverrideLiterals([]);
+          setAnnouncement(
+            `${error.message} Le brouillon est conservé. Réessayez avec « Enregistrer » sans dérogation.`,
+          );
+          setAnnouncementIsError(false);
+          return;
+        }
       }
       const message =
         error instanceof Error ? error.message : "L’enregistrement a échoué.";
@@ -240,6 +284,8 @@ export function InlineTextEditor({
 
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     setUnsupportedRefusal(null);
+    setOverrideFormOpen(false);
+    setConfirmedOverrideLiterals([]);
     setAnnouncement("");
     setAnnouncementIsError(false);
     onChange(event.currentTarget.value);
@@ -256,6 +302,9 @@ export function InlineTextEditor({
     setSelectedEvidenceIdentities([]);
     setEvidencePickerOpen(false);
     setUnsupportedRefusal(null);
+    setOverrideFormOpen(false);
+    setOverrideReason("");
+    setConfirmedOverrideLiterals([]);
     setAnnouncement("");
     setAnnouncementIsError(false);
     window.requestAnimationFrame(() => editorRef.current?.focus());
@@ -273,6 +322,44 @@ export function InlineTextEditor({
     setSelectedEvidenceIdentities((current) =>
       current.filter((item) => item !== identity),
     );
+  };
+
+  const confirmUnsupportedOverride = (literal: EditorialUnsupportedLiteral) => {
+    const identity = JSON.stringify([literal.kind, literal.value]);
+    setConfirmedOverrideLiterals((current) =>
+      current.includes(identity)
+        ? current.filter((item) => item !== identity)
+        : [...current, identity],
+    );
+  };
+
+  const overrideLiterals = unsupportedRefusal?.literals ?? [];
+  const allOverrideLiteralsConfirmed =
+    overrideLiterals.length > 0 &&
+    overrideLiterals.every((literal) =>
+      confirmedOverrideLiterals.includes(
+        JSON.stringify([literal.kind, literal.value]),
+      ),
+    );
+  const overrideReasonValid =
+    overrideReason.trim().length >= 20 && overrideReason.length <= 1000;
+
+  const saveWithUnsupportedOverride = () => {
+    if (
+      !unsupportedRefusal ||
+      !allOverrideLiteralsConfirmed ||
+      !overrideReasonValid ||
+      saving
+    ) {
+      return;
+    }
+    void save(undefined, {
+      reason: overrideReason,
+      literals: unsupportedRefusal.literals.map(({ kind, value }) => ({
+        kind,
+        value,
+      })),
+    });
   };
 
   const askBridgeToRewrite = () => {
@@ -401,7 +488,110 @@ export function InlineTextEditor({
                 Joindre une preuve admise
               </button>
             ) : null}
+            <button
+              className="button button--secondary editorial-inline-editor__override-action"
+              type="button"
+              aria-expanded={overrideFormOpen}
+              disabled={saving || staleDraft}
+              onClick={() => {
+                setOverrideFormOpen((open) => !open);
+                setConfirmedOverrideLiterals([]);
+                setOverrideReason("");
+                setAnnouncement("");
+                setAnnouncementIsError(false);
+              }}
+            >
+              Enregistrer avec une dérogation tracée…
+            </button>
           </div>
+          {overrideFormOpen ? (
+            <div className="editorial-inline-editor__override-form">
+              <p>
+                Vous allez publier ces valeurs sans preuve admise. AutoWork ne
+                les ajoutera PAS aux preuves : la dérogation est enregistrée
+                (auteur, motif, valeurs exactes) dans l’historique du document.
+              </p>
+              <fieldset disabled={saving}>
+                <legend>Confirmer chaque valeur non étayée</legend>
+                <ul>
+                  {overrideLiterals.map((literal, index) => {
+                    const identity = JSON.stringify([
+                      literal.kind,
+                      literal.value,
+                    ]);
+                    return (
+                      <li key={`${literal.kind}:${literal.value}:${index}`}>
+                        <strong>
+                          {UNSUPPORTED_LITERAL_LABELS[literal.kind]} :
+                        </strong>{" "}
+                        <code>{literal.value}</code>
+                        <label>
+                          <input
+                            type="checkbox"
+                            required
+                            checked={confirmedOverrideLiterals.includes(
+                              identity,
+                            )}
+                            onChange={() => confirmUnsupportedOverride(literal)}
+                          />
+                          Je confirme cette valeur
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </fieldset>
+              <label>
+                Motif de la dérogation
+                <textarea
+                  aria-label="Motif de la dérogation"
+                  required
+                  minLength={20}
+                  maxLength={1000}
+                  rows={4}
+                  value={overrideReason}
+                  onChange={(event) =>
+                    setOverrideReason(event.currentTarget.value)
+                  }
+                />
+              </label>
+              <p
+                className="editorial-inline-editor__override-counter"
+                aria-live="polite"
+              >
+                {overrideReason.length} / 1000 caractères (20 minimum)
+              </p>
+              <div className="editorial-inline-editor__override-actions">
+                <button
+                  className="button button--danger"
+                  type="button"
+                  disabled={
+                    saving ||
+                    staleDraft ||
+                    !allOverrideLiteralsConfirmed ||
+                    !overrideReasonValid
+                  }
+                  onClick={saveWithUnsupportedOverride}
+                >
+                  {saving
+                    ? "Enregistrement avec dérogation…"
+                    : "Enregistrer avec dérogation"}
+                </button>
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    setOverrideFormOpen(false);
+                    setConfirmedOverrideLiterals([]);
+                    setOverrideReason("");
+                  }}
+                >
+                  Annuler
+                </button>
+              </div>
+            </div>
+          ) : null}
           {editOperation === "rewrite_paragraph" && evidencePickerOpen ? (
             <div className="editorial-inline-editor__evidence-picker">
               <p>

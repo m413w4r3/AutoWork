@@ -16,6 +16,7 @@ import {
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
 import { EditorialDiffView } from "./EditorialDiffView";
+import { EditorialHumanOverrideSummary } from "./EditorialHumanOverrideSummary";
 import {
   explainProposalDiagnostics,
   proposalDiagnosticCodes,
@@ -617,6 +618,12 @@ export function EditorialProposalCard({
       ) : null}
       {proposal.origin === "manual_patch" ? (
         <p className="editorial-proposal-card__origin">Modification manuelle</p>
+      ) : null}
+      {proposal.human_override ? (
+        <EditorialHumanOverrideSummary
+          reason={proposal.human_override.reason}
+          literals={proposal.human_override.literals}
+        />
       ) : null}
       {refusalExplanation ? (
         <section className="editorial-proposal-card__diagnostics">
