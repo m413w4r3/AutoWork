@@ -23,6 +23,7 @@ import { EditorialWorkspaceStatus } from "./EditorialWorkspaceStatus";
 import { manualEditOperationFor } from "./manualEditOperation";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
 import { useManualEditorialEdit } from "./useManualEditorialEdit";
+import { useInsertEditorialParagraph } from "./useInsertEditorialParagraph";
 import "./editorialWorkspace.css";
 
 interface EditorialWorkspacePageProps {
@@ -193,6 +194,7 @@ function CurrentEditorialWorkspacePage({
   });
   const localDrafts = useEditorialDrafts(snapshotQuery.data);
   const manualEdit = useManualEditorialEdit(subjectId);
+  const insertParagraph = useInsertEditorialParagraph(subjectId);
 
   if (snapshotQuery.isPending) {
     return (
@@ -327,6 +329,7 @@ function CurrentEditorialWorkspacePage({
         onRefresh={() => void snapshotQuery.refetch()}
         onRefreshPdfStatus={() => void pdfStatusQuery.refetch()}
         onRegeneratePdf={() => regeneratePdfMutation.mutate()}
+        onInsertParagraph={(input) => insertParagraph.mutateAsync(input)}
         onSave={async (blockId, text, saveOptions) => {
           const block = snapshot.blocks.find(
             (item) => item.block_id === blockId,

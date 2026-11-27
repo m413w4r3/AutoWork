@@ -13,21 +13,7 @@ import {
 } from "../../api/editorialWorkspace";
 import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
 import type { AdmittedEvidence } from "./insertionEvidence";
-
-const UNSUPPORTED_LITERAL_LABELS: Record<
-  EditorialUnsupportedLiteral["kind"],
-  string
-> = {
-  ipv4: "adresse IPv4",
-  ipv6: "adresse IPv6",
-  url: "URL",
-  domain: "domaine",
-  hash: "hachage",
-  cve: "CVE",
-  attack: "technique ATT&CK",
-  email: "courriel",
-  technical: "valeur technique",
-};
+import { unsupportedLiteralLabel } from "./unsupportedLiteralLabel";
 
 interface TextRange {
   start: number;
@@ -438,7 +424,7 @@ export function InlineTextEditor({
           <ul>
             {unsupportedRefusal.literals.map((literal, index) => (
               <li key={`${literal.kind}:${literal.value}:${index}`}>
-                <strong>{UNSUPPORTED_LITERAL_LABELS[literal.kind]} :</strong>{" "}
+                <strong>{unsupportedLiteralLabel(literal.kind)} :</strong>{" "}
                 <code>{literal.value}</code>
               </li>
             ))}
@@ -522,7 +508,7 @@ export function InlineTextEditor({
                     return (
                       <li key={`${literal.kind}:${literal.value}:${index}`}>
                         <strong>
-                          {UNSUPPORTED_LITERAL_LABELS[literal.kind]} :
+                          {unsupportedLiteralLabel(literal.kind)} :
                         </strong>{" "}
                         <code>{literal.value}</code>
                         <label>
