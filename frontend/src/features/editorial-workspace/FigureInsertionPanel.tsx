@@ -6,6 +6,7 @@ import { editorialRefusalMessage } from "../../api/editorialRefusalCopy";
 import {
   createManualEditorialSourceFigureProposal,
   type EditorialFigureCatalogItem,
+  type EditorialProposalState,
   type EditorialWorkspaceBlock,
   type EditorialWorkspaceSnapshot,
 } from "../../api/editorialWorkspace";
@@ -28,6 +29,7 @@ interface FigureInsertionPanelProps {
   canCreateFigure: boolean;
   onClose: () => void;
   onRefresh: () => void;
+  onProposalStateChange?: (state: EditorialProposalState) => void;
   initialSelectedFigures?: EditorialFigureCatalogItem[];
   initialGalleryOpen?: boolean;
 }
@@ -81,6 +83,7 @@ export function FigureInsertionPanel({
   canCreateFigure,
   onClose,
   onRefresh,
+  onProposalStateChange,
   initialSelectedFigures,
   initialGalleryOpen = true,
 }: FigureInsertionPanelProps) {
@@ -306,6 +309,7 @@ export function FigureInsertionPanel({
             occurrenceId={block.block_id}
             proposalId={proposalId}
             anchorText={block.text ?? undefined}
+            onStateChange={(_id, state) => onProposalStateChange?.(state)}
           />
         </div>
       ) : null}
