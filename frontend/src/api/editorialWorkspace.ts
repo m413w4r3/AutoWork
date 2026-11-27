@@ -19,6 +19,7 @@ export type EditorialBlockKind =
 export interface EditorialSemanticSpan {
   role: string;
   text: string;
+  forced?: boolean;
 }
 
 export type EditorialRevisionStatus =
@@ -1149,6 +1150,53 @@ export interface EditorialManualInsertParagraphRequest {
 export type EditorialManualInsertParagraphResult =
   EditorialProposalAcceptResult;
 
+export const EDITORIAL_TEXT_STYLE_ROLES = [
+  "actor",
+  "campaign",
+  "malware",
+  "tool",
+  "product",
+  "proper_name",
+  "english_term",
+  "technical",
+  "path",
+  "command",
+  "protocol_field",
+] as const;
+
+export type EditorialTextStyleRole =
+  (typeof EDITORIAL_TEXT_STYLE_ROLES)[number];
+
+export interface EditorialSetTextStyleRequest {
+  snapshot_id: string;
+  term: string;
+  occurrence_index: number;
+  role: EditorialTextStyleRole | null;
+}
+
+export type EditorialSetTextStyleResult = EditorialProposalAcceptResult;
+
+export type EditorialTextStyleErrorCode =
+  | "editorial_text_style_term_missing"
+  | "editorial_text_style_occurrence_invalid"
+  | "editorial_text_style_role_forbidden"
+  | "editorial_text_style_snapshot_stale"
+  | "editorial_text_style_occurrence_ambiguous"
+  | "manual_edit_idempotency_conflict"
+  | "editorial_text_style_unavailable";
+
+export class EditorialTextStyleApiError extends ApiError {
+  constructor(
+    message: string,
+    code: string,
+    status: number,
+    details: Record<string, unknown> | null,
+    public readonly styleErrorCode: EditorialTextStyleErrorCode,
+  ) {
+    super(message, code, status, details);
+  }
+}
+
 export class EditorialManualEditApiError extends ApiError {
   constructor(
     message: string,
@@ -1225,6 +1273,18 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Le bloc cible n’est pas compatible avec cette insertion.",
   manual_edit_idempotency_conflict:
     "Cette clé est déjà associée à un autre texte ou à une autre sélection de preuves. Actualisez l’atelier.",
+  editorial_text_style_term_missing:
+    "Saisissez un terme présent dans le texte du bloc.",
+  editorial_text_style_occurrence_invalid:
+    "L’occurrence choisie n’est plus disponible. Actualisez l’atelier.",
+  editorial_text_style_role_forbidden:
+    "Ce rôle de mise en forme n’est pas autorisé.",
+  editorial_text_style_snapshot_stale:
+    "Le document a changé. Rechargez l’atelier avant de corriger le style.",
+  editorial_text_style_occurrence_ambiguous:
+    "L’occurrence du terme est ambiguë. Actualisez l’atelier.",
+  editorial_text_style_unavailable:
+    "La correction de mise en forme est temporairement indisponible.",
   manual_insert_evidence_required:
     "Sélectionnez au moins une preuve autorisée pour le nouveau paragraphe.",
   manual_insert_anchor_invalid:
@@ -1370,6 +1430,48 @@ async function adaptManualInsertParagraphApiError(
   );
 }
 
+const EDITORIAL_TEXT_STYLE_ERROR_CODES: readonly EditorialTextStyleErrorCode[] =
+  [
+    "editorial_text_style_term_missing",
+    "editorial_text_style_occurrence_invalid",
+    "editorial_text_style_role_forbidden",
+    "editorial_text_style_snapshot_stale",
+    "editorial_text_style_occurrence_ambiguous",
+    "manual_edit_idempotency_conflict",
+    "editorial_text_style_unavailable",
+  ];
+
+async function adaptEditorialTextStyleApiError(
+  response: Response,
+): Promise<EditorialTextStyleApiError> {
+  const body: unknown = await response.json().catch(() => null);
+  const detail = isRecord(body) && "detail" in body ? body.detail : null;
+  const detailObject = isRecord(detail) ? detail : null;
+  const serverCode =
+    typeof detailObject?.code === "string"
+      ? detailObject.code
+      : "editorial_text_style_unavailable";
+  const styleErrorCode = EDITORIAL_TEXT_STYLE_ERROR_CODES.includes(
+    serverCode as EditorialTextStyleErrorCode,
+  )
+    ? (serverCode as EditorialTextStyleErrorCode)
+    : "editorial_text_style_unavailable";
+  const serverMessage = detailObject?.message;
+  const message =
+    typeof serverMessage === "string"
+      ? serverMessage
+      : (ERROR_MESSAGES[styleErrorCode] ??
+        "La correction de mise en forme est temporairement indisponible.");
+
+  return new EditorialTextStyleApiError(
+    message,
+    serverCode,
+    response.status,
+    detailObject,
+    styleErrorCode,
+  );
+}
+
 async function request<T>(
   url: string,
   init?: RequestInit,
@@ -1461,7 +1563,11 @@ export function normalizeEditorialSemanticSpans(
     if (typeof span.role !== "string" || typeof span.text !== "string") {
       return null;
     }
-    spans.push({ role: span.role, text: span.text });
+    spans.push({
+      role: span.role,
+      text: span.text,
+      ...(span.forced === true ? { forced: true } : {}),
+    });
   }
 
   return spans.map((span) => span.text).join("") === blockText ? spans : null;
@@ -1734,6 +1840,27 @@ export function insertEditorialParagraph(
       cache: "no-store",
     },
     adaptManualInsertParagraphApiError,
+  );
+}
+
+export function setEditorialTextStyle(
+  subjectId: string,
+  occurrenceId: string,
+  idempotencyKey: string,
+  input: EditorialSetTextStyleRequest,
+): Promise<EditorialSetTextStyleResult> {
+  return request<EditorialSetTextStyleResult>(
+    `/api/subjects/${encodeURIComponent(subjectId)}/editor/blocks/${encodeURIComponent(occurrenceId)}/text-style`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(input),
+      cache: "no-store",
+    },
+    adaptEditorialTextStyleApiError,
   );
 }
 

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import type { FormEvent, KeyboardEvent, RefObject } from "react";
 
-import type {
-  EditorialEvidenceReference,
-  EditorialFigureCatalogItem,
-  EditorialWorkspaceBlock,
-  EditorialWorkspaceSnapshot,
+import {
+  EDITORIAL_TEXT_STYLE_ROLES,
+  type EditorialTextStyleRole,
+  type EditorialEvidenceReference,
+  type EditorialFigureCatalogItem,
+  type EditorialWorkspaceBlock,
+  type EditorialWorkspaceSnapshot,
 } from "../../api/editorialWorkspace";
 import { EditorialConversation } from "./EditorialConversation";
 import { EditorialHistory } from "./EditorialHistory";
@@ -34,7 +36,15 @@ import {
   visualMutationUnavailableReason,
   visualOperationAvailability,
 } from "./visualElementOperations";
-import { semanticRoleClass, styledSemanticTerms } from "./semanticFormatting";
+import {
+  isReservedSemanticRole,
+  semanticRoleClass,
+  semanticRoleLabel,
+  styledSemanticTerms,
+  type StyledSemanticTerm,
+} from "./semanticFormatting";
+import { termOccurrenceSpans } from "./termOccurrences";
+import { useSetEditorialTextStyle } from "./useSetEditorialTextStyle";
 
 export type InspectorTab =
   "discussion" | "modifier" | "visuels" | "sources" | "historique";
@@ -159,6 +169,309 @@ function documentVisuals(
     .sort((left, right) => left.position - right.position);
 }
 
+function selectedTextWithinElement(element: HTMLElement | null): string {
+  const selection = window.getSelection();
+  if (
+    !element ||
+    !selection ||
+    selection.isCollapsed ||
+    !selection.anchorNode ||
+    !selection.focusNode ||
+    !element.contains(selection.anchorNode) ||
+    !element.contains(selection.focusNode)
+  ) {
+    return "";
+  }
+  return selection.toString();
+}
+
+function isEditableSemanticRole(role: string): role is EditorialTextStyleRole {
+  return (EDITORIAL_TEXT_STYLE_ROLES as readonly string[]).includes(role);
+}
+
+function ReservedSemanticTermRow({ term }: { term: StyledSemanticTerm }) {
+  return (
+    <li className="semantic-inspector__term-row">
+      <span className={semanticRoleClass(term.role)}>{term.text}</span>
+      <span>{term.label}</span>
+      {term.forced ? (
+        <span className="semantic-inspector__forced">corrigé</span>
+      ) : null}
+      <span
+        className="semantic-inspector__reserved"
+        title="Style réservé : calculé automatiquement"
+      >
+        Style réservé : calculé automatiquement
+      </span>
+    </li>
+  );
+}
+
+function EditableSemanticTermRow({
+  term,
+  disabled,
+  onApply,
+}: {
+  term: StyledSemanticTerm;
+  disabled: boolean;
+  onApply: (
+    text: string,
+    occurrenceIndex: number,
+    role: EditorialTextStyleRole | null,
+  ) => void;
+}) {
+  const initialRole = isEditableSemanticRole(term.role) ? term.role : "actor";
+  const [role, setRole] = useState<EditorialTextStyleRole | null>(initialRole);
+  const [occurrenceIndex, setOccurrenceIndex] = useState(term.occurrenceIndex);
+
+  return (
+    <li className="semantic-inspector__term-row">
+      <span className={semanticRoleClass(term.role)}>{term.text}</span>
+      <span>{term.label}</span>
+      {term.forced ? (
+        <span className="semantic-inspector__forced">corrigé</span>
+      ) : null}
+      {term.occurrenceCount > 1 ? (
+        <label className="semantic-inspector__occurrence">
+          <span>{`Occurrence ${occurrenceIndex + 1} sur ${term.occurrenceCount}`}</span>
+          <select
+            aria-label={`Occurrence du terme ${term.text}`}
+            value={occurrenceIndex}
+            disabled={disabled}
+            onChange={(event) => setOccurrenceIndex(Number(event.target.value))}
+          >
+            {Array.from({ length: term.occurrenceCount }, (_value, index) => (
+              <option key={index} value={index}>
+                {`Occurrence ${index + 1} sur ${term.occurrenceCount}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      <label className="semantic-inspector__role">
+        <span>Style</span>
+        <select
+          aria-label={`Style pour ${term.text}`}
+          value={role ?? ""}
+          disabled={disabled}
+          onChange={(event) => {
+            const value = event.target.value;
+            setRole(value === "" ? null : (value as EditorialTextStyleRole));
+          }}
+        >
+          <option value="">Texte simple (retirer le style)</option>
+          {EDITORIAL_TEXT_STYLE_ROLES.map((candidateRole) => (
+            <option key={candidateRole} value={candidateRole}>
+              {semanticRoleLabel(candidateRole) ?? candidateRole}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onApply(term.text, occurrenceIndex, role)}
+      >
+        Appliquer
+      </button>
+    </li>
+  );
+}
+
+function SemanticTextStyleEditor({
+  subjectId,
+  snapshotId,
+  occurrenceId,
+  text,
+  paragraphRef,
+  terms,
+}: {
+  subjectId: string;
+  snapshotId: string;
+  occurrenceId: string;
+  text: string;
+  paragraphRef: RefObject<HTMLParagraphElement | null>;
+  terms: StyledSemanticTerm[];
+}) {
+  const mutation = useSetEditorialTextStyle(subjectId);
+  const [addFormOpen, setAddFormOpen] = useState(false);
+  const [newTerm, setNewTerm] = useState("");
+  const [newRole, setNewRole] = useState<EditorialTextStyleRole | null>(
+    "actor",
+  );
+  const [newOccurrenceIndex, setNewOccurrenceIndex] = useState(0);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const selectionBeforeOpen = useRef("");
+  const newTermOccurrences = termOccurrenceSpans(text, newTerm);
+
+  const applyStyle = (
+    term: string,
+    occurrenceIndex: number,
+    role: EditorialTextStyleRole | null,
+  ) => {
+    mutation.mutate({
+      occurrenceId,
+      snapshotId,
+      term,
+      occurrenceIndex,
+      role,
+    });
+  };
+
+  const submitNewTerm = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!newTerm.trim()) {
+      setValidationError("Saisissez un terme.");
+      return;
+    }
+    if (newTermOccurrences.length === 0) {
+      setValidationError("Ce texte n’apparaît pas dans le bloc");
+      return;
+    }
+    setValidationError(null);
+    applyStyle(newTerm, newOccurrenceIndex, newRole);
+  };
+
+  return (
+    <div className="semantic-inspector__editor">
+      {terms.length > 0 ? (
+        <ul className="semantic-inspector__terms">
+          {terms.map((term) =>
+            isReservedSemanticRole(term.role) ? (
+              <ReservedSemanticTermRow
+                key={`${term.role}:${term.text}:${term.occurrenceIndex}`}
+                term={term}
+              />
+            ) : (
+              <EditableSemanticTermRow
+                key={`${term.role}:${term.text}:${term.occurrenceIndex}`}
+                term={term}
+                disabled={mutation.isPending}
+                onApply={applyStyle}
+              />
+            ),
+          )}
+        </ul>
+      ) : null}
+      {terms.some((term) => term.occurrenceCount > 1) ? (
+        <p className="semantic-inspector__occurrence-help">
+          Cette correction s’applique uniquement à l’occurrence choisie.
+        </p>
+      ) : null}
+      <button
+        className="semantic-inspector__add-toggle"
+        type="button"
+        onMouseDown={() => {
+          selectionBeforeOpen.current = selectedTextWithinElement(
+            paragraphRef.current,
+          );
+        }}
+        onClick={() => {
+          const selectedText =
+            selectionBeforeOpen.current ||
+            selectedTextWithinElement(paragraphRef.current);
+          setNewTerm(selectedText);
+          setNewOccurrenceIndex(0);
+          setValidationError(null);
+          setAddFormOpen(true);
+          selectionBeforeOpen.current = "";
+        }}
+      >
+        Ajouter un style à un autre terme
+      </button>
+      {addFormOpen ? (
+        <form className="semantic-inspector__add-form" onSubmit={submitNewTerm}>
+          <label>
+            Terme exact
+            <input
+              type="text"
+              value={newTerm}
+              onChange={(event) => {
+                setNewTerm(event.target.value);
+                setNewOccurrenceIndex(0);
+                setValidationError(null);
+              }}
+            />
+          </label>
+          {newTermOccurrences.length > 1 ? (
+            <label>
+              Occurrence
+              <select
+                aria-label="Occurrence du nouveau terme"
+                value={newOccurrenceIndex}
+                disabled={mutation.isPending}
+                onChange={(event) =>
+                  setNewOccurrenceIndex(Number(event.target.value))
+                }
+              >
+                {newTermOccurrences.map((_occurrence, index) => (
+                  <option key={index} value={index}>
+                    {`Occurrence ${index + 1} sur ${newTermOccurrences.length}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <label>
+            Nouveau style
+            <select
+              aria-label="Nouveau style"
+              value={newRole ?? ""}
+              disabled={mutation.isPending}
+              onChange={(event) => {
+                const value = event.target.value;
+                setNewRole(
+                  value === "" ? null : (value as EditorialTextStyleRole),
+                );
+              }}
+            >
+              <option value="">Texte simple (retirer le style)</option>
+              {EDITORIAL_TEXT_STYLE_ROLES.map((candidateRole) => (
+                <option key={candidateRole} value={candidateRole}>
+                  {semanticRoleLabel(candidateRole) ?? candidateRole}
+                </option>
+              ))}
+            </select>
+          </label>
+          {newTerm && newTermOccurrences.length === 0 ? (
+            <p className="semantic-inspector__error" role="alert">
+              Ce texte n’apparaît pas dans le bloc
+            </p>
+          ) : null}
+          {validationError &&
+          validationError !== "Ce texte n’apparaît pas dans le bloc" ? (
+            <p className="semantic-inspector__error" role="alert">
+              {validationError}
+            </p>
+          ) : null}
+          <div className="semantic-inspector__add-actions">
+            <button type="submit" disabled={mutation.isPending}>
+              Appliquer
+            </button>
+            <button
+              type="button"
+              disabled={mutation.isPending}
+              onClick={() => setAddFormOpen(false)}
+            >
+              Annuler
+            </button>
+          </div>
+        </form>
+      ) : null}
+      {mutation.error ? (
+        <p className="semantic-inspector__error" role="alert">
+          {mutation.error.message}
+        </p>
+      ) : null}
+      {mutation.isSuccess ? (
+        <p className="semantic-inspector__success" role="status">
+          Style appliqué. Le PDF doit être régénéré pour refléter ce changement.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function EditorialInspector({
   subjectId,
   snapshot,
@@ -205,6 +518,7 @@ export function EditorialInspector({
       ) ?? null)
     : null;
   const tabRefs = useRef(new Map<InspectorTab, HTMLButtonElement>());
+  const semanticParagraphRef = useRef<HTMLParagraphElement>(null);
   const [draftEditorBlockId, setDraftEditorBlockId] = useState<string | null>(
     null,
   );
@@ -317,6 +631,13 @@ export function EditorialInspector({
   const semanticTerms = block
     ? styledSemanticTerms(block.text, block.semantic_spans)
     : null;
+  const canEditStyles = Boolean(
+    block &&
+    block.text !== null &&
+    !readOnly &&
+    !isEditing &&
+    snapshot.capabilities.manual_edit,
+  );
 
   return (
     <aside className="editorial-inspector" aria-label="Inspecteur éditorial">
@@ -343,7 +664,12 @@ export function EditorialInspector({
             <p className="editorial-inspector__section">
               Section : {sectionTitle ?? "Document"}
             </p>
-            <p className="editorial-inspector__selected-text">{block.text}</p>
+            <p
+              ref={semanticParagraphRef}
+              className="editorial-inspector__selected-text"
+            >
+              {block.text}
+            </p>
             <section
               className="semantic-inspector"
               aria-labelledby="semantic-inspector-title"
@@ -351,32 +677,52 @@ export function EditorialInspector({
               <h3 id="semantic-inspector-title">Mise en forme de ce bloc</h3>
               {semanticTerms === null ? (
                 <p>Mise en forme indisponible pour ce bloc.</p>
-              ) : (
-                <>
-                  {semanticTerms.length === 0 ? (
-                    <p>Aucun terme mis en forme dans ce bloc.</p>
-                  ) : (
-                    <ul className="semantic-inspector__terms">
-                      {semanticTerms.map((term) => (
-                        <li key={`${term.role}:${term.text}`}>
-                          <span className={semanticRoleClass(term.role)}>
-                            {term.text}
-                          </span>
-                          <span>{term.label}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <p className="semantic-inspector__note">
-                    Ces styles sont calculés automatiquement à partir de faits
-                    vérifiés et servent uniquement à la présentation, pas de
-                    preuve. Les éléments techniques sont en monospace sur fond
-                    gris, sans soulignement, comme dans le PDF. Le rendu du
-                    texte peut différer légèrement du PDF jusqu’à sa
-                    régénération.
-                  </p>
-                </>
-              )}
+              ) : semanticTerms.length === 0 && !canEditStyles ? (
+                <p>Aucun terme mis en forme dans ce bloc.</p>
+              ) : null}
+              {canEditStyles && block ? (
+                <SemanticTextStyleEditor
+                  key={block.block_id}
+                  subjectId={subjectId}
+                  snapshotId={snapshot.snapshot_id}
+                  occurrenceId={block.block_id}
+                  text={block.text ?? ""}
+                  paragraphRef={semanticParagraphRef}
+                  terms={semanticTerms ?? []}
+                />
+              ) : semanticTerms?.length ? (
+                <ul className="semantic-inspector__terms">
+                  {semanticTerms.map((term) => (
+                    <li
+                      className="semantic-inspector__term-row"
+                      key={`${term.role}:${term.text}:${term.occurrenceIndex}`}
+                    >
+                      <span className={semanticRoleClass(term.role)}>
+                        {term.text}
+                      </span>
+                      <span>{term.label}</span>
+                      {term.forced ? (
+                        <span className="semantic-inspector__forced">
+                          corrigé
+                        </span>
+                      ) : null}
+                      {isReservedSemanticRole(term.role) ? (
+                        <span
+                          className="semantic-inspector__reserved"
+                          title="Style réservé : calculé automatiquement"
+                        >
+                          Style réservé : calculé automatiquement
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              <p className="semantic-inspector__note">
+                La mise en forme est une présentation, pas une preuve. Une
+                correction est enregistrée dans l’historique et s’applique au
+                PDF après régénération.
+              </p>
             </section>
             <div
               className="editorial-inspector-tabs"
