@@ -527,25 +527,25 @@ class EditorialProposalAdoptionService:
         if self._source_figure_ingestor is None:
             raise EditorialProposalAdoptionError("proposal_source_figure_media_unavailable")
 
-        for figure in new_figures:
+        for new_figure in new_figures:
             if (
-                figure.decision is not SourceFigureDecision.ACCEPTED
-                or figure.blob_id is None
-                or figure.sha256 is None
-                or figure.mime_type is None
-                or figure.byte_size is None
+                new_figure.decision is not SourceFigureDecision.ACCEPTED
+                or new_figure.blob_id is None
+                or new_figure.sha256 is None
+                or new_figure.mime_type is None
+                or new_figure.byte_size is None
             ):
                 raise EditorialProposalAdoptionError("proposal_source_figure_archive_invalid")
             try:
                 content = await self._artifact_store.read_bytes(
-                    figure.blob_id, max_bytes=MAX_SOURCE_FIGURE_BYTES
+                    new_figure.blob_id, max_bytes=MAX_SOURCE_FIGURE_BYTES
                 )
             except Exception:
                 raise EditorialProposalAdoptionError(
                     "proposal_source_figure_archive_unavailable"
                 ) from None
             try:
-                await self._source_figure_ingestor.ingest(figure, content)
+                await self._source_figure_ingestor.ingest(new_figure, content)
             except (BlobIntegrityError, ValueError):
                 raise EditorialProposalAdoptionError(
                     "proposal_source_figure_archive_invalid"
