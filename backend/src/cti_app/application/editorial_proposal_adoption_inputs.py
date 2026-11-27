@@ -563,10 +563,17 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 raise EditorialProposalAdoptionError(
                     "proposal_base_stale", reason="snapshot:occurrence_binding"
                 )
+            insert_position = None
+            if operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH:
+                raw_position = patch.get("insert_position")
+                if raw_position not in {"before", "after", "end"}:
+                    raise EditorialProposalAdoptionError("proposal_target_mismatch")
+                insert_position = str(raw_position)
             resolved = resolve_workspace_target(
                 entry=resolution.entry,
                 canonical_content=base_payload,
                 operation=operation.value,
+                insert_position=insert_position,
             )
             if (
                 resolved.target_id != proposal.target_id
@@ -649,7 +656,10 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                     allow_newline_tab=True,
                     allowed_unsupported_literals=allowed_literals,
                 )
-            elif operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
+            elif operation in {
+                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+            }:
                 _validate_editorial_paragraph_wire_grounding(
                     after,
                     admitted_evidence_texts=admitted_evidence_texts,

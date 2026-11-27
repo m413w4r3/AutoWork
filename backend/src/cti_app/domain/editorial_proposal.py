@@ -282,6 +282,39 @@ class ManualTextPatch:
         )
 
 
+class ManualInsertParagraphPosition(StrEnum):
+    BEFORE = "before"
+    AFTER = "after"
+    END = "end"
+
+
+@dataclass(frozen=True, slots=True)
+class ManualInsertParagraphPatch:
+    """A new evidence-backed paragraph at one registered synthesis location."""
+
+    position: ManualInsertParagraphPosition
+    text: str
+    evidence_refs: tuple[ExtractionEvidenceRefV1, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.position, ManualInsertParagraphPosition):
+            raise EditorialProposalError("manual_insert_anchor_invalid")
+        if not isinstance(self.text, str):
+            raise EditorialProposalError("proposal_patch_invalid")
+        if not isinstance(self.evidence_refs, tuple) or any(
+            not isinstance(reference, ExtractionEvidenceRefV1) for reference in self.evidence_refs
+        ):
+            raise EditorialProposalError("proposal_patch_invalid")
+        normalized = tuple(sorted(set(self.evidence_refs), key=evidence_ref_sort_key))
+        if not normalized:
+            raise EditorialProposalError("manual_insert_evidence_required")
+        object.__setattr__(self, "evidence_refs", normalized)
+
+    @property
+    def operation(self) -> TargetedEditorialRevisionOperation:
+        return TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
+
+
 @dataclass(frozen=True, slots=True)
 class ManualTablePatch:
     """A typed, evidence-cited table insertion at one registered paragraph."""
@@ -379,7 +412,13 @@ class ManualSourceFigurePatch:
 class ManualPatch:
     """The persisted proposal origin for one validated typed manual patch."""
 
-    typed_patch: ManualTextPatch | ManualTablePatch | ManualBarChartPatch | ManualSourceFigurePatch
+    typed_patch: (
+        ManualTextPatch
+        | ManualInsertParagraphPatch
+        | ManualTablePatch
+        | ManualBarChartPatch
+        | ManualSourceFigurePatch
+    )
 
 
 class EditorialProposalEventKind(StrEnum):

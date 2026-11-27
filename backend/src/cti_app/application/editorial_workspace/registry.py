@@ -513,6 +513,7 @@ def allowed_operations(
     entry: BlockRegistryEntry,
     canonical_content: Mapping[str, Any],
     *,
+    allow_manual_paragraph_insertion: bool = False,
     allow_table_insertion: bool = False,
     allow_bar_chart_insertion: bool = False,
     allow_diagram_insertion: bool = False,
@@ -537,6 +538,33 @@ def allowed_operations(
         # instead of a control the resolver would refuse. Insertions stay
         # available below because they anchor on the block id.
         operations = ()
+    if entry.kind in {EditorialBlockKind.LEAD_PARAGRAPH, EditorialBlockKind.PARAGRAPH}:
+        operations = tuple(
+            operation
+            for operation in operations
+            if operation != TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value
+        )
+    if allow_manual_paragraph_insertion and entry.kind in {
+        EditorialBlockKind.LEAD_PARAGRAPH,
+        EditorialBlockKind.PARAGRAPH,
+    }:
+        try:
+            _manual_insert_target(entry, canonical_content, "after")
+        except (EditorialBlockMissingError, EditorialIdentityAmbiguousError):
+            pass
+        else:
+            operations = (*operations, TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value)
+    if (
+        allow_manual_paragraph_insertion
+        and entry.kind is EditorialBlockKind.SECTION_HEADING
+        and TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value not in operations
+    ):
+        try:
+            _manual_insert_target(entry, canonical_content, "end")
+        except (EditorialBlockMissingError, EditorialIdentityAmbiguousError):
+            pass
+        else:
+            operations = (*operations, TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value)
     if allow_table_insertion and entry.kind in {
         EditorialBlockKind.LEAD_PARAGRAPH,
         EditorialBlockKind.PARAGRAPH,
@@ -622,6 +650,7 @@ def resolve_workspace_target(
     entry: BlockRegistryEntry,
     canonical_content: Mapping[str, Any],
     operation: str,
+    insert_position: str | None = None,
 ) -> ResolvedWorkspaceTarget:
     if entry.revision_status is EditorialRevisionStatus.NEEDS_REVIEW:
         raise EditorialIdentityAmbiguousError("editorial_identity_ambiguous")
@@ -633,6 +662,18 @@ def resolve_workspace_target(
     except (TypeError, ValueError) as exc:
         raise EditorialBlockMissingError("editorial_block_missing") from exc
     paragraph_enrichment_element_kind = typed_operation.paragraph_enrichment_element_kind
+    if typed_operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH:
+        if insert_position not in {"before", "after", "end"}:
+            raise EditorialBlockMissingError("editorial_block_missing")
+        target, resolved = _manual_insert_target(entry, canonical_content, insert_position)
+        return ResolvedWorkspaceTarget(
+            entry.block_id,
+            revision_target_path(entry),
+            resolved.before_hash,
+            operation,
+            target,
+            canonical_content_sha256(target.to_json()),
+        )
     if operation not in operations:
         if paragraph_enrichment_element_kind is not None and entry.kind in {
             EditorialBlockKind.LEAD_PARAGRAPH,
@@ -673,6 +714,70 @@ def resolve_workspace_target(
         target,
         legacy_target_id,
     )
+
+
+def _manual_insert_target(
+    entry: BlockRegistryEntry,
+    canonical_content: Mapping[str, Any],
+    position: str,
+) -> tuple[TargetedEditorialRevisionTarget, Any]:
+    """Resolve a registered paragraph anchor or lead/section container for insertion."""
+    try:
+        paragraph_target, _operations, _legacy_target_id = _target_for_entry(
+            entry, canonical_content
+        )
+    except EditorialIdentityAmbiguousError:
+        raise
+    except ValueError as exc:
+        raise EditorialBlockMissingError("editorial_block_missing") from exc
+
+    if position in {"before", "after"}:
+        if entry.kind is EditorialBlockKind.LEAD_PARAGRAPH:
+            if paragraph_target.kind is not TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH:
+                raise EditorialIdentityAmbiguousError("editorial_identity_ambiguous")
+            target = TargetedEditorialRevisionTarget(
+                kind=TargetedEditorialRevisionTargetKind.LEAD,
+                anchor_id=paragraph_target.stable_ids[0],
+                insert_after=position == "after",
+            )
+        elif entry.kind is EditorialBlockKind.PARAGRAPH:
+            if (
+                paragraph_target.kind is not TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH
+                or paragraph_target.parent_id is None
+            ):
+                raise EditorialIdentityAmbiguousError("editorial_identity_ambiguous")
+            target = TargetedEditorialRevisionTarget(
+                kind=TargetedEditorialRevisionTargetKind.SECTION,
+                stable_ids=(paragraph_target.parent_id,),
+                anchor_id=paragraph_target.stable_ids[0],
+                insert_after=position == "after",
+            )
+        else:
+            raise EditorialBlockMissingError("editorial_block_missing")
+    elif position == "end":
+        if entry.kind is EditorialBlockKind.LEAD_PARAGRAPH:
+            target = TargetedEditorialRevisionTarget(kind=TargetedEditorialRevisionTargetKind.LEAD)
+        elif (
+            entry.kind is EditorialBlockKind.SECTION_HEADING
+            and paragraph_target.kind is TargetedEditorialRevisionTargetKind.SECTION
+        ):
+            target = paragraph_target
+        else:
+            raise EditorialBlockMissingError("editorial_block_missing")
+    else:
+        raise EditorialBlockMissingError("editorial_block_missing")
+
+    try:
+        resolved = resolve_canonical_target(
+            canonical_content,
+            target,
+            TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+        )
+    except ValueError as exc:
+        if "ambiguous" in str(exc):
+            raise EditorialIdentityAmbiguousError("editorial_identity_ambiguous") from exc
+        raise EditorialBlockMissingError("editorial_block_missing") from exc
+    return target, resolved
 
 
 def _enrichment_element_key(item: object, entry: BlockRegistryEntry) -> str:
@@ -838,6 +943,7 @@ def project_blocks(
     enrichment_read_sha256: str | None = None,
     needs_review_ids: frozenset[UUID] = frozenset(),
     allow_operations: bool = True,
+    allow_manual_paragraph_insertion: bool = False,
     allow_figure_insertion: bool = False,
     catalog_figure_ids: Mapping[UUID, str] | None = None,
     catalog_figure_captions: Mapping[UUID, str | None] | None = None,
@@ -906,6 +1012,7 @@ def project_blocks(
             allowed_operations(
                 entry,
                 synthesis,
+                allow_manual_paragraph_insertion=allow_manual_paragraph_insertion,
                 allow_table_insertion=(
                     record is not None
                     and table_insertion_preparation_ready(

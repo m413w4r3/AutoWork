@@ -236,6 +236,7 @@ class EditorialWorkspaceRoute(APIRoute):
         async def sanitized_handler(request: Request) -> Response:
             is_accept = self.path_format.endswith("/accept")
             is_manual_edit = self.path_format.endswith("/manual-edit")
+            is_manual_insert_paragraph = self.path_format.endswith("/insert-paragraph")
             is_manual_table_proposal = self.path_format.endswith("/table-proposals")
             is_manual_bar_chart_proposal = self.path_format.endswith("/bar-chart-proposals")
             is_manual_source_figure_proposal = self.path_format.endswith("/figure-proposals")
@@ -245,6 +246,7 @@ class EditorialWorkspaceRoute(APIRoute):
             if (
                 is_accept
                 or is_manual_edit
+                or is_manual_insert_paragraph
                 or is_manual_table_proposal
                 or is_manual_bar_chart_proposal
                 or is_manual_source_figure_proposal
@@ -269,6 +271,7 @@ class EditorialWorkspaceRoute(APIRoute):
                     )
             if (
                 is_manual_edit
+                or is_manual_insert_paragraph
                 or is_manual_table_proposal
                 or is_manual_bar_chart_proposal
                 or is_manual_source_figure_proposal
@@ -329,7 +332,7 @@ class EditorialWorkspaceRoute(APIRoute):
                             }
                         },
                     )
-                elif is_accept or is_manual_edit:
+                elif is_accept or is_manual_edit or is_manual_insert_paragraph:
                     code = "accept_request_invalid" if is_accept else "manual_edit_request_invalid"
                     message = (
                         "La requête d'acceptation est invalide."
@@ -455,7 +458,7 @@ class EditorialWorkspaceRoute(APIRoute):
                         type(error).__name__,
                     )
                     raise
-                elif is_manual_edit:
+                elif is_manual_edit or is_manual_insert_paragraph:
                     return JSONResponse(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         content={
@@ -1219,6 +1222,15 @@ class EditorialManualEditRequest(BaseModel):
     unsupported_override: EditorialManualUnsupportedOverrideRequest | None = None
 
 
+class EditorialManualInsertParagraphRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    snapshot_id: UUID
+    position: Literal["before", "after", "end"]
+    text: str = Field(min_length=1)
+    evidence_refs: list[EditorialTableEvidenceReferenceRequest]
+
+
 class EditorialTableColumnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1759,6 +1771,12 @@ _ERROR_MESSAGES = {
     "manual_edit_evidence_not_admitted": (
         "Cette preuve n'est plus disponible ou autorisée pour ce document. Actualisez l'atelier."
     ),
+    "manual_insert_evidence_required": (
+        "Sélectionnez au moins une preuve autorisée pour le nouveau paragraphe."
+    ),
+    "manual_insert_anchor_invalid": (
+        "L'emplacement choisi ne correspond pas à un paragraphe ou conteneur éditorial valide."
+    ),
     "manual_table_analytic_question_duplicate": (
         "La question analytique existe déjà dans l'enrichissement."
     ),
@@ -1903,6 +1921,40 @@ def _proposal_capability_path_wired(request: Request) -> bool:
         return False
 
 
+def _manual_insert_paragraph_path_wired(request: Request) -> bool:
+    """Check insertion dependencies without constructing request-scoped services.
+
+    The snapshot service is itself used while building those services, so this
+    gate must avoid calling `_manual_proposal_service` or `_proposal_adoption_service`.
+    """
+    try:
+        if (
+            not get_settings().editorial_proposal_accept_enabled
+            or not _proposal_impact_consumer_wired()
+        ):
+            return False
+        if any(
+            getattr(request.app.state, name, None) is None
+            for name in ("uow_factory", "blob_store", "model_gateway")
+        ):
+            return False
+        if _production_artifact_store_for_request(request) is None:
+            return False
+        runtime = publication_runtime_for_request(request)
+        render_service = (
+            runtime.render_service
+            if runtime is not None
+            else getattr(request.app.state, "publication_render_service", None)
+        )
+        return (
+            render_service is not None
+            and callable(getattr(EditorialProposalService, "prepare_manual_patch", None))
+            and callable(getattr(EditorialProposalAdoptionService, "adopt", None))
+        )
+    except Exception:
+        return False
+
+
 def _revision_preview_path_wired(request: Request) -> bool:
     """Return whether a `propose` turn can prepare and display a revision.
 
@@ -1978,6 +2030,7 @@ def _service(request: Request) -> EditorialWorkspaceService:
         uow_factory=uow_factory,
         artifact_store=artifact_store,
         figure_catalog_service=figure_catalog_service,
+        manual_insert_paragraph_enabled=_manual_insert_paragraph_path_wired(request),
     )
 
 
@@ -3378,6 +3431,209 @@ async def accept_editorial_proposal(
                 "message": _ERROR_MESSAGES["editorial_proposal_accept_unavailable"],
             },
         ) from None
+
+    await _purge_decided_server_draft(request, subject_id, occurrence_id)
+    return EditorialProposalAcceptView(
+        id=result.proposal.id,
+        state="accepted",
+        state_version=result.proposal.state_version,
+        artifact_id=result.artifact.id,
+        artifact_version=result.artifact.version,
+        snapshot_id=result.snapshot.snapshot_id,
+        impact_id=result.impact.impact_id,
+        impact_state=result.impact.state.value,
+    )
+
+
+@router.post(
+    "/subjects/{subject_id}/editor/blocks/{occurrence_id}/insert-paragraph",
+    response_model=EditorialProposalAcceptView,
+)
+async def insert_manual_editorial_paragraph(
+    subject_id: UUID,
+    occurrence_id: UUID,
+    request: Request,
+    payload: EditorialManualInsertParagraphRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> EditorialProposalAcceptView:
+    if idempotency_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_required",
+                "message": _ERROR_MESSAGES["idempotency_key_required"],
+            },
+        )
+    if not is_valid_editorial_idempotency_key(idempotency_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_invalid",
+                "message": _ERROR_MESSAGES["idempotency_key_invalid"],
+            },
+        )
+    if not payload.evidence_refs:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "manual_insert_evidence_required",
+                "message": _ERROR_MESSAGES["manual_insert_evidence_required"],
+            },
+        )
+    if not _proposal_impact_consumer_wired():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "manual_edit_unavailable",
+                "message": _ERROR_MESSAGES["manual_edit_unavailable"],
+            },
+        )
+
+    from cti_app.domain.editorial_proposal import (
+        ManualInsertParagraphPatch,
+        ManualInsertParagraphPosition,
+        ManualPatch,
+    )
+
+    actor_id = await _thread_actor_id(request)
+    try:
+        proposal = await _manual_proposal_service(request).prepare_manual_patch(
+            subject_id=subject_id,
+            snapshot_id=payload.snapshot_id,
+            occurrence_id=occurrence_id,
+            actor_id=actor_id,
+            idempotency_key=idempotency_key,
+            patch=ManualPatch(
+                typed_patch=ManualInsertParagraphPatch(
+                    position=ManualInsertParagraphPosition(payload.position),
+                    text=payload.text,
+                    evidence_refs=tuple(
+                        reference.to_domain() for reference in payload.evidence_refs
+                    ),
+                )
+            ),
+        )
+        if proposal.patch_sha256 is None:
+            raise EditorialProposalApplicationError("proposal_patch_invalid")
+        result = await _proposal_adoption_service(request).adopt(
+            subject_id,
+            occurrence_id,
+            proposal.id,
+            actor_id=actor_id,
+            expected_state_version=1,
+            patch_sha256=proposal.patch_sha256,
+            idempotency_key=editorial_manual_decision_idempotency_key(idempotency_key),
+        )
+    except HTTPException:
+        raise
+    except EditorialProposalConflict as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "manual_edit_idempotency_conflict",
+                "message": _ERROR_MESSAGES["manual_edit_idempotency_conflict"],
+            },
+        ) from error
+    except EditorialProposalApplicationError as error:
+        code = error.code
+        response_status = status.HTTP_409_CONFLICT
+        if code in {
+            "manual_insert_evidence_required",
+            "manual_insert_anchor_invalid",
+            "manual_edit_evidence_not_admitted",
+            "manual_edit_new_fact_unadmitted",
+            "manual_edit_patch_invalid",
+            "proposal_patch_invalid",
+        }:
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif code in {"manual_edit_request_too_large", "proposal_patch_too_large"}:
+            response_status = status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+        elif code in {"proposal_base_unavailable", "proposal_workspace_unavailable"}:
+            response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif code == "proposal_base_stale":
+            code = "manual_edit_stale"
+        elif code == "proposal_target_ambiguous":
+            code = "manual_edit_target_ambiguous"
+        elif code == "proposal_target_mismatch":
+            code = "manual_edit_target_mismatch"
+        elif code == "proposal_idempotency_conflict":
+            code = "manual_edit_idempotency_conflict"
+        elif code == "idempotency_key_invalid":
+            response_status = status.HTTP_400_BAD_REQUEST
+        elif code in {
+            "synthesis_relation_not_evidenced",
+            "synthesis_unknown_evidence",
+            "synthesis_unknown_technical_value",
+            "synthesis_unknown_date",
+        }:
+            code = "manual_edit_new_fact_unadmitted"
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        if response_status == status.HTTP_503_SERVICE_UNAVAILABLE:
+            code = "manual_edit_unavailable"
+        detail: dict[str, object] = {
+            "code": code,
+            "message": _ERROR_MESSAGES.get(code, _ERROR_MESSAGES["manual_edit_patch_invalid"]),
+        }
+        if error.unsupported_literals:
+            detail["details"] = {
+                "unsupported_literals": [dict(literal) for literal in error.unsupported_literals]
+            }
+        raise HTTPException(status_code=response_status, detail=detail) from error
+    except EditorialProposalAdoptionError as error:
+        code = error.code
+        response_status = status.HTTP_409_CONFLICT
+        if code in {
+            "proposal_patch_invalid",
+            "proposal_operation_unsupported",
+            "proposal_target_mismatch",
+            "synthesis_relation_not_evidenced",
+            "synthesis_unknown_evidence",
+            "synthesis_unknown_technical_value",
+            "synthesis_unknown_date",
+            "manual_edit_new_fact_unadmitted",
+        }:
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        if code in {"proposal_base_stale", "proposal_state_conflict", "proposal_stale"}:
+            code = "manual_edit_stale"
+        elif code == "proposal_target_ambiguous":
+            code = "manual_edit_target_ambiguous"
+        elif code == "proposal_target_mismatch":
+            code = "manual_edit_target_mismatch"
+        elif code in {"synthesis_relation_not_evidenced", "synthesis_unknown_evidence"}:
+            code = "manual_edit_new_fact_unadmitted"
+        elif code in {
+            "proposal_patch_unavailable",
+            "proposal_base_unavailable",
+            "proposal_base_hash_mismatch",
+            "proposal_policy_unavailable",
+            "proposal_candidate_blob_unavailable",
+            "proposal_candidate_blob_hash_mismatch",
+            "proposal_acceptance_incomplete",
+            "proposal_registry_lineage_unavailable",
+        }:
+            response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+            code = "manual_edit_unavailable"
+        raise HTTPException(
+            status_code=response_status,
+            detail={
+                "code": code,
+                "message": _ERROR_MESSAGES.get(code, _ERROR_MESSAGES["manual_edit_patch_invalid"]),
+            },
+        ) from error
+    except Exception as error:
+        logger.warning(
+            "manual_insert_paragraph_unexpected class=%s subject_id=%s occurrence_id=%s",
+            type(error).__name__,
+            subject_id,
+            occurrence_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "manual_edit_unavailable",
+                "message": _ERROR_MESSAGES["manual_edit_unavailable"],
+            },
+        ) from error
 
     await _purge_decided_server_draft(request, subject_id, occurrence_id)
     return EditorialProposalAcceptView(
