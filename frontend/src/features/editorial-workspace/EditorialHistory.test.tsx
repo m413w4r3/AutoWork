@@ -28,6 +28,7 @@ function historyItem(
     canonical_result_stage: "synthesis",
     thread_id: null,
     thread_url: null,
+    human_override: null,
     ...overrides,
   };
 }
@@ -78,6 +79,20 @@ describe("EditorialHistory", () => {
 
   it("lists manual and Bridge proposals and loads the next page on request", async () => {
     const user = userEvent.setup();
+    const manual = historyItem({
+      human_override: {
+        actor_display: "Opérateur · 44444444",
+        reason: "Validation humaine après vérification indépendante.",
+        literals: [
+          {
+            kind: "ipv4",
+            value: "203.0.113.8",
+            start: 20,
+            end: 31,
+          },
+        ],
+      },
+    });
     const bridge = historyItem({
       proposal_id: "66666666-6666-4666-8666-666666666666",
       occurrence_id: "77777777-7777-4777-8777-777777777777",
@@ -105,7 +120,7 @@ describe("EditorialHistory", () => {
         calls.push(url);
         const page =
           calls.length === 1
-            ? { items: [historyItem()], next_cursor: "next-page", limit: 20 }
+            ? { items: [manual], next_cursor: "next-page", limit: 20 }
             : { items: [bridge], next_cursor: null, limit: 20 };
         return Promise.resolve(
           new Response(JSON.stringify(page), {
@@ -122,6 +137,11 @@ describe("EditorialHistory", () => {
     expect(screen.getByText("Modification manuelle")).toBeVisible();
     expect(screen.getByText("Version canonique v7")).toBeVisible();
     expect(screen.getByText("Opérateur")).toBeVisible();
+    expect(screen.getByText("Dérogation humaine")).toBeVisible();
+    expect(
+      screen.getByText("Validation humaine après vérification indépendante."),
+    ).toBeVisible();
+    expect(screen.getByText("203.0.113.8")).toBeVisible();
     expect(
       screen.getByText("44444444-4444-4444-8444-444444444444"),
     ).not.toBeVisible();

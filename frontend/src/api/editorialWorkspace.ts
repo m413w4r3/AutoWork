@@ -172,6 +172,36 @@ export interface EditorialUnsupportedLiteral {
   end: number | null;
 }
 
+export type EditorialManualUnsupportedOverrideLiteral = Pick<
+  EditorialUnsupportedLiteral,
+  "kind" | "value"
+>;
+
+export interface EditorialManualUnsupportedOverride {
+  reason: string;
+  literals: EditorialManualUnsupportedOverrideLiteral[];
+}
+
+export type EditorialManualOverrideErrorCode =
+  | "manual_edit_override_mismatch"
+  | "manual_edit_override_unneeded"
+  | "manual_edit_override_invalid";
+
+export function isEditorialManualOverrideErrorCode(
+  code: string,
+): code is EditorialManualOverrideErrorCode {
+  return (
+    code === "manual_edit_override_mismatch" ||
+    code === "manual_edit_override_unneeded" ||
+    code === "manual_edit_override_invalid"
+  );
+}
+
+export interface EditorialManualEditSaveOptions {
+  evidenceRefs?: EditorialEvidenceReference[];
+  unsupportedOverride?: EditorialManualUnsupportedOverride;
+}
+
 export interface EditorialProposalDiagnostics extends Record<string, unknown> {
   unsupported_literals?: EditorialUnsupportedLiteral[];
 }
@@ -211,9 +241,12 @@ export function parseEditorialUnsupportedLiterals(
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry): EditorialUnsupportedLiteral[] => {
     if (!isRecord(entry)) return [];
-    const start = entry.start;
-    const end = entry.end;
+    const hasStart = Object.prototype.hasOwnProperty.call(entry, "start");
+    const hasEnd = Object.prototype.hasOwnProperty.call(entry, "end");
+    const start = hasStart ? entry.start : null;
+    const end = hasEnd ? entry.end : null;
     if (
+      hasStart !== hasEnd ||
       typeof entry.kind !== "string" ||
       !UNSUPPORTED_LITERAL_KINDS.includes(
         entry.kind as EditorialUnsupportedLiteralKind,
@@ -378,6 +411,33 @@ export interface EditorialHistoryItem {
   canonical_result_stage: string | null;
   thread_id: string | null;
   thread_url: string | null;
+  human_override?: EditorialHistoryHumanOverride | null;
+}
+
+export interface EditorialHumanOverrideLiteral {
+  kind: string;
+  value: string;
+  start: number;
+  end: number;
+}
+
+export interface EditorialHistoryHumanOverride {
+  actor_display: string;
+  reason: string;
+  literals: EditorialHumanOverrideLiteral[];
+}
+
+export interface EditorialProposalHumanOverride {
+  actor_id: string;
+  reason: string;
+  literals: EditorialHumanOverrideLiteral[];
+  request_sha256: string;
+  base_synthesis_artifact_id: string;
+  base_synthesis_artifact_version: number;
+  base_synthesis_artifact_sha256: string;
+  target_occurrence_id: string;
+  text_sha256: string;
+  created_at: string;
 }
 
 export interface EditorialHistoryPage {
@@ -1051,6 +1111,7 @@ export interface EditorialProposalRead {
   patch_sha256: string | null;
   patch: EditorialProposalPatchDocument | null;
   diagnostics: EditorialProposalDiagnostics;
+  human_override?: EditorialProposalHumanOverride | null;
   created_at: string;
 }
 
@@ -1136,6 +1197,12 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Le document a changé. Actualisez l’atelier, puis réappliquez votre brouillon local.",
   manual_edit_new_fact_unadmitted:
     "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. Modifiez le passage ou ajoutez une source autorisée.",
+  manual_edit_override_mismatch:
+    "Les valeurs non étayées ont changé. Vérifiez le passage et confirmez-les à nouveau.",
+  manual_edit_override_unneeded:
+    "Aucune valeur non étayée ne nécessite de dérogation.",
+  manual_edit_override_invalid:
+    "La justification de la dérogation est invalide.",
   manual_edit_patch_invalid:
     "La proposition ne respecte pas le format éditorial autorisé. Vérifiez son contenu et réessayez.",
   manual_table_request_invalid:
@@ -1221,7 +1288,9 @@ async function adaptManualEditApiError(
   const error = await adaptApiError(response);
   const nestedDetails = error.details?.details;
   const unsupportedLiterals =
-    error.code === "manual_edit_new_fact_unadmitted" && isRecord(nestedDetails)
+    (error.code === "manual_edit_new_fact_unadmitted" ||
+      error.code === "manual_edit_override_mismatch") &&
+    isRecord(nestedDetails)
       ? parseEditorialUnsupportedLiterals(nestedDetails.unsupported_literals)
       : [];
   const message =
@@ -1565,6 +1634,7 @@ export function saveManualEditorialEdit(
     operation: EditorialManualEditOperation;
     text: string;
     evidence_refs?: EditorialEvidenceReference[];
+    unsupported_override?: EditorialManualUnsupportedOverride;
   },
 ): Promise<EditorialManualEditResult> {
   return request<EditorialManualEditResult>(

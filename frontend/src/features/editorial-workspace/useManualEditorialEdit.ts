@@ -5,6 +5,7 @@ import {
   saveManualEditorialEdit,
   type EditorialEvidenceReference,
   type EditorialManualEditOperation,
+  type EditorialManualUnsupportedOverride,
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
 
@@ -14,6 +15,7 @@ export interface ManualEditorialEditInput {
   operation: EditorialManualEditOperation;
   text: string;
   evidenceRefs?: EditorialEvidenceReference[];
+  unsupportedOverride?: EditorialManualUnsupportedOverride;
 }
 
 function sortedEvidenceRefs(
@@ -42,6 +44,15 @@ export function useManualEditorialEdit(subjectId: string) {
         reference.kind,
         reference.evidence_key,
       ]),
+      input.unsupportedOverride
+        ? [
+            input.unsupportedOverride.reason,
+            input.unsupportedOverride.literals.map((literal) => [
+              literal.kind,
+              literal.value,
+            ]),
+          ]
+        : null,
     ]);
 
   const idempotencyKeyFor = (input: ManualEditorialEditInput) => {
@@ -67,6 +78,9 @@ export function useManualEditorialEdit(subjectId: string) {
           ...(input.evidenceRefs === undefined
             ? {}
             : { evidence_refs: sortedEvidenceRefs(input.evidenceRefs) }),
+          ...(input.unsupportedOverride === undefined
+            ? {}
+            : { unsupported_override: input.unsupportedOverride }),
         },
       ),
     onSuccess: async (_result, input) => {

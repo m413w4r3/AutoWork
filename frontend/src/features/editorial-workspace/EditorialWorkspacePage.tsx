@@ -327,7 +327,7 @@ function CurrentEditorialWorkspacePage({
         onRefresh={() => void snapshotQuery.refetch()}
         onRefreshPdfStatus={() => void pdfStatusQuery.refetch()}
         onRegeneratePdf={() => regeneratePdfMutation.mutate()}
-        onSave={async (blockId, text, evidenceRefs) => {
+        onSave={async (blockId, text, saveOptions) => {
           const block = snapshot.blocks.find(
             (item) => item.block_id === blockId,
           );
@@ -337,6 +337,12 @@ function CurrentEditorialWorkspacePage({
           if (!operation) {
             throw new Error("Ce bloc ne peut pas être modifié directement.");
           }
+          const evidenceRefs = Array.isArray(saveOptions)
+            ? saveOptions
+            : saveOptions?.evidenceRefs;
+          const unsupportedOverride = Array.isArray(saveOptions)
+            ? undefined
+            : saveOptions?.unsupportedOverride;
           setSavedManualEdit(null);
           const accepted = await manualEdit.mutateAsync({
             occurrenceId: blockId,
@@ -344,6 +350,7 @@ function CurrentEditorialWorkspacePage({
             operation,
             text,
             evidenceRefs,
+            unsupportedOverride,
           });
           setSavedManualEdit({
             proposalId: accepted.id,

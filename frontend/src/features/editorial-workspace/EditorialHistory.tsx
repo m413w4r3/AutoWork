@@ -8,6 +8,7 @@ import {
   type EditorialProposalState,
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
+import { EditorialHumanOverrideSummary } from "./EditorialHumanOverrideSummary";
 
 interface EditorialHistoryProps {
   subjectId: string;
@@ -165,6 +166,12 @@ export function EditorialHistory({
                     <dd>{actorLabel(item.actor_display)}</dd>
                   </div>
                 </dl>
+                {item.human_override ? (
+                  <EditorialHumanOverrideSummary
+                    reason={item.human_override.reason}
+                    literals={item.human_override.literals}
+                  />
+                ) : null}
                 {item.origin === "bridge_draft" && item.thread_url ? (
                   <a
                     className="editorial-history__thread-link"

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   EditorialManualEditApiError,
+  isEditorialManualOverrideErrorCode,
   saveManualEditorialEdit,
 } from "./editorialWorkspace";
 
@@ -114,6 +115,52 @@ describe("saveManualEditorialEdit refusal details", () => {
     expect(caught.message).toBe(
       "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. Modifiez le passage ou ajoutez une source autorisée.",
     );
+  });
+
+  it("parses latest override-mismatch literals without refusal offsets", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            {
+              detail: {
+                code: "manual_edit_override_mismatch",
+                message: "Les valeurs non étayées ont changé.",
+                details: {
+                  unsupported_literals: [
+                    { kind: "domain", value: "new.example.invalid" },
+                  ],
+                },
+              },
+            },
+            { status: 422 },
+          ),
+        ),
+      ),
+    );
+
+    let caught: unknown;
+    try {
+      await saveManualEditorialEdit("subject-1", "block-1", "key-1", request);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(EditorialManualEditApiError);
+    if (!(caught instanceof EditorialManualEditApiError)) {
+      throw new Error("Expected a manual-edit API error");
+    }
+    expect(isEditorialManualOverrideErrorCode(caught.code)).toBe(true);
+    expect(caught.code).toBe("manual_edit_override_mismatch");
+    expect(caught.unsupported_literals).toEqual([
+      {
+        kind: "domain",
+        value: "new.example.invalid",
+        start: null,
+        end: null,
+      },
+    ]);
   });
 
   it("uses neutral and text-specific copy for manual text edit errors", async () => {
