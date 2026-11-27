@@ -768,6 +768,18 @@ main:has(> .editorial-route-state) > .app-header {
   user-select: text;
 }
 
+/* The global stylesheet disables font synthesis; semantic styles must stay
+   visible even when the active font family has no bold/italic face. */
+.semantic-malware,
+.semantic-tool,
+.semantic-product,
+.semantic-actor,
+.semantic-campaign,
+.semantic-proper-name,
+.semantic-english-term {
+  font-synthesis: style weight;
+}
+
 .semantic-malware {
   color: var(--editorial-malware);
   font-weight: 700;
