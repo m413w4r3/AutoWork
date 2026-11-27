@@ -91,7 +91,7 @@ from cti_app.application.editorial_workspace.capabilities import (
     manual_edit_anchor_ready,
     resolve_editorial_capabilities,
 )
-from cti_app.application.media_assets import MediaAssetStore
+from cti_app.application.media_assets import MediaAssetStore, SourceFigureIngestor
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_editorial_enrichment import (
@@ -1620,6 +1620,15 @@ _ERROR_MESSAGES = {
         "Le contenu de cette proposition est temporairement indisponible."
     ),
     "proposal_patch_hash_mismatch": ("Le contenu vérifié de cette proposition ne correspond plus."),
+    "proposal_source_figure_archive_invalid": (
+        "L'image source archivée ne correspond pas à ses métadonnées vérifiées."
+    ),
+    "proposal_source_figure_archive_unavailable": (
+        "L'image source archivée est temporairement indisponible."
+    ),
+    "proposal_source_figure_media_unavailable": (
+        "Le stockage des images source est temporairement indisponible."
+    ),
     "proposal_patch_invalid": "Le contenu de cette proposition est invalide.",
     "proposal_base_unavailable": "Le texte de référence de cette proposition est indisponible.",
     "proposal_base_hash_mismatch": "Le texte de référence ne correspond plus à son empreinte.",
@@ -2092,14 +2101,19 @@ def _proposal_adoption_service(request: Request) -> EditorialProposalAdoptionSer
         model_gateway=model_gateway,
         synthesis_service=synthesis_writer,
     )
+    media_asset_store = (
+        getattr(runtime, "media_asset_store", None)
+        if runtime is not None
+        else _media_asset_store_for_request(
+            request, artifact_store=artifact_store, uow_factory=uow_factory
+        )
+    )
     enrichment_loader = ProductionEditorialEnrichmentService(
         uow_factory=uow_factory,
         artifact_store=artifact_store,
         model_gateway=model_gateway,
         editorial_enrichment_service=enrichment_writer,
-        media_asset_store=_media_asset_store_for_request(
-            request, artifact_store=artifact_store, uow_factory=uow_factory
-        ),
+        media_asset_store=media_asset_store,
         diagram_compiler=D2DiagramCompiler(),
         chart_compiler=AnalyticChartRenderer(),
         source_media_archiver=getattr(
@@ -2129,6 +2143,9 @@ def _proposal_adoption_service(request: Request) -> EditorialProposalAdoptionSer
         inputs=inputs,
         synthesis_writer=synthesis_writer,
         enrichment_writer=enrichment_writer,
+        source_figure_ingestor=(
+            SourceFigureIngestor(media_asset_store) if media_asset_store is not None else None
+        ),
     )
 
 
@@ -3214,6 +3231,8 @@ async def accept_editorial_proposal(
             "proposal_patch_hash_mismatch",
             "proposal_base_unavailable",
             "proposal_base_hash_mismatch",
+            "proposal_source_figure_archive_unavailable",
+            "proposal_source_figure_media_unavailable",
             "proposal_policy_unavailable",
             "proposal_candidate_blob_unavailable",
             "proposal_candidate_blob_hash_mismatch",
@@ -3222,6 +3241,8 @@ async def accept_editorial_proposal(
             "proposal_registry_lineage_unavailable",
         }:
             response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif code == "proposal_source_figure_archive_invalid":
+            response_status = status.HTTP_409_CONFLICT
         elif code == "adoption_placement_changed":
             response_status = status.HTTP_409_CONFLICT
         else:
