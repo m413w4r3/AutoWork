@@ -28,7 +28,7 @@ interface TableInsertionPanelProps {
   canCreateTable: boolean;
   open: boolean;
   onClose: () => void;
-  onAskBridge?: (instruction: string) => void;
+  onAskBridge?: (occurrenceId: string, instruction: string) => void;
 }
 
 function newColumn(): TableColumnDraft {
@@ -303,7 +303,9 @@ export function TableInsertionPanel({
         <button
           className="button button--secondary editorial-visual-insertion__bridge"
           type="button"
-          onClick={() => onAskBridge?.(BRIDGE_TABLE_INSTRUCTION)}
+          onClick={() =>
+            onAskBridge?.(block.block_id, BRIDGE_TABLE_INSTRUCTION)
+          }
         >
           Demander au Bridge
         </button>

@@ -103,9 +103,10 @@ export function EditorialWorkspaceLayout({
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("discussion");
   const [focusComposerRequest, setFocusComposerRequest] = useState(0);
-  const [bridgeProposalPrompt, setBridgeProposalPrompt] = useState<
-    string | null
-  >(null);
+  const [bridgeProposalPrompt, setBridgeProposalPrompt] = useState<{
+    occurrenceId: string;
+    instruction: string;
+  } | null>(null);
   const [manualSaving, setManualSaving] = useState(false);
   const [manualConflict, setManualConflict] = useState(false);
   const [pendingProposal, setPendingProposal] = useState(false);
@@ -660,6 +661,14 @@ export function EditorialWorkspaceLayout({
     setFocusComposerRequest((request) => request + 1);
   };
 
+  const askBridgeAboutInsertion = (
+    occurrenceId: string,
+    instruction: string,
+  ) => {
+    discussBlock(occurrenceId);
+    setBridgeProposalPrompt({ occurrenceId, instruction });
+  };
+
   const openSourcesForBlock = (blockId: string) => {
     selectBlock(blockId);
     setInspectorTab("sources");
@@ -1028,7 +1037,7 @@ export function EditorialWorkspaceLayout({
               onDiscuss={discussBlock}
               onOpenSources={openSourcesForBlock}
               onOpenHistory={openHistoryForBlock}
-              onAskBridge={setBridgeProposalPrompt}
+              onAskBridge={askBridgeAboutInsertion}
               onRefresh={onRefresh}
               captionEditingBlockId={captionEditingBlockId}
               moveState={moveState}
@@ -1072,7 +1081,12 @@ export function EditorialWorkspaceLayout({
               localDraftText={localDraftText}
               activeTab={inspectorTab}
               focusComposerRequest={focusComposerRequest}
-              proposalPrompt={bridgeProposalPrompt}
+              proposalPrompt={
+                bridgeProposalPrompt &&
+                bridgeProposalPrompt.occurrenceId === selectedBlock?.block_id
+                  ? bridgeProposalPrompt.instruction
+                  : null
+              }
               onProposalPromptApplied={() => setBridgeProposalPrompt(null)}
               onLocalDraftChange={(text) => {
                 if (selectedBlock)

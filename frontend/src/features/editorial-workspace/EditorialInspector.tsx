@@ -250,10 +250,20 @@ export function EditorialInspector({
 
   useEffect(() => {
     if (!focusComposerRequest || activeTab !== "discussion") return;
-    const composer = document.getElementById("editorial-message-composer");
-    if (!(composer instanceof HTMLElement)) return;
-    composer.focus({ preventScroll: true });
-    composer.scrollIntoView?.({ block: "nearest" });
+    const focusComposer = () => {
+      const composer = document.getElementById("editorial-message-composer");
+      if (!(composer instanceof HTMLElement)) return false;
+      composer.focus({ preventScroll: true });
+      composer.scrollIntoView?.({ block: "nearest" });
+      return true;
+    };
+
+    if (focusComposer()) return;
+    const observer = new MutationObserver(() => {
+      if (focusComposer()) observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
   }, [activeTab, focusComposerRequest]);
 
   const handleTabKeyDown = (

@@ -317,6 +317,7 @@ describe("VisualInsertionComposer", () => {
     expect(screen.getByText("Aperçu du tableau")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Demander au Bridge" }));
     expect(onAskBridge).toHaveBeenCalledWith(
+      anchor.block_id,
       "Propose un tableau typé à partir de ce paragraphe et de ses preuves admises, sans ajouter de fait.",
     );
 
@@ -636,7 +637,6 @@ describe("VisualInsertionComposer", () => {
     fireEvent.click(
       screen.getByRole("checkbox", { name: /Source synthétique/ }),
     );
-
     const proposeButton = screen.getByRole("button", { name: "Proposer" });
     fireEvent.click(proposeButton);
     expect(await screen.findByRole("alert")).toHaveTextContent(

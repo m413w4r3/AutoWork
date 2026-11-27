@@ -15,7 +15,7 @@ interface VisualInsertionComposerProps {
   snapshot: EditorialWorkspaceSnapshot;
   block: EditorialWorkspaceBlock;
   readOnly: boolean;
-  onAskBridge?: (instruction: string) => void;
+  onAskBridge?: (occurrenceId: string, instruction: string) => void;
   onRefresh?: () => void;
 }
 
