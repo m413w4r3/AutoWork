@@ -36,6 +36,7 @@ import {
 } from "./visualElementOperations";
 import { VisualInsertionComposer } from "./VisualInsertionComposer";
 import { SemanticText } from "./SemanticText";
+import { admittedEvidence } from "./insertionEvidence";
 
 function EditorialSourceFigure({
   subjectId,
@@ -716,6 +717,8 @@ export function EditorialDocument({
                 onChange={(value) => onDraftChange(block.block_id, value)}
                 onCancel={() => onCancelDraft(block.block_id)}
                 onSave={onSave}
+                editOperation={manualEditOperationFor(block)}
+                admittedEvidence={admittedEvidence(block)}
                 onAskBridge={
                   onAskBridge
                     ? (message) => onAskBridge(block.block_id, message)

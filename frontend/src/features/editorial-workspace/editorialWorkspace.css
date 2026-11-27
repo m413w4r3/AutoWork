@@ -652,6 +652,100 @@ main:has(> .editorial-route-state) > .app-header {
   gap: 0.5rem;
 }
 
+.editorial-inline-editor__evidence-picker {
+  display: grid;
+  gap: 0.6rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--editorial-divider);
+}
+
+.editorial-inline-editor__evidence {
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0.7rem;
+  border: 1px solid var(--editorial-divider);
+  border-radius: 0.4rem;
+}
+
+.editorial-inline-editor__evidence legend {
+  padding: 0 0.25rem;
+  color: var(--editorial-ink);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.editorial-inline-editor__evidence
+  > label:not(.editorial-evidence-picker__search) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.editorial-inline-editor__evidence input[type="checkbox"] {
+  width: 1rem;
+  min-height: 1rem;
+  margin: 0.1rem 0 0;
+  accent-color: var(--editorial-brand);
+}
+
+.editorial-inline-editor__evidence span,
+.editorial-inline-editor__evidence small {
+  display: block;
+}
+
+.editorial-inline-editor__evidence small {
+  margin-top: 0.18rem;
+  color: var(--editorial-muted);
+  font-weight: 400;
+}
+
+.editorial-evidence-picker__search {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.editorial-evidence-picker__search input {
+  min-height: 2.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--editorial-control-border);
+  border-radius: 0.35rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-white);
+  font: inherit;
+}
+
+.editorial-inline-editor__evidence-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.editorial-inline-editor__evidence-chips li {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.35rem 0.25rem 0.6rem;
+  border: 1px solid var(--editorial-divider);
+  border-radius: 999px;
+  background: var(--editorial-white);
+  font-size: 0.8rem;
+}
+
+.editorial-inline-editor__evidence-chips .button {
+  min-height: 2rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+}
+
 .editorial-outline__tree > p {
   color: var(--editorial-muted);
   font-size: 0.875rem;
@@ -2499,6 +2593,10 @@ main:has(> .editorial-route-state) > .app-header {
   gap: 0.5rem;
   font-size: 0.8rem;
   font-weight: 400;
+}
+
+.editorial-visual-insertion__evidence > .editorial-evidence-picker__search {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .editorial-visual-insertion__evidence input[type="checkbox"] {

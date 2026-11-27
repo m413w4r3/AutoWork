@@ -3,6 +3,7 @@ import { useRef } from "react";
 
 import {
   saveManualEditorialEdit,
+  type EditorialEvidenceReference,
   type EditorialManualEditOperation,
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
@@ -12,6 +13,19 @@ export interface ManualEditorialEditInput {
   snapshotId: string;
   operation: EditorialManualEditOperation;
   text: string;
+  evidenceRefs?: EditorialEvidenceReference[];
+}
+
+function sortedEvidenceRefs(
+  references: readonly EditorialEvidenceReference[] | undefined,
+): EditorialEvidenceReference[] {
+  return [...(references ?? [])].sort((left, right) => {
+    const leftIdentity = `${left.source_document_id}:${left.kind}:${left.evidence_key}`;
+    const rightIdentity = `${right.source_document_id}:${right.kind}:${right.evidence_key}`;
+    if (leftIdentity < rightIdentity) return -1;
+    if (leftIdentity > rightIdentity) return 1;
+    return 0;
+  });
 }
 
 export function useManualEditorialEdit(subjectId: string) {
@@ -23,6 +37,11 @@ export function useManualEditorialEdit(subjectId: string) {
       input.snapshotId,
       input.operation,
       input.text,
+      sortedEvidenceRefs(input.evidenceRefs).map((reference) => [
+        reference.source_document_id,
+        reference.kind,
+        reference.evidence_key,
+      ]),
     ]);
 
   const idempotencyKeyFor = (input: ManualEditorialEditInput) => {
@@ -45,6 +64,9 @@ export function useManualEditorialEdit(subjectId: string) {
           snapshot_id: input.snapshotId,
           operation: input.operation,
           text: input.text,
+          ...(input.evidenceRefs === undefined
+            ? {}
+            : { evidence_refs: sortedEvidenceRefs(input.evidenceRefs) }),
         },
       ),
     onSuccess: async (_result, input) => {
