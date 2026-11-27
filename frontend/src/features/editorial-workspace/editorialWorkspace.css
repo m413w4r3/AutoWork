@@ -1119,6 +1119,89 @@ main:has(> .editorial-route-state) > .app-header {
   align-items: baseline;
 }
 
+.semantic-inspector__term-row {
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--editorial-divider);
+}
+
+.semantic-inspector__forced,
+.semantic-inspector__reserved {
+  padding: 0.12rem 0.4rem;
+  border: 1px solid var(--editorial-divider-strong);
+  border-radius: 999px;
+  color: var(--editorial-muted);
+  font-size: 0.72rem;
+}
+
+.semantic-inspector__editor select,
+.semantic-inspector__editor input,
+.semantic-inspector__editor button {
+  min-height: 2rem;
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--editorial-control-border);
+  border-radius: 0.35rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-panel);
+  font: inherit;
+}
+
+.semantic-inspector__editor button {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.semantic-inspector__editor button:disabled,
+.semantic-inspector__editor select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.semantic-inspector__occurrence,
+.semantic-inspector__role {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.semantic-inspector__occurrence-help {
+  margin: 0 0 0.45rem;
+  color: var(--editorial-muted);
+  font-size: 0.76rem;
+}
+
+.semantic-inspector__add-toggle {
+  margin: 0.15rem 0 0.5rem;
+}
+
+.semantic-inspector__add-form {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.15rem 0 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--editorial-divider);
+}
+
+.semantic-inspector__add-form > label {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.semantic-inspector__add-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.semantic-inspector__error {
+  margin: 0.35rem 0;
+  color: var(--editorial-danger);
+}
+
+.semantic-inspector__success {
+  margin: 0.35rem 0;
+  color: var(--editorial-brand);
+}
+
 .semantic-inspector__note {
   margin: 0;
   color: var(--editorial-muted);
