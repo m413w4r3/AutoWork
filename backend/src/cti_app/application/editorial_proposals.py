@@ -5530,6 +5530,7 @@ class EditorialProposalService:
                 "occurrence_id": str(preparation.occurrence_id),
                 "before_hash": preparation.before_hash,
                 "text_style_patch": typed_patch.to_json(),
+                "rationale": "Correction manuelle de mise en forme validée par l’analyste.",  # noqa: RUF001
             },
             EditorialProposalState.PROPOSED,
             EditorialProposalEventKind.PREPARED,

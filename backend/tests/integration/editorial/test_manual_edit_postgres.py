@@ -340,6 +340,7 @@ async def test_manual_edit_rewrites_one_paragraph_of_a_multi_paragraph_section(
         assert target["allowed_operations"] == [
             "rewrite_paragraph",
             "delete_paragraph",
+            "set_text_style",
             "insert_paragraph",
         ]
         response = await client.post(
@@ -811,7 +812,11 @@ async def test_manual_edit_rewrites_the_second_of_two_equal_paragraphs_independe
         assert [block["position"] for block in paragraphs] == [0, 1, 2]
         first_equal, second_equal = paragraphs[1], paragraphs[2]
         for block in (first_equal, second_equal):
-            assert block["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph"]
+            assert block["allowed_operations"] == [
+                "rewrite_paragraph",
+                "delete_paragraph",
+                "set_text_style",
+            ]
             assert block["revision_target"]["legacy_target_id"] is None
         assert first_equal["before_hash"] == second_equal["before_hash"]
 
