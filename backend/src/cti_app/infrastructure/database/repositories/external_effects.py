@@ -1760,9 +1760,18 @@ class SqlAlchemyExternalEffectClaimStore:
             else None
         )
         # The policy and persisted invocation reference were already checked by
-        # _check_authority and _validate_external_source_refs above.
+        # _check_authority and _validate_external_source_refs above.  A HUMAN_G2
+        # hash read is only reachable here when the VT source guard accepted its
+        # service-resolved ``sample_hash`` + ``source_document`` references, so
+        # it additionally needs a document anchor on the prepared references.
         allows_unassociated_osint_vt_hash = (
-            authority.authority_kind is ExternalEffectAuthorityKind.OSINT_POLICY
+            (
+                authority.authority_kind is ExternalEffectAuthorityKind.OSINT_POLICY
+                or (
+                    authority.authority_kind is ExternalEffectAuthorityKind.HUMAN_G2
+                    and any(item.kind == "source_document" for item in prepared.evidence_refs)
+                )
+            )
             and prepared.provider == "vt"
             and family_binding.provider == "vt"
             and family_binding.requires_source_refs
