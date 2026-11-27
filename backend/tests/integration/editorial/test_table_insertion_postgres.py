@@ -785,7 +785,13 @@ async def test_manual_bar_chart_patch_accepts_with_registered_evidence_and_ancho
             ("Alpha", "12"),
             ("Beta", "18"),
         ]
-        assert [point["evidence_refs"] for point in chart_block["chart"]["points"]] == [
+        # The snapshot labels evidence with its source title and passage; the
+        # persisted identity is the (document, kind, key) triple asserted here.
+        identity = ("source_document_id", "kind", "evidence_key")
+        assert [
+            [{key: ref[key] for key in identity} for ref in point["evidence_refs"]]
+            for point in chart_block["chart"]["points"]
+        ] == [
             [
                 {
                     "source_document_id": str(alpha_ref.source_document_id),
