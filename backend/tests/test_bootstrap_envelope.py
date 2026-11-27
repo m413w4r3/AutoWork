@@ -45,8 +45,10 @@ from tests.test_investigation_bootstrap import (
     _DEFAULT_SEED,
     _DOMAIN,
     _IP,
+    _SAMPLE_BYTES,
     _URL,
     _BootstrapUow,
+    _FileReportRouteCostPort,
     _Harness,
     _harness,
     _IocSpec,
@@ -655,3 +657,32 @@ async def test_bootstrap_envelope_routes_require_verified_human() -> None:
 
         unknown = await client.get(f"/api/investigations/{uuid4()}/bootstrap/envelope-proposal")
         assert unknown.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_b10_proposal_and_plan_survive_the_persisted_route_cost() -> None:
+    # Same VT port for planner and executor: three configured file-report
+    # route steps plus one passive retry => four VT units.  The batch
+    # persists 4/120, then both the plan and the envelope proposal must be
+    # computable instead of raising a reservation conflict.
+    port = _FileReportRouteCostPort(_SAMPLE_BYTES, route_steps=3)
+    harness = _harness(vt_port=port)
+    plan = await harness.bootstrap.plan(harness.investigation.id)
+    report = next(item for item in plan.operations if item.tool_name == "vt.file_report")
+    assert report.reserved_vt_units == 4
+
+    snapshot = await harness.run(idempotency_key="proposal-cost-batch")
+    assert snapshot.plan_state is BootstrapPlanState.READY
+
+    proposal = await _service(harness).propose_for_bootstrap(harness.investigation.id)
+    assert proposal.plan_state is BootstrapPlanState.READY
+    # Read costs match the executor's advertised file-report route cost.
+    assert proposal.vt_reads.units_planned == sum(
+        operation.reserved_vt_units
+        for operation in plan.operations
+        if operation.tool_name != "vt.download_sample"
+    )
+
+    replanned = await harness.bootstrap.plan(harness.investigation.id)
+    assert replanned.state is BootstrapPlanState.READY
+    assert harness.vt.calls["file_report"] == 1

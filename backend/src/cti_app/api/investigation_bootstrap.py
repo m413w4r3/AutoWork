@@ -47,12 +47,17 @@ def _service(request: Request) -> InvestigationBootstrapService:
     factory = _composition_factory(request)
     uow_factory = cast(Callable[[], BootstrapUnitOfWork], _uow_factory(request))
     settings = _settings(request)
+    ports = getattr(factory, "optional_tool_ports", None)
     return InvestigationBootstrapService(
         uow_factory=uow_factory,
         article_snapshots=factory.article_snapshots,
         artifact_store=factory.artifact_store,
         capabilities=BootstrapVtCapabilities.from_settings(settings),
         disclosure_policy=advisor_disclosure_policy(settings.advisor_disclosure_profile),
+        # Same VT port as the executor: the planner reserves the configured
+        # file-report route cost instead of a constant that under-sizes the
+        # proposed envelope.
+        virustotal=(getattr(ports, "virustotal", None) if ports is not None else None),
     )
 
 

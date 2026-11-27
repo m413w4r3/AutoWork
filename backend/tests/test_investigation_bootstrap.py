@@ -70,6 +70,7 @@ from cti_app.application.investigation_state import (
 from cti_app.application.investigation_tools import (
     InMemoryToolRegistry,
     RegistryToolDispatcher,
+    ToolResult,
 )
 from cti_app.application.investigation_vt_tools import (
     register_virustotal_tools,
@@ -97,6 +98,7 @@ from cti_app.domain.investigation import (
     BudgetDimension,
     DisclosureBounds,
     EvidenceKind,
+    FrameworkPreSubmissionProof,
     InvestigationAgenda,
     InvestigationBudget,
     InvestigationEnvelope,
@@ -105,6 +107,7 @@ from cti_app.domain.investigation import (
     SampleOrigin,
     SampleQualification,
     TLPLevel,
+    ToolInvocation,
     ToolInvocationStatus,
     tool_operation_key,
 )
@@ -806,6 +809,7 @@ def _harness(
     downloads: int = 10,
     capabilities: BootstrapVtCapabilities | None = None,
     sample_bytes: bytes = _SAMPLE_BYTES,
+    vt_port: _BootstrapVtPort | None = None,
     now: datetime = _FIXED_NOW,
 ) -> _Harness:
     selected_specs = (
@@ -894,7 +898,7 @@ def _harness(
     )
 
     artifact_store = _FakeArtifactStore()
-    vt = _BootstrapVtPort(sample_bytes)
+    vt = vt_port or _BootstrapVtPort(sample_bytes)
     archive = FakeVirusTotalObservationService()
     recorder = ProductionEvidenceRecorder(artifact_store, db.evidence)
     vt_capabilities = VirusTotalCapabilities(
@@ -973,6 +977,7 @@ def _harness(
         artifact_store=artifact_store,
         capabilities=caps,
         clock=lambda: now,
+        virustotal=vt,
     )
     vt.report = _file_report(
         next(spec.value for spec in selected_specs if spec.indicator_type == "sha256")
@@ -1917,3 +1922,172 @@ async def test_b14_planned_coverage_exposes_capability_and_route_limits() -> Non
         (entry.kind, entry.target) for entry in empty_plan.coverage
     }
     assert empty_plan.operations == ()
+
+
+class _FileReportRouteCostPort(_BootstrapVtPort):
+    """Fake VT port exposing the configured file-report route length.
+
+    The real ``VirusTotalHttpAdapter.maximum_file_report_requests`` returns the
+    number of configured route steps; the dispatcher then adds one passive-read
+    retry unit.  Exposing the same method lets the test prove the planner and
+    the executor derive the same reservation for ``vt.file_report``.
+    """
+
+    def __init__(self, sample_bytes: bytes, route_steps: int = 3) -> None:
+        super().__init__(sample_bytes)
+        self.route_steps = route_steps
+
+    def maximum_file_report_requests(self) -> int:
+        return self.route_steps
+
+
+@pytest.mark.asyncio
+async def test_b15_file_report_plan_cost_matches_the_reserved_route_cost() -> None:
+    # Production shape: three configured file-report route steps plus the one
+    # bounded passive-read retry => four VT units, while the old planning
+    # constant stayed at two.
+    harness = _harness(vt_port=_FileReportRouteCostPort(_SAMPLE_BYTES, route_steps=3))
+    plan = await harness.bootstrap.plan(harness.investigation.id)
+    report = next(item for item in plan.operations if item.tool_name == "vt.file_report")
+    assert report.reserved_vt_units == 4
+
+    snapshot = await harness.run(idempotency_key="route-cost-batch")
+    assert snapshot.plan_state is BootstrapPlanState.READY
+    invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
+    reserved = next(item for item in invocations if item.tool_name == "vt.file_report")
+    assert reserved.reserved_budget[BudgetDimension.VT_UNITS] == report.reserved_vt_units
+    assert reserved.reserved_budget[BudgetDimension.TOOL_SECONDS] == 120
+    envelope = harness.db.envelopes[harness.investigation.id]
+    reservation = next(
+        item
+        for item in envelope.budget.reservations
+        if item.operation_key == reserved.operation_key
+    )
+    assert reservation.amounts[BudgetDimension.VT_UNITS] == report.reserved_vt_units
+    assert reservation.amounts[BudgetDimension.TOOL_SECONDS] == 120
+
+    # GET plan must not raise on the reservation the batch just persisted.
+    replanned = await harness.bootstrap.plan(harness.investigation.id)
+    assert replanned.state is BootstrapPlanState.READY
+    assert harness.vt.calls["file_report"] == 1
+
+
+@pytest.mark.asyncio
+async def test_b16_plan_reuses_a_persisted_reservation_with_a_different_cost() -> None:
+    # A batch journaled 4 units for the file report; a later route change makes
+    # the planner derive 2 for the same operation key (the production defect
+    # was the same mismatch via the old constant).  Planning must reuse the
+    # canonical accounting instead of raising a reservation conflict.
+    port = _FileReportRouteCostPort(_SAMPLE_BYTES, route_steps=3)
+    harness = _harness(vt_port=port)
+    await harness.run(idempotency_key="route-cost-drift")
+    port.route_steps = 1
+
+    plan = await harness.bootstrap.plan(harness.investigation.id)
+    report = next(item for item in plan.operations if item.tool_name == "vt.file_report")
+    assert report.status is ToolInvocationStatus.PENDING
+    assert harness.vt.calls["file_report"] == 1
+
+
+class _FirstCallLocalRefusal:
+    """Refuse the first operation locally, then delegate to the real executor."""
+
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+        self.calls = 0
+        self.first_operation_key: str | None = None
+
+    async def execute_tool_call(self, **kwargs: Any) -> Any:
+        self.calls += 1
+        if self.calls == 1:
+            self.first_operation_key = kwargs["operation_key"]
+            invocation = ToolInvocation(
+                investigation_id=kwargs["investigation"].id,
+                operation_key=kwargs["operation_key"],
+                tool_name=kwargs["tool_name"],
+                schema_version=kwargs["schema_version"],
+                normalized_parameters=kwargs["arguments"],
+                purpose=kwargs["purpose"],
+            )
+            return (
+                invocation,
+                ToolResult(
+                    status=ToolInvocationStatus.POLICY_DENIED,
+                    message="The source references no longer match the request.",
+                    output={
+                        "reason": "source_references_mismatch",
+                        "error_code": "source_references_mismatch",
+                    },
+                    error_code="source_references_mismatch",
+                    framework_pre_submission_proof=(
+                        FrameworkPreSubmissionProof.EXTERNAL_EFFECT_PRE_SEND_REFUSAL
+                    ),
+                ),
+                (),
+                True,
+            )
+        return await self.executor.execute_tool_call(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_b17_local_refusal_of_one_operation_does_not_stop_the_batch() -> None:
+    harness = _harness()
+    refusing = _FirstCallLocalRefusal(harness.executor)
+
+    snapshot = await harness.run(executor=refusing, idempotency_key="local-refusal")
+
+    assert refusing.calls >= 2
+    # The second planned operation (behaviour, after the refused file report)
+    # still ran against the fake port.
+    assert harness.vt.calls["behaviours"] == 1
+    assert snapshot.limits.stopped_reason is None
+    refused = next(
+        operation
+        for ioc in snapshot.iocs
+        for operation in ioc.operations
+        if operation.operation_key == refusing.first_operation_key
+    )
+    assert refused.status is ToolInvocationStatus.POLICY_DENIED
+    assert refused.error_code == "source_references_mismatch"
+    assert refused.reason is BootstrapReason.POLICY_DENIED
+    assert not any(
+        operation.reason is BootstrapReason.STOPPED
+        for ioc in snapshot.iocs
+        for operation in ioc.operations
+    )
+
+
+@pytest.mark.asyncio
+async def test_b18_envelope_revocation_still_stops_the_whole_batch() -> None:
+    harness = _harness()
+    real = harness.executor
+
+    class _RevokingExecutor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute_tool_call(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            result = await real.execute_tool_call(**kwargs)
+            harness.set_envelope(None)
+            return result
+
+    revoking = _RevokingExecutor()
+    snapshot = await harness.run(executor=revoking, idempotency_key="revoked-batch")
+
+    assert revoking.calls == 1
+    assert snapshot.limits.stopped_reason is BootstrapReason.POLICY_DENIED
+    assert harness.vt.calls["file_report"] == 1
+    assert harness.vt.calls["behaviours"] == 0
+    denied = [
+        operation
+        for ioc in snapshot.iocs
+        for operation in ioc.operations
+        if operation.status is ToolInvocationStatus.POLICY_DENIED
+    ]
+    assert denied and all(item.error_code == "envelope_revoked" for item in denied)
+    assert any(
+        operation.reason is BootstrapReason.STOPPED
+        for ioc in snapshot.iocs
+        for operation in ioc.operations
+    )

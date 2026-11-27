@@ -65,6 +65,7 @@ from cti_app.application.persistence import (
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_routing import get_adopted_production_routing_decision
 from cti_app.application.research_context_builder import ArticleSnapshot, ArticleSnapshotPort
+from cti_app.application.virustotal import VirusTotalPort
 from cti_app.application.workspace_agent import WorkspaceBindingV1
 from cti_app.config import VIRUSTOTAL_DOWNLOAD_REQUIRED_CDN_HOST, Settings
 from cti_app.domain.entities import Sample, SampleState
@@ -72,6 +73,7 @@ from cti_app.domain.investigation import (
     BudgetDimension,
     BudgetExceeded,
     EvidenceKind,
+    FrameworkPreSubmissionProof,
     InvestigationBudget,
     InvestigationEnvelope,
     SampleAssociation,
@@ -133,6 +135,23 @@ _RELATIONSHIP_UNITS = 4
 _BEHAVIOUR_UNITS = 4
 _DOWNLOAD_UNITS = 1
 _DEFAULT_TOOL_SECONDS = 120
+
+# Framework-attested refusals that invalidate the whole envelope, not one IOC:
+# revoked/reduced authority, an admission CAS conflict, a changed reservation,
+# a rejected budget, and a provider/disclosure authorization refusal.  A
+# per-operation refusal (e.g. ``source_references_mismatch``) is *not* in this
+# set: it is recorded on that operation and the batch continues.
+_ENVELOPE_SCOPE_REFUSALS = frozenset(
+    {
+        FrameworkPreSubmissionProof.BUDGET_REJECTED,
+        FrameworkPreSubmissionProof.DISCLOSURE_REVOKED,
+        FrameworkPreSubmissionProof.ENVELOPE_ADMISSION_CONFLICT,
+        FrameworkPreSubmissionProof.ENVELOPE_REVOKED,
+        FrameworkPreSubmissionProof.INVESTIGATION_MISSING,
+        FrameworkPreSubmissionProof.POLICY_REJECTED,
+        FrameworkPreSubmissionProof.RESERVATION_CHANGED,
+    }
+)
 
 # Bounded default relationships per object type, all inside the domain
 # allowlists verified at import time.  A bootstrap plan is a starting point,
@@ -725,6 +744,7 @@ class InvestigationBootstrapService:
         capabilities: BootstrapVtCapabilities,
         clock: Callable[[], datetime] | None = None,
         disclosure_policy: AdvisorDisclosurePolicy | None = None,
+        virustotal: VirusTotalPort | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._article_snapshots = article_snapshots
@@ -732,6 +752,7 @@ class InvestigationBootstrapService:
         self._capabilities = capabilities
         self._clock = clock or (lambda: datetime.now(UTC))
         self._disclosure_policy = disclosure_policy
+        self._virustotal = virustotal
 
     # ------------------------------------------------------------------ reads
 
@@ -1379,7 +1400,7 @@ class InvestigationBootstrapService:
                         ioc,
                         "vt.file_report",
                         {"file_hash": ioc.value},
-                        reserved_vt_units=_FILE_REPORT_UNITS,
+                        reserved_vt_units=self._file_report_units(),
                         limitations=(
                             "Le rapport fichier est un instantané daté ; vérifier les dates "
                             "d'analyse et de modification.",
@@ -1509,6 +1530,27 @@ class InvestigationBootstrapService:
             limitations=limitations,
         )
 
+    def _file_report_units(self) -> int:
+        """Mirror the dispatcher's reservation for one ``vt.file_report`` call.
+
+        The registered adapter reserves one unit per configured file-report
+        route step plus one bounded passive-read retry
+        (``_VirusTotalAdapter.reservation_cost``).  A planning constant cannot
+        know a deployment's fallback routes, so read the same VT port the
+        executor uses when it exposes ``maximum_file_report_requests``; keep
+        the historical two-unit estimate when it does not (offline fake ports,
+        no configured VT port).
+        """
+        maximum = getattr(self._virustotal, "maximum_file_report_requests", None)
+        if not callable(maximum):
+            return _FILE_REPORT_UNITS
+        try:
+            route_steps = int(maximum())
+        except Exception:
+            # Cost introspection must never turn a read-only plan into a 500.
+            return _FILE_REPORT_UNITS
+        return max(1, route_steps) + 1
+
     def _authorize(
         self,
         operation: BootstrapPlannedOperationV1,
@@ -1536,6 +1578,15 @@ class InvestigationBootstrapService:
                 operation,
                 ToolInvocationStatus.POLICY_DENIED,
                 BootstrapReason.ACQUISITION_NOT_ALLOWED,
+            )
+        # A previous execution already journaled this operation key and its
+        # reservation.  Re-reserving the same key with a recomputed amount
+        # would raise (``reserve`` refuses a changed amount), and the canonical
+        # reservation already counts against the budget; keep the operation
+        # pending so the idempotent dispatcher replays or re-checks it.
+        if any(item.operation_key == operation.operation_key for item in simulated.reservations):
+            return operation.model_copy(
+                update={"status": ToolInvocationStatus.PENDING, "reason": BootstrapReason.PENDING}
             )
         amounts: dict[BudgetDimension, int] = {
             BudgetDimension.VT_UNITS: operation.reserved_vt_units,
@@ -1784,7 +1835,14 @@ class InvestigationBootstrapService:
                 stopped_reason = BootstrapReason.QUOTA
             elif raw_reason == "provider_authorization_refused":
                 stopped_reason = BootstrapReason.PROVIDER_DENIED
-            elif outcome.status is ToolInvocationStatus.POLICY_DENIED:
+            elif (
+                outcome.status is ToolInvocationStatus.POLICY_DENIED
+                and result.framework_pre_submission_proof in _ENVELOPE_SCOPE_REFUSALS
+            ):
+                # Only an envelope-wide refusal (revocation, admission CAS
+                # conflict, provider/disclosure authorization, budget) stops
+                # the remaining operations.  A local refusal of one IOC is
+                # already recorded on its own outcome and does not.
                 stopped_reason = BootstrapReason.POLICY_DENIED
         return tuple(outcomes), stopped_reason
 
