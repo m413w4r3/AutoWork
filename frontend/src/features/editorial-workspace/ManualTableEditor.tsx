@@ -2,6 +2,7 @@ import type { Ref } from "react";
 
 import type { EditorialEvidenceReference } from "../../api/editorialWorkspace";
 import {
+  MIN_TABLE_DATA_ROWS,
   ManualTablePreview,
   type TableColumnDraft,
   type TableRowDraft,
@@ -110,6 +111,16 @@ export function ManualTableEditor({
             </button>
           </div>
         ))}
+        {rows.length < MIN_TABLE_DATA_ROWS ? (
+          <p
+            id="manual-table-minimum-rows"
+            className="editorial-visual-insertion__row-reason"
+            role="note"
+            aria-live="polite"
+          >
+            Un tableau doit contenir au moins 2 lignes de données.
+          </p>
+        ) : null}
         <button
           className="button button--secondary"
           type="button"

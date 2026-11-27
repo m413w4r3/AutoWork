@@ -7,6 +7,8 @@ export interface TableRowDraft {
   evidenceIdentities: string[];
 }
 
+export const MIN_TABLE_DATA_ROWS = 2;
+
 interface ManualTablePreviewProps {
   title: string;
   caption: string;

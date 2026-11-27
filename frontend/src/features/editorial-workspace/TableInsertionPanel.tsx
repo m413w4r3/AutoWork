@@ -10,7 +10,11 @@ import {
 import { EditorialProposalCard } from "./EditorialProposalCard";
 import { admittedEvidence } from "./insertionEvidence";
 import { ManualTableEditor } from "./ManualTableEditor";
-import type { TableColumnDraft, TableRowDraft } from "./ManualTablePreview";
+import {
+  MIN_TABLE_DATA_ROWS,
+  type TableColumnDraft,
+  type TableRowDraft,
+} from "./ManualTablePreview";
 
 const DEFAULT_INSTRUCTION =
   "Créer un tableau à partir des informations de ce passage et de ses preuves associées.";
@@ -160,7 +164,7 @@ export function TableInsertionPanel({
     instruction.trim().length > 0 &&
     columns.length >= 2 &&
     columns.every((column) => column.label.trim().length > 0) &&
-    rows.length > 0 &&
+    rows.length >= MIN_TABLE_DATA_ROWS &&
     rows.every(
       (row) =>
         row.cells.length === columns.length &&
@@ -314,6 +318,11 @@ export function TableInsertionPanel({
         className="button editorial-visual-insertion__propose"
         type="button"
         disabled={!canCreateTable || !validTable || proposalMutation.isPending}
+        aria-describedby={
+          rows.length < MIN_TABLE_DATA_ROWS
+            ? "manual-table-minimum-rows"
+            : undefined
+        }
         onClick={() => {
           if (!canCreateTable) return;
           setProposalId(null);

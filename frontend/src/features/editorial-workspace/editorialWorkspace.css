@@ -2322,6 +2322,12 @@ main:has(> .editorial-route-state) > .app-header {
   font-size: 0.78rem;
 }
 
+.editorial-visual-insertion__row-reason {
+  margin: 0;
+  color: var(--editorial-muted);
+  font-size: 0.82rem;
+}
+
 .editorial-visual-insertion__proposal {
   min-width: 0;
   padding-top: 0.25rem;

@@ -14,6 +14,8 @@ export const EDITORIAL_REFUSAL_MESSAGES = {
     "Les preuves admises ne contiennent pas assez de données quantitatives pour construire un graphique. Un tableau descriptif peut être proposé.",
   bar_chart_value_not_evidenced:
     "Une valeur du graphique n’est pas étayée par un enregistrement de preuve admis. Aucun graphique quantitatif ne peut être proposé.",
+  table_shape_invalid:
+    "Le tableau doit comporter au moins 2 lignes de données et chaque ligne doit avoir autant de cellules que d’en-têtes.",
   editorial_figure_not_eligible:
     "Cette figure archivée ne peut pas être intégrée.",
   editorial_figure_not_changed:
