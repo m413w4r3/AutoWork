@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -24,6 +25,7 @@ from cti_app.domain.editorial_proposal import (
 )
 from cti_app.domain.editorial_workspace import EditorialWorkspaceError
 from cti_app.domain.production_editorial_revision import TargetedEditorialRevisionOperation
+from cti_app.domain.production_synthesis import EvidenceKind, evidence_ref_sort_key
 from tests.test_editorial_proposal_adoption import _fixture as _adoption_fixture
 from tests.test_editorial_proposal_preparation import (
     _install_paragraph_proposal_context,
@@ -32,6 +34,16 @@ from tests.test_editorial_proposal_preparation import (
 )
 
 _FULLWIDTH_CVE = "ＣＶＥ－２０２４－１２３４"  # noqa: RUF001
+
+
+def _selected_ip_evidence_ref(context):
+    from cti_app.domain.production_synthesis import extraction_evidence_elements
+
+    return next(
+        reference
+        for reference, payload in extraction_evidence_elements(context.extraction)
+        if reference.kind is EvidenceKind.FACT and payload.get("value") == "203.0.113.17"
+    )
 
 
 @pytest.mark.asyncio
@@ -337,6 +349,34 @@ async def test_manual_idempotency_hashes_the_exact_received_text() -> None:
     assert getattr(error.value, "code", None) == "proposal_idempotency_conflict"
 
 
+def test_manual_request_hash_preserves_legacy_identity_when_no_refs_are_selected() -> None:
+    from cti_app.application.editorial_proposals import _manual_request_sha256
+
+    subject_id, snapshot_id, occurrence_id = uuid4(), uuid4(), uuid4()
+    text = "[Synthetic actor] Manual report"
+    legacy_identity = {
+        "subject_id": str(subject_id),
+        "snapshot_id": str(snapshot_id),
+        "occurrence_id": str(occurrence_id),
+        "operation": TargetedEditorialRevisionOperation.REWRITE_TITLE.value,
+        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    }
+    legacy_hash = hashlib.sha256(
+        json.dumps(legacy_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    assert (
+        _manual_request_sha256(
+            subject_id=subject_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            operation=TargetedEditorialRevisionOperation.REWRITE_TITLE,
+            text=text,
+        )
+        == legacy_hash
+    )
+
+
 @pytest.mark.asyncio
 async def test_manual_edit_makes_zero_gateway_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     class Gateway:
@@ -542,6 +582,86 @@ async def test_manual_route_returns_unsupported_literals_only_for_grounding_refu
     else:
         assert "details" not in detail
     assert private_evidence_text not in response.text
+
+
+@pytest.mark.asyncio
+async def test_manual_route_translates_selected_refs_to_canonical_domain_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, occurrence_id, snapshot_id = uuid4(), uuid4(), uuid4()
+    source_document_id = uuid4()
+    selected_ref = {
+        "source_document_id": str(source_document_id),
+        "kind": "indicator",
+        "evidence_key": "a" * 64,
+    }
+    proposal = SimpleNamespace(id=uuid4(), patch_sha256="b" * 64, state_version=1)
+    captured: list[object] = []
+    artifact_id, impact_id = uuid4(), uuid4()
+
+    class ProposalService:
+        async def prepare_manual_patch(self, **kwargs):
+            captured.append(kwargs["patch"].typed_patch.evidence_refs)
+            return proposal
+
+    class AdoptionService:
+        async def adopt(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                proposal=proposal,
+                artifact=SimpleNamespace(id=artifact_id, version=2),
+                snapshot=SimpleNamespace(snapshot_id=snapshot_id),
+                impact=SimpleNamespace(impact_id=impact_id, state=SimpleNamespace(value="ready")),
+            )
+
+    async def actor_id(_request):
+        return uuid4()
+
+    async def no_purge(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
+    monkeypatch.setattr(editorial_workspace_api, "_thread_actor_id", actor_id)
+    monkeypatch.setattr(
+        editorial_workspace_api, "_manual_proposal_service", lambda _request: ProposalService()
+    )
+    monkeypatch.setattr(
+        editorial_workspace_api, "_proposal_adoption_service", lambda _request: AdoptionService()
+    )
+    monkeypatch.setattr(editorial_workspace_api, "_purge_decided_server_draft", no_purge)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/manual-edit",
+            "headers": [],
+            "query_string": b"",
+            "server": ("editorial.test", 80),
+            "client": ("test", 1),
+            "app": FastAPI(),
+        }
+    )
+    payload = editorial_workspace_api.EditorialManualEditRequest(
+        snapshot_id=snapshot_id,
+        operation="rewrite_paragraph",
+        text="A manually revised paragraph.",
+        evidence_refs=[selected_ref],
+    )
+
+    result = await editorial_workspace_api.manually_edit_editorial_block(
+        subject_id,
+        occurrence_id,
+        request,
+        payload,
+        "manual-client-key-api-01",
+    )
+
+    assert result.state == "accepted"
+    assert len(captured) == 1
+    assert len(captured[0]) == 1
+    reference = captured[0][0]
+    assert reference.source_document_id == source_document_id
+    assert reference.kind is EvidenceKind.INDICATOR
+    assert reference.evidence_key == "a" * 64
 
 
 @pytest.mark.asyncio
@@ -833,6 +953,232 @@ async def test_manual_paragraph_rewrite_keeps_admitted_evidence_and_uses_shared_
     assert proposal.evidence_refs[0]["evidence_key"]
     assert evidence_handle
     assert setup.repository.model_runs == []
+
+
+@pytest.mark.asyncio
+async def test_manual_paragraph_rewrite_rejects_literal_supported_only_outside_target_refs() -> (
+    None
+):
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    with pytest.raises(EditorialProposalApplicationError) as error:
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-unselected-01",
+            patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    text="The report identifies 203.0.113.17 as infrastructure.",
+                )
+            ),
+        )
+
+    assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert setup.repository.records == []
+    assert setup.blob_bytes == {}
+
+
+@pytest.mark.asyncio
+async def test_manual_paragraph_rewrite_accepts_selected_subject_evidence_and_persists_union() -> (
+    None
+):
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+    selected_ref = _selected_ip_evidence_ref(paragraph_context)
+    assert selected_ref not in paragraph_context.evidence_refs
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    proposal = await setup.service.prepare_manual_patch(
+        subject_id=setup.subject_id,
+        snapshot_id=preparation.snapshot_id,
+        occurrence_id=setup.occurrence_id,
+        actor_id=setup.actor_id,
+        idempotency_key="manual-client-key-selected-01",
+        patch=ManualPatch(
+            typed_patch=ManualTextPatch(
+                operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                text="The report identifies 203.0.113.17 as infrastructure.",
+                evidence_refs=(selected_ref,),
+            )
+        ),
+    )
+
+    expected_refs = tuple(
+        {
+            "source_document_id": str(reference.source_document_id),
+            "kind": reference.kind.value,
+            "evidence_key": reference.evidence_key,
+        }
+        for reference in sorted(
+            set(paragraph_context.evidence_refs) | {selected_ref}, key=evidence_ref_sort_key
+        )
+    )
+    assert proposal.state.value == "proposed"
+    assert proposal.evidence_refs == expected_refs
+    assert proposal.patch_sha256 is not None
+    stored_patch = json.loads(setup.blob_bytes[proposal.patch_sha256])
+    assert stored_patch["evidence_refs"] == list(expected_refs)
+
+
+@pytest.mark.asyncio
+async def test_manual_paragraph_rewrite_attaches_selected_ref_without_grounding_a_literal() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+    selected_ref = _selected_ip_evidence_ref(paragraph_context)
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    proposal = await setup.service.prepare_manual_patch(
+        subject_id=setup.subject_id,
+        snapshot_id=preparation.snapshot_id,
+        occurrence_id=setup.occurrence_id,
+        actor_id=setup.actor_id,
+        idempotency_key="manual-client-key-irrelevant-01",
+        patch=ManualPatch(
+            typed_patch=ManualTextPatch(
+                operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                text="FooRAT appears in the report, as documented.",
+                evidence_refs=(selected_ref,),
+            )
+        ),
+    )
+
+    assert proposal.state.value == "proposed"
+    assert {item["evidence_key"] for item in proposal.evidence_refs} == {
+        reference.evidence_key for reference in (*paragraph_context.evidence_refs, selected_ref)
+    }
+
+
+@pytest.mark.asyncio
+async def test_manual_paragraph_rewrite_rejects_reference_outside_current_evidence_pool() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+    from cti_app.domain.production_synthesis import ExtractionEvidenceRefV1
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    unknown_ref = ExtractionEvidenceRefV1(
+        source_document_id=uuid4(),
+        kind=EvidenceKind.FACT,
+        evidence_key="f" * 64,
+    )
+    with pytest.raises(EditorialProposalApplicationError) as error:
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-unknown-01",
+            patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    text="The report discusses FooRAT.",
+                    evidence_refs=(unknown_ref,),
+                )
+            ),
+        )
+
+    assert error.value.code == "manual_edit_evidence_not_admitted"
+    assert setup.repository.records == []
+    assert setup.blob_bytes == {}
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_with_changed_evidence_refs_conflicts_instead_of_aliasing() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+    selected_ref = _selected_ip_evidence_ref(paragraph_context)
+    existing_ref = paragraph_context.evidence_refs[0]
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+
+    def patch(reference):
+        return ManualPatch(
+            typed_patch=ManualTextPatch(
+                operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                text="The report identifies 203.0.113.17 as infrastructure.",
+                evidence_refs=(reference,),
+            )
+        )
+
+    await setup.service.prepare_manual_patch(
+        subject_id=setup.subject_id,
+        snapshot_id=preparation.snapshot_id,
+        occurrence_id=setup.occurrence_id,
+        actor_id=setup.actor_id,
+        idempotency_key="manual-client-key-changed-01",
+        patch=patch(selected_ref),
+    )
+    with pytest.raises(EditorialProposalConflict) as error:
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-changed-01",
+            patch=patch(existing_ref),
+        )
+
+    assert error.value.code == "proposal_idempotency_conflict"
+    assert len(setup.repository.records) == 1
 
 
 @pytest.mark.asyncio

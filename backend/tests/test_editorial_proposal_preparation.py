@@ -602,6 +602,7 @@ def _install_paragraph_proposal_context(setup):
     from cti_app.domain.production import ProductionArtifact, ProductionArtifactStage
     from cti_app.domain.production_synthesis import (
         SYNTHESIS_POLICY_VERSION,
+        EvidenceKind,
         extraction_evidence_elements,
     )
     from tests.test_production_synthesis_application import (
@@ -614,14 +615,22 @@ def _install_paragraph_proposal_context(setup):
     base = setup.preparation()
     source_id = uuid4()
     fact = make_fact(source_id, "FooRAT")
+    ip_fact = replace(
+        make_fact(source_id, "203.0.113.17"),
+        evidence_quote="The report identifies 203.0.113.17 as infrastructure.",
+    )
     extraction = make_extraction(
         setup.subject_id,
-        (make_source(source_id, facts=(fact,)),),
+        (make_source(source_id, facts=(fact, ip_fact)),),
     )
     snapshot = make_snapshot(setup.subject_id)
     extraction = replace(extraction, production_input_hash=snapshot.input_hash)
     evidence_pack = build_synthesis_evidence_pack(snapshot, extraction)
-    evidence_ref, _payload = extraction_evidence_elements(extraction)[0]
+    evidence_ref, _payload = next(
+        item
+        for item in extraction_evidence_elements(extraction)
+        if item[0].kind is EvidenceKind.FACT
+    )
     evidence_handle = evidence_pack.handle_for(evidence_ref)
     assert evidence_handle is not None
 
