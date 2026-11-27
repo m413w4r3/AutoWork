@@ -1,4 +1,5 @@
 import type { EditorialThreadTimelineEvent } from "../../api/editorialWorkspace";
+import { editorialThreadRefusalMessage } from "../../api/editorialRefusalCopy";
 
 const eventLabels: Record<EditorialThreadTimelineEvent["kind"], string> = {
   user_message: "Message",
@@ -36,7 +37,13 @@ export function EditorialConversationTimeline({
             <h4>
               {eventLabels[event.kind]} <span>· {event.sequence}</span>
             </h4>
-            {event.body ? <p>{event.body}</p> : null}
+            {event.body ? (
+              <p>
+                {event.kind === "refused"
+                  ? editorialThreadRefusalMessage(event.body)
+                  : event.body}
+              </p>
+            ) : null}
           </article>
         </li>
       ))}

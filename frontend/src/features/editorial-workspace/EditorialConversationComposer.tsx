@@ -4,6 +4,8 @@ interface EditorialConversationComposerProps {
   draft: string;
   active: boolean;
   canPropose: boolean;
+  canAnnotateFigure?: boolean;
+  includeImage?: boolean;
   controlsLocked: boolean;
   hasQueryError: boolean;
   sendPending: boolean;
@@ -15,8 +17,13 @@ interface EditorialConversationComposerProps {
   composerRef: RefObject<HTMLTextAreaElement | null>;
   onDraftChange: (value: string) => void;
   onSuggestion: (value: string) => void;
+  onRequestImageAnnotation?: () => void;
+  onIncludeImageChange?: (includeImage: boolean) => void;
   onSubmit: (kind: "message" | "propose") => void;
 }
+
+export const FIGURE_IMAGE_ANNOTATION_PROMPT =
+  "Observe l’image de cette figure et propose une légende descriptive et factuelle, en t’appuyant uniquement sur le contexte archivé. N’invente rien qui ne soit visible ou étayé.";
 
 const suggestions = [
   {
@@ -55,6 +62,8 @@ export function EditorialConversationComposer({
   draft,
   active,
   canPropose,
+  canAnnotateFigure = false,
+  includeImage = false,
   controlsLocked,
   hasQueryError,
   sendPending,
@@ -66,6 +75,8 @@ export function EditorialConversationComposer({
   composerRef,
   onDraftChange,
   onSuggestion,
+  onRequestImageAnnotation,
+  onIncludeImageChange,
   onSubmit,
 }: EditorialConversationComposerProps) {
   const locked = controlsLocked || active || sendPending;
@@ -91,6 +102,38 @@ export function EditorialConversationComposer({
   return (
     <form className="editorial-conversation__composer" onSubmit={handleSubmit}>
       <label htmlFor="editorial-message-composer">Votre message à Bridge</label>
+      {canAnnotateFigure ? (
+        <div
+          className="visual-instruction-chips editorial-conversation__image-annotation"
+          role="group"
+          aria-label="Annotation de l’image de la figure"
+        >
+          <div className="visual-instruction-chips__list">
+            <button
+              type="button"
+              disabled={locked || hasQueryError}
+              onClick={onRequestImageAnnotation}
+            >
+              Demander au Bridge d’annoter l’image
+            </button>
+          </div>
+          <label className="editorial-conversation__image-attachment">
+            <input
+              type="checkbox"
+              checked={includeImage}
+              disabled={locked}
+              onChange={(event) =>
+                onIncludeImageChange?.(event.currentTarget.checked)
+              }
+            />
+            Joindre l’image à Bridge
+          </label>
+          <p className="visual-instruction-chips__help">
+            L’image archivée de cette figure sera transmise à Bridge si la
+            politique de diffusion le permet.
+          </p>
+        </div>
+      ) : null}
       <textarea
         ref={composerRef}
         id="editorial-message-composer"

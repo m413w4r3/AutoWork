@@ -375,6 +375,12 @@ export interface EditorialThreadSendResult {
   generation: EditorialThreadSendGeneration;
 }
 
+export interface EditorialThreadEntryPayload {
+  kind: "message" | "propose";
+  text: string;
+  include_image?: boolean;
+}
+
 export interface EditorialThreadBinding {
   subject_id: string;
   production_run_id: string;
@@ -1049,7 +1055,6 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Cette clé est déjà associée à une autre décision. Actualisez l’atelier, puis réessayez.",
   propose_not_enabled: "La proposition n’est pas encore activée.",
   editorial_thread_busy: "Une réponse est déjà en cours pour ce paragraphe.",
-  external_llm_blocked: "La politique interdit l’envoi externe de ce contenu.",
   bridge_unavailable:
     "Le Bridge est indisponible. Actualisez avant de continuer.",
   reconciliation_required:
@@ -1450,11 +1455,15 @@ export async function getEditorialThread(
 export async function sendEditorialThreadMessage(
   subjectId: string,
   occurrenceId: string,
-  text: string,
-  kind: "message" | "propose" = "message",
+  payload: EditorialThreadEntryPayload,
 ): Promise<EditorialThreadSendResult> {
   const idempotencyKey = crypto.randomUUID();
   const url = `/api/subjects/${encodeURIComponent(subjectId)}/editor/threads/${encodeURIComponent(occurrenceId)}/entries`;
+  const requestPayload: EditorialThreadEntryPayload = {
+    kind: payload.kind,
+    text: payload.text,
+  };
+  if (payload.include_image === true) requestPayload.include_image = true;
   let transportAttempt = 0;
   while (true) {
     try {
@@ -1464,7 +1473,7 @@ export async function sendEditorialThreadMessage(
           "Content-Type": "application/json",
           "Idempotency-Key": idempotencyKey,
         },
-        body: JSON.stringify({ kind, text }),
+        body: JSON.stringify(requestPayload),
       });
       if (!response.ok) throw await adaptApiError(response);
       return (await response.json()) as EditorialThreadSendResult;

@@ -4794,6 +4794,27 @@ button.editorial-visuals__target:focus-visible {
   cursor: not-allowed;
 }
 
+.editorial-conversation__image-annotation {
+  display: grid;
+  justify-items: start;
+  gap: 0.4rem;
+}
+
+.editorial-conversation__image-attachment {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--editorial-ink);
+  font-size: 0.85rem;
+}
+
+.editorial-conversation__image-attachment input {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--editorial-brand);
+}
+
 .visual-proposal-diff {
   margin: 0.6rem 0;
 }

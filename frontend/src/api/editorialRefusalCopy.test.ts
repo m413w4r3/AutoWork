@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   EDITORIAL_REFUSAL_FALLBACK,
   editorialRefusalMessage,
+  editorialThreadRefusalMessage,
 } from "./editorialRefusalCopy";
 
 describe("editorialRefusalMessage", () => {
@@ -19,6 +20,40 @@ describe("editorialRefusalMessage", () => {
   it("explains an invalid table shape precisely", () => {
     expect(editorialRefusalMessage("table_shape_invalid")).toBe(
       "Le tableau doit comporter au moins 2 lignes de données et chaque ligne doit avoir autant de cellules que d’en-têtes.",
+    );
+  });
+
+  it("maps image transmission refusals and unsupported targets precisely", () => {
+    expect(editorialRefusalMessage("external_llm_blocked")).toBe(
+      "L’envoi à un modèle externe est interdit pour ce sujet (politique de diffusion ou TLP). L’image n’a pas été transmise.",
+    );
+    expect(editorialRefusalMessage("editorial_image_unavailable")).toBe(
+      "L’image archivée de cette figure n’est pas disponible pour ce tour. Rien n’a été transmis.",
+    );
+    expect(
+      editorialRefusalMessage("editorial_image_attachment_not_allowed"),
+    ).toBe(
+      "L’image ne peut être jointe qu’à une proposition de légende pour une figure intégrée.",
+    );
+  });
+
+  it("translates known thread refusal text and preserves unknown messages", () => {
+    expect(
+      editorialThreadRefusalMessage(
+        "La politique de diffusion ne permet pas d’envoyer ce contenu au Bridge.",
+      ),
+    ).toBe(
+      "L’envoi à un modèle externe est interdit pour ce sujet (politique de diffusion ou TLP). L’image n’a pas été transmise.",
+    );
+    expect(
+      editorialThreadRefusalMessage(
+        "L’image archivée de cette figure n’est pas disponible pour ce tour.",
+      ),
+    ).toBe(
+      "L’image archivée de cette figure n’est pas disponible pour ce tour. Rien n’a été transmis.",
+    );
+    expect(editorialThreadRefusalMessage("Nouveau refus côté serveur.")).toBe(
+      "Nouveau refus côté serveur.",
     );
   });
 
