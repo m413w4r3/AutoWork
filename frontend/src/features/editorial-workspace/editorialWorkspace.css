@@ -598,6 +598,59 @@ main:has(> .editorial-route-state) > .app-header {
   font-size: 0.8rem;
 }
 
+.editorial-inline-editor__refusal {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  border: 1px solid var(--editorial-attention-indicator);
+  border-left: 4px solid var(--editorial-danger);
+  border-radius: 0.45rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-panel);
+}
+
+.editorial-inline-editor__refusal h3,
+.editorial-inline-editor__refusal h4,
+.editorial-inline-editor__refusal p,
+.editorial-inline-editor__refusal ul,
+.editorial-inline-editor__refusal pre {
+  margin: 0;
+}
+
+.editorial-inline-editor__refusal h3 {
+  color: var(--editorial-danger);
+  font-size: 1rem;
+}
+
+.editorial-inline-editor__refusal ul {
+  padding-left: 1.4rem;
+}
+
+.editorial-inline-editor__refusal pre {
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0.75rem;
+  border: 1px solid var(--editorial-control-border);
+  border-radius: 0.35rem;
+  background: var(--editorial-white);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.editorial-inline-editor__refusal mark {
+  border-radius: 0.15rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-outline-selected);
+  box-shadow: 0 0 0 1px var(--editorial-warning);
+}
+
+.editorial-inline-editor__refusal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 .editorial-outline__tree > p {
   color: var(--editorial-muted);
   font-size: 0.875rem;

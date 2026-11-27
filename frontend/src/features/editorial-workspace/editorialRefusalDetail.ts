@@ -1,4 +1,6 @@
 import { EDITORIAL_REFUSAL_MESSAGES } from "../../api/editorialRefusalCopy";
+import { parseEditorialUnsupportedLiterals } from "../../api/editorialWorkspace";
+import type { EditorialProposalOperation } from "../../api/editorialWorkspace";
 
 export interface EditorialProposalDiagnosticProblem {
   code: string;
@@ -514,6 +516,26 @@ export function proposalDiagnosticCodes(
   return [...new Set(codes)];
 }
 
+/** Returns validated unsupported values carried by a text refusal diagnostic. */
+export function unsupportedLiteralDiagnosticValues(
+  diagnostics: Record<string, unknown>,
+): string[] {
+  if (
+    !proposalDiagnosticCodes(diagnostics).includes(
+      "manual_edit_new_fact_unadmitted",
+    )
+  ) {
+    return [];
+  }
+  return [
+    ...new Set(
+      parseEditorialUnsupportedLiterals(diagnostics.unsupported_literals).map(
+        (literal) => literal.value,
+      ),
+    ),
+  ];
+}
+
 function diagnosticContext(diagnostics: Record<string, unknown>): string {
   const context: string[] = [];
   const field = shortDiagnosticValue(diagnostics.field);
@@ -665,6 +687,7 @@ function barChartDiagnosticText(
  */
 export function explainProposalDiagnostics(
   diagnostics: Record<string, unknown>,
+  operation?: EditorialProposalOperation,
 ): EditorialProposalDiagnosticExplanation {
   const codes = proposalDiagnosticCodes(diagnostics);
   const uniqueCodes = [...new Set(codes)];
@@ -704,17 +727,31 @@ export function explainProposalDiagnostics(
       : problemCodes;
   const context = diagnosticContext(diagnostics);
   const problems: EditorialProposalDiagnosticProblem[] = [];
+  const textRewrite =
+    operation === "rewrite_title" ||
+    operation === "rewrite_lead" ||
+    operation === "rewrite_paragraph" ||
+    operation === "rewrite_section" ||
+    operation === "rename_section";
 
   for (const code of consideredCodes) {
     const copy = DIAGNOSTIC_COPY[code as keyof typeof DIAGNOSTIC_COPY];
     if (!copy) continue;
+    const textRewriteCopy =
+      code === "manual_edit_new_fact_unadmitted" && textRewrite
+        ? {
+            text: "Une valeur technique de la proposition n’est pas étayée par les preuves admises.",
+            correction:
+              "Retire cette valeur ou appuie-la explicitement sur une preuve admise.",
+          }
+        : copy;
     const chartText = barChartDiagnosticText(code, diagnostics);
     problems.push({
       code,
-      text: chartText ?? `${copy.text}${context}`,
+      text: chartText ?? `${textRewriteCopy.text}${context}`,
       correction: hasStructuredBarChartRefusal
         ? BAR_CHART_REGENERATION_CORRECTION
-        : copy.correction,
+        : textRewriteCopy.correction,
     });
   }
 
