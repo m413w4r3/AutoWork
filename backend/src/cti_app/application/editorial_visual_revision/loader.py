@@ -35,7 +35,7 @@ from cti_app.domain.production import (
     ProductionArtifactStatus,
 )
 from cti_app.domain.production_editorial_enrichment import (
-    EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION,
+    EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION,
     editorial_enrichment_from_json,
 )
 
@@ -252,7 +252,7 @@ class VisualRevisionContextLoader:
             raise VisualRevisionRejected(
                 "proposal_base_stale", {"reason": "base:enrichment_payload"}
             ) from None
-        if base_enrichment.schema_version > EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION:
+        if base_enrichment.schema_version > EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION:
             raise VisualRevisionRejected("proposal_base_stale", {"reason": "base:schema_version"})
         context = VisualRevisionContext(
             base_enrichment=base_enrichment,

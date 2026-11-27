@@ -12,7 +12,7 @@ import pytest
 
 from cti_app.application.editorial_legacy_read_only import publication_read_only_reason
 from cti_app.domain.production_editorial_enrichment import (
-    EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION,
+    EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION,
 )
 from cti_app.domain.publication_document import (
     PublicationDocumentV7,
@@ -237,7 +237,7 @@ def test_unsupported_pinned_editorial_format_remains_read_only(
         enrichment = _make_artifact(
             "editorial_enrichment",
             {
-                "schema_version": EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION + 1,
+                "schema_version": EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION + 1,
                 "tables": [],
                 "diagrams": [],
                 "charts": [],
@@ -889,3 +889,20 @@ def test_accept_resolution_keeps_current_v8_context_editable(
         assert resolution.entry is not None
 
     asyncio.run(exercise())
+
+
+def test_pinned_v12_text_style_enrichment_stays_editable() -> None:
+    from cti_app.application.editorial_legacy_read_only import (
+        pinned_editorial_inputs_read_only_reason,
+    )
+    from cti_app.domain.production_editorial_enrichment import (
+        EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION,
+    )
+
+    assert EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION == 12
+    synthesis = {"schema_version": "1"}
+    from cti_app.domain.production_synthesis import PRODUCTION_SYNTHESIS_SCHEMA_VERSION
+
+    synthesis = {"schema_version": str(PRODUCTION_SYNTHESIS_SCHEMA_VERSION)}
+    assert pinned_editorial_inputs_read_only_reason(synthesis, {"schema_version": 12}) is None
+    assert pinned_editorial_inputs_read_only_reason(synthesis, {"schema_version": 13}) is not None

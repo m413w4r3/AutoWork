@@ -363,10 +363,20 @@ def plan_reorder(
             for item in items
         )
 
+    # A V12 base (text style overrides) must stay V12: lowering it would drop the overrides.
+    keeps_v12 = ctx.base_enrichment.schema_version > EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION
     revised = replace(
         ctx.base_enrichment,
-        schema_version=EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION,
-        enrichment_policy_version=EDITORIAL_ENRICHMENT_V11_POLICY_VERSION,
+        schema_version=(
+            ctx.base_enrichment.schema_version
+            if keeps_v12
+            else EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION
+        ),
+        enrichment_policy_version=(
+            ctx.base_enrichment.enrichment_policy_version
+            if keeps_v12
+            else EDITORIAL_ENRICHMENT_V11_POLICY_VERSION
+        ),
         tables=cast(
             tuple[TableSpecV1, ...],
             ordered(ctx.base_enrichment.tables, EditorialEnrichmentElementKind.TABLE),
