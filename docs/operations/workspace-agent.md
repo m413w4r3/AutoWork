@@ -255,3 +255,17 @@ systemctl --user daemon-reload
 
 Removing the unit and `autowork-workspace` group is optional; verify no other
 consumer uses them first. The workspace tree is never touched by uninstall.
+
+## Short socket directory (agent sessions)
+
+Each agent session binds AF_UNIX sockets under
+`<socket-dir>/sessions/<uuid>/ipc/` (longest: `broker.sock`, 62 bytes of suffix).
+The kernel limits a socket path to 107 bytes, so `<socket-dir>` must stay under
+45 bytes. A longer directory (for example `<checkout>/var/run/workspace-agent`
+under a deep home path) makes every session start fail with the host error
+`secret_unavailable` (HTTP 409), surfaced in the UI as
+`agent_session_secret_delivery_failed`. `scripts/host-agent.sh` therefore defaults
+to `$XDG_RUNTIME_DIR/autowork-workspace`, `ensure-env` writes it as
+`AUTOWORK_WORKSPACE_SOCKET_DIR` (so `docker compose` mounts the same directory),
+and `start` refuses a directory that is too long. After changing it, recreate the
+backend so the bind mount is refreshed.
