@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -58,6 +59,23 @@ class SemanticRole(StrEnum):
     PROTOCOL_FIELD = "protocol_field"
     SOURCE = "source"
     PROOF = "proof"
+
+
+TEXT_STYLE_OVERRIDE_ROLES = frozenset(
+    {
+        SemanticRole.ACTOR,
+        SemanticRole.CAMPAIGN,
+        SemanticRole.MALWARE,
+        SemanticRole.TOOL,
+        SemanticRole.PRODUCT,
+        SemanticRole.PROPER_NAME,
+        SemanticRole.ENGLISH_TERM,
+        SemanticRole.TECHNICAL,
+        SemanticRole.PATH,
+        SemanticRole.COMMAND,
+        SemanticRole.PROTOCOL_FIELD,
+    }
+)
 
 
 # Higher values win when candidate ranges overlap. Ties use longer range,
@@ -143,6 +161,21 @@ def exact_word_occurrences(text: str, term: str) -> tuple[tuple[int, int], ...]:
     return tuple(occurrences)
 
 
+def term_occurrence_spans(text: str, term: str) -> list[tuple[int, int]]:
+    """Return case-sensitive literal substring spans, counting overlaps left to right."""
+    if not text or not term:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        start = text.find(term, start)
+        if start < 0:
+            return spans
+        end = start + len(term)
+        spans.append((start, end))
+        start += 1
+
+
 def semantic_ranges_cover_occurrence(
     start: int,
     end: int,
@@ -176,6 +209,36 @@ class SemanticAnnotationProposalV1:
             raise ValueError("Semantic annotation role is invalid")
         if not isinstance(self.text, str) or not self.text:
             raise ValueError("Semantic annotation text must be non-empty")
+
+
+@dataclass(frozen=True, slots=True)
+class TextStyleOverrideV1:
+    """A persistent exact occurrence style override anchored to one paragraph."""
+
+    paragraph_anchor: str
+    term: str
+    occurrence_index: int
+    role: SemanticRole | None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.paragraph_anchor, str)
+            or _ANCHOR.fullmatch(self.paragraph_anchor) is None
+        ):
+            raise ValueError("Text style override paragraph anchor is invalid")
+        if (
+            not isinstance(self.term, str)
+            or not self.term
+            or len(self.term) > 200
+            or any(unicodedata.category(character) == "Cc" for character in self.term)
+        ):
+            raise ValueError("Text style override term is invalid")
+        if type(self.occurrence_index) is not int or self.occurrence_index < 0:
+            raise ValueError("Text style override occurrence index must be non-negative")
+        if self.role is not None and (
+            not isinstance(self.role, SemanticRole) or self.role not in TEXT_STYLE_OVERRIDE_ROLES
+        ):
+            raise ValueError("Text style override role is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +317,45 @@ def semantic_annotation_proposal_from_json(raw: object) -> SemanticAnnotationPro
     except ValueError as exc:
         raise ValueError("Semantic annotation role is unknown") from exc
     return SemanticAnnotationProposalV1(raw["paragraph_anchor"], role, raw["text"])
+
+
+def text_style_override_to_json(
+    override: TextStyleOverrideV1,
+) -> dict[str, str | int | None]:
+    return {
+        "paragraph_anchor": override.paragraph_anchor,
+        "term": override.term,
+        "occurrence_index": override.occurrence_index,
+        "role": override.role.value if override.role is not None else None,
+    }
+
+
+def text_style_override_from_json(raw: object) -> TextStyleOverrideV1:
+    expected_keys = {"paragraph_anchor", "term", "occurrence_index", "role"}
+    if not isinstance(raw, dict) or set(raw) != expected_keys:
+        raise ValueError("Text style override has missing or extra fields")
+    if (
+        not isinstance(raw["paragraph_anchor"], str)
+        or not isinstance(raw["term"], str)
+        or type(raw["occurrence_index"]) is not int
+    ):
+        raise ValueError("Text style override fields have invalid types")
+    raw_role = raw["role"]
+    if raw_role is None:
+        role = None
+    elif isinstance(raw_role, str):
+        try:
+            role = SemanticRole(raw_role)
+        except ValueError as exc:
+            raise ValueError("Text style override role is unknown") from exc
+    else:
+        raise ValueError("Text style override role must be text or null")
+    return TextStyleOverrideV1(
+        paragraph_anchor=raw["paragraph_anchor"],
+        term=raw["term"],
+        occurrence_index=raw["occurrence_index"],
+        role=role,
+    )
 
 
 def semantic_text_to_json(value: SemanticTextV1) -> dict[str, object]:

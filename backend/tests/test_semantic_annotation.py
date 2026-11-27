@@ -16,6 +16,7 @@ from cti_app.domain.semantic_annotation import (
     SemanticRole,
     semantic_text_from_json,
     semantic_text_to_json,
+    term_occurrence_spans,
 )
 
 
@@ -311,3 +312,18 @@ def test_schema_v1_semantic_annotation_round_trips_without_changing_its_hash() -
 def test_extended_english_lexicon_contains_conservative_cti_phrases() -> None:
     spans = EnglishTermDetector().spans("Le lateral movement suit initial access.")
     assert len(spans) == 2
+
+
+def test_term_occurrence_spans_count_overlaps_case_sensitively_from_left_to_right() -> None:
+    assert term_occurrence_spans("aaaa Aaaa", "aa") == [
+        (0, 2),
+        (1, 3),
+        (2, 4),
+        (6, 8),
+        (7, 9),
+    ]
+    assert term_occurrence_spans("ExampleRAT and ExampleRAT", "ExampleRAT") == [
+        (0, 10),
+        (15, 25),
+    ]
+    assert term_occurrence_spans("ExampleRAT", "examplerat") == []

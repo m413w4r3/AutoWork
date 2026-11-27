@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import replace
 from uuid import UUID, uuid4
 
@@ -22,6 +24,7 @@ from cti_app.domain.production_editorial_enrichment import (
     EDITORIAL_ENRICHMENT_POLICY_VERSION,
     EDITORIAL_ENRICHMENT_SCHEMA_VERSION,
     EDITORIAL_ENRICHMENT_V11_POLICY_VERSION,
+    EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
     DiagramEdgeV1,
     DiagramGroupV1,
     DiagramNodeV1,
@@ -46,6 +49,7 @@ from cti_app.domain.production_editorial_enrichment import (
     TableColumnV1,
     TableRowV1,
     TableSpecV1,
+    TextStyleOverrideV1,
     clear_group_order,
     editorial_enrichment_evidence_refs,
     editorial_enrichment_from_json,
@@ -78,6 +82,7 @@ from cti_app.domain.production_synthesis import (
     evidence_ref_sort_key,
     extraction_evidence_refs_v1,
 )
+from cti_app.domain.semantic_annotation import SemanticRole
 from tests.editorial_enrichment_support import build_empty_editorial_enrichment
 
 _SUBJECT_ID = UUID("a0a4f09c-1107-4ae1-8311-bf43fd2a2ce0")
@@ -1025,3 +1030,208 @@ def test_explicit_order_requires_a_paragraph_anchor() -> None:
     )
     with pytest.raises(ValueError, match="requires a paragraph anchor"):
         _ordering_enrichment(tables=(table,))
+
+
+@pytest.mark.parametrize("schema_version", range(1, 12))
+def test_legacy_enrichment_versions_keep_their_serialized_shape(schema_version: int) -> None:
+    policy_versions = {
+        1: "editorial-enrichment-v1",
+        2: "editorial-enrichment-v2-semantic-annotations",
+        3: "editorial-enrichment-v3-figures-resource-proposals",
+        4: "editorial-enrichment-v4-analytic-purpose",
+        5: "editorial-enrichment-v5-diagram-node-roles",
+        6: "editorial-enrichment-v6-source-figure-provenance",
+        7: "editorial-enrichment-v7-analytic-media-arbitration",
+        8: "editorial-enrichment-v12-article-density-diagnostics",
+        9: "editorial-enrichment-v13-after-paragraph-anchors",
+        10: EDITORIAL_ENRICHMENT_POLICY_VERSION,
+        11: EDITORIAL_ENRICHMENT_V11_POLICY_VERSION,
+    }
+    expected_sha256 = {
+        1: "42ac928e2a76bd78f25e083b113bc85def559c9cb8d9f4f7e285d831507dc368",
+        2: "36d274f087db9b57075f1d5166e9c338943180e91d95897f611fb50e234e1463",
+        3: "d919a1300da0ba34b107cb918416449d8285050aa8510dbbceb84185284715b6",
+        4: "31a9f37ca9de91baeec5a49a5fdd0be1eac177576f36b86c9409550457a0f49a",
+        5: "f87aceccbde42ee2c87c4e797fd0db23b5ea2fce9228bac62f203bc9c43a901e",
+        6: "97b21b5854e482037bc90a48a47a3f5df2247450d16f2aa2f3b47f7f4632f17b",
+        7: "a37f71e4997fc3e68f2a31a9434b056fb6acb800e2a1e93f731fe18018667350",
+        8: "8635da803c09348cba86eaf2fc12fac1fe6628ad2bdb65d16c302361ea8af37f",
+        9: "0b956f3b77ec2fbad11dbfd21e382e0173726f9c01e58a96a29de91b6748eaa5",
+        10: "636a3d191f35973759fb5435cc722646ac3426ae074fbf3394e2b77eb72581c8",
+        11: "bd752a28e7e733394be1b89f76d612353b55c9c5592190938c3e9c04a5de5952",
+    }
+    enrichment = EditorialEnrichmentV1(
+        schema_version=schema_version,
+        subject_id=_SUBJECT_ID,
+        production_input_hash="a" * 64,
+        extraction_hash="b" * 64,
+        synthesis_hash="c" * 64,
+        publication_language="fr",
+        enrichment_policy_version=policy_versions[schema_version],
+        tables=(),
+        diagrams=(),
+        source_figures=(),
+        warnings=(),
+    )
+
+    payload = editorial_enrichment_to_json(enrichment)
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    decoded = editorial_enrichment_from_json(json.loads(encoded))
+    reencoded = json.dumps(
+        editorial_enrichment_to_json(decoded),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    assert "text_style_overrides" not in payload
+    assert hashlib.sha256(encoded).hexdigest() == expected_sha256[schema_version]
+    assert reencoded == encoded
+
+
+def test_v12_text_style_overrides_round_trip_in_canonical_order() -> None:
+    extraction = _extraction()
+    synthesis = _synthesis(extraction)
+    base = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
+    force_plain = TextStyleOverrideV1("section:0:paragraph:0001", "ExampleRAT", 0, None)
+    styled = TextStyleOverrideV1("lead:0001", "ExampleRAT", 0, SemanticRole.MALWARE)
+    enrichment = replace(
+        base,
+        schema_version=12,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
+        text_style_overrides=(force_plain, styled),
+    )
+
+    payload = editorial_enrichment_to_json(enrichment)
+
+    assert enrichment.text_style_overrides == (styled, force_plain)
+    assert payload["text_style_overrides"] == [
+        {
+            "paragraph_anchor": "lead:0001",
+            "term": "ExampleRAT",
+            "occurrence_index": 0,
+            "role": "malware",
+        },
+        {
+            "paragraph_anchor": "section:0:paragraph:0001",
+            "term": "ExampleRAT",
+            "occurrence_index": 0,
+            "role": None,
+        },
+    ]
+    decoded = editorial_enrichment_from_json(payload)
+    assert decoded == enrichment
+    assert editorial_enrichment_to_json(decoded) == payload
+
+
+def test_text_style_override_keys_roles_and_v12_wire_shape_are_strict() -> None:
+    extraction = _extraction()
+    synthesis = _synthesis(extraction)
+    base = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
+    override = TextStyleOverrideV1("section:0:paragraph:0001", "ExampleRAT", 0, None)
+    v12 = replace(
+        base,
+        schema_version=12,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
+        text_style_overrides=(override,),
+    )
+    payload = editorial_enrichment_to_json(v12)
+
+    with pytest.raises(ValueError, match="keys must be unique"):
+        replace(
+            v12,
+            text_style_overrides=(override, replace(override, role=SemanticRole.TOOL)),
+        )
+    with pytest.raises(ValueError, match="cannot contain text style overrides"):
+        replace(
+            v12,
+            schema_version=11,
+            enrichment_policy_version=EDITORIAL_ENRICHMENT_V11_POLICY_VERSION,
+        )
+    with pytest.raises(ValueError, match="missing or extra fields"):
+        editorial_enrichment_from_json({**payload, "unexpected": True})
+    with pytest.raises(ValueError, match="missing or extra fields"):
+        editorial_enrichment_from_json(
+            {key: value for key, value in payload.items() if key != "text_style_overrides"}
+        )
+    legacy_payload = editorial_enrichment_to_json(
+        replace(
+            v12,
+            schema_version=11,
+            enrichment_policy_version=EDITORIAL_ENRICHMENT_V11_POLICY_VERSION,
+            text_style_overrides=(),
+        )
+    )
+    legacy_payload["text_style_overrides"] = []
+    with pytest.raises(ValueError, match="missing or extra fields"):
+        editorial_enrichment_from_json(legacy_payload)
+
+    invalid_role = payload.copy()
+    invalid_role["text_style_overrides"] = [
+        {**payload["text_style_overrides"][0], "role": "source"}
+    ]
+    with pytest.raises(ValueError, match="role is invalid"):
+        editorial_enrichment_from_json(invalid_role)
+
+    invalid_shape = payload.copy()
+    invalid_shape["text_style_overrides"] = [
+        {**payload["text_style_overrides"][0], "unexpected": "field"}
+    ]
+    with pytest.raises(ValueError, match="missing or extra fields"):
+        editorial_enrichment_from_json(invalid_shape)
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        SemanticRole.TEXT,
+        SemanticRole.SOURCE,
+        SemanticRole.PROOF,
+        SemanticRole.IOC,
+        SemanticRole.TECHNICAL_LITERAL,
+    ],
+)
+def test_text_style_override_rejects_roles_outside_its_closed_allowlist(
+    role: SemanticRole,
+) -> None:
+    with pytest.raises(ValueError, match="role is invalid"):
+        TextStyleOverrideV1("lead:0001", "ExampleRAT", 0, role)
+
+
+def test_text_style_override_validation_binds_the_synthesis_anchor_and_occurrence() -> None:
+    extraction = _extraction()
+    synthesis = _synthesis(extraction)
+    base = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
+    v12 = replace(
+        base,
+        schema_version=12,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
+    )
+    valid = TextStyleOverrideV1("section:0:paragraph:0001", "ExampleRAT", 0, SemanticRole.MALWARE)
+
+    validate_editorial_enrichment(
+        replace(v12, text_style_overrides=(valid,)),
+        extraction=extraction,
+        synthesis=synthesis,
+    )
+
+    invalid_overrides = (
+        replace(valid, occurrence_index=1),
+        replace(valid, paragraph_anchor="lead:9999"),
+    )
+    for override in invalid_overrides:
+        with pytest.raises(EditorialEnrichmentValidationError) as error:
+            validate_editorial_enrichment(
+                replace(v12, text_style_overrides=(override,)),
+                extraction=extraction,
+                synthesis=synthesis,
+            )
+        assert error.value.code == "editorial_enrichment_text_style_override_invalid"
+
+
+@pytest.mark.parametrize("term", ["", "bad\nterm", "bad\x7fterm", "x" * 201])
+def test_text_style_override_rejects_empty_long_or_control_character_terms(term: str) -> None:
+    with pytest.raises(ValueError, match="term is invalid"):
+        TextStyleOverrideV1("lead:0001", term, 0, None)
