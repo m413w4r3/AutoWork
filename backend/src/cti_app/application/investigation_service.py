@@ -339,6 +339,51 @@ def _bounded_vt_source_references(
     )
 
 
+def _documented_ioc_hash_sources(
+    snapshot: ArticleSnapshot,
+) -> tuple[tuple[str, UUID], ...]:
+    """Return (SHA-256, source document id) pairs cited by documented IOC rows.
+
+    The article snapshot keeps the pack/extraction provenance of every indicator
+    in ``known_chain`` ``documented_ioc`` rows, including indicators that never
+    reach ``confirmed_iocs`` (pack ``file_indicators`` and extraction indicators
+    without valid document ids). These rows are canonical snapshot data, not
+    caller input; only exact SHA-256 rows with valid document ids are returned.
+    """
+    pairs: list[tuple[str, UUID]] = []
+    seen: set[tuple[str, UUID]] = set()
+    for row in snapshot.article.known_chain:
+        if not isinstance(row, Mapping):
+            continue
+        if (
+            str(row.get("kind", "")).casefold() != "documented_ioc"
+            or str(row.get("artifact_type", "")).casefold() != "hash"
+        ):
+            continue
+        value = row.get("value")
+        if not isinstance(value, str):
+            continue
+        try:
+            normalized_value = normalize_file_hash(value)
+        except (TypeError, ValueError, VirusTotalInvalidInputError):
+            continue
+        if len(normalized_value) != 64:
+            continue
+        raw_refs = row.get("source_refs")
+        if not isinstance(raw_refs, (list, tuple)):
+            continue
+        for raw_document_id in raw_refs:
+            try:
+                document_id = UUID(str(raw_document_id))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            pair = (normalized_value, document_id)
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+    return tuple(pairs)
+
+
 def _vt_object_payload_contains(
     payload: object, object_type: VirusTotalObjectType, normalized_object_id: str
 ) -> bool:
@@ -2690,6 +2735,14 @@ class InvestigationService:
                         continue
                     documented_hashes.add(documented_hash)
                     document_ids.update(str(item) for item in indicator.source_document_ids)
+                # Documented IOC rows ground the same hashes with the same
+                # canonical source references the disclosure gate validates
+                # below; without this, pack-only cited hashes stay ungrounded.
+                for documented_value, documented_id in _documented_ioc_hash_sources(snapshot):
+                    if documented_value not in sample_hashes:
+                        continue
+                    documented_hashes.add(documented_value)
+                    document_ids.add(str(documented_id))
 
         sample_associations = self._sample_associations
         sample_repository = self._samples
@@ -2924,6 +2977,20 @@ class InvestigationService:
                             sha256=snapshot.synthesis_sha256,
                         )
                         document_refs[reference.id] = reference
+                # ``confirmed_iocs`` only carries extraction-backed indicators.
+                # Pack file indicators and extraction rows without a resolvable
+                # document live in ``known_chain`` documented IOC rows, which
+                # keep the same canonical source references.
+                for documented_value, documented_id in _documented_ioc_hash_sources(snapshot):
+                    if documented_value != normalized_hash:
+                        continue
+                    reference = EvidenceReference(
+                        kind="source_document",
+                        id=str(documented_id),
+                        version=version,
+                        sha256=snapshot.synthesis_sha256,
+                    )
+                    document_refs[reference.id] = reference
 
             observations = await self._observations.list_for_investigation(investigation.id)
             matching_observation_items: list[EvidenceObservation] = []
