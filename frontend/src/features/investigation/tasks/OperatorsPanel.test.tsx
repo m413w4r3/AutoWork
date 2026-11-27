@@ -317,6 +317,87 @@ describe("OperatorsPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("propose d’ouvrir une nouvelle session quand la précédente est perdue", async () => {
+    installFetch(({ url, init }) => {
+      const method = init?.method ?? "GET";
+      if (url.includes("/agent-sessions/capabilities")) {
+        return jsonResponse({
+          adapter_kind: "codex_cli",
+          executable: "codex",
+          available: true,
+          version: "codex-cli 0.163.0",
+          capability_sha256: "a".repeat(64),
+          probed_at: "2026-11-22T10:05:00Z",
+          supports_resume: false,
+          supports_structured_output: true,
+          supports_non_interactive: true,
+          modes: ["non_interactive"],
+          permission_modes: [],
+          confinement: {
+            profile: "bwrap-loopback",
+            bwrap_ok: true,
+            netns: true,
+            network_mode: "isolated_egress",
+            loopback_isolated: true,
+          },
+        });
+      }
+      if (url.endsWith("/agent-sessions") && method === "GET") {
+        return jsonResponse([makeSession({ state: "lost" })]);
+      }
+      if (url.endsWith("/tasks") && method === "GET") {
+        return jsonResponse(
+          taskPage(
+            makeTask({
+              status: "assigned",
+              assigned_actor_kind: "operator",
+              assigned_actor_id: "operator:codex_cli",
+              handoff_ref: HANDOFF_ID,
+            }),
+          ),
+        );
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Ouvrir la session Codex CLI",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("ne propose pas d’ouvrir une seconde session quand une session est active", async () => {
+    installFetch(({ url, init }) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/agent-sessions") && method === "GET") {
+        return jsonResponse([makeSession({ state: "running" })]);
+      }
+      if (url.endsWith("/tasks") && method === "GET") {
+        return jsonResponse(
+          taskPage(
+            makeTask({
+              status: "assigned",
+              assigned_actor_kind: "operator",
+              assigned_actor_id: "operator:codex_cli",
+              handoff_ref: HANDOFF_ID,
+            }),
+          ),
+        );
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+
+    await screen.findByText(/Codex CLI/);
+    expect(
+      screen.queryByRole("button", { name: "Ouvrir la session Codex CLI" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("propose l’ouverture explicite d’une tâche attribuée sans session", async () => {
     const user = userEvent.setup();
     const recorder = installFetch(({ url, init }) => {

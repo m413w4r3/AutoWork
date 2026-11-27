@@ -60,11 +60,7 @@ import {
   type OpenSessionFeedback,
 } from "./OpenSessionAction";
 import { sessionLaunchTarget, type SessionLaunchTarget } from "./sessionLaunch";
-import {
-  ACTIVE_SESSION_STATES,
-  RESUMABLE_SESSION_STATES,
-  sessionForTask,
-} from "./taskActions";
+import { ACTIVE_SESSION_STATES, RESUMABLE_SESSION_STATES } from "./taskActions";
 
 const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>([
   "completed",
@@ -924,19 +920,24 @@ export function OperatorsPanel({
   const resumable = items.filter((session) =>
     RESUMABLE_SESSION_STATES.has(session.state),
   );
-  // Assigned operator tasks whose handoff exists but which have no active or
-  // resumable session: the explicit session opening belongs here as well as on
-  // the task card.
+  // Assigned operator tasks whose handoff exists but which have no active
+  // session: the explicit session opening belongs here as well as on the task
+  // card. A stopped or lost session does not block it: resuming may be
+  // unavailable ("ouvrez une nouvelle session avec une nouvelle passation"),
+  // and a task re-assigned after such a session would otherwise be a dead end.
   const scopedTasks = taskItems.filter(
     (task) => taskId === undefined || task.id === taskId,
   );
   const openable = scopedTasks
     .map((task) => ({
       task,
-      target:
-        sessionForTask(items, task.id) === null
-          ? sessionLaunchTarget(task)
-          : null,
+      target: items.some(
+        (session) =>
+          session.task_id === task.id &&
+          ACTIVE_SESSION_STATES.has(session.state),
+      )
+        ? null
+        : sessionLaunchTarget(task),
     }))
     .filter(
       (entry): entry is { task: TaskView; target: SessionLaunchTarget } =>
