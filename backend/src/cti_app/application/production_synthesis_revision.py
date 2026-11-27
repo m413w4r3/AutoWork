@@ -421,6 +421,27 @@ _GROUNDING_SCOPE_ASSERTIONS = frozenset(
     "all every entire whole only worldwide globally tout toute tous toutes jamais toujours "
     "seulement uniquement mondialement partout".split()
 )
+_SAFE_SCOPE_DIAGNOSTIC_TERMS = frozenset(
+    {
+        "all",
+        "every",
+        "entire",
+        "whole",
+        "only",
+        "worldwide",
+        "globally",
+        "tout",
+        "toute",
+        "tous",
+        "toutes",
+        "jamais",
+        "toujours",
+        "seulement",
+        "uniquement",
+        "mondialement",
+        "partout",
+    }
+)
 
 
 def _grounding_token(value: str) -> str:
@@ -439,6 +460,7 @@ def _grounding_token(value: str) -> str:
 
 
 _GROUNDING_WORD = re.compile(r"[\w-]+", flags=re.UNICODE)
+_SAFE_GROUNDING_DIAGNOSTIC_TERM = re.compile(r"^[\w][\w .\u2019'/-]{0,119}$", flags=re.UNICODE)
 _DISTINCTIVE_LITERAL = re.compile(
     r"(?<![\w])(?:"
     r"--[A-Za-z0-9][A-Za-z0-9_-]*|"
@@ -733,12 +755,35 @@ def _bounded_claim_grounding_details(details: Mapping[str, Any]) -> dict[str, An
             term
             for term in unsupported_terms
             if isinstance(term, str)
-            and 0 < len(term) <= 80
-            and not any(ord(character) < 32 for character in term)
+            and 0 < len(term) <= 120
+            and _SAFE_GROUNDING_DIAGNOSTIC_TERM.fullmatch(term) is not None
+            and _is_whitelisted_grounding_diagnostic_term(term)
         ][:12]
         if terms:
             safe["unsupported_terms"] = terms
     return safe
+
+
+def _is_whitelisted_grounding_diagnostic_term(term: str) -> bool:
+    if term.casefold() in _SAFE_SCOPE_DIAGNOSTIC_TERMS:
+        return True
+    if any(character.isdigit() for character in term) or any(
+        character in "._/\\" for character in term
+    ):
+        return True
+    words = term.split()
+    if len(words) == 1:
+        return any(character.isupper() for character in term)
+    return len(words) <= 5 and all(
+        word
+        and word[0].isupper()
+        and (
+            word[1:].islower()
+            or word.isupper()
+            or any(previous.islower() and current.isupper() for previous, current in pairwise(word))
+        )
+        for word in words
+    )
 
 
 def _normalized_editorial_title_text(value: str) -> str:

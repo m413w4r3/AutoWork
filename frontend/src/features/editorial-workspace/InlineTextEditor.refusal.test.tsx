@@ -17,6 +17,8 @@ import type { AdmittedEvidence } from "./insertionEvidence";
 interface HarnessProps {
   initialText: string;
   literals: EditorialUnsupportedLiteral[];
+  terms?: string[];
+  structure?: { message: string; reason: string; label: string };
   onAskBridge?: (message: string) => void;
   onShowSources?: () => void;
   onSave?: NonNullable<InlineTextEditorProps["onSave"]>;
@@ -27,6 +29,8 @@ interface HarnessProps {
 function EditorHarness({
   initialText,
   literals,
+  terms,
+  structure,
   onAskBridge,
   onShowSources,
   onSave,
@@ -45,6 +49,30 @@ function EditorHarness({
       onSave={
         onSave ??
         (() => {
+          if (terms) {
+            throw new EditorialManualEditApiError(
+              "Les éléments ne sont pas étayés.",
+              "manual_edit_terms_not_evidenced",
+              422,
+              null,
+              [],
+              terms,
+            );
+          }
+          if (structure) {
+            throw new EditorialManualEditApiError(
+              structure.message,
+              "manual_edit_structure_forbidden",
+              422,
+              null,
+              [],
+              [],
+              {
+                structure_reason: structure.reason,
+                structure_label: structure.label,
+              },
+            );
+          }
           throw new EditorialManualEditApiError(
             "Refus synthétique",
             "manual_edit_new_fact_unadmitted",
@@ -677,5 +705,80 @@ describe("InlineTextEditor unsupported literal refusal", () => {
     await vi.waitFor(() =>
       expect(save).toHaveBeenNthCalledWith(3, "block-1", text),
     );
+  });
+});
+
+describe("InlineTextEditor precise refusal panels", () => {
+  it("highlights unsupported terms and offers evidence, Bridge, and source actions", async () => {
+    const user = userEvent.setup();
+    const bridge = vi.fn();
+    const showSources = vi.fn();
+    const text = "Cobalt Strike appeared in the report.";
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={[]}
+        terms={["Cobalt Strike"]}
+        editOperation="rewrite_paragraph"
+        admittedEvidence={[admittedProof]}
+        onAskBridge={bridge}
+        onShowSources={showSources}
+      />,
+    );
+
+    const alert = await triggerRefusal(user);
+    expect(
+      within(alert).getByRole("heading", {
+        name: "Modification refusée : éléments non étayés",
+      }),
+    ).toBeVisible();
+    expect(within(alert).getAllByText("Cobalt Strike")).toHaveLength(2);
+    expect(
+      within(alert).getByLabelText(
+        "Texte refusé avec les éléments non étayés mis en évidence",
+      ),
+    ).toContainHTML('<mark aria-label="non étayée">Cobalt Strike</mark>');
+
+    await user.click(
+      within(alert).getByRole("button", { name: "Joindre une preuve admise" }),
+    );
+    expect(
+      screen.getByRole("group", { name: "Preuves admises pour le paragraphe" }),
+    ).toBeVisible();
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Demander au Bridge une réécriture étayée",
+      }),
+    );
+    expect(bridge.mock.calls[0]?.[0]).toContain("Cobalt Strike");
+    await user.click(
+      within(alert).getByRole("button", { name: "Voir les sources du bloc" }),
+    );
+    expect(showSources).toHaveBeenCalledOnce();
+    expect(
+      within(alert).queryByRole("button", { name: /dérogation/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows structure details without a retry action", async () => {
+    const user = userEvent.setup();
+    render(
+      <EditorHarness
+        initialText="Victimologie : texte"
+        literals={[]}
+        structure={{
+          message:
+            "Cette section a une structure fixe : l'ajout ou la modification demandée n'est pas possible ici.",
+          reason: "overview_field_count_invalid",
+          label: "Nombre de champs invalide",
+        }}
+      />,
+    );
+
+    const alert = await triggerRefusal(user);
+    expect(within(alert).getByText("Nombre de champs invalide")).toBeVisible();
+    expect(
+      within(alert).queryByRole("button", { name: "Enregistrer" }),
+    ).not.toBeInTheDocument();
   });
 });

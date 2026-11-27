@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { EditorialDocument } from "./EditorialDocument";
@@ -150,6 +151,40 @@ describe("EditorialDocument", () => {
     expect(
       screen.queryByRole("button", { name: "Ajouter un paragraphe" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders the paragraph insertion panel in the block flow", async () => {
+    const insertSnapshot: EditorialWorkspaceSnapshot = {
+      ...snapshot,
+      blocks: snapshot.blocks.map((item, index) =>
+        index === 0
+          ? { ...item, allowed_operations: ["insert_paragraph"] }
+          : item,
+      ),
+    };
+    const { container } = render(
+      <EditorialDocument
+        snapshot={insertSnapshot}
+        selectedBlockId="first-occurrence"
+        drafts={{}}
+        staleDraftIds={new Set<string>()}
+        editingBlockId={null}
+        onSelectBlock={() => undefined}
+        onDraftChange={() => undefined}
+        onResumeDraft={() => undefined}
+        onCancelDraft={() => undefined}
+        onInsertParagraph={() => Promise.resolve()}
+      />,
+    );
+    const insertion = container.querySelector(".editorial-insert-paragraph");
+    expect(insertion?.parentElement).toHaveClass("editorial-document__block");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ajouter un paragraphe" }),
+    );
+    const panel = container.querySelector(".editorial-insert-paragraph__panel");
+    expect(panel?.parentElement).toBe(insertion);
+    expect(panel).toHaveClass("editorial-insert-paragraph__panel");
   });
 
   it("selects the focused occurrence with Enter and Space", () => {

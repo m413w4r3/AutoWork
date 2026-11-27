@@ -46,6 +46,8 @@ function renderForm(
       text: string;
       evidenceRefs: EditorialEvidenceReference[];
     }) => Promise<unknown>;
+    onAskBridge?: (message: string) => void;
+    onShowSources?: () => void;
   } = {},
 ) {
   const onInsert = options.onInsert ?? vi.fn(() => Promise.resolve({}));
@@ -63,6 +65,8 @@ function renderForm(
         },
       ]}
       onInsert={onInsert}
+      onAskBridge={options.onAskBridge}
+      onShowSources={options.onShowSources}
     />,
   );
   return onInsert;
@@ -247,5 +251,85 @@ describe("InsertParagraphForm", () => {
         screen.getByText("Actualisez l’atelier avant de réessayer."),
       ).toBeVisible();
     }
+  });
+
+  it("highlights unsupported terms and offers evidence, Bridge, and source actions", async () => {
+    const bridge = vi.fn();
+    const showSources = vi.fn();
+    const refusal = new EditorialManualInsertParagraphApiError(
+      "Le texte mentionne des éléments non étayés.",
+      "manual_edit_terms_not_evidenced",
+      422,
+      null,
+      [],
+      ["Cobalt Strike"],
+    );
+    const onInsert = vi.fn(() => Promise.reject(refusal));
+    renderForm({ onInsert, onAskBridge: bridge, onShowSources: showSources });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ajouter un paragraphe" }),
+    );
+    await fillRequiredInputs("Cobalt Strike a été observé.");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ajouter le paragraphe" }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(
+      screen.getByRole("heading", {
+        name: "Modification refusée : éléments non étayés",
+      }),
+    ).toBeVisible();
+    expect(alert).toHaveTextContent("Cobalt Strike");
+    expect(
+      screen.getByLabelText(
+        "Texte refusé avec les éléments non étayés mis en évidence",
+      ),
+    ).toContainHTML('<mark aria-label="non étayée">Cobalt Strike</mark>');
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Joindre une preuve admise" }),
+    );
+    expect(screen.getByRole("checkbox")).toHaveFocus();
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: "Demander au Bridge une réécriture étayée",
+      }),
+    );
+    expect(bridge.mock.calls[0]?.[0]).toContain("Cobalt Strike");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Voir les sources du bloc" }),
+    );
+    expect(showSources).toHaveBeenCalledOnce();
+  });
+
+  it("shows article structure details without a retry action", async () => {
+    const refusal = new EditorialManualInsertParagraphApiError(
+      "Cette section a une structure fixe : l'ajout ou la modification demandée n'est pas possible ici.",
+      "manual_edit_structure_forbidden",
+      422,
+      null,
+      [],
+      [],
+      {
+        structure_reason: "overview_field_count_invalid",
+        structure_label: "Nombre de champs invalide",
+      },
+    );
+    const onInsert = vi.fn(() => Promise.reject(refusal));
+    renderForm({ onInsert });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ajouter un paragraphe" }),
+    );
+    await fillRequiredInputs("Une insertion refusée.");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Ajouter le paragraphe" }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Nombre de champs invalide");
+    expect(
+      screen.queryByRole("button", { name: "Ajouter le paragraphe" }),
+    ).not.toBeInTheDocument();
   });
 });

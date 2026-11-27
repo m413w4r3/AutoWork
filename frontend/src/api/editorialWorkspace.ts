@@ -204,6 +204,9 @@ export interface EditorialManualEditSaveOptions {
 
 export interface EditorialProposalDiagnostics extends Record<string, unknown> {
   unsupported_literals?: EditorialUnsupportedLiteral[];
+  unsupported_terms?: string[];
+  structure_reason?: string;
+  structure_label?: string;
 }
 
 const UNSUPPORTED_LITERAL_KINDS: readonly EditorialUnsupportedLiteralKind[] = [
@@ -268,6 +271,101 @@ export function parseEditorialUnsupportedLiterals(
       },
     ];
   });
+}
+
+export function parseEditorialUnsupportedTerms(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const allowedTerm = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} ._'’/-]{0,119}$/u;
+  const scopeTerms = new Set([
+    "all",
+    "every",
+    "entire",
+    "whole",
+    "only",
+    "worldwide",
+    "globally",
+    "tout",
+    "toute",
+    "tous",
+    "toutes",
+    "jamais",
+    "toujours",
+    "seulement",
+    "uniquement",
+    "mondialement",
+    "partout",
+  ]);
+  const isWhitelistedTerm = (term: string): boolean => {
+    if (scopeTerms.has(term.toLocaleLowerCase())) return true;
+    if (/[\p{N}._/\\]/u.test(term)) return true;
+    const words = term.split(" ");
+    if (words.length === 1) return /\p{Lu}/u.test(term);
+    return (
+      words.length <= 5 &&
+      words.every(
+        (word) =>
+          /^\p{Lu}/u.test(word) &&
+          (/^\p{Lu}\p{Ll}*$/u.test(word) ||
+            /^\p{Lu}+$/u.test(word) ||
+            /\p{Ll}\p{Lu}/u.test(word)),
+      )
+    );
+  };
+  const terms: string[] = [];
+  for (const entry of value) {
+    if (
+      typeof entry === "string" &&
+      allowedTerm.test(entry) &&
+      isWhitelistedTerm(entry) &&
+      !terms.includes(entry)
+    ) {
+      terms.push(entry);
+      if (terms.length === 12) break;
+    }
+  }
+  return terms;
+}
+
+export interface EditorialManualStructureRefusalDetails {
+  structure_reason: string;
+  structure_label: string;
+}
+
+const MANUAL_STRUCTURE_LABELS = [
+  "Vue d’ensemble absente",
+  "Titre de la vue d’ensemble invalide",
+  "Nombre de champs invalide",
+  "Champ obligatoire absent : Victimologie",
+  "Champ obligatoire absent : Arsenal",
+  "Champ obligatoire absent : Objectif principal",
+  "Valeur absente ou trop longue : Victimologie",
+  "Valeur absente ou trop longue : Arsenal",
+  "Valeur absente ou trop longue : Objectif principal",
+  "Section sans paragraphe",
+  "Titre de section absent",
+  "Structure éditoriale invalide",
+  "La structure de cette section ne permet pas cette modification.",
+] as const;
+
+export function parseEditorialManualStructureRefusalDetails(
+  value: unknown,
+): EditorialManualStructureRefusalDetails | null {
+  if (!isRecord(value)) return null;
+  const reason = value.structure_reason;
+  const label = value.structure_label;
+  if (
+    typeof reason !== "string" ||
+    reason.length === 0 ||
+    reason.length > 120 ||
+    !/^[a-z][a-z0-9_]*(?::[a-z][a-z0-9_ ]*)?$/.test(reason) ||
+    typeof label !== "string" ||
+    !MANUAL_STRUCTURE_LABELS.includes(
+      label as (typeof MANUAL_STRUCTURE_LABELS)[number],
+    )
+  ) {
+    return null;
+  }
+  return { structure_reason: reason, structure_label: label };
 }
 
 export type EditorialEnrichmentElementKind =
@@ -1156,6 +1254,8 @@ export class EditorialManualEditApiError extends ApiError {
     status: number,
     details: Record<string, unknown> | null,
     public readonly unsupported_literals: EditorialUnsupportedLiteral[],
+    public readonly unsupported_terms: string[] = [],
+    public readonly structure_details: EditorialManualStructureRefusalDetails | null = null,
   ) {
     super(message, code, status, details);
   }
@@ -1168,6 +1268,8 @@ export class EditorialManualInsertParagraphApiError extends ApiError {
     status: number,
     details: Record<string, unknown> | null,
     public readonly unsupported_literals: EditorialUnsupportedLiteral[],
+    public readonly unsupported_terms: string[] = [],
+    public readonly structure_details: EditorialManualStructureRefusalDetails | null = null,
   ) {
     super(message, code, status, details);
   }
@@ -1231,6 +1333,10 @@ const ERROR_MESSAGES: Record<string, string> = {
     "L’emplacement choisi ne correspond pas à un paragraphe ou conteneur éditorial valide.",
   manual_edit_new_fact_unadmitted:
     "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. Modifiez le passage ou ajoutez une source autorisée.",
+  manual_edit_terms_not_evidenced:
+    "Le texte mentionne des éléments (noms, entités ou relations) que les preuves choisies ne soutiennent pas. Joignez une preuve qui les mentionne, ou reformulez.",
+  manual_edit_structure_forbidden:
+    "Cette section a une structure fixe : l'ajout ou la modification demandée n'est pas possible ici.",
   manual_edit_override_mismatch:
     "Les valeurs non étayées ont changé. Vérifiez le passage et confirmez-les à nouveau.",
   manual_edit_override_unneeded:
@@ -1327,6 +1433,14 @@ async function adaptManualEditApiError(
     isRecord(nestedDetails)
       ? parseEditorialUnsupportedLiterals(nestedDetails.unsupported_literals)
       : [];
+  const unsupportedTerms =
+    error.code === "manual_edit_terms_not_evidenced" && isRecord(nestedDetails)
+      ? parseEditorialUnsupportedTerms(nestedDetails.unsupported_terms)
+      : [];
+  const structureDetails =
+    error.code === "manual_edit_structure_forbidden"
+      ? parseEditorialManualStructureRefusalDetails(nestedDetails)
+      : null;
   const message =
     error.code === "proposal_operation_unsupported"
       ? "Cette opération n’est pas prise en charge pour la modification de ce texte."
@@ -1337,6 +1451,8 @@ async function adaptManualEditApiError(
     error.status,
     error.details,
     unsupportedLiterals,
+    unsupportedTerms,
+    structureDetails,
   );
 }
 
@@ -1360,6 +1476,14 @@ async function adaptManualInsertParagraphApiError(
     code === "manual_edit_new_fact_unadmitted" && isRecord(nestedDetails)
       ? parseEditorialUnsupportedLiterals(nestedDetails.unsupported_literals)
       : [];
+  const unsupportedTerms =
+    code === "manual_edit_terms_not_evidenced" && isRecord(nestedDetails)
+      ? parseEditorialUnsupportedTerms(nestedDetails.unsupported_terms)
+      : [];
+  const structureDetails =
+    code === "manual_edit_structure_forbidden"
+      ? parseEditorialManualStructureRefusalDetails(nestedDetails)
+      : null;
 
   return new EditorialManualInsertParagraphApiError(
     message,
@@ -1367,6 +1491,8 @@ async function adaptManualInsertParagraphApiError(
     response.status,
     detailObject,
     unsupportedLiterals,
+    unsupportedTerms,
+    structureDetails,
   );
 }
 

@@ -8,7 +8,8 @@ import traceback
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal, cast
+from itertools import pairwise
+from typing import Annotated, Any, Literal, TypedDict, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response, status
@@ -73,6 +74,7 @@ from cti_app.application.editorial_proposals import (
     EditorialProposalApplicationError,
     EditorialProposalService,
     EditorialTableDiagnosticReason,
+    article_structure_label,
     editorial_manual_decision_idempotency_key,
 )
 from cti_app.application.editorial_thread_common import is_valid_editorial_idempotency_key
@@ -1146,6 +1148,19 @@ class EditorialThreadAbandonRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class EditorialProposalDiagnosticsView(TypedDict, total=False):
+    __pydantic_config__ = ConfigDict(extra="allow")  # type: ignore[misc]
+
+    code: str
+    unsupported_literals: list[dict[str, object]]
+    unsupported_terms: list[str]
+    structure_reason: str
+    structure_label: str
+    reason: str
+    validator_code: str
+    frame: str
+
+
 class EditorialProposalView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1172,7 +1187,7 @@ class EditorialProposalView(BaseModel):
     base_text: str | None
     patch_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     patch: dict[str, object] | None
-    diagnostics: dict[str, object]
+    diagnostics: EditorialProposalDiagnosticsView
     human_override: EditorialHumanOverrideView | None = None
     created_at: str
 
@@ -1676,6 +1691,145 @@ EditorialThreadReadView = Annotated[
 _THREAD_READ_ADAPTER: TypeAdapter[EditorialThreadReadView] = TypeAdapter(EditorialThreadReadView)
 
 
+_MAX_MANUAL_REFUSAL_TERMS = 12
+_MAX_MANUAL_REFUSAL_TERM_LENGTH = 120
+_MANUAL_REFUSAL_TERM = re.compile(r"^[\w][\w .\u2019'/-]{0,119}$", flags=re.UNICODE)
+_MANUAL_REFUSAL_SCOPE_TERMS = frozenset(
+    {
+        "all",
+        "every",
+        "entire",
+        "whole",
+        "only",
+        "worldwide",
+        "globally",
+        "tout",
+        "toute",
+        "tous",
+        "toutes",
+        "jamais",
+        "toujours",
+        "seulement",
+        "uniquement",
+        "mondialement",
+        "partout",
+    }
+)
+
+
+def _manual_refusal_code(code: str) -> str:
+    if code == "synthesis_relation_not_evidenced":
+        return "manual_edit_terms_not_evidenced"
+    if code.startswith("article_structure:"):
+        return "manual_edit_structure_forbidden"
+    if code in {
+        "synthesis_unknown_evidence",
+        "synthesis_unknown_technical_value",
+        "synthesis_unknown_date",
+    }:
+        return "manual_edit_new_fact_unadmitted"
+    return code
+
+
+def _manual_refusal_terms(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    terms: list[str] = []
+    for term in value:
+        if (
+            isinstance(term, str)
+            and 0 < len(term) <= _MAX_MANUAL_REFUSAL_TERM_LENGTH
+            and _MANUAL_REFUSAL_TERM.fullmatch(term) is not None
+            and _manual_refusal_term_is_whitelisted(term)
+            and term not in terms
+        ):
+            terms.append(term)
+            if len(terms) >= _MAX_MANUAL_REFUSAL_TERMS:
+                break
+    return terms
+
+
+def _manual_refusal_term_is_whitelisted(term: str) -> bool:
+    if term.casefold() in _MANUAL_REFUSAL_SCOPE_TERMS:
+        return True
+    if any(character.isdigit() for character in term) or any(
+        character in "._/\\" for character in term
+    ):
+        return True
+    words = term.split()
+    if len(words) == 1:
+        return any(character.isupper() for character in term)
+    return len(words) <= 5 and all(
+        word
+        and word[0].isupper()
+        and (
+            word[1:].islower()
+            or word.isupper()
+            or any(previous.islower() and current.isupper() for previous, current in pairwise(word))
+        )
+        for word in words
+    )
+
+
+def _manual_structure_reason(code: str, details: Mapping[str, object]) -> str:
+    raw_reason = details.get("structure_reason")
+    if not isinstance(raw_reason, str) and code.startswith("article_structure:"):
+        raw_reason = code[len("article_structure:") :]
+    if (
+        isinstance(raw_reason, str)
+        and 0 < len(raw_reason) <= _MAX_MANUAL_REFUSAL_TERM_LENGTH
+        and re.fullmatch(r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_ ]*)?", raw_reason)
+    ):
+        return raw_reason
+    return "invalid"
+
+
+def _manual_refusal_http_detail(
+    code: str,
+    *,
+    source_details: Mapping[str, object] | None = None,
+    unsupported_literals: tuple[Mapping[str, object], ...] | None = None,
+    unsupported_terms: tuple[str, ...] | None = None,
+    structure_reason: str | None = None,
+) -> dict[str, object]:
+    details = source_details or {}
+    normalized_code = _manual_refusal_code(code)
+    result: dict[str, object] = {
+        "code": normalized_code,
+        "message": _ERROR_MESSAGES.get(
+            normalized_code, _ERROR_MESSAGES["manual_edit_patch_invalid"]
+        ),
+    }
+    nested: dict[str, object] = {}
+    if normalized_code == "manual_edit_terms_not_evidenced":
+        terms = _manual_refusal_terms(
+            unsupported_terms if unsupported_terms is not None else details.get("unsupported_terms")
+        )
+        nested["unsupported_terms"] = terms
+    elif normalized_code == "manual_edit_structure_forbidden":
+        reason = (
+            _manual_structure_reason(
+                "manual_edit_structure_forbidden", {"structure_reason": structure_reason}
+            )
+            if structure_reason is not None
+            else _manual_structure_reason(code, details)
+        )
+        nested["structure_reason"] = reason
+        nested["structure_label"] = article_structure_label(reason)
+    elif (
+        normalized_code
+        in {
+            "manual_edit_new_fact_unadmitted",
+            "manual_edit_override_mismatch",
+        }
+        and unsupported_literals
+    ):
+        nested["unsupported_literals"] = [dict(literal) for literal in unsupported_literals]
+    if nested:
+        result["details"] = nested
+    return result
+
+
 _ERROR_MESSAGES = {
     "subject_not_found": "Le sujet demandé est introuvable.",
     "production_run_missing": "Aucune production n'est disponible pour ce sujet.",
@@ -1802,6 +1956,14 @@ _ERROR_MESSAGES = {
     "manual_edit_new_fact_unadmitted": (
         "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. "
         "Modifiez le passage ou ajoutez une source autorisée."
+    ),
+    "manual_edit_terms_not_evidenced": (
+        "Le texte mentionne des éléments (noms, entités ou relations) que les preuves choisies "
+        "ne soutiennent pas. Joignez une preuve qui les mentionne, ou reformulez."
+    ),
+    "manual_edit_structure_forbidden": (
+        "Cette section a une structure fixe : l'ajout ou la modification demandée n'est pas "
+        "possible ici."
     ),
     "manual_edit_override_mismatch": (
         "Les valeurs non étayées ont changé. Vérifiez le passage et confirmez-les à nouveau."
@@ -3582,6 +3744,8 @@ async def insert_manual_editorial_paragraph(
             "manual_insert_anchor_invalid",
             "manual_edit_evidence_not_admitted",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_terms_not_evidenced",
+            "manual_edit_structure_forbidden",
             "manual_edit_patch_invalid",
             "proposal_patch_invalid",
         }:
@@ -3605,19 +3769,18 @@ async def insert_manual_editorial_paragraph(
             "synthesis_unknown_evidence",
             "synthesis_unknown_technical_value",
             "synthesis_unknown_date",
-        }:
-            code = "manual_edit_new_fact_unadmitted"
+        } or code.startswith("article_structure:"):
+            code = _manual_refusal_code(code)
             response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         if response_status == status.HTTP_503_SERVICE_UNAVAILABLE:
             code = "manual_edit_unavailable"
-        detail: dict[str, object] = {
-            "code": code,
-            "message": _ERROR_MESSAGES.get(code, _ERROR_MESSAGES["manual_edit_patch_invalid"]),
-        }
-        if error.unsupported_literals:
-            detail["details"] = {
-                "unsupported_literals": [dict(literal) for literal in error.unsupported_literals]
-            }
+        detail = _manual_refusal_http_detail(
+            code,
+            source_details=error.diagnostics,
+            unsupported_literals=error.unsupported_literals,
+            unsupported_terms=error.unsupported_terms,
+            structure_reason=error.structure_reason,
+        )
         raise HTTPException(status_code=response_status, detail=detail) from error
     except EditorialProposalAdoptionError as error:
         code = error.code
@@ -3631,7 +3794,7 @@ async def insert_manual_editorial_paragraph(
             "synthesis_unknown_technical_value",
             "synthesis_unknown_date",
             "manual_edit_new_fact_unadmitted",
-        }:
+        } or code.startswith("article_structure:"):
             response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         if code in {"proposal_base_stale", "proposal_state_conflict", "proposal_stale"}:
             code = "manual_edit_stale"
@@ -3639,8 +3802,13 @@ async def insert_manual_editorial_paragraph(
             code = "manual_edit_target_ambiguous"
         elif code == "proposal_target_mismatch":
             code = "manual_edit_target_mismatch"
-        elif code in {"synthesis_relation_not_evidenced", "synthesis_unknown_evidence"}:
-            code = "manual_edit_new_fact_unadmitted"
+        elif code in {
+            "synthesis_relation_not_evidenced",
+            "synthesis_unknown_evidence",
+            "synthesis_unknown_technical_value",
+            "synthesis_unknown_date",
+        } or code.startswith("article_structure:"):
+            code = _manual_refusal_code(code)
         elif code in {
             "proposal_patch_unavailable",
             "proposal_base_unavailable",
@@ -3655,10 +3823,7 @@ async def insert_manual_editorial_paragraph(
             code = "manual_edit_unavailable"
         raise HTTPException(
             status_code=response_status,
-            detail={
-                "code": code,
-                "message": _ERROR_MESSAGES.get(code, _ERROR_MESSAGES["manual_edit_patch_invalid"]),
-            },
+            detail=_manual_refusal_http_detail(code, source_details=error.details),
         ) from error
     except Exception as error:
         logger.warning(
@@ -5009,6 +5174,8 @@ async def manually_edit_editorial_block(
         elif code in {
             "manual_edit_no_change",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_terms_not_evidenced",
+            "manual_edit_structure_forbidden",
             "manual_edit_override_mismatch",
             "manual_edit_override_unneeded",
             "manual_edit_override_invalid",
@@ -5029,23 +5196,18 @@ async def manually_edit_editorial_block(
             response_status = status.HTTP_409_CONFLICT
         if code in {"proposal_base_stale", "proposal_state_conflict"}:
             code = "manual_edit_stale"
+        elif code == "synthesis_relation_not_evidenced" or code.startswith("article_structure:"):
+            code = _manual_refusal_code(code)
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         if response_status == status.HTTP_503_SERVICE_UNAVAILABLE:
             code = "manual_edit_unavailable"
-        response_detail: dict[str, object] = {
-            "code": code,
-            "message": _ERROR_MESSAGES.get(
-                code,
-                "La modification a été refusée. Rechargez l’atelier avant de réessayer.",  # noqa: RUF001
-            ),
-        }
-        if (
-            error.code in {"manual_edit_new_fact_unadmitted", "manual_edit_override_mismatch"}
-            and code in {"manual_edit_new_fact_unadmitted", "manual_edit_override_mismatch"}
-            and error.unsupported_literals
-        ):
-            response_detail["details"] = {
-                "unsupported_literals": [dict(literal) for literal in error.unsupported_literals]
-            }
+        response_detail = _manual_refusal_http_detail(
+            code,
+            source_details=error.diagnostics,
+            unsupported_literals=error.unsupported_literals,
+            unsupported_terms=error.unsupported_terms,
+            structure_reason=error.structure_reason,
+        )
         raise HTTPException(
             status_code=response_status,
             detail=response_detail,
@@ -5068,10 +5230,12 @@ async def manually_edit_editorial_block(
             "synthesis_unknown_technical_value",
             "synthesis_unknown_date",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_terms_not_evidenced",
+            "manual_edit_structure_forbidden",
             "manual_edit_override_mismatch",
             "manual_edit_override_unneeded",
             "manual_edit_override_invalid",
-        }:
+        } or code.startswith("article_structure:"):
             response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         elif code == "publication_kind_unresolved":
             response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -5091,7 +5255,6 @@ async def manually_edit_editorial_block(
             response_status = status.HTTP_503_SERVICE_UNAVAILABLE
         else:
             response_status = status.HTTP_409_CONFLICT
-        message = _ERROR_MESSAGES.get(code)
         if code in {
             "proposal_base_stale",
             "proposal_state_conflict",
@@ -5099,33 +5262,24 @@ async def manually_edit_editorial_block(
             "adoption_placement_changed",
         }:
             code = "manual_edit_stale"
-            message = _ERROR_MESSAGES[code]
         elif code == "publication_kind_unresolved":
             code = "manual_edit_format_uneditable"
-            message = _ERROR_MESSAGES[code]
         elif code == "proposal_target_mismatch":
             code = "manual_edit_target_mismatch"
-            message = _ERROR_MESSAGES[code]
         elif code == "proposal_target_ambiguous":
             code = "manual_edit_target_ambiguous"
-            message = _ERROR_MESSAGES[code]
         if code in {
             "synthesis_relation_not_evidenced",
             "synthesis_unknown_evidence",
             "synthesis_unknown_technical_value",
             "synthesis_unknown_date",
-        }:
-            code = "manual_edit_new_fact_unadmitted"
-            message = _ERROR_MESSAGES[code]
+        } or code.startswith("article_structure:"):
+            code = _manual_refusal_code(code)
         if response_status == status.HTTP_503_SERVICE_UNAVAILABLE:
             code = "manual_edit_unavailable"
-            message = _ERROR_MESSAGES[code]
         raise HTTPException(
             status_code=response_status,
-            detail={
-                "code": code,
-                "message": message or "La modification a été refusée. Rechargez l’atelier.",  # noqa: RUF001
-            },
+            detail=_manual_refusal_http_detail(code, source_details=error.details),
         ) from error
     except Exception as error:
         trace = traceback.extract_tb(error.__traceback__)

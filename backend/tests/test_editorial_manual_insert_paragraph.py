@@ -389,6 +389,107 @@ async def test_manual_insert_route_returns_only_unsupported_literal_details(
 
 
 @pytest.mark.asyncio
+async def test_manual_insert_route_returns_unsupported_terms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cti_app.api import editorial_workspace as api
+
+    class ProposalService:
+        async def prepare_manual_patch(self, **kwargs):
+            raise EditorialProposalApplicationError(
+                "manual_edit_terms_not_evidenced",
+                unsupported_terms=("Cobalt Strike", "UnsupportedFamilyX"),
+            )
+
+    async def actor_id(_request):
+        return uuid4()
+
+    app = FastAPI()
+    app.include_router(api.router)
+    monkeypatch.setattr(api, "_proposal_impact_consumer_wired", lambda: True)
+    monkeypatch.setattr(api, "_thread_actor_id", actor_id)
+    monkeypatch.setattr(api, "_manual_proposal_service", lambda _request: ProposalService())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        response = await client.post(
+            f"/api/subjects/{uuid4()}/editor/blocks/{uuid4()}/insert-paragraph",
+            headers={"Idempotency-Key": "manual-insert-terms-01"},
+            json={
+                "snapshot_id": str(uuid4()),
+                "position": "after",
+                "text": "Cobalt Strike was observed.",
+                "evidence_refs": [
+                    {
+                        "source_document_id": str(uuid4()),
+                        "kind": "fact",
+                        "evidence_key": "a" * 64,
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "manual_edit_terms_not_evidenced"
+    assert detail["details"] == {"unsupported_terms": ["Cobalt Strike", "UnsupportedFamilyX"]}
+
+
+@pytest.mark.asyncio
+async def test_manual_insert_route_returns_structure_reason_and_closed_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cti_app.api import editorial_workspace as api
+
+    class ProposalService:
+        async def prepare_manual_patch(self, **kwargs):
+            raise EditorialProposalApplicationError(
+                "manual_edit_structure_forbidden",
+                structure_reason="overview_field_count_invalid",
+            )
+
+    async def actor_id(_request):
+        return uuid4()
+
+    app = FastAPI()
+    app.include_router(api.router)
+    monkeypatch.setattr(api, "_proposal_impact_consumer_wired", lambda: True)
+    monkeypatch.setattr(api, "_thread_actor_id", actor_id)
+    monkeypatch.setattr(api, "_manual_proposal_service", lambda _request: ProposalService())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        response = await client.post(
+            f"/api/subjects/{uuid4()}/editor/blocks/{uuid4()}/insert-paragraph",
+            headers={"Idempotency-Key": "manual-insert-structure-01"},
+            json={
+                "snapshot_id": str(uuid4()),
+                "position": "after",
+                "text": "Une insertion dans une vue d'ensemble.",
+                "evidence_refs": [
+                    {
+                        "source_document_id": str(uuid4()),
+                        "kind": "fact",
+                        "evidence_key": "b" * 64,
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "manual_edit_structure_forbidden"
+    assert detail["message"] == (
+        "Cette section a une structure fixe : l'ajout ou la modification demandée n'est pas "
+        "possible ici."
+    )
+    assert detail["details"] == {
+        "structure_reason": "overview_field_count_invalid",
+        "structure_label": "Nombre de champs invalide",
+    }
+
+
+@pytest.mark.asyncio
 async def test_manual_insert_paragraph_refuses_unknown_evidence_reference() -> None:
     setup = _setup()
     preparation, evidence_context = _install_two_lead_paragraphs(setup)

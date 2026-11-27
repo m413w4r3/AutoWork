@@ -228,7 +228,6 @@ function BlockActionBar({
   if (
     !canModify &&
     !canDiscuss &&
-    !canInsertParagraph &&
     !canInsertAfter &&
     !canViewSources &&
     !canOpenMore
@@ -259,15 +258,6 @@ function BlockActionBar({
         >
           Discuter
         </button>
-      ) : null}
-      {canInsertParagraph && onInsertParagraph ? (
-        <InsertParagraphForm
-          key={block.block_id}
-          block={block}
-          snapshotId={snapshot.snapshot_id}
-          admittedEvidence={admittedEvidence(block)}
-          onInsert={onInsertParagraph}
-        />
       ) : null}
       {canInsertAfter ? (
         <VisualInsertionComposer
@@ -662,6 +652,11 @@ export function EditorialDocument({
           visual && reorderBlockId === block.block_id
             ? visualElementAnchorId(block)
             : null;
+        const canInsertParagraph = Boolean(
+          !readOnly &&
+          onInsertParagraph &&
+          insertParagraphPositionsFor(block).length > 0,
+        );
         return (
           <div
             key={block.block_id}
@@ -861,6 +856,32 @@ export function EditorialDocument({
                 onAskBridge={onAskBridge}
                 onRefresh={onRefresh}
                 onInsertParagraph={onInsertParagraph}
+              />
+            ) : null}
+            {!editing &&
+            !editingCaption &&
+            !moveState &&
+            reorderBlockId !== block.block_id &&
+            !visual &&
+            actionBlockId === block.block_id &&
+            canInsertParagraph &&
+            onInsertParagraph ? (
+              <InsertParagraphForm
+                key={block.block_id}
+                block={block}
+                snapshotId={snapshot.snapshot_id}
+                admittedEvidence={admittedEvidence(block)}
+                onInsert={onInsertParagraph}
+                onAskBridge={
+                  onAskBridge
+                    ? (message) => onAskBridge(block.block_id, message)
+                    : undefined
+                }
+                onShowSources={
+                  onOpenSources
+                    ? () => onOpenSources(block.block_id)
+                    : undefined
+                }
               />
             ) : null}
           </div>

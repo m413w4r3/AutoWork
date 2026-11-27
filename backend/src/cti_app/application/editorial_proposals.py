@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from functools import partial
 from io import BytesIO
+from itertools import pairwise
 from typing import Any, Literal, TypedDict, cast
 from uuid import UUID, uuid4
 
@@ -204,6 +205,58 @@ _PATCH_BUCKET = "editorial-proposal-patches"
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_PATCH_BYTES = 256 * 1024
+_MAX_UNSUPPORTED_TERMS = 12
+_MAX_UNSUPPORTED_TERM_LENGTH = 120
+_UNSUPPORTED_TERM = re.compile(r"^[\w][\w .\u2019'/-]{0,119}$", flags=re.UNICODE)
+_ARTICLE_STRUCTURE_BASE_REASONS = frozenset(
+    {
+        "overview_missing",
+        "overview_heading_invalid",
+        "overview_field_count_invalid",
+        "empty_section",
+        "section_heading_missing",
+        "invalid",
+    }
+)
+_ARTICLE_STRUCTURE_FIELDS = frozenset({"victimologie", "arsenal", "objectif principal"})
+_SAFE_SCOPE_DIAGNOSTIC_TERMS = frozenset(
+    {
+        "all",
+        "every",
+        "entire",
+        "whole",
+        "only",
+        "worldwide",
+        "globally",
+        "tout",
+        "toute",
+        "tous",
+        "toutes",
+        "jamais",
+        "toujours",
+        "seulement",
+        "uniquement",
+        "mondialement",
+        "partout",
+    }
+)
+_ARTICLE_STRUCTURE_LABELS = {
+    "overview_missing": "Vue d\u2019ensemble absente",
+    "overview_heading_invalid": "Titre de la vue d\u2019ensemble invalide",
+    "overview_field_count_invalid": "Nombre de champs invalide",
+    "overview_field_missing:victimologie": "Champ obligatoire absent : Victimologie",
+    "overview_field_missing:arsenal": "Champ obligatoire absent : Arsenal",
+    "overview_field_missing:objectif principal": ("Champ obligatoire absent : Objectif principal"),
+    "overview_value_invalid:victimologie": "Valeur absente ou trop longue : Victimologie",
+    "overview_value_invalid:arsenal": "Valeur absente ou trop longue : Arsenal",
+    "overview_value_invalid:objectif principal": (
+        "Valeur absente ou trop longue : Objectif principal"
+    ),
+    "empty_section": "Section sans paragraphe",
+    "section_heading_missing": "Titre de section absent",
+    "invalid": "Structure éditoriale invalide",
+}
+_GENERIC_ARTICLE_STRUCTURE_LABEL = "La structure de cette section ne permet pas cette modification."
 _CLOSED_EDITORIAL_VALIDATOR_CODES = frozenset(
     {
         *(code.value for code in EditorialEnrichmentStageErrorCode),
@@ -222,6 +275,9 @@ _CLOSED_EDITORIAL_VALIDATOR_CODES = frozenset(
         "manual_bar_chart_analytic_question_duplicate",
         "manual_edit_patch_invalid",
         "manual_edit_new_fact_unadmitted",
+        "manual_edit_terms_not_evidenced",
+        "manual_edit_structure_forbidden",
+        "synthesis_relation_not_evidenced",
         "manual_table_analytic_question_duplicate",
         "manual_table_row_width_mismatch",
         "figure_caption_markup_forbidden",
@@ -238,7 +294,83 @@ _CLOSED_EDITORIAL_VALIDATOR_CODES = frozenset(
         "revision_wire_markup_forbidden",
     }
 )
-_EDITORIAL_VALIDATOR_CODE_PREFIXES = ("chart_purpose_evidence_not_used_by_points",)
+_EDITORIAL_VALIDATOR_CODE_PREFIXES = (
+    "chart_purpose_evidence_not_used_by_points",
+    "article_structure",
+)
+_TEXT_REVISION_OPERATIONS = frozenset(
+    {
+        TargetedEditorialRevisionOperation.REWRITE_TITLE,
+        TargetedEditorialRevisionOperation.REWRITE_LEAD,
+        TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+        TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+    }
+)
+
+
+def _validated_unsupported_terms(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    terms: list[str] = []
+    for term in value:
+        if (
+            isinstance(term, str)
+            and 0 < len(term) <= _MAX_UNSUPPORTED_TERM_LENGTH
+            and _UNSUPPORTED_TERM.fullmatch(term) is not None
+            and _is_whitelisted_unsupported_term(term)
+            and term not in terms
+        ):
+            terms.append(term)
+            if len(terms) >= _MAX_UNSUPPORTED_TERMS:
+                break
+    return tuple(terms)
+
+
+def _is_whitelisted_unsupported_term(term: str) -> bool:
+    if term.casefold() in _SAFE_SCOPE_DIAGNOSTIC_TERMS:
+        return True
+    if any(character.isdigit() for character in term) or any(
+        character in "._/\\" for character in term
+    ):
+        return True
+    words = term.split()
+    if len(words) == 1:
+        return any(character.isupper() for character in term)
+    return len(words) <= 5 and all(
+        word
+        and word[0].isupper()
+        and (
+            word[1:].islower()
+            or word.isupper()
+            or any(previous.islower() and current.isupper() for previous, current in pairwise(word))
+        )
+        for word in words
+    )
+
+
+def _article_structure_reason(code: str) -> str | None:
+    prefix = "article_structure:"
+    if not code.startswith(prefix):
+        return None
+    reason = code[len(prefix) :]
+    if reason in _ARTICLE_STRUCTURE_BASE_REASONS:
+        return reason
+    for field_reason in ("overview_field_missing", "overview_value_invalid"):
+        field_prefix = f"{field_reason}:"
+        if reason.startswith(field_prefix):
+            field = reason[len(field_prefix) :]
+            if field in _ARTICLE_STRUCTURE_FIELDS:
+                return reason
+    # Preserve a well-formed future engine reason while keeping malformed values
+    # out of diagnostics and API responses.
+    if re.fullmatch(r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_ ]*)?", reason):
+        return reason[:_MAX_UNSUPPORTED_TERM_LENGTH]
+    return "invalid"
+
+
+def article_structure_label(reason: str) -> str:
+    """Return a closed French label for an article-structure refusal reason."""
+    return _ARTICLE_STRUCTURE_LABELS.get(reason, _GENERIC_ARTICLE_STRUCTURE_LABEL)
 
 
 def _parse_editorial_patch_payload(value: str, *, exact_chart_numbers: bool = False) -> Any:
@@ -1933,6 +2065,8 @@ class EditorialProposalApplicationError(ValueError):
         validator_code: str | None = None,
         diagnostics: Mapping[str, object] | None = None,
         unsupported_literals: tuple[UnsupportedEditorialLiteral, ...] | None = None,
+        unsupported_terms: tuple[str, ...] | None = None,
+        structure_reason: str | None = None,
     ) -> None:
         if code == "proposal_base_stale" and (
             reason is None or re.fullmatch(r"[a-z][a-z0-9_]*:[a-z][a-z0-9_]*", reason) is None
@@ -1944,6 +2078,8 @@ class EditorialProposalApplicationError(ValueError):
         self.validator_code = validator_code
         self.diagnostics: dict[str, object] = dict(diagnostics or {})
         self.unsupported_literals = unsupported_literals
+        self.unsupported_terms = unsupported_terms
+        self.structure_reason = structure_reason
         super().__init__(code)
 
 
@@ -2041,8 +2177,43 @@ def _manual_table_validation_diagnostics(
         # Keep the closed validator verdict and origin frame inspectable for
         # Bridge drafts too (no free text, no CTI content).
         origin_frame = getattr(error, "frame", None) or _exception_origin_frame(error)
+        diagnostic_code = code
+        unsupported_terms: tuple[str, ...] = ()
+        structure_reason: str | None = None
+        if preparation.operation in _TEXT_REVISION_OPERATIONS:
+            if code == "synthesis_relation_not_evidenced":
+                diagnostic_code = "manual_edit_terms_not_evidenced"
+                raw_details = getattr(error, "details", None)
+                unsupported_terms = _validated_unsupported_terms(
+                    raw_details.get("unsupported_terms")
+                    if isinstance(raw_details, Mapping)
+                    else getattr(error, "unsupported_terms", None)
+                )
+            elif code == "manual_edit_terms_not_evidenced":
+                raw_details = getattr(error, "details", None)
+                unsupported_terms = _validated_unsupported_terms(
+                    raw_details.get("unsupported_terms")
+                    if isinstance(raw_details, Mapping)
+                    else getattr(error, "unsupported_terms", None)
+                )
+            elif code.startswith("article_structure:"):
+                diagnostic_code = "manual_edit_structure_forbidden"
+                structure_reason = _article_structure_reason(code)
+            elif code == "manual_edit_structure_forbidden":
+                raw_details = getattr(error, "details", None)
+                raw_reason = (
+                    raw_details.get("structure_reason")
+                    if isinstance(raw_details, Mapping)
+                    else None
+                )
+                structure_reason = _article_structure_reason(
+                    f"article_structure:{raw_reason}"
+                    if isinstance(raw_reason, str)
+                    else "article_structure:invalid"
+                )
+
         details: dict[str, object] = {
-            "code": code,
+            "code": diagnostic_code,
             "validator_code": _manual_table_validator_code(error, fallback=code),
         }
         if (
@@ -2059,6 +2230,11 @@ def _manual_table_validation_diagnostics(
             details["unsupported_literals"] = [
                 dict(literal) for literal in error.unsupported_literals
             ]
+        if diagnostic_code == "manual_edit_terms_not_evidenced" and unsupported_terms:
+            details["unsupported_terms"] = list(unsupported_terms)
+        if diagnostic_code == "manual_edit_structure_forbidden" and structure_reason:
+            details["structure_reason"] = structure_reason
+            details["structure_label"] = article_structure_label(structure_reason)
         if isinstance(origin_frame, str):
             details["frame"] = origin_frame
         return details
@@ -2163,6 +2339,16 @@ def _unsupported_literals_from_diagnostics(
     return tuple(literals) or None
 
 
+def _unsupported_terms_from_diagnostics(
+    code: str,
+    diagnostics: Mapping[str, object],
+) -> tuple[str, ...] | None:
+    if code not in {"manual_edit_terms_not_evidenced", "synthesis_relation_not_evidenced"}:
+        return None
+    terms = _validated_unsupported_terms(diagnostics.get("unsupported_terms"))
+    return terms or None
+
+
 def _manual_table_failure_from_diagnostics(
     preparation: EditorialProposalPreparation,
     code: str,
@@ -2206,10 +2392,32 @@ def _manual_table_failure_from_diagnostics(
         preparation.origin is not EditorialProposalOrigin.MANUAL_PATCH
         or preparation.operation is not TargetedEditorialRevisionOperation.CREATE_TABLE
     ):
+        diagnostic_code = code
+        if preparation.operation in _TEXT_REVISION_OPERATIONS:
+            if code == "synthesis_relation_not_evidenced":
+                diagnostic_code = "manual_edit_terms_not_evidenced"
+            elif code.startswith("article_structure:"):
+                diagnostic_code = "manual_edit_structure_forbidden"
+        structure_reason = None
+        if diagnostic_code == "manual_edit_structure_forbidden":
+            raw_reason = diagnostics.get("structure_reason")
+            if not isinstance(raw_reason, str):
+                raw_reason = (
+                    code[len("article_structure:") :]
+                    if code.startswith("article_structure:")
+                    else "invalid"
+                )
+            structure_reason = _article_structure_reason(f"article_structure:{raw_reason}")
         return EditorialProposalApplicationError(
-            code,
-            reason="validation:proposal_base_stale" if code == "proposal_base_stale" else None,
+            diagnostic_code,
+            reason=(
+                "validation:proposal_base_stale"
+                if diagnostic_code == "proposal_base_stale"
+                else None
+            ),
             unsupported_literals=_unsupported_literals_from_diagnostics(code, diagnostics),
+            unsupported_terms=_unsupported_terms_from_diagnostics(code, diagnostics),
+            structure_reason=structure_reason,
         )
     raw_reason = diagnostics.get("reason")
     try:
@@ -4370,6 +4578,11 @@ class EditorialProposalService:
             }:
                 raise _manual_table_failure_from_diagnostics(preparation, code, diagnostics)
             if code in {
+                "manual_edit_terms_not_evidenced",
+                "manual_edit_structure_forbidden",
+            }:
+                raise _manual_table_failure_from_diagnostics(preparation, code, diagnostics)
+            if code in {
                 "synthesis_relation_not_evidenced",
                 "synthesis_unknown_evidence",
                 "synthesis_unknown_technical_value",
@@ -4378,8 +4591,16 @@ class EditorialProposalService:
                 "proposal_evidence_not_admissible",
                 "manual_edit_new_fact_unadmitted",
             }:
+                if code == "synthesis_relation_not_evidenced":
+                    raise _manual_table_failure_from_diagnostics(
+                        preparation, "manual_edit_terms_not_evidenced", diagnostics
+                    )
                 raise _manual_table_failure_from_diagnostics(
                     preparation, "manual_edit_new_fact_unadmitted", diagnostics
+                )
+            if code.startswith("article_structure:"):
+                raise _manual_table_failure_from_diagnostics(
+                    preparation, "manual_edit_structure_forbidden", diagnostics
                 )
             if code == "proposal_base_stale":
                 raise _manual_table_failure_from_diagnostics(

@@ -163,6 +163,111 @@ describe("saveManualEditorialEdit refusal details", () => {
     ]);
   });
 
+  it("validates bounded unsupported terms and structure details", async () => {
+    const validTerms = ["Cobalt Strike", "Cobalt Strike"];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            {
+              detail: {
+                code: "manual_edit_terms_not_evidenced",
+                message: "server copy",
+                details: {
+                  unsupported_terms: [
+                    ...validTerms,
+                    "x".repeat(121),
+                    "PRIVATE excerpt\nignored",
+                    { value: "malformed" },
+                  ],
+                },
+              },
+            },
+            { status: 422 },
+          ),
+        ),
+      ),
+    );
+
+    let caught: unknown;
+    try {
+      await saveManualEditorialEdit("subject-1", "block-1", "key-1", request);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(EditorialManualEditApiError);
+    if (!(caught instanceof EditorialManualEditApiError)) {
+      throw new Error("Expected a manual-edit API error");
+    }
+    expect(caught.code).toBe("manual_edit_terms_not_evidenced");
+    expect(caught.unsupported_terms).toEqual(["Cobalt Strike"]);
+    expect(caught.message).toContain("éléments (noms, entités ou relations)");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            {
+              detail: {
+                code: "manual_edit_structure_forbidden",
+                message: "server copy",
+                details: {
+                  structure_reason: "overview_field_count_invalid",
+                  structure_label: "Nombre de champs invalide",
+                },
+              },
+            },
+            { status: 422 },
+          ),
+        ),
+      ),
+    );
+
+    let structureCaught: unknown;
+    try {
+      await saveManualEditorialEdit("subject-1", "block-1", "key-1", request);
+    } catch (error) {
+      structureCaught = error;
+    }
+    expect(structureCaught).toBeInstanceOf(EditorialManualEditApiError);
+    if (!(structureCaught instanceof EditorialManualEditApiError)) {
+      throw new Error("Expected a manual-edit API error");
+    }
+    expect(structureCaught.structure_details).toEqual({
+      structure_reason: "overview_field_count_invalid",
+      structure_label: "Nombre de champs invalide",
+    });
+  });
+
+  it("ignores malformed structure refusal details", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            {
+              detail: {
+                code: "manual_edit_structure_forbidden",
+                details: {
+                  structure_reason: "bad\nreason",
+                  structure_label: "untrusted label",
+                },
+              },
+            },
+            { status: 422 },
+          ),
+        ),
+      ),
+    );
+
+    await expect(
+      saveManualEditorialEdit("subject-1", "block-1", "key-1", request),
+    ).rejects.toMatchObject({ structure_details: null });
+  });
+
   it("uses neutral and text-specific copy for manual text edit errors", async () => {
     const cases = [
       {

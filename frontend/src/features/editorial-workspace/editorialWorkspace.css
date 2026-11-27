@@ -3745,17 +3745,22 @@ main:has(> .editorial-route-state) > .app-header {
 }
 
 .editorial-block-actions--block .editorial-insert-paragraph {
-  position: static;
+  width: 100%;
 }
 
-.editorial-block-actions--block .editorial-insert-paragraph__panel {
-  position: absolute;
-  z-index: 19;
-  top: calc(100% + 0.4rem);
-  right: 0;
-  width: min(34rem, calc(100vw - 3rem));
-  max-height: 75vh;
-  overflow: auto;
+.editorial-insert-paragraph {
+  display: grid;
+  justify-items: start;
+  width: 100%;
+  margin-top: 0.45rem;
+}
+
+.editorial-insert-paragraph__panel {
+  position: static;
+  width: 100%;
+  max-height: none;
+  overflow: visible;
+  box-sizing: border-box;
   padding: 0.9rem;
   border: 1px solid var(--editorial-control-border);
   border-radius: 0.55rem;
@@ -3850,6 +3855,19 @@ main:has(> .editorial-route-state) > .app-header {
   border-radius: 0.4rem;
   color: var(--editorial-danger);
   background: var(--editorial-white);
+}
+
+.editorial-insert-paragraph__error h3,
+.editorial-insert-paragraph__error h4,
+.editorial-insert-paragraph__error p {
+  margin: 0;
+}
+
+.editorial-insert-paragraph__error mark {
+  border-radius: 0.15rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-outline-selected);
+  box-shadow: 0 0 0 1px var(--editorial-warning);
 }
 
 .editorial-insert-paragraph__error ul {

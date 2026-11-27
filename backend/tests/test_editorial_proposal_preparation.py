@@ -1027,8 +1027,110 @@ async def test_rewrite_paragraph_stale_fence_and_unsupported_fact_write_nothing(
     ) = await setup.service._validate_result(unsupported)
 
     assert unsupported_state.value == "needs_review"
-    assert diagnostics["code"] == "synthesis_relation_not_evidenced", diagnostics
+    assert diagnostics["code"] == "manual_edit_terms_not_evidenced", diagnostics
+    assert diagnostics["unsupported_terms"] == ["UnsupportedFamilyX"]
     assert setup.canonical_writes == []
+
+
+@pytest.mark.asyncio
+async def test_bridge_text_relation_refusal_persists_typed_unsupported_terms() -> None:
+    setup = _setup()
+    preparation, handle = _install_paragraph_proposal_context(setup)
+    resolved = resolve_target(
+        preparation.base_content,
+        preparation.target,
+        TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+    )
+    raw_response = _paragraph_wire_response(
+        target_path=resolved.path,
+        operation="rewrite_paragraph",
+        base_sha256=preparation.base_canonical_sha256,
+        before_hash=resolved.before_hash,
+        after=(
+            f"@@LEAD@@\n@@CLAIM L001@@\nEVIDENCE: {handle}\n"
+            "TEXT: UnsupportedFamilyX controlled the infected environment.\n"
+        ),
+    )
+    candidate = replace(
+        setup.preparation(raw_response),
+        target=preparation.target,
+        target_id=preparation.target_id,
+        operation=preparation.operation,
+        before_hash=preparation.before_hash,
+        base_content=preparation.base_content,
+        base_canonical_sha256=preparation.base_canonical_sha256,
+        paragraph_evidence_context=preparation.paragraph_evidence_context,
+        strict_wire=True,
+    )
+
+    proposal = await setup.service.prepare_bridge_result(candidate)
+
+    assert proposal.state.value == "needs_review"
+    assert proposal.diagnostics["code"] == "manual_edit_terms_not_evidenced"
+    assert proposal.diagnostics["unsupported_terms"] == ["UnsupportedFamilyX"]
+    assert setup.repository.records[-1].diagnostics == proposal.diagnostics
+
+    from cti_app.api.editorial_workspace import EditorialProposalView
+
+    proposal_view = EditorialProposalView(
+        id=proposal.id,
+        subject_id=proposal.subject_id,
+        production_run_id=proposal.production_run_id,
+        occurrence_id=proposal.occurrence_id,
+        thread_id=proposal.thread_id,
+        origin=proposal.origin.value,
+        state=proposal.state.value,
+        state_version=proposal.state_version,
+        operation=proposal.operation,
+        base_artifact_id=proposal.base_artifact_id,
+        base_artifact_version=proposal.base_artifact_version,
+        base_canonical_sha256=proposal.base_canonical_sha256,
+        base_text=None,
+        patch_sha256=proposal.patch_sha256,
+        patch=None,
+        diagnostics=proposal.diagnostics,
+        created_at=proposal.created_at.isoformat(),
+    )
+    assert proposal_view.model_dump()["diagnostics"]["unsupported_terms"] == ["UnsupportedFamilyX"]
+
+
+def test_article_structure_diagnostic_becomes_closed_manual_structure_refusal() -> None:
+    from cti_app.application.editorial_proposals import (
+        EditorialProposalApplicationError,
+        _manual_table_failure_from_diagnostics,
+        _manual_table_validation_diagnostics,
+    )
+    from cti_app.application.editorial_synthesis.patch_validation import (
+        TargetedSynthesisRevisionValidationError,
+    )
+
+    setup = _setup()
+    preparation = replace(
+        setup.preparation(),
+        origin=EditorialProposalOrigin.MANUAL_PATCH,
+        operation=TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+    )
+    engine_error = TargetedSynthesisRevisionValidationError(
+        "article_structure:overview_field_count_invalid"
+    )
+
+    diagnostics = _manual_table_validation_diagnostics(
+        preparation,
+        engine_error,
+        code=engine_error.reason_code,
+    )
+    assert diagnostics["code"] == "manual_edit_structure_forbidden"
+    assert diagnostics["structure_reason"] == "overview_field_count_invalid"
+    assert diagnostics["structure_label"] == "Nombre de champs invalide"
+
+    with pytest.raises(EditorialProposalApplicationError) as refused:
+        raise _manual_table_failure_from_diagnostics(
+            preparation,
+            "manual_edit_structure_forbidden",
+            diagnostics,
+        )
+    assert refused.value.code == "manual_edit_structure_forbidden"
+    assert refused.value.structure_reason == "overview_field_count_invalid"
 
 
 @pytest.mark.asyncio

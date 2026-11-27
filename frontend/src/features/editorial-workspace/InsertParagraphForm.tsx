@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import { ApiError } from "../../api/editions";
@@ -10,6 +10,7 @@ import {
 import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
 import type { AdmittedEvidence } from "./insertionEvidence";
 import { insertParagraphPositionsFor } from "./insertParagraphPositions";
+import { UnsupportedTermsRefusalPanel } from "./UnsupportedTermsRefusalPanel";
 import type { InsertEditorialParagraphInput } from "./useInsertEditorialParagraph";
 import { unsupportedLiteralLabel } from "./unsupportedLiteralLabel";
 
@@ -18,6 +19,8 @@ interface InsertParagraphFormProps {
   snapshotId: string;
   admittedEvidence: AdmittedEvidence[];
   onInsert: (input: InsertEditorialParagraphInput) => Promise<unknown>;
+  onAskBridge?: (message: string) => void;
+  onShowSources?: () => void;
 }
 
 export function InsertParagraphForm({
@@ -25,6 +28,8 @@ export function InsertParagraphForm({
   snapshotId,
   admittedEvidence,
   onInsert,
+  onAskBridge,
+  onShowSources,
 }: InsertParagraphFormProps) {
   const positions = insertParagraphPositionsFor(block);
   const defaultPosition =
@@ -42,6 +47,12 @@ export function InsertParagraphForm({
   const [unsupportedLiterals, setUnsupportedLiterals] = useState<
     EditorialManualInsertParagraphApiError["unsupported_literals"]
   >([]);
+  const [unsupportedTermsRefusal, setUnsupportedTermsRefusal] = useState<{
+    text: string;
+    terms: string[];
+  } | null>(null);
+  const [structureLabel, setStructureLabel] = useState<string | null>(null);
+  const evidencePickerRef = useRef<HTMLDivElement>(null);
   const selectedEvidence = admittedEvidence.filter((item) =>
     selectedIdentities.includes(item.identity),
   );
@@ -55,6 +66,8 @@ export function InsertParagraphForm({
     setErrorMessage(null);
     setErrorCode(null);
     setUnsupportedLiterals([]);
+    setUnsupportedTermsRefusal(null);
+    setStructureLabel(null);
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -72,6 +85,8 @@ export function InsertParagraphForm({
     setErrorMessage(null);
     setErrorCode(null);
     setUnsupportedLiterals([]);
+    setUnsupportedTermsRefusal(null);
+    setStructureLabel(null);
     try {
       await onInsert({
         occurrenceId: block.block_id,
@@ -90,10 +105,38 @@ export function InsertParagraphForm({
       setErrorCode(error instanceof ApiError ? error.code : null);
       if (error instanceof EditorialManualInsertParagraphApiError) {
         setUnsupportedLiterals(error.unsupported_literals);
+        if (
+          error.code === "manual_edit_terms_not_evidenced" &&
+          error.unsupported_terms.length > 0
+        ) {
+          setUnsupportedTermsRefusal({
+            text,
+            terms: error.unsupported_terms,
+          });
+        }
+        if (error.code === "manual_edit_structure_forbidden") {
+          setStructureLabel(error.structure_details?.structure_label ?? null);
+        }
       }
     } finally {
       setSaving(false);
     }
+  };
+
+  const focusEvidencePicker = () => {
+    const picker = evidencePickerRef.current;
+    picker?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    picker?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.focus();
+  };
+
+  const askBridgeToRewriteTerms = () => {
+    if (!unsupportedTermsRefusal || !onAskBridge) return;
+    const listedTerms = [...new Set(unsupportedTermsRefusal.terms)]
+      .map((term) => `«${term}»`)
+      .join(", ");
+    onAskBridge(
+      `Rédige le paragraphe en t’appuyant uniquement sur les preuves admises sélectionnées. Les éléments suivants ne sont pas étayés : ${listedTerms}. Cite une preuve admise qui les mentionne ou reformule sans eux.`,
+    );
   };
 
   return (
@@ -145,6 +188,8 @@ export function InsertParagraphForm({
                   setErrorMessage(null);
                   setErrorCode(null);
                   setUnsupportedLiterals([]);
+                  setUnsupportedTermsRefusal(null);
+                  setStructureLabel(null);
                 }}
               />
             </label>
@@ -153,23 +198,27 @@ export function InsertParagraphForm({
               admise ; toute valeur technique du texte doit figurer dans les
               preuves choisies.
             </p>
-            <AdmittedEvidencePicker
-              className="editorial-insert-paragraph__evidence"
-              aria-label="Preuves admises pour le nouveau paragraphe"
-              legend="Choisir au moins une preuve admise"
-              admitted={admittedEvidence}
-              selectedIdentities={selectedIdentities}
-              onToggle={(identity, checked) => {
-                setSelectedIdentities((current) =>
-                  checked
-                    ? [...new Set([...current, identity])]
-                    : current.filter((item) => item !== identity),
-                );
-                setErrorMessage(null);
-                setErrorCode(null);
-                setUnsupportedLiterals([]);
-              }}
-            />
+            <div ref={evidencePickerRef}>
+              <AdmittedEvidencePicker
+                className="editorial-insert-paragraph__evidence"
+                aria-label="Preuves admises pour le nouveau paragraphe"
+                legend="Choisir au moins une preuve admise"
+                admitted={admittedEvidence}
+                selectedIdentities={selectedIdentities}
+                onToggle={(identity, checked) => {
+                  setSelectedIdentities((current) =>
+                    checked
+                      ? [...new Set([...current, identity])]
+                      : current.filter((item) => item !== identity),
+                  );
+                  setErrorMessage(null);
+                  setErrorCode(null);
+                  setUnsupportedLiterals([]);
+                  setUnsupportedTermsRefusal(null);
+                  setStructureLabel(null);
+                }}
+              />
+            </div>
             {selectedEvidence.length > 0 ? (
               <ul
                 className="editorial-inline-editor__evidence-chips"
@@ -197,7 +246,27 @@ export function InsertParagraphForm({
                 ))}
               </ul>
             ) : null}
-            {errorMessage ? (
+            {errorCode === "manual_edit_terms_not_evidenced" &&
+            unsupportedTermsRefusal ? (
+              <UnsupportedTermsRefusalPanel
+                className="editorial-insert-paragraph__error editorial-inline-editor__refusal"
+                text={unsupportedTermsRefusal.text}
+                terms={unsupportedTermsRefusal.terms}
+                onAttachEvidence={focusEvidencePicker}
+                onAskBridge={onAskBridge ? askBridgeToRewriteTerms : undefined}
+                onShowSources={onShowSources}
+              />
+            ) : errorCode === "manual_edit_structure_forbidden" ? (
+              <section
+                className="editorial-insert-paragraph__error"
+                role="alert"
+                aria-live="assertive"
+              >
+                <h3>Modification refusée</h3>
+                <p>{errorMessage}</p>
+                {structureLabel ? <p>{structureLabel}</p> : null}
+              </section>
+            ) : errorMessage ? (
               <div
                 className="editorial-insert-paragraph__error"
                 role="alert"
@@ -225,15 +294,17 @@ export function InsertParagraphForm({
               </div>
             ) : null}
             <div className="editorial-insert-paragraph__actions">
-              <button
-                className="button"
-                type="submit"
-                disabled={
-                  saving || !text.trim() || selectedEvidence.length === 0
-                }
-              >
-                {saving ? "Ajout en cours…" : "Ajouter le paragraphe"}
-              </button>
+              {errorCode !== "manual_edit_structure_forbidden" ? (
+                <button
+                  className="button"
+                  type="submit"
+                  disabled={
+                    saving || !text.trim() || selectedEvidence.length === 0
+                  }
+                >
+                  {saving ? "Ajout en cours…" : "Ajouter le paragraphe"}
+                </button>
+              ) : null}
               <button
                 className="button button--secondary"
                 type="button"
