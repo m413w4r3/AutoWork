@@ -38,7 +38,6 @@ from cti_app.application.editorial_workspace.registry import (
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
-from cti_app.application.production_editorial_enrichment import validate_editorial_enrichment
 from cti_app.application.production_routing import get_adopted_production_routing_decision
 from cti_app.application.production_synthesis import canonical_extraction_hash
 from cti_app.application.semantic_annotation import (
@@ -1258,6 +1257,11 @@ class EditorialWorkspaceService:
         enrichments: list[dict[str, object]],
     ) -> None:
         """Project publication-path annotations as response-only presentation data."""
+        # Local import: production_editorial_enrichment imports this package.
+        from cti_app.application.production_editorial_enrichment import (
+            validate_editorial_enrichment,
+        )
+
         for block in (*blocks, *enrichments):
             block["semantic_spans"] = None
 
