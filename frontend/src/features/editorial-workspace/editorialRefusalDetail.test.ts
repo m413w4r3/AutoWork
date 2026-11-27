@@ -3,9 +3,35 @@ import { describe, expect, it } from "vitest";
 import {
   explainProposalDiagnostics,
   proposalDiagnosticCodes,
+  unsupportedLiteralDiagnosticValues,
 } from "./editorialRefusalDetail";
 
 describe("explainProposalDiagnostics", () => {
+  it("shows validated unsupported values and text-specific copy for text rewrites", () => {
+    const diagnostics = {
+      code: "manual_edit_new_fact_unadmitted",
+      unsupported_literals: [
+        { kind: "ipv4", value: "203.0.113.4", start: 8, end: 19 },
+        { kind: "invalid", value: "ignored", start: null, end: null },
+      ],
+    };
+
+    const explanation = explainProposalDiagnostics(
+      diagnostics,
+      "rewrite_paragraph",
+    );
+
+    expect(explanation.problems[0]?.text).toContain(
+      "Une valeur technique de la proposition n’est pas étayée",
+    );
+    expect(unsupportedLiteralDiagnosticValues(diagnostics)).toEqual([
+      "203.0.113.4",
+    ]);
+    expect(explainProposalDiagnostics(diagnostics).problems[0]?.text).toContain(
+      "Une ligne du tableau",
+    );
+  });
+
   it("explains diagram refusals and includes each rejection in the Bridge draft", () => {
     const explanation = explainProposalDiagnostics({
       code: "revision_not_applicable",

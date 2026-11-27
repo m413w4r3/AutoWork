@@ -148,6 +148,89 @@ export interface EditorialWorkspaceFigure {
   section: string | null;
 }
 
+export type EditorialUnsupportedLiteralKind =
+  | "url"
+  | "cve"
+  | "attack"
+  | "ipv4"
+  | "ipv6"
+  | "email"
+  | "domain"
+  | "hash"
+  | "technical";
+
+export interface EditorialUnsupportedLiteral {
+  kind: EditorialUnsupportedLiteralKind;
+  value: string;
+  start: number | null;
+  end: number | null;
+}
+
+export interface EditorialProposalDiagnostics extends Record<string, unknown> {
+  unsupported_literals?: EditorialUnsupportedLiteral[];
+}
+
+const UNSUPPORTED_LITERAL_KINDS: readonly EditorialUnsupportedLiteralKind[] = [
+  "url",
+  "cve",
+  "attack",
+  "ipv4",
+  "ipv6",
+  "email",
+  "domain",
+  "hash",
+  "technical",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isOffset(value: unknown): value is number | null {
+  return (
+    value === null ||
+    (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+  );
+}
+
+function isValidOffsetPair(start: number | null, end: number | null): boolean {
+  if (start === null) return end === null;
+  return typeof end === "number" && end >= start;
+}
+
+/** Parses the whitelisted literal shape shared by manual refusals and proposals. */
+export function parseEditorialUnsupportedLiterals(
+  value: unknown,
+): EditorialUnsupportedLiteral[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): EditorialUnsupportedLiteral[] => {
+    if (!isRecord(entry)) return [];
+    const start = entry.start;
+    const end = entry.end;
+    if (
+      typeof entry.kind !== "string" ||
+      !UNSUPPORTED_LITERAL_KINDS.includes(
+        entry.kind as EditorialUnsupportedLiteralKind,
+      ) ||
+      typeof entry.value !== "string" ||
+      entry.value.length === 0 ||
+      !isOffset(start) ||
+      !isOffset(end) ||
+      !isValidOffsetPair(start, end)
+    ) {
+      return [];
+    }
+    return [
+      {
+        kind: entry.kind as EditorialUnsupportedLiteralKind,
+        value: entry.value,
+        start,
+        end,
+      },
+    ];
+  });
+}
+
 export type EditorialEnrichmentElementKind =
   "table" | "diagram" | "chart" | "figure";
 
@@ -960,7 +1043,7 @@ export interface EditorialProposalRead {
   base_text: string | null;
   patch_sha256: string | null;
   patch: EditorialProposalPatchDocument | null;
-  diagnostics: Record<string, unknown>;
+  diagnostics: EditorialProposalDiagnostics;
   created_at: string;
 }
 
@@ -985,6 +1068,18 @@ export type EditorialManualEditOperation =
   "rewrite_title" | "rewrite_lead" | "rewrite_paragraph";
 
 export type EditorialManualEditResult = EditorialProposalAcceptResult;
+
+export class EditorialManualEditApiError extends ApiError {
+  constructor(
+    message: string,
+    code: string,
+    status: number,
+    details: Record<string, unknown> | null,
+    public readonly unsupported_literals: EditorialUnsupportedLiteral[],
+  ) {
+    super(message, code, status, details);
+  }
+}
 
 const EDITORIAL_THREAD_TRANSPORT_UNCERTAIN_MESSAGE =
   "L’état de votre envoi est incertain. Consultez le fil avant de continuer.";
@@ -1043,7 +1138,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   manual_table_analytic_question_duplicate:
     "Une question analytique équivalente existe déjà. Modifiez la consigne du tableau avant de proposer une nouvelle insertion.",
   manual_edit_request_too_large:
-    "Le tableau dépasse la taille autorisée. Réduisez son contenu avant de réessayer.",
+    "La requête de modification dépasse la taille autorisée.",
   proposal_target_mismatch:
     "La cible de cette insertion a changé. Actualisez l’atelier et recommencez.",
   manual_edit_request_invalid: "La requête de modification est invalide.",
@@ -1113,9 +1208,35 @@ async function adaptApiError(response: Response): Promise<ApiError> {
   return new ApiError(message, code, response.status, detailObject);
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+async function adaptManualEditApiError(
+  response: Response,
+): Promise<EditorialManualEditApiError> {
+  const error = await adaptApiError(response);
+  const nestedDetails = error.details?.details;
+  const unsupportedLiterals =
+    error.code === "manual_edit_new_fact_unadmitted" && isRecord(nestedDetails)
+      ? parseEditorialUnsupportedLiterals(nestedDetails.unsupported_literals)
+      : [];
+  const message =
+    error.code === "proposal_operation_unsupported"
+      ? "Cette opération n’est pas prise en charge pour la modification de ce texte."
+      : error.message;
+  return new EditorialManualEditApiError(
+    message,
+    error.code,
+    error.status,
+    error.details,
+    unsupportedLiterals,
+  );
+}
+
+async function request<T>(
+  url: string,
+  init?: RequestInit,
+  adaptError: (response: Response) => Promise<ApiError> = adaptApiError,
+): Promise<T> {
   const response = await fetch(url, init);
-  if (!response.ok) throw await adaptApiError(response);
+  if (!response.ok) throw await adaptError(response);
   return (await response.json()) as T;
 }
 
@@ -1410,6 +1531,7 @@ export function saveManualEditorialEdit(
       body: JSON.stringify(input),
       cache: "no-store",
     },
+    adaptManualEditApiError,
   );
 }
 

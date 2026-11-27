@@ -670,6 +670,16 @@ export function EditorialDocument({
                 onChange={(value) => onDraftChange(block.block_id, value)}
                 onCancel={() => onCancelDraft(block.block_id)}
                 onSave={onSave}
+                onAskBridge={
+                  onAskBridge
+                    ? (message) => onAskBridge(block.block_id, message)
+                    : undefined
+                }
+                onShowSources={
+                  onOpenSources
+                    ? () => onOpenSources(block.block_id)
+                    : undefined
+                }
               />
             ) : (
               blockContent(snapshot.subject_id, block)

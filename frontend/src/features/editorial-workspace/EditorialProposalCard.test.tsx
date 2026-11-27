@@ -457,6 +457,66 @@ describe("EditorialProposalCard", () => {
     expect(screen.getByText("future_diagram_validator_code")).toBeVisible();
   });
 
+  it("lists unsupported values for a refused text rewrite", async () => {
+    const proposal = {
+      id: "proposal-unadmitted-text",
+      subject_id: "subject-1",
+      production_run_id: "run-1",
+      occurrence_id: "occurrence-1",
+      thread_id: "thread-1",
+      origin: "bridge_draft",
+      state: "needs_review",
+      state_version: 1,
+      operation: "rewrite_paragraph",
+      base_artifact_id: "artifact-1",
+      base_artifact_version: 4,
+      base_canonical_sha256: "a".repeat(64),
+      base_text: "Texte actuel",
+      patch_sha256: "b".repeat(64),
+      patch: null,
+      diagnostics: {
+        code: "manual_edit_new_fact_unadmitted",
+        unsupported_literals: [
+          { kind: "ipv4", value: "203.0.113.8", start: 0, end: 10 },
+        ],
+      },
+      created_at: "2026-11-19T12:00:00Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(proposal), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialProposalCard
+          subjectId="subject-1"
+          occurrenceId="occurrence-1"
+          proposalId="proposal-unadmitted-text"
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(
+        "Une valeur technique de la proposition n’est pas étayée par les preuves admises.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText(/Valeurs non étayées/)).toHaveTextContent(
+      "203.0.113.8",
+    );
+  });
+
   it("prefills a regeneration message only when a callback is provided", async () => {
     const proposal = {
       id: "proposal-regeneration",

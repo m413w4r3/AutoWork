@@ -19,6 +19,7 @@ import { EditorialDiffView } from "./EditorialDiffView";
 import {
   explainProposalDiagnostics,
   proposalDiagnosticCodes,
+  unsupportedLiteralDiagnosticValues,
 } from "./editorialRefusalDetail";
 import { ManualBarChartPreview } from "./ManualBarChartPreview";
 import {
@@ -526,12 +527,20 @@ export function EditorialProposalCard({
   const proposal = proposalQuery.data;
   const refusalExplanation =
     proposal.state === "refused" || proposal.state === "needs_review"
-      ? explainProposalDiagnostics(proposal.diagnostics)
+      ? explainProposalDiagnostics(proposal.diagnostics, proposal.operation)
       : null;
   const technicalCodes = refusalExplanation
     ? proposalDiagnosticCodes(proposal.diagnostics)
     : [];
   const regenerationMessage = refusalExplanation?.regenerationMessage ?? null;
+  const unsupportedLiteralValues =
+    proposal.operation === "rewrite_title" ||
+    proposal.operation === "rewrite_lead" ||
+    proposal.operation === "rewrite_paragraph" ||
+    proposal.operation === "rewrite_section" ||
+    proposal.operation === "rename_section"
+      ? unsupportedLiteralDiagnosticValues(proposal.diagnostics)
+      : [];
   const patchDocument = proposal.patch;
   const visualProposal = isVisualRevisionProposalPatch(patchDocument)
     ? patchDocument
@@ -629,6 +638,17 @@ export function EditorialProposalCard({
                 </li>
               ))}
             </ul>
+          ) : null}
+          {unsupportedLiteralValues.length > 0 ? (
+            <p className="editorial-proposal-card__unsupported-values">
+              Valeurs non étayées :{" "}
+              {unsupportedLiteralValues.map((value, index) => (
+                <span key={`${value}-${index}`}>
+                  {index > 0 ? ", " : null}
+                  <code>{value}</code>
+                </span>
+              ))}
+            </p>
           ) : null}
           {onRequestRegeneration && regenerationMessage !== null ? (
             <div className="editorial-proposal-card__regeneration">
