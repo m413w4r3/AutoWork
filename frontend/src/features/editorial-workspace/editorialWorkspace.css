@@ -404,8 +404,8 @@ main:has(> .editorial-route-state) > .app-header {
 .editorial-workspace__grid {
   display: grid;
   grid-template-columns: minmax(220px, 250px) minmax(0, 1fr) minmax(
-      360px,
-      380px
+      24rem,
+      30rem
     );
   align-items: start;
   min-height: calc(100vh - 5.25rem);
@@ -1398,7 +1398,9 @@ main:has(> .editorial-route-state) > .app-header {
 }
 
 .editorial-proposal-card {
+  box-sizing: border-box;
   min-width: 0;
+  max-width: 100%;
   padding: 0.8rem;
   border: 1px solid var(--editorial-divider);
   border-left: 3px solid var(--editorial-brand);
@@ -1653,7 +1655,9 @@ main:has(> .editorial-route-state) > .app-header {
 
 .editorial-conversation__composer textarea {
   width: 100%;
-  min-height: 6.5rem;
+  field-sizing: content;
+  min-height: 6rem;
+  max-height: 18rem;
   padding: 0.7rem;
   border: 1px solid var(--editorial-divider);
   border-radius: 0.4rem;
@@ -1661,6 +1665,7 @@ main:has(> .editorial-route-state) > .app-header {
   background: var(--editorial-white);
   font: inherit;
   line-height: 1.45;
+  overflow-y: auto;
   resize: vertical;
 }
 
@@ -2357,16 +2362,22 @@ main:has(> .editorial-route-state) > .app-header {
 .editorial-proposal-card__table-comparison {
   display: grid;
   gap: 0.55rem;
+  box-sizing: border-box;
   min-width: 0;
+  max-width: 100%;
 }
 
 .editorial-visual-insertion__table-scroll {
   width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
 }
 
 .editorial-visual-insertion__table-scroll table {
   width: 100%;
+  table-layout: auto;
   border-collapse: collapse;
   color: var(--editorial-ink);
   background: var(--editorial-white);
@@ -2725,10 +2736,19 @@ main:has(> .editorial-route-state) > .app-header {
 
 .editorial-proposal-card__table-anchor,
 .editorial-proposal-card__table-proposed {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   padding: 0.65rem;
   border: 1px solid var(--editorial-divider);
   border-radius: 0.35rem;
   background: var(--editorial-panel);
+}
+
+.editorial-proposal-card .editorial-visual-insertion__table-scroll th,
+.editorial-proposal-card .editorial-visual-insertion__table-scroll td {
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .editorial-proposal-card__table-anchor h5,
