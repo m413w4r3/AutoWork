@@ -21,6 +21,7 @@ SESSION_KEY_PATTERN = re.compile(r"^M24_AGENT_SESSION_KEY=([0-9a-f]{32})$", re.M
 ADDED_KEYS = (
     "M24_AGENT_SESSION_KEY",
     "AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY",
+    "AUTOWORK_WORKSPACE_SOCKET_DIR",
     "AUTOWORK_CODEX_DEFAULT_MODEL",
     "AUTOWORK_CODEX_REASONING_EFFORT",
 )
@@ -267,3 +268,44 @@ def test_make_status_reports_the_host_agent(tmp_path: Path) -> None:
 
     assert "scripts/host-agent.sh status" in output
     assert "ps" in output
+
+
+def test_default_socket_dir_is_short_and_under_the_runtime_directory(tmp_path: Path) -> None:
+    runtime = tmp_path / "xdg"
+    runtime.mkdir()
+    env = _minimal_env(tmp_path, tmp_path / "agent.env", XDG_RUNTIME_DIR=str(runtime))
+
+    result = _run_script("--dry-run", "start", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert f"--socket-dir {runtime}/autowork-workspace" in result.stdout
+
+
+def test_start_refuses_a_socket_dir_too_long_for_session_sockets(tmp_path: Path) -> None:
+    # Every session binds <socket-dir>/sessions/<uuid>/ipc/broker.sock (62 bytes
+    # of suffix); the kernel limit is 107, so a 60-byte directory is refused
+    # before anything is launched (no systemd unit, no process).
+    long_dir = tmp_path / ("s" * 60)
+    env = _minimal_env(
+        tmp_path, tmp_path / "agent.env", AUTOWORK_WORKSPACE_SOCKET_DIR=str(long_dir)
+    )
+
+    result = _run_script("start", env=env)
+
+    assert result.returncode == 1
+    assert "trop long" in result.stderr
+    assert "secret_unavailable" in result.stderr
+    assert not long_dir.exists()
+
+
+def test_dry_run_only_warns_about_a_long_socket_dir(tmp_path: Path) -> None:
+    long_dir = tmp_path / ("s" * 60)
+    env = _minimal_env(
+        tmp_path, tmp_path / "agent.env", AUTOWORK_WORKSPACE_SOCKET_DIR=str(long_dir)
+    )
+
+    result = _run_script("--dry-run", "start", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert "avertissement" in result.stderr
+    assert "trop long" in result.stderr

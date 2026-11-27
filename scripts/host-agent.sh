@@ -116,6 +116,32 @@ expand_path() {
     esac
 }
 
+# Every agent session binds three AF_UNIX sockets under
+# <socket-dir>/sessions/<uuid>/ipc/ (the longest is broker.sock); the kernel
+# limits a socket path to 107 bytes, so the socket dir must stay short. The
+# per-user runtime directory keeps the path short wherever the checkout lives.
+session_socket_suffix_length=62   # /sessions/<36-char uuid>/ipc/broker.sock
+af_unix_path_max=107
+
+default_socket_dir() {
+    if [[ -n ${XDG_RUNTIME_DIR:-} && -d ${XDG_RUNTIME_DIR} ]]; then
+        printf '%s/autowork-workspace' "$XDG_RUNTIME_DIR"
+    else
+        printf '%s/var/run/workspace-agent' "$repository_root"
+    fi
+}
+
+check_socket_dir_length() {
+    local total=$(( ${#socket_dir} + session_socket_suffix_length ))
+    (( total > af_unix_path_max )) || return 0
+    local message="le répertoire socket est trop long ($total octets pour un socket de session, maximum $af_unix_path_max) : les sessions d'agent échoueraient avec secret_unavailable. Définissez AUTOWORK_WORKSPACE_SOCKET_DIR sur un chemin court (ex. \$XDG_RUNTIME_DIR/autowork-workspace)."
+    if (( dry_run )); then
+        info "avertissement: $message"
+    else
+        fail "$message"
+    fi
+}
+
 load_config() {
     local enabled root socket
     enabled=$(env_value AUTOWORK_HOST_AGENT_ENABLED true)
@@ -130,8 +156,8 @@ load_config() {
     root=${root:-"$HOME/work/autowork"}
     workspace_root=$(expand_path "$root")
 
-    socket=$(env_value AUTOWORK_WORKSPACE_SOCKET_DIR "$repository_root/var/run/workspace-agent")
-    socket=${socket:-"$repository_root/var/run/workspace-agent"}
+    socket=$(env_value AUTOWORK_WORKSPACE_SOCKET_DIR "$(default_socket_dir)")
+    socket=${socket:-"$(default_socket_dir)"}
     socket_dir=$(expand_path "$socket")
 
     python_bin=$(env_value AUTOWORK_PYTHON /usr/bin/python3.12)
@@ -380,6 +406,7 @@ cmd_start() {
         return 0
     fi
 
+    check_socket_dir_length
     collect_agent_environment
     resolve_group
     resolve_launcher
@@ -559,6 +586,13 @@ cmd_ensure_env() {
     if ! grep -q '^AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY=' -- "$env_file"; then
         additions+=("# local single-owner use" "AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY=true")
         info "ajouté : AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY"
+    fi
+    if ! grep -qE '^AUTOWORK_WORKSPACE_SOCKET_DIR=.+' -- "$env_file"; then
+        additions+=(
+            "# short path: agent session sockets (AF_UNIX, 107 bytes max) live under it"
+            "AUTOWORK_WORKSPACE_SOCKET_DIR=$(default_socket_dir)"
+        )
+        info "ajouté : AUTOWORK_WORKSPACE_SOCKET_DIR"
     fi
     if ! grep -q '^AUTOWORK_CODEX_DEFAULT_MODEL=' -- "$env_file"; then
         additions+=("AUTOWORK_CODEX_DEFAULT_MODEL=gpt-6-luna")
