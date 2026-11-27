@@ -107,6 +107,7 @@ function renderDocument({
   const onDiscuss = vi.fn<(blockId: string) => void>();
   const onOpenSources = vi.fn<(blockId: string) => void>();
   const onOpenHistory = vi.fn<(blockId: string) => void>();
+  const onRequestDeleteParagraph = vi.fn<(blockId: string) => void>();
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
@@ -127,6 +128,7 @@ function renderDocument({
         onDiscuss={onDiscuss}
         onOpenSources={onOpenSources}
         onOpenHistory={onOpenHistory}
+        onRequestDeleteParagraph={onRequestDeleteParagraph}
       />
     </QueryClientProvider>,
   );
@@ -136,6 +138,7 @@ function renderDocument({
     onDiscuss,
     onOpenSources,
     onOpenHistory,
+    onRequestDeleteParagraph,
   };
 }
 
@@ -278,5 +281,38 @@ describe("EditorialDocument block action bar", () => {
       within(bar).queryByRole("button", { name: "Ajouter après" }),
     ).not.toBeInTheDocument();
     expect(within(bar).getByRole("button", { name: "Sources" })).toBeVisible();
+  });
+
+  it("shows paragraph deletion only for a server-advertised operation", () => {
+    const callbacks = renderDocument({
+      selectedBlockId: paragraphId,
+      workspaceSnapshot: withParagraphOperations([
+        "rewrite_paragraph",
+        "delete_paragraph",
+      ]),
+    });
+    const bar = screen.getByRole("toolbar", { name: /Actions du bloc/i });
+    const button = within(bar).getByRole("button", {
+      name: "Supprimer ce paragraphe",
+    });
+    expect(button).toHaveClass("button--danger");
+    fireEvent.click(button);
+    expect(callbacks.onRequestDeleteParagraph).toHaveBeenCalledWith(
+      paragraphId,
+    );
+  });
+
+  it("does not expose paragraph deletion in a read-only workspace", () => {
+    renderDocument({
+      selectedBlockId: paragraphId,
+      readOnly: true,
+      workspaceSnapshot: withParagraphOperations([
+        "rewrite_paragraph",
+        "delete_paragraph",
+      ]),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Supprimer ce paragraphe" }),
+    ).not.toBeInTheDocument();
   });
 });

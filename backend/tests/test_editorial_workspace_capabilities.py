@@ -182,14 +182,10 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
         assert isinstance(operations, list)
         operations_by_kind.setdefault(kind, operations)  # documents the first occurrence
         if kind == "paragraph":
-            assert operations == ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
+            assert operations == ["rewrite_paragraph", "set_text_style"]
 
     assert operations_by_kind["title"] == ["rewrite_title"]
-    assert operations_by_kind["lead_paragraph"] == [
-        "rewrite_paragraph",
-        "delete_paragraph",
-        "set_text_style",
-    ]
+    assert operations_by_kind["lead_paragraph"] == ["rewrite_paragraph", "set_text_style"]
     assert operations_by_kind["section_heading"] == [
         "rewrite_section",
         "delete_section",
@@ -209,13 +205,11 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
     wired_operations = {str(block["kind"]): block["allowed_operations"] for block in wired_blocks}
     assert wired_operations["lead_paragraph"] == [
         "rewrite_paragraph",
-        "delete_paragraph",
         "set_text_style",
         "insert_paragraph",
     ]
     assert wired_operations["paragraph"] == [
         "rewrite_paragraph",
-        "delete_paragraph",
         "set_text_style",
         "insert_paragraph",
     ]
@@ -225,6 +219,26 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
         "split_section",
         "rename_section",
         "insert_paragraph",
+    ]
+
+    deletion_blocks, _enrichments, _outline = project_blocks(
+        entries=entries,
+        synthesis=content,
+        enrichment=None,
+        allow_manual_paragraph_deletion=True,
+    )
+    deletion_operations = {
+        str(block["kind"]): block["allowed_operations"] for block in deletion_blocks
+    }
+    assert deletion_operations["lead_paragraph"] == [
+        "rewrite_paragraph",
+        "delete_paragraph",
+        "set_text_style",
+    ]
+    assert deletion_operations["paragraph"] == [
+        "rewrite_paragraph",
+        "delete_paragraph",
+        "set_text_style",
     ]
 
 

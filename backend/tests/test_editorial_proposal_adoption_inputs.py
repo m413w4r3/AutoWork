@@ -1176,3 +1176,137 @@ def test_insert_paragraph_pointer_shift_moves_only_later_paragraphs() -> None:
         "/sections/0/paragraphs/2": "/sections/0/paragraphs/3",
     }
     assert _insert_paragraph_pointer_shift(registry, base, payload(["a", "b", "c", "NEW"])) == {}
+
+
+@pytest.mark.parametrize(
+    ("container", "deleted_index"),
+    (
+        ("section", 0),
+        ("section", 1),
+        ("section", 2),
+        ("lead", 0),
+        ("lead", 1),
+        ("lead", 2),
+    ),
+)
+def test_synthesis_lineage_tracks_manual_paragraph_deletion_by_verified_content_hashes(
+    container: str,
+    deleted_index: int,
+) -> None:
+    paragraphs = [f"paragraph {index}" for index in range(3)]
+    base: dict[str, object] = {
+        "title": "T",
+        "lead": [
+            {"text": text, "evidence_refs": []}
+            for text in (["lead survivor"] if container == "section" else paragraphs)
+        ],
+        "sections": [
+            {
+                "kind": "narrative",
+                "heading": "H",
+                "paragraphs": [
+                    {"text": text, "evidence_refs": []}
+                    for text in (paragraphs if container == "section" else ["section survivor"])
+                ],
+            }
+        ],
+    }
+    pointer_prefix = "/lead" if container == "lead" else "/sections/0/paragraphs"
+    target_pointer = f"{pointer_prefix}/{deleted_index}"
+    entries = bootstrap_block_registry(
+        artifact_id=uuid4(),
+        canonical_sha256="0" * 64,
+        source_stage=EditorialSourceStage.SYNTHESIS,
+        canonical_content=base,
+    )
+    target_entry = next(entry for entry in entries if entry.structural_pointer == target_pointer)
+    candidate = {
+        **base,
+        "lead": list(base["lead"]),
+        "sections": [dict(base["sections"][0])],
+    }
+    if container == "lead":
+        candidate["lead"].pop(deleted_index)
+    else:
+        section = candidate["sections"][0]
+        section["paragraphs"] = list(section["paragraphs"])
+        section["paragraphs"].pop(deleted_index)
+
+    lineage = ProductionEditorialProposalAdoptionInputs._synthesis_lineage(
+        SimpleNamespace(record=SimpleNamespace(block_registry=entries)),
+        base,
+        candidate,
+        target_block_id=target_entry.block_id,
+        operation=TargetedEditorialRevisionOperation.DELETE_PARAGRAPH,
+        target=resolve_workspace_target(
+            entry=target_entry,
+            canonical_content=base,
+            operation=TargetedEditorialRevisionOperation.DELETE_PARAGRAPH.value,
+        ).target,
+    )
+    transitions = {
+        item["block_id"]: item for item in lineage if isinstance(item.get("block_id"), str)
+    }
+    assert transitions[str(target_entry.block_id)] == {
+        "block_id": str(target_entry.block_id),
+        "transition": "delete",
+    }
+    for index in range(3):
+        pointer = f"{pointer_prefix}/{index}"
+        entry = next(item for item in entries if item.structural_pointer == pointer)
+        transition = transitions[str(entry.block_id)]
+        if index < deleted_index:
+            assert transition["pointer"] == pointer
+        elif index > deleted_index:
+            assert transition["pointer"] == f"{pointer_prefix}/{index - 1}"
+
+
+def test_synthesis_lineage_refuses_deletion_when_candidate_hashes_do_not_match_target() -> None:
+    from cti_app.application.editorial_proposal_adoption import EditorialProposalAdoptionError
+
+    base = {
+        "title": "T",
+        "lead": [],
+        "sections": [
+            {
+                "kind": "narrative",
+                "heading": "H",
+                "paragraphs": [{"text": text, "evidence_refs": []} for text in ("a", "b", "c")],
+            }
+        ],
+    }
+    entries = bootstrap_block_registry(
+        artifact_id=uuid4(),
+        canonical_sha256="0" * 64,
+        source_stage=EditorialSourceStage.SYNTHESIS,
+        canonical_content=base,
+    )
+    target_entry = next(
+        entry for entry in entries if entry.structural_pointer == "/sections/0/paragraphs/1"
+    )
+    mismatched_candidate = {
+        "title": "T",
+        "lead": [],
+        "sections": [
+            {
+                "kind": "narrative",
+                "heading": "H",
+                "paragraphs": [{"text": text, "evidence_refs": []} for text in ("b", "c")],
+            },
+        ],
+    }
+
+    with pytest.raises(EditorialProposalAdoptionError) as caught:
+        ProductionEditorialProposalAdoptionInputs._synthesis_lineage(
+            SimpleNamespace(record=SimpleNamespace(block_registry=entries)),
+            base,
+            mismatched_candidate,
+            target_block_id=target_entry.block_id,
+            operation=TargetedEditorialRevisionOperation.DELETE_PARAGRAPH,
+            target=resolve_workspace_target(
+                entry=target_entry,
+                canonical_content=base,
+                operation=TargetedEditorialRevisionOperation.DELETE_PARAGRAPH.value,
+            ).target,
+        )
+    assert caught.value.code == "proposal_registry_lineage_unavailable"

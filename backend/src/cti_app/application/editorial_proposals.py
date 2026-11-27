@@ -122,6 +122,7 @@ from cti_app.domain.editorial_proposal import (
     HumanOverrideAudit,
     HumanOverrideLiteral,
     ManualBarChartPatch,
+    ManualDeleteParagraphPatch,
     ManualInsertParagraphPatch,
     ManualInsertParagraphPosition,
     ManualPatch,
@@ -304,6 +305,7 @@ _TEXT_REVISION_OPERATIONS = frozenset(
         TargetedEditorialRevisionOperation.REWRITE_LEAD,
         TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
         TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+        TargetedEditorialRevisionOperation.DELETE_PARAGRAPH,
     }
 )
 
@@ -3351,6 +3353,15 @@ class EditorialProposalService:
                 idempotency_key=idempotency_key,
                 typed_patch=typed_patch,
             )
+        if isinstance(typed_patch, ManualDeleteParagraphPatch):
+            return await self._prepare_manual_delete_paragraph_patch(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                occurrence_id=occurrence_id,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
+                typed_patch=typed_patch,
+            )
         operation = typed_patch.operation
         received_text = typed_patch.text
         if len(received_text.encode("utf-8")) > _MAX_PATCH_BYTES:
@@ -3688,6 +3699,136 @@ class EditorialProposalService:
             idempotency_key=preparation_key,
             request_sha256=request_sha256,
             strict_wire=False,
+            origin=EditorialProposalOrigin.MANUAL_PATCH,
+            manual_patch=ManualPatch(typed_patch=typed_patch),
+        )
+        return await self._prepare_result(preparation, reject_invalid_manual=True)
+
+    async def _prepare_manual_delete_paragraph_patch(
+        self,
+        *,
+        subject_id: UUID,
+        snapshot_id: UUID,
+        occurrence_id: UUID,
+        actor_id: UUID,
+        idempotency_key: str,
+        typed_patch: ManualDeleteParagraphPatch,
+    ) -> EditorialProposal:
+        if self._discussion_context_builder is None or self._workspace_service is None:
+            raise EditorialProposalApplicationError("proposal_base_unavailable")
+
+        preparation_key = _manual_idempotency_key("prepare", idempotency_key)
+        request_sha256 = _manual_request_sha256(
+            subject_id=subject_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            operation=typed_patch.operation,
+            text="",
+        )
+        async with self._uow_factory() as uow:
+            existing = await uow.editorial_proposals.get_by_idempotency_key(
+                subject_id, actor_id, preparation_key
+            )
+        if existing is not None:
+            if existing.request_sha256 != request_sha256:
+                raise EditorialProposalConflict("proposal_idempotency_conflict")
+            return existing
+
+        await self._refuse_read_only_context(subject_id, occurrence_id)
+        try:
+            occurrence = await self._workspace_service.resolve_occurrence(subject_id, occurrence_id)
+        except EditorialWorkspaceError as error:
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="workspace:anchor_stale"
+            ) from error
+        if occurrence.entry is None or occurrence.binding_state == "stale":
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="workspace:anchor_stale"
+            )
+        if occurrence.binding_state != "valid":
+            raise EditorialProposalApplicationError("proposal_target_ambiguous")
+        if occurrence.entry.kind not in {
+            EditorialBlockKind.PARAGRAPH,
+            EditorialBlockKind.LEAD_PARAGRAPH,
+        }:
+            raise EditorialProposalApplicationError("manual_insert_anchor_invalid")
+
+        try:
+            resolved = await self._workspace_service.resolve_revision_target(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                block_id=occurrence_id,
+                operation=typed_patch.operation.value,
+            )
+        except EditorialWorkspaceError as error:
+            read_only = _editorial_read_only_failure(error)
+            if read_only is not None:
+                raise read_only from error
+            workspace_code = _editorial_workspace_error_code(error)
+            if workspace_code == "editorial_snapshot_stale":
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="workspace:snapshot_stale"
+                ) from error
+            if workspace_code == "editorial_identity_ambiguous":
+                raise EditorialProposalApplicationError("proposal_target_ambiguous") from error
+            if workspace_code == "editorial_block_missing":
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="workspace:anchor_stale"
+                ) from error
+            raise EditorialProposalApplicationError("proposal_target_mismatch") from error
+        if resolved.target.kind not in {
+            TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+            TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+        }:
+            raise EditorialProposalApplicationError("manual_insert_anchor_invalid")
+
+        try:
+            context = await self._discussion_context_builder.build_manual(subject_id, occurrence_id)
+        except Exception as error:
+            raise EditorialProposalApplicationError("proposal_base_unavailable") from error
+        if context.proposal_snapshot_id != snapshot_id:
+            raise EditorialProposalApplicationError(
+                "proposal_base_stale", reason="context:proposal_snapshot_id"
+            )
+        evidence_context = context.paragraph_evidence_context
+        if evidence_context is None:
+            raise EditorialProposalApplicationError("proposal_base_unavailable")
+
+        target_resolution = resolve_target(
+            resolved.canonical_content, resolved.target, typed_patch.operation
+        )
+        raw_response = _manual_wire_response(
+            target_path=target_resolution.path,
+            operation=typed_patch.operation,
+            base_sha256=resolved.record.synthesis_canonical_sha256,
+            before_hash=resolved.before_hash,
+            after="EMPTY",
+        )
+        preparation = EditorialProposalPreparation(
+            subject_id=subject_id,
+            production_run_id=resolved.record.production_run_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            thread_id=None,
+            base_artifact_id=resolved.record.synthesis_artifact_id,
+            base_artifact_version=resolved.record.synthesis_version,
+            base_input_hash=resolved.record.synthesis_input_hash,
+            base_canonical_sha256=resolved.record.synthesis_canonical_sha256,
+            base_pin_hash=resolved.record.workspace_pin_hash,
+            routing_decision_hash=resolved.record.routing_decision_hash,
+            target_id=resolved.target_id,
+            target=resolved.target,
+            operation=typed_patch.operation,
+            before_hash=resolved.before_hash,
+            base_content=resolved.canonical_content,
+            raw_response=raw_response,
+            model_run_id=None,
+            model_turn_id=None,
+            actor_id=actor_id,
+            idempotency_key=preparation_key,
+            request_sha256=request_sha256,
+            strict_wire=True,
+            paragraph_evidence_context=evidence_context,
             origin=EditorialProposalOrigin.MANUAL_PATCH,
             manual_patch=ManualPatch(typed_patch=typed_patch),
         )
@@ -5551,6 +5692,7 @@ class EditorialProposalService:
             if (
                 preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH
                 or preparation.operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
+                or preparation.operation is TargetedEditorialRevisionOperation.DELETE_PARAGRAPH
                 or typed_table_patch
                 or typed_bar_chart_patch
                 or typed_diagram_patch
@@ -5590,6 +5732,8 @@ class EditorialProposalService:
                 raise EditorialProposalApplicationError("proposal_target_ambiguous")
             if preparation.operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH:
                 return self._validate_insert_paragraph_result(preparation, patch)
+            if preparation.operation is TargetedEditorialRevisionOperation.DELETE_PARAGRAPH:
+                return self._validate_delete_paragraph_result(preparation, patch)
             if preparation.operation is not TargetedEditorialRevisionOperation.REWRITE_TITLE:
                 if preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
                     return self._validate_rewrite_paragraph_result(preparation, patch)
@@ -5752,6 +5896,67 @@ class EditorialProposalService:
                 "before_hash": preparation.before_hash,
                 "text_style_patch": typed_patch.to_json(),
                 "rationale": "Correction manuelle de mise en forme validée par l’analyste.",  # noqa: RUF001
+            },
+            EditorialProposalState.PROPOSED,
+            EditorialProposalEventKind.PREPARED,
+            {},
+        )
+
+    def _validate_delete_paragraph_result(
+        self, preparation: EditorialProposalPreparation, patch: Any
+    ) -> tuple[
+        dict[str, object] | None,
+        EditorialProposalState,
+        EditorialProposalEventKind,
+        dict[str, object],
+    ]:
+        context = preparation.paragraph_evidence_context
+        typed_patch = (
+            preparation.manual_patch.typed_patch if preparation.manual_patch is not None else None
+        )
+        if (
+            context is None
+            or preparation.origin is not EditorialProposalOrigin.MANUAL_PATCH
+            or not isinstance(typed_patch, ManualDeleteParagraphPatch)
+            or preparation.operation is not TargetedEditorialRevisionOperation.DELETE_PARAGRAPH
+            or preparation.target.kind
+            not in {
+                TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+                TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+            }
+            or patch.after.strip().casefold() not in {"empty", "@@empty@@"}
+        ):
+            raise EditorialProposalApplicationError("proposal_operation_unsupported")
+
+        base_payload = dict(preparation.base_content)
+        base_synthesis = production_synthesis_from_json(base_payload)
+        candidate = synthesis_candidate.build_candidate_from_validated_patch(
+            base_artifact=context.base_artifact,
+            base_payload=base_payload,
+            base_synthesis=base_synthesis,
+            base_canonical_sha256=preparation.base_canonical_sha256,
+            patch=patch,
+            target=preparation.target,
+            operation=preparation.operation,
+            evidence_pack=context.evidence_pack,
+            extraction=context.extraction,
+            snapshot=context.snapshot,
+            apply_patch=partial(_apply_wire_patch),
+            publication_kind=context.publication_kind,
+        )
+        if candidate.before_hash != preparation.before_hash:
+            raise TargetedEditorialRevisionConflictError("The targeted paragraph changed")
+        return (
+            {
+                "schema_version": "editorial-patch-v1",
+                "operation": preparation.operation.value,
+                "target": preparation.target.to_json(),
+                "target_id": preparation.target_id,
+                "occurrence_id": str(preparation.occurrence_id),
+                "before_hash": candidate.before_hash,
+                "after": patch.after,
+                "rationale": patch.rationale,
+                "evidence_refs": [],
             },
             EditorialProposalState.PROPOSED,
             EditorialProposalEventKind.PREPARED,

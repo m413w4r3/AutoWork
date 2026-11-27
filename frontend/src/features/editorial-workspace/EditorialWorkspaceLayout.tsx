@@ -15,12 +15,14 @@ import type { DocumentMoveState } from "./EditorialDocument";
 import type { EditorialDraftController } from "./EditorialDrafts";
 import type { InlineTextEditorProps } from "./InlineTextEditor";
 import type { InsertEditorialParagraphInput } from "./useInsertEditorialParagraph";
+import type { DeleteEditorialParagraphInput } from "./useDeleteEditorialParagraph";
 import { EditorialInspector } from "./EditorialInspector";
 import type { InspectorTab } from "./EditorialInspector";
 import { manualEditOperationFor } from "./manualEditOperation";
 import { EditorialOutline } from "./EditorialOutline";
 import { EditorialServerDraftStatus } from "./EditorialServerDraftStatus";
 import { RemoveElementDialog } from "./RemoveElementDialog";
+import { DeleteParagraphDialog } from "./DeleteParagraphDialog";
 import { SourceFigureGallery } from "./SourceFigureGallery";
 import { EditorialTopBar } from "./EditorialTopBar";
 import { EditorialHistory } from "./EditorialHistory";
@@ -56,6 +58,9 @@ interface EditorialWorkspaceLayoutProps {
   onSave?: InlineTextEditorProps["onSave"];
   onInsertParagraph?: (
     input: InsertEditorialParagraphInput,
+  ) => Promise<unknown>;
+  onDeleteParagraph?: (
+    input: DeleteEditorialParagraphInput,
   ) => Promise<unknown>;
 }
 
@@ -99,6 +104,7 @@ export function EditorialWorkspaceLayout({
   onRegeneratePdf,
   onSave,
   onInsertParagraph,
+  onDeleteParagraph,
 }: EditorialWorkspaceLayoutProps) {
   const [openPanel, setOpenPanel] = useState<OpenPanel>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -122,6 +128,13 @@ export function EditorialWorkspaceLayout({
   const [reorderBlockId, setReorderBlockId] = useState<string | null>(null);
   const [removeBlockId, setRemoveBlockId] = useState<string | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  const [deleteParagraphBlockId, setDeleteParagraphBlockId] = useState<
+    string | null
+  >(null);
+  const [deleteParagraphError, setDeleteParagraphError] = useState<
+    string | null
+  >(null);
+  const [deleteParagraphSaving, setDeleteParagraphSaving] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
   const [visualAnnouncement, setVisualAnnouncement] = useState<{
     key: string;
@@ -519,6 +532,52 @@ export function EditorialWorkspaceLayout({
     selectBlock(blockId);
     setRemoveError(null);
     setRemoveBlockId(blockId);
+  };
+
+  const requestDeleteParagraph = (blockId: string) => {
+    const block = ordered.find((candidate) => candidate.block_id === blockId);
+    if (
+      readOnly ||
+      !onDeleteParagraph ||
+      !block?.allowed_operations.includes("delete_paragraph")
+    ) {
+      return;
+    }
+    selectBlock(blockId);
+    setDeleteParagraphError(null);
+    setDeleteParagraphBlockId(blockId);
+  };
+
+  const confirmDeleteParagraph = async () => {
+    const block = deleteParagraphBlockId
+      ? ordered.find(
+          (candidate) => candidate.block_id === deleteParagraphBlockId,
+        )
+      : null;
+    if (!block || !block.allowed_operations.includes("delete_paragraph")) {
+      setDeleteParagraphError(
+        "Ce paragraphe n’existe plus dans cette version.",
+      );
+      return;
+    }
+    if (!onDeleteParagraph) return;
+    setDeleteParagraphError(null);
+    setDeleteParagraphSaving(true);
+    try {
+      await onDeleteParagraph({
+        occurrenceId: block.block_id,
+        snapshotId: snapshot.snapshot_id,
+      });
+      setDeleteParagraphBlockId(null);
+    } catch (error) {
+      setDeleteParagraphError(
+        error instanceof Error
+          ? error.message
+          : "La suppression du paragraphe a échoué.",
+      );
+    } finally {
+      setDeleteParagraphSaving(false);
+    }
   };
 
   const confirmRemove = async () => {
@@ -1046,6 +1105,7 @@ export function EditorialWorkspaceLayout({
               onCancelDraft={cancelDraft}
               onSave={onSave ? saveDraft : undefined}
               onInsertParagraph={onInsertParagraph}
+              onRequestDeleteParagraph={requestDeleteParagraph}
               readOnly={readOnly}
               onStartEditing={startEditing}
               onDiscuss={discussBlock}
@@ -1144,6 +1204,26 @@ export function EditorialWorkspaceLayout({
                     if (visualSaving) return;
                     setRemoveBlockId(null);
                     setRemoveError(null);
+                  }}
+                />
+              ) : null;
+            })()
+          : null}
+        {deleteParagraphBlockId
+          ? (() => {
+              const deleteBlock = ordered.find(
+                (block) => block.block_id === deleteParagraphBlockId,
+              );
+              return deleteBlock ? (
+                <DeleteParagraphDialog
+                  text={deleteBlock.text ?? ""}
+                  saving={deleteParagraphSaving}
+                  error={deleteParagraphError}
+                  onConfirm={() => void confirmDeleteParagraph()}
+                  onCancel={() => {
+                    if (deleteParagraphSaving) return;
+                    setDeleteParagraphBlockId(null);
+                    setDeleteParagraphError(null);
                   }}
                 />
               ) : null;

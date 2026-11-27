@@ -204,8 +204,12 @@ def test_equal_paragraphs_resolve_to_distinct_occurrence_targets() -> None:
     assert first.legacy_target_id is None and second.legacy_target_id is None
     assert first.target_id != second.target_id
     for operation in ("rewrite_paragraph", "delete_paragraph"):
-        assert operation in allowed_operations(entries[1], payload)
-        assert operation in allowed_operations(entries[2], payload)
+        assert operation in allowed_operations(
+            entries[1], payload, allow_manual_paragraph_deletion=True
+        )
+        assert operation in allowed_operations(
+            entries[2], payload, allow_manual_paragraph_deletion=True
+        )
 
     first_canonical = resolve_target(
         payload, first.target, TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH
@@ -247,7 +251,7 @@ def test_unique_neighbour_stays_editable_next_to_equal_paragraphs() -> None:
     )
     projected = [block for block in blocks if block["kind"] == "paragraph"]
     assert [block["allowed_operations"] for block in projected] == [
-        ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
+        ["rewrite_paragraph", "set_text_style"]
     ] * 3
 
 

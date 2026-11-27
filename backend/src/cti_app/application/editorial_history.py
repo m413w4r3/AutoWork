@@ -23,7 +23,7 @@ _OPERATION_LABELS = {
     "rewrite_lead": "Réécriture du chapeau",
     "rewrite_paragraph": "Réécriture du paragraphe",
     "insert_paragraph": "Insertion d'un paragraphe",
-    "delete_paragraph": "Suppression d'un paragraphe",
+    "delete_paragraph": "Suppression de paragraphe",
     "rewrite_section": "Réécriture d'une section",
     "insert_section": "Insertion d'une section",
     "delete_section": "Suppression d'une section",

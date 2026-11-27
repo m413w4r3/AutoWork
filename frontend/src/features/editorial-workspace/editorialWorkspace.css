@@ -5060,6 +5060,70 @@ button.editorial-visuals__target:focus-visible {
   font-size: 0.8rem;
 }
 
+.editorial-delete-paragraph-dialog-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: var(--editorial-scrim-dialog);
+}
+
+.editorial-delete-paragraph-dialog {
+  width: min(34rem, 100%);
+  max-height: min(85vh, 48rem);
+  padding: 1.2rem 1.35rem;
+  overflow: auto;
+  border: 1px solid var(--editorial-divider-strong);
+  border-radius: 0.65rem;
+  background: var(--editorial-white);
+  box-shadow: 0 18px 40px var(--editorial-scrim-drawer);
+}
+
+.editorial-delete-paragraph-dialog::backdrop {
+  background: var(--editorial-scrim-dialog);
+}
+
+.editorial-delete-paragraph-dialog h3 {
+  margin: 0 0 0.6rem;
+  color: var(--editorial-ink);
+  font-size: 1.15rem;
+}
+
+.editorial-delete-paragraph-dialog p {
+  margin: 0.45rem 0;
+  color: var(--editorial-ink);
+  line-height: 1.5;
+}
+
+.editorial-delete-paragraph-dialog__text {
+  margin: 0.8rem 0;
+  padding: 0.75rem;
+  border-left: 3px solid var(--editorial-divider-strong);
+  background: var(--editorial-panel);
+  color: var(--editorial-muted);
+  white-space: pre-wrap;
+}
+
+.editorial-delete-paragraph-dialog__error {
+  color: var(--editorial-danger) !important;
+}
+
+.editorial-delete-paragraph-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+}
+
+.editorial-delete-paragraph-dialog__status {
+  min-height: 1.2rem;
+  color: var(--editorial-muted) !important;
+  font-size: 0.8rem;
+}
+
 .editorial-figure-insertion-dialog {
   width: min(68rem, calc(100vw - 3rem));
   max-width: none;

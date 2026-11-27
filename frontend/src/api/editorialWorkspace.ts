@@ -1248,6 +1248,52 @@ export interface EditorialManualInsertParagraphRequest {
 export type EditorialManualInsertParagraphResult =
   EditorialProposalAcceptResult;
 
+export interface EditorialManualDeleteParagraphRequest {
+  snapshot_id: string;
+}
+
+export type EditorialManualDeleteParagraphResult =
+  EditorialProposalAcceptResult;
+
+export type EditorialManualDeleteParagraphErrorCode =
+  | "idempotency_key_required"
+  | "idempotency_key_invalid"
+  | "manual_edit_request_invalid"
+  | "manual_edit_unavailable"
+  | "manual_edit_stale"
+  | "manual_edit_target_ambiguous"
+  | "manual_edit_target_mismatch"
+  | "manual_edit_idempotency_conflict"
+  | "manual_edit_structure_forbidden"
+  | "manual_edit_patch_invalid"
+  | "proposal_operation_unsupported";
+
+const EDITORIAL_MANUAL_DELETE_PARAGRAPH_ERROR_CODES: readonly EditorialManualDeleteParagraphErrorCode[] =
+  [
+    "idempotency_key_required",
+    "idempotency_key_invalid",
+    "manual_edit_request_invalid",
+    "manual_edit_unavailable",
+    "manual_edit_stale",
+    "manual_edit_target_ambiguous",
+    "manual_edit_target_mismatch",
+    "manual_edit_idempotency_conflict",
+    "manual_edit_structure_forbidden",
+    "manual_edit_patch_invalid",
+    "proposal_operation_unsupported",
+  ];
+
+export class EditorialManualDeleteParagraphApiError extends ApiError {
+  constructor(
+    message: string,
+    code: EditorialManualDeleteParagraphErrorCode,
+    status: number,
+    details: Record<string, unknown> | null,
+  ) {
+    super(message, code, status, details);
+  }
+}
+
 export const EDITORIAL_TEXT_STYLE_ROLES = [
   "actor",
   "campaign",
@@ -1553,6 +1599,34 @@ async function adaptManualInsertParagraphApiError(
     unsupportedLiterals,
     unsupportedTerms,
     structureDetails,
+  );
+}
+
+async function adaptManualDeleteParagraphApiError(
+  response: Response,
+): Promise<EditorialManualDeleteParagraphApiError> {
+  const body: unknown = await response.json().catch(() => null);
+  const detail = isRecord(body) && "detail" in body ? body.detail : null;
+  const detailObject = isRecord(detail) ? detail : null;
+  const serverCode =
+    typeof detailObject?.code === "string"
+      ? detailObject.code
+      : "editorial_workspace_error";
+  const code = EDITORIAL_MANUAL_DELETE_PARAGRAPH_ERROR_CODES.includes(
+    serverCode as EditorialManualDeleteParagraphErrorCode,
+  )
+    ? (serverCode as EditorialManualDeleteParagraphErrorCode)
+    : "manual_edit_unavailable";
+  const serverMessage = detailObject?.message;
+  const message =
+    typeof serverMessage === "string"
+      ? serverMessage
+      : (ERROR_MESSAGES[code] ?? "L’atelier éditorial est indisponible.");
+  return new EditorialManualDeleteParagraphApiError(
+    message,
+    code,
+    response.status,
+    detailObject,
   );
 }
 
@@ -1966,6 +2040,27 @@ export function insertEditorialParagraph(
       cache: "no-store",
     },
     adaptManualInsertParagraphApiError,
+  );
+}
+
+export function deleteEditorialParagraph(
+  subjectId: string,
+  occurrenceId: string,
+  idempotencyKey: string,
+  input: EditorialManualDeleteParagraphRequest,
+): Promise<EditorialManualDeleteParagraphResult> {
+  return request<EditorialManualDeleteParagraphResult>(
+    `/api/subjects/${encodeURIComponent(subjectId)}/editor/blocks/${encodeURIComponent(occurrenceId)}/delete-paragraph`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(input),
+      cache: "no-store",
+    },
+    adaptManualDeleteParagraphApiError,
   );
 }
 

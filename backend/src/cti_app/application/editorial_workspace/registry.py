@@ -514,6 +514,7 @@ def allowed_operations(
     canonical_content: Mapping[str, Any],
     *,
     allow_manual_paragraph_insertion: bool = False,
+    allow_manual_paragraph_deletion: bool = False,
     allow_table_insertion: bool = False,
     allow_bar_chart_insertion: bool = False,
     allow_diagram_insertion: bool = False,
@@ -538,17 +539,35 @@ def allowed_operations(
         # instead of a control the resolver would refuse. Insertions stay
         # available below because they anchor on the block id.
         operations = ()
+    manual_delete_available = (
+        TargetedEditorialRevisionOperation.DELETE_PARAGRAPH.value in operations
+    )
     if entry.kind in {EditorialBlockKind.LEAD_PARAGRAPH, EditorialBlockKind.PARAGRAPH}:
         operations = tuple(
             operation
             for operation in operations
-            if operation != TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value
+            if operation
+            not in {
+                TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value,
+                TargetedEditorialRevisionOperation.DELETE_PARAGRAPH.value,
+            }
         )
         if (
             TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value in operations
             and TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value not in operations
         ):
             operations = (*operations, TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value)
+        if allow_manual_paragraph_deletion and manual_delete_available:
+            delete_index = (
+                operations.index(TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value) + 1
+                if TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value in operations
+                else len(operations)
+            )
+            operations = (
+                *operations[:delete_index],
+                TargetedEditorialRevisionOperation.DELETE_PARAGRAPH.value,
+                *operations[delete_index:],
+            )
     if allow_manual_paragraph_insertion and entry.kind in {
         EditorialBlockKind.LEAD_PARAGRAPH,
         EditorialBlockKind.PARAGRAPH,
@@ -973,6 +992,7 @@ def project_blocks(
     needs_review_ids: frozenset[UUID] = frozenset(),
     allow_operations: bool = True,
     allow_manual_paragraph_insertion: bool = False,
+    allow_manual_paragraph_deletion: bool = False,
     allow_figure_insertion: bool = False,
     catalog_figure_ids: Mapping[UUID, str] | None = None,
     catalog_figure_captions: Mapping[UUID, str | None] | None = None,
@@ -1042,6 +1062,7 @@ def project_blocks(
                 entry,
                 synthesis,
                 allow_manual_paragraph_insertion=allow_manual_paragraph_insertion,
+                allow_manual_paragraph_deletion=allow_manual_paragraph_deletion,
                 allow_table_insertion=(
                     record is not None
                     and table_insertion_preparation_ready(
