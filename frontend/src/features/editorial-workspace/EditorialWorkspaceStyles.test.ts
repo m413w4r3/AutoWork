@@ -143,4 +143,23 @@ describe("editorial workspace visual accessibility", () => {
 
     expect(Number(minimumHeight)).toBeGreaterThanOrEqual(44);
   });
+
+  it("keeps the enlarged image fitted or scrollable at natural size", () => {
+    const imageRule = css.match(
+      /\.editorial-image-viewer__image\s*\{([^}]*)\}/,
+    )?.[1];
+    const naturalSizeRule = css.match(
+      /\.editorial-image-viewer__image--natural\s*\{([^}]*)\}/,
+    )?.[1];
+    const viewportRule = css.match(
+      /\.editorial-image-viewer__viewport\s*\{([^}]*)\}/,
+    )?.[1];
+
+    expect(imageRule).toContain("max-width: 90vw");
+    expect(imageRule).toContain("max-height: calc(90vh - 9rem)");
+    expect(imageRule).toContain("object-fit: contain");
+    expect(naturalSizeRule).toContain("max-width: none");
+    expect(naturalSizeRule).toContain("max-height: none");
+    expect(viewportRule).toContain("overflow: auto");
+  });
 });

@@ -21,6 +21,7 @@ import {
   figureSelectionLabel,
   figureSourceLabel,
 } from "./replaceFigureContract";
+import { DetailedImageViewer } from "./DetailedImageViewer";
 
 const STATUS_LABELS: Record<EditorialFigureStatus, string> = {
   available: "Disponible",
@@ -108,6 +109,7 @@ export function SourceFigureGallery({
     () => new Set(),
   );
   const [previewImageFailed, setPreviewImageFailed] = useState(false);
+  const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const keepSelectionRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -540,13 +542,29 @@ export function SourceFigureGallery({
                         altText={preview.alt_text ?? preview.original_name}
                       />
                     ) : (
-                      <img
-                        className="editorial-figure-gallery__preview-image"
+                      <button
+                        className="button button--secondary editorial-figure-gallery__preview-enlarge"
+                        type="button"
+                        aria-label={`Agrandir l’image : ${preview.original_name}`}
+                        onClick={() => setImageViewerOpen(true)}
+                      >
+                        <img
+                          className="editorial-figure-gallery__preview-image"
+                          src={preview.preview_image_url}
+                          alt={preview.alt_text ?? preview.original_name}
+                          onError={() => setPreviewImageFailed(true)}
+                        />
+                        <span>Agrandir</span>
+                      </button>
+                    )}
+                    {imageViewerOpen && !previewImageFailed ? (
+                      <DetailedImageViewer
                         src={preview.preview_image_url}
                         alt={preview.alt_text ?? preview.original_name}
-                        onError={() => setPreviewImageFailed(true)}
+                        title={preview.original_name}
+                        onClose={() => setImageViewerOpen(false)}
                       />
-                    )}
+                    ) : null}
                     <h4>{preview.original_name}</h4>
                     {preview.original_caption ? (
                       <p>{preview.original_caption}</p>

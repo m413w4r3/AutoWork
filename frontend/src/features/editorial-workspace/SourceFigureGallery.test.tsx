@@ -219,6 +219,90 @@ describe("SourceFigureGallery", () => {
     );
   });
 
+  it("opens the source image viewer by button and keyboard, then restores focus on Escape", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(url.includes("/preview") ? preview : catalog),
+            {
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }),
+    );
+    const onClose = vi.fn();
+    renderGallery(onClose);
+
+    await user.click(
+      (await screen.findAllByRole("button", { name: "Aperçu détaillé" }))[0]!,
+    );
+    const previewRegion = await screen.findByRole("complementary");
+    const enlargeButton = await within(previewRegion).findByRole("button", {
+      name: `Agrandir l’image : ${preview.original_name}`,
+    });
+    await user.click(enlargeButton);
+
+    let viewer = await screen.findByRole("dialog", {
+      name: `Aperçu agrandi : ${preview.original_name}`,
+    });
+    expect(
+      within(viewer).getByRole("button", { name: "Taille réelle" }),
+    ).toBeVisible();
+    expect(
+      within(viewer).getByRole("button", { name: "Fermer" }),
+    ).toHaveFocus();
+    await user.click(
+      within(viewer).getByRole("button", { name: "Taille réelle" }),
+    );
+    expect(
+      within(viewer).getByRole("button", { name: "Ajuster à la fenêtre" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(viewer, { key: "Escape" });
+    await waitFor(() => expect(viewer).not.toBeInTheDocument());
+    expect(enlargeButton).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+
+    enlargeButton.focus();
+    await user.keyboard("{Enter}");
+    viewer = await screen.findByRole("dialog", {
+      name: `Aperçu agrandi : ${preview.original_name}`,
+    });
+    expect(
+      within(viewer).getByRole("button", { name: "Fermer" }),
+    ).toHaveFocus();
+    fireEvent.keyDown(viewer, { key: "Escape" });
+    await waitFor(() => expect(viewer).not.toBeInTheDocument());
+    expect(enlargeButton).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await user.click(
+      within(previewRegion).getByRole("img", {
+        name: preview.alt_text ?? preview.original_name,
+      }),
+    );
+    viewer = await screen.findByRole("dialog", {
+      name: `Aperçu agrandi : ${preview.original_name}`,
+    });
+    expect(within(viewer).getByRole("img")).toHaveAttribute(
+      "src",
+      preview.preview_image_url,
+    );
+    await user.click(within(viewer).getByRole("button", { name: "Fermer" }));
+    await waitFor(() => expect(viewer).not.toBeInTheDocument());
+    expect(enlargeButton).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("puts unavailable thumbnails after eligible figures and keeps them selectable", async () => {
     const user = userEvent.setup();
     const extraAvailable = {
@@ -303,6 +387,9 @@ describe("SourceFigureGallery", () => {
         name: "Aperçu indisponible : Carte de réseau synthétique",
       }),
     ).toHaveTextContent("Aperçu indisponible");
+    expect(
+      within(previewRegion).queryByRole("button", { name: /Agrandir/ }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("Erreur de miniature")).not.toBeInTheDocument();
   });
 
