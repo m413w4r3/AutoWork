@@ -147,6 +147,7 @@ class EditorialProposalAdoptionError(ValueError):
         *,
         reason: str | EditorialConflictReason | None = None,
         frame: str | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         if code == "proposal_base_stale" and (
             reason is None or re.fullmatch(r"[a-z][a-z0-9_]*:[a-z][a-z0-9_]*", reason) is None
@@ -166,6 +167,7 @@ class EditorialProposalAdoptionError(ValueError):
         caller = sys._getframe(1)
         self.code = code
         self.reason = reason.value if isinstance(reason, EditorialConflictReason) else reason
+        self.details = dict(details or {})
         self.frame = frame or (
             f"{caller.f_code.co_filename.rsplit('/', 1)[-1]}:"
             f"{caller.f_lineno}:{caller.f_code.co_name}"
@@ -678,7 +680,9 @@ class EditorialProposalAdoptionService:
                     )
                 )
             except TargetedSynthesisRevisionValidationError as error:
-                raise EditorialProposalAdoptionError(error.reason_code) from None
+                raise EditorialProposalAdoptionError(
+                    error.reason_code, details=error.details
+                ) from None
             if (
                 wire_patch.refusal is not None
                 or wire_patch.target != resolved.path
@@ -709,7 +713,12 @@ class EditorialProposalAdoptionService:
             except Exception as error:
                 code = getattr(error, "reason_code", None) or getattr(error, "code", None)
                 raise EditorialProposalAdoptionError(
-                    str(code or "proposal_patch_invalid")
+                    str(code or "proposal_patch_invalid"),
+                    details=(
+                        error.details
+                        if isinstance(error, TargetedSynthesisRevisionValidationError)
+                        else None
+                    ),
                 ) from None
             persistence = replace(
                 synthesis_inputs.persistence,

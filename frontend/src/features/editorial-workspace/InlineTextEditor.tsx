@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent, KeyboardEvent } from "react";
 
 import { ApiError } from "../../api/editions";
 import {
@@ -13,68 +13,14 @@ import {
 } from "../../api/editorialWorkspace";
 import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
 import type { AdmittedEvidence } from "./insertionEvidence";
+import { RefusedTextPreview } from "./RefusedTextPreview";
+import { removeRefusedTextEntries } from "./refusedTextPreviewUtils";
+import { UnsupportedTermsRefusalPanel } from "./UnsupportedTermsRefusalPanel";
 import { unsupportedLiteralLabel } from "./unsupportedLiteralLabel";
-
-interface TextRange {
-  start: number;
-  end: number;
-}
 
 interface UnsupportedLiteralRefusal {
   text: string;
   literals: EditorialUnsupportedLiteral[];
-}
-
-function unsupportedLiteralRanges(
-  text: string,
-  literals: readonly EditorialUnsupportedLiteral[],
-): TextRange[] {
-  const ranges: TextRange[] = [];
-  for (const literal of literals) {
-    if (
-      literal.start !== null &&
-      literal.end !== null &&
-      literal.start <= literal.end &&
-      text.slice(literal.start, literal.end) === literal.value
-    ) {
-      ranges.push({ start: literal.start, end: literal.end });
-      continue;
-    }
-
-    let nextIndex = 0;
-    while (nextIndex <= text.length - literal.value.length) {
-      const start = text.indexOf(literal.value, nextIndex);
-      if (start < 0) break;
-      ranges.push({ start, end: start + literal.value.length });
-      nextIndex = start + literal.value.length;
-    }
-  }
-
-  const uniqueRanges = new Map(
-    ranges.map((range) => [`${range.start}:${range.end}`, range]),
-  );
-  const sortedRanges = [...uniqueRanges.values()].sort(
-    (left, right) => left.start - right.start || left.end - right.end,
-  );
-  return sortedRanges.reduce<TextRange[]>((merged, range) => {
-    const previous = merged[merged.length - 1];
-    if (previous && range.start < previous.end) {
-      previous.end = Math.max(previous.end, range.end);
-    } else {
-      merged.push({ ...range });
-    }
-    return merged;
-  }, []);
-}
-
-function removeRanges(text: string, ranges: readonly TextRange[]): string {
-  let cursor = 0;
-  let result = "";
-  for (const range of ranges) {
-    result += text.slice(cursor, range.start);
-    cursor = range.end;
-  }
-  return result + text.slice(cursor);
 }
 
 export interface InlineTextEditorProps {
@@ -114,6 +60,14 @@ export function InlineTextEditor({
   const [announcementIsError, setAnnouncementIsError] = useState(false);
   const [unsupportedRefusal, setUnsupportedRefusal] =
     useState<UnsupportedLiteralRefusal | null>(null);
+  const [unsupportedTermsRefusal, setUnsupportedTermsRefusal] = useState<{
+    text: string;
+    terms: string[];
+  } | null>(null);
+  const [structureRefusal, setStructureRefusal] = useState<{
+    message: string;
+    label: string | null;
+  } | null>(null);
   const [overrideFormOpen, setOverrideFormOpen] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [confirmedOverrideLiterals, setConfirmedOverrideLiterals] = useState<
@@ -138,7 +92,7 @@ export function InlineTextEditor({
     evidenceRefs?: EditorialEvidenceReference[],
     unsupportedOverride?: EditorialManualUnsupportedOverride,
   ) => {
-    if (staleDraft) return;
+    if (staleDraft || structureRefusal) return;
     if (!onSave) {
       setAnnouncement(
         "L’enregistrement serveur sera disponible dans une prochaine étape. Le brouillon reste en mémoire.",
@@ -156,6 +110,8 @@ export function InlineTextEditor({
     setAnnouncement("");
     setAnnouncementIsError(false);
     if (!unsupportedOverride) setUnsupportedRefusal(null);
+    setUnsupportedTermsRefusal(null);
+    setStructureRefusal(null);
     try {
       if (unsupportedOverride !== undefined) {
         await onSave(blockId, submittedText, { unsupportedOverride });
@@ -188,6 +144,34 @@ export function InlineTextEditor({
           text: submittedText,
           literals: error.unsupported_literals,
         });
+        setAnnouncement("");
+        setAnnouncementIsError(false);
+        return;
+      }
+      if (
+        error instanceof EditorialManualEditApiError &&
+        error.code === "manual_edit_terms_not_evidenced" &&
+        error.unsupported_terms.length > 0 &&
+        editorRef.current?.value === submittedText
+      ) {
+        setUnsupportedTermsRefusal({
+          text: submittedText,
+          terms: error.unsupported_terms,
+        });
+        setAnnouncement("");
+        setAnnouncementIsError(false);
+        return;
+      }
+      if (
+        error instanceof EditorialManualEditApiError &&
+        error.code === "manual_edit_structure_forbidden"
+      ) {
+        setStructureRefusal({
+          message: error.message,
+          label: error.structure_details?.structure_label ?? null,
+        });
+        setUnsupportedRefusal(null);
+        setUnsupportedTermsRefusal(null);
         setAnnouncement("");
         setAnnouncementIsError(false);
         return;
@@ -270,6 +254,8 @@ export function InlineTextEditor({
 
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     setUnsupportedRefusal(null);
+    setUnsupportedTermsRefusal(null);
+    setStructureRefusal(null);
     setOverrideFormOpen(false);
     setConfirmedOverrideLiterals([]);
     setAnnouncement("");
@@ -280,17 +266,32 @@ export function InlineTextEditor({
   const removeUnsupportedValues = () => {
     if (!unsupportedRefusal) return;
     const currentText = editorRef.current?.value ?? value;
-    const ranges = unsupportedLiteralRanges(
-      currentText,
-      unsupportedRefusal.literals,
+    onChange(
+      removeRefusedTextEntries(currentText, unsupportedRefusal.literals),
     );
-    onChange(removeRanges(currentText, ranges));
     setSelectedEvidenceIdentities([]);
     setEvidencePickerOpen(false);
     setUnsupportedRefusal(null);
     setOverrideFormOpen(false);
     setOverrideReason("");
     setConfirmedOverrideLiterals([]);
+    setAnnouncement("");
+    setAnnouncementIsError(false);
+    window.requestAnimationFrame(() => editorRef.current?.focus());
+  };
+
+  const removeUnsupportedTerms = () => {
+    if (!unsupportedTermsRefusal) return;
+    const currentText = editorRef.current?.value ?? value;
+    onChange(
+      removeRefusedTextEntries(
+        currentText,
+        unsupportedTermsRefusal.terms.map((value) => ({ value })),
+      ),
+    );
+    setSelectedEvidenceIdentities([]);
+    setEvidencePickerOpen(false);
+    setUnsupportedTermsRefusal(null);
     setAnnouncement("");
     setAnnouncementIsError(false);
     window.requestAnimationFrame(() => editorRef.current?.focus());
@@ -358,37 +359,65 @@ export function InlineTextEditor({
       `Réécris ce bloc en t’appuyant uniquement sur les preuves admises pour ce bloc. Retire les valeurs suivantes : ${listedValues}, sauf si chacune est explicitement étayée par une preuve admise. N’ajoute aucune valeur technique non étayée.`,
     );
   };
-
-  const refusalRanges = unsupportedRefusal
-    ? unsupportedLiteralRanges(
-        unsupportedRefusal.text,
-        unsupportedRefusal.literals,
-      )
-    : [];
-  const refusedTextContent: ReactNode[] = [];
-  if (unsupportedRefusal) {
-    let cursor = 0;
-    refusalRanges.forEach((range, index) => {
-      if (range.start > cursor) {
-        refusedTextContent.push(
-          <Fragment key={`text-${index}`}>
-            {unsupportedRefusal.text.slice(cursor, range.start)}
-          </Fragment>,
-        );
-      }
-      refusedTextContent.push(
-        <mark key={`mark-${index}`} aria-label="non étayée">
-          {unsupportedRefusal.text.slice(range.start, range.end)}
-        </mark>,
-      );
-      cursor = range.end;
-    });
-    refusedTextContent.push(
-      <Fragment key="text-end">
-        {unsupportedRefusal.text.slice(cursor)}
-      </Fragment>,
+  const askBridgeToRewriteTerms = () => {
+    if (!unsupportedTermsRefusal || !onAskBridge) return;
+    const listedTerms = [...new Set(unsupportedTermsRefusal.terms)]
+      .map((term) => `«${term}»`)
+      .join(", ");
+    onAskBridge(
+      `Réécris ce bloc en t’appuyant uniquement sur les preuves admises pour ce bloc. Les éléments suivants ne sont pas étayés : ${listedTerms}. Cite une preuve admise qui les mentionne ou reformule sans eux.`,
     );
-  }
+  };
+  const evidencePicker = (
+    <div className="editorial-inline-editor__evidence-picker">
+      <p>
+        {unsupportedRefusal
+          ? "La preuve jointe sera rattachée au paragraphe ; la valeur n’est acceptée que si elle figure dans la preuve choisie."
+          : "La preuve jointe sera rattachée au paragraphe ; les éléments refusés doivent être étayés par la preuve choisie."}
+      </p>
+      <AdmittedEvidencePicker
+        className="editorial-inline-editor__evidence"
+        aria-label="Preuves admises pour le paragraphe"
+        legend="Choisir une ou plusieurs preuves admises"
+        admitted={admittedEvidence}
+        selectedIdentities={selectedEvidenceIdentities}
+        onToggle={toggleEvidence}
+      />
+      {selectedEvidence.length > 0 ? (
+        <ul
+          className="editorial-inline-editor__evidence-chips"
+          aria-label="Preuves jointes"
+        >
+          {selectedEvidence.map((item) => (
+            <li key={item.identity}>
+              <span>{item.label}</span>
+              <button
+                className="button button--secondary"
+                type="button"
+                disabled={saving}
+                aria-label={`Retirer la preuve ${item.label}`}
+                onClick={() => removeEvidence(item.identity)}
+              >
+                Retirer
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <button
+        className="button"
+        type="button"
+        disabled={saving || selectedEvidence.length === 0}
+        onClick={() =>
+          void save(selectedEvidence.map((item) => item.reference))
+        }
+      >
+        Réessayer avec ces preuves
+      </button>
+    </div>
+  );
+  const showEvidencePicker =
+    editOperation === "rewrite_paragraph" && evidencePickerOpen;
 
   return (
     <div className="editorial-inline-editor">
@@ -430,9 +459,11 @@ export function InlineTextEditor({
             ))}
           </ul>
           <h4>Texte refusé</h4>
-          <pre aria-label="Texte refusé avec les valeurs non étayées mises en évidence">
-            {refusedTextContent}
-          </pre>
+          <RefusedTextPreview
+            text={unsupportedRefusal.text}
+            entries={unsupportedRefusal.literals}
+            ariaLabel="Texte refusé avec les valeurs non étayées mises en évidence"
+          />
           <p>
             AutoWork ne publie une valeur technique que si elle figure dans une
             preuve admise pour ce bloc. Ces valeurs ne figurent dans aucune
@@ -490,6 +521,7 @@ export function InlineTextEditor({
               Enregistrer avec une dérogation tracée…
             </button>
           </div>
+          {showEvidencePicker ? evidencePicker : null}
           {overrideFormOpen ? (
             <div className="editorial-inline-editor__override-form">
               <p>
@@ -578,57 +610,38 @@ export function InlineTextEditor({
               </div>
             </div>
           ) : null}
-          {editOperation === "rewrite_paragraph" && evidencePickerOpen ? (
-            <div className="editorial-inline-editor__evidence-picker">
-              <p>
-                La preuve jointe sera rattachée au paragraphe ; la valeur n’est
-                acceptée que si elle figure dans la preuve choisie.
-              </p>
-              <AdmittedEvidencePicker
-                className="editorial-inline-editor__evidence"
-                aria-label="Preuves admises pour le paragraphe"
-                legend="Choisir une ou plusieurs preuves admises"
-                admitted={admittedEvidence}
-                selectedIdentities={selectedEvidenceIdentities}
-                onToggle={toggleEvidence}
-              />
-              {selectedEvidence.length > 0 ? (
-                <ul
-                  className="editorial-inline-editor__evidence-chips"
-                  aria-label="Preuves jointes"
-                >
-                  {selectedEvidence.map((item) => (
-                    <li key={item.identity}>
-                      <span>{item.label}</span>
-                      <button
-                        className="button button--secondary"
-                        type="button"
-                        disabled={saving}
-                        aria-label={`Retirer la preuve ${item.label}`}
-                        onClick={() => removeEvidence(item.identity)}
-                      >
-                        Retirer
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-              <button
-                className="button"
-                type="button"
-                disabled={saving || selectedEvidence.length === 0}
-                onClick={() =>
-                  void save(selectedEvidence.map((item) => item.reference))
-                }
-              >
-                Réessayer avec ces preuves
-              </button>
-            </div>
-          ) : null}
+        </section>
+      ) : null}
+      {unsupportedTermsRefusal ? (
+        <UnsupportedTermsRefusalPanel
+          className="editorial-inline-editor__refusal"
+          text={unsupportedTermsRefusal.text}
+          terms={unsupportedTermsRefusal.terms}
+          onRemoveTerms={removeUnsupportedTerms}
+          onAttachEvidence={
+            editOperation === "rewrite_paragraph"
+              ? () => setEvidencePickerOpen(true)
+              : undefined
+          }
+          onAskBridge={onAskBridge ? askBridgeToRewriteTerms : undefined}
+          onShowSources={onShowSources}
+        >
+          {showEvidencePicker ? evidencePicker : null}
+        </UnsupportedTermsRefusalPanel>
+      ) : null}
+      {structureRefusal ? (
+        <section
+          className="editorial-inline-editor__refusal"
+          role="alert"
+          aria-live="assertive"
+        >
+          <h3>Modification refusée</h3>
+          <p>{structureRefusal.message}</p>
+          {structureRefusal.label ? <p>{structureRefusal.label}</p> : null}
         </section>
       ) : null}
       <div className="editorial-inline-editor__actions">
-        {onSave ? (
+        {onSave && !structureRefusal ? (
           <button
             className="button"
             type="button"

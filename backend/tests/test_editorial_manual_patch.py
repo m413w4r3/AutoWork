@@ -525,7 +525,8 @@ async def test_unadmitted_new_fact_shows_actionable_error() -> None:
         )
 
     assert evidence_handle
-    assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert error.value.code == "manual_edit_terms_not_evidenced"
+    assert error.value.unsupported_terms == ("UnsupportedFamilyX",)
     assert setup.repository.records == []
     assert setup.blob_bytes == {}
     assert setup.canonical_writes == []
@@ -609,6 +610,62 @@ async def test_manual_route_returns_unsupported_literals_only_for_grounding_refu
     else:
         assert "details" not in detail
     assert private_evidence_text not in response.text
+
+
+@pytest.mark.asyncio
+async def test_manual_route_returns_unsupported_terms_without_evidence_excerpts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terms = ("Cobalt Strike", "UnsupportedFamilyX", "PRIVATE evidence excerpt")
+
+    class IdentityProvider:
+        async def current(self):
+            return SimpleNamespace(actor_id="dev-analyst")
+
+    class ProposalService:
+        async def prepare_manual_patch(self, **kwargs):
+            raise EditorialProposalApplicationError(
+                "manual_edit_terms_not_evidenced", unsupported_terms=terms
+            )
+
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "get_settings",
+        lambda: Settings(_env_file=None, editorial_proposal_accept_enabled=True),
+    )
+    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "_manual_proposal_service",
+        lambda _request: ProposalService(),
+        raising=False,
+    )
+
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    app.state.identity_provider = IdentityProvider()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        response = await client.post(
+            f"/api/subjects/{uuid4()}/editor/blocks/{uuid4()}/manual-edit",
+            headers={"Idempotency-Key": "manual-client-key-terms-01"},
+            json={
+                "snapshot_id": str(uuid4()),
+                "operation": "rewrite_paragraph",
+                "text": "Cobalt Strike was observed.",
+            },
+        )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "manual_edit_terms_not_evidenced"
+    assert detail["message"] == (
+        "Le texte mentionne des éléments (noms, entités ou relations) que les preuves "
+        "choisies ne soutiennent pas. Joignez une preuve qui les mentionne, ou reformulez."
+    )
+    assert detail["details"] == {"unsupported_terms": ["Cobalt Strike", "UnsupportedFamilyX"]}
+    assert "PRIVATE evidence excerpt" not in response.text
 
 
 @pytest.mark.asyncio
@@ -1232,7 +1289,8 @@ async def test_manual_override_keeps_unrelated_unsupported_claim_refusal() -> No
             ),
         )
 
-    assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert error.value.code == "manual_edit_terms_not_evidenced"
+    assert error.value.unsupported_terms == ("UnadmittedFamilyX",)
     assert setup.repository.records == []
 
 
