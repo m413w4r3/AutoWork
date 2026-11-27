@@ -31,6 +31,8 @@ from cti_app.application.model_gateway import (
     BinaryModelInputError,
     BridgeExternalEffectBinding,
     ExternalModelBlockedError,
+    ModelAttachment,
+    ModelAttachmentIntegrityError,
     ModelCapabilities,
     ModelCapabilityError,
     ModelGateway,
@@ -1104,6 +1106,141 @@ def test_sanitizer_removes_secrets_paths_and_internal_metadata() -> None:
     }
     assert "metadata-secret" not in str(cleaned.metadata)
     assert len(cleaned.authorized_input_hash) == 64
+
+
+def test_attachment_identity_is_hash_bound_and_bytes_stay_out_of_metadata() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    base = request(external_llm_allowed=True, backend=ModelBackend.FAKE)
+    first = sanitize_model_request(replace(base, attachments=(attachment,)))
+    replay = sanitize_model_request(replace(base, attachments=(attachment,)))
+    changed_content = b"changed image bytes"
+    changed_attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(changed_content),
+        sha256=hashlib.sha256(changed_content).hexdigest(),
+        content=changed_content,
+    )
+    changed = sanitize_model_request(replace(base, attachments=(changed_attachment,)))
+
+    assert first.authorized_input_hash == replay.authorized_input_hash
+    assert first.authorized_input_hash != changed.authorized_input_hash
+    assert first.attachments == (attachment,)
+    assert content not in repr(first.metadata).encode()
+    assert content not in repr(first.parameters).encode()
+
+
+async def test_attachment_reaches_only_an_adapter_that_declares_support() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/webp",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    adapter = FakeModelAdapter()
+    adapter.capabilities = replace(adapter.capabilities, attachments=True)
+    gateway = ModelGateway(
+        ModelRouter(
+            openai_research=adapter,
+            openai_structured=adapter,
+            qwen=adapter,
+            fake=adapter,
+        ),
+        InMemoryModelRunUnitOfWorkFactory(),
+        InMemoryModelOutputStore(),
+    )
+
+    await gateway.research(
+        replace(
+            request(external_llm_allowed=True, backend=ModelBackend.FAKE),
+            attachments=(attachment,),
+        )
+    )
+
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0].attachments == (attachment,)
+    assert adapter.calls[0].attachments[0].content == content
+
+
+async def test_attachment_is_rejected_before_a_text_only_adapter_is_called() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/gif",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    adapter = FakeModelAdapter()
+    model_uow = InMemoryModelRunUnitOfWorkFactory()
+    gateway = ModelGateway(
+        ModelRouter(
+            openai_research=adapter,
+            openai_structured=adapter,
+            qwen=adapter,
+            fake=adapter,
+        ),
+        model_uow,
+        InMemoryModelOutputStore(),
+    )
+
+    with pytest.raises(ModelCapabilityError) as caught:
+        await gateway.research(
+            replace(
+                request(external_llm_allowed=True, backend=ModelBackend.FAKE),
+                attachments=(attachment,),
+            )
+        )
+
+    assert caught.value.code == "model_capability_unsupported"
+    assert caught.value.capability == "attachments"
+    assert adapter.calls == []
+    assert model_uow.state == {}
+
+
+async def test_attachment_bytes_are_rehashed_before_supported_adapter_invocation() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    adapter = FakeModelAdapter()
+    adapter.capabilities = replace(adapter.capabilities, attachments=True)
+    model_uow = InMemoryModelRunUnitOfWorkFactory()
+    gateway = ModelGateway(
+        ModelRouter(
+            openai_research=adapter,
+            openai_structured=adapter,
+            qwen=adapter,
+            fake=adapter,
+        ),
+        model_uow,
+        InMemoryModelOutputStore(),
+    )
+    model_request = replace(
+        request(external_llm_allowed=True, backend=ModelBackend.FAKE),
+        attachments=(attachment,),
+    )
+    object.__setattr__(attachment, "content", b"tampered image bytes")
+
+    with pytest.raises(ModelAttachmentIntegrityError) as caught:
+        await gateway.research(model_request)
+
+    assert caught.value.code == "model_attachment_integrity_failed"
+    assert adapter.calls == []
+    assert model_uow.state == {}
 
 
 def test_router_sends_bulk_and_premium_drafting_to_the_bridge() -> None:

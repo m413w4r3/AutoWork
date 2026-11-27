@@ -16,6 +16,7 @@ from uuid import UUID
 from cti_app.application.blobs import BlobCatalogService
 from cti_app.application.model_gateway import (
     BridgeExternalEffectBinding,
+    ModelAttachment,
     ModelGateway,
 )
 from cti_app.application.persistence import EditorialThreadRepository, UnitOfWork, UnitOfWorkFactory
@@ -109,6 +110,8 @@ class EditorialDiscussionContext:
     proposal_base_sha256: str | None = None
     paragraph_evidence_context: EditorialParagraphEvidenceContext | None = None
     proposal_enrichment_context: Mapping[str, Any] | None = None
+    include_image: bool = False
+    subject_tlp_tightened: bool = False
 
     def __post_init__(self) -> None:
         for value in (self.evidence_pack_hash, self.context_sha256):
@@ -171,6 +174,7 @@ def _editorial_discussion_data(
                 if element_kind is not None and enrichment_context is not None
                 else {}
             ),
+            **({"include_image": True} if context.include_image else {}),
         }
     return data
 
@@ -590,6 +594,7 @@ class EditorialConversationTurns:
         _editorial_thread_id: UUID | None = None,
         editorial_objective: EditorialDiscussionObjective | None = None,
         editorial_context: EditorialDiscussionContext | None = None,
+        attachments: tuple[ModelAttachment, ...] = (),
     ) -> ModelConversationTurn:
         from cti_app.application.editorial_conversation_turn_submission import (
             submit_editorial_turn,
@@ -613,6 +618,7 @@ class EditorialConversationTurns:
             _editorial_thread_id=_editorial_thread_id,
             editorial_objective=editorial_objective,
             editorial_context=editorial_context,
+            attachments=attachments,
         )
 
     async def reconcile_turn(

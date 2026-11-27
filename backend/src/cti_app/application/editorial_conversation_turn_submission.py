@@ -19,6 +19,7 @@ from cti_app.application.model_gateway import (
     BRIDGE_SOURCE_PROVENANCE_KEY,
     BridgeExternalEffectBinding,
     ConversationContext,
+    ModelAttachment,
     ModelRequest,
 )
 from cti_app.domain.model_conversations import (
@@ -66,6 +67,7 @@ async def submit_editorial_turn(
     _editorial_thread_id: UUID | None = None,
     editorial_objective: EditorialDiscussionObjective | None = None,
     editorial_context: EditorialDiscussionContext | None = None,
+    attachments: tuple[ModelAttachment, ...] = (),
 ) -> ModelConversationTurn:
     from cti_app.application.model_conversations import (
         CONVERSATION_PROMPT_ID,
@@ -95,6 +97,32 @@ async def submit_editorial_turn(
         )
     except EditorialTurnContractError:
         raise EditorialPurposeReservedError() from None
+    enrichment_context = (
+        editorial_context.proposal_enrichment_context if editorial_context is not None else None
+    )
+    image_identity = (
+        enrichment_context.get("image_identity") if enrichment_context is not None else None
+    )
+    attachment_allowed = (
+        editorial_objective is EditorialDiscussionObjective.PROPOSAL
+        and editorial_context is not None
+        and editorial_context.include_image
+        and enrichment_context is not None
+        and enrichment_context.get("mode") == "element"
+        and enrichment_context.get("element_kind") == "figure"
+        and "update_visual_caption" in editorial_context.proposal_operations
+        and len(attachments) == 1
+        and attachments[0].element_key == enrichment_context.get("element_key")
+        and isinstance(image_identity, dict)
+        and attachments[0].element_key == image_identity.get("element_key")
+        and attachments[0].mime_type == image_identity.get("mime_type")
+        and attachments[0].byte_length == image_identity.get("byte_length")
+        and attachments[0].sha256 == image_identity.get("sha256")
+    )
+    if attachments and not attachment_allowed:
+        raise ConversationPolicyError("editorial_image_attachment_not_allowed")
+    if editorial_context is not None and editorial_context.include_image and not attachment_allowed:
+        raise ConversationPolicyError("editorial_image_attachment_unavailable")
     turn_input_text = editorial_turn.input_text if editorial_turn is not None else message
     duplicate_success: ModelConversationTurn | None = None
     duplicate_conversation: ModelConversation | None = None
@@ -446,6 +474,7 @@ async def submit_editorial_turn(
             conversation=context,
             run_id=run_id,
             timeout_seconds=timeout_seconds,
+            attachments=attachments,
         )
         if retry_turn is not None:
             request = replace(request, allow_failed_resubmit=True)
