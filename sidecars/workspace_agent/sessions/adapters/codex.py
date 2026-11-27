@@ -12,6 +12,17 @@ checked against it. Everything the help cannot prove is carried as an explicit
 - ``mcp_servers.<name>`` in ``$CODEX_HOME/config.toml`` and whether ``exec``
   exposes MCP tools are unproven; the stanza is generated, never assumed, and
   ``-c`` overrides are not invented.
+- two host-only default knobs, never emitted into the sandbox env:
+  ``AUTOWORK_CODEX_DEFAULT_MODEL`` fills ``-m`` only when the session record
+  carries no model (same alias shape as the backend host context; an invalid
+  value refuses the profile at load, never silently ignored), and
+  ``AUTOWORK_CODEX_REASONING_EFFORT`` is one of
+  ``minimal|low|medium|high|xhigh`` written as ``model_reasoning_effort =
+  "<value>"`` in the session ``config.toml``.  The reasoning key is
+  **UNPROVEN host-only (H0 did not attest it; prove with a real run)**:
+  ``codex exec --help`` proves that ``$CODEX_HOME/config.toml`` is loaded and
+  prints ``-c``/``--strict-config``, but it never names this key, so 0.163.0
+  may ignore it; it is never passed as a ``-c`` override.
 - provider credentials are opt-in through ``AUTOWORK_CODEX_AUTH_FILE``; the
   copy is 0600 inside the private CODEX_HOME and never appears in argv, env,
   the prompt or logs.
@@ -60,6 +71,13 @@ CODEX_EXEC_BINARY = "codex"
 CODEX_HOME_DIRECTORY = "codex"
 CONFIG_FILE_NAME = "config.toml"
 AUTH_FILE_NAME = "auth.json"
+# Host-only defaults; both are read once, when the supervisor builds the
+# profile, and never forwarded to the sandboxed CLI.
+DEFAULT_MODEL_ENV = "AUTOWORK_CODEX_DEFAULT_MODEL"
+REASONING_EFFORT_ENV = "AUTOWORK_CODEX_REASONING_EFFORT"
+# The closed set accepted for ``model_reasoning_effort`` (codex 0.163.0 does
+# not print this config key in ``exec --help``; see the module docstring).
+REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 SHIM_FILE_NAME = "shim.py"
 CATALOG_FILE_NAME = "catalog.py"
 # The stdlib modules the generated MCP server is exactly: the shim imports its
@@ -110,6 +128,23 @@ _VERSION_LINE = re.compile(r"^codex-cli\s+([0-9][0-9A-Za-z.+-]{0,31})\s*$", re.M
 _FLAG_TOKEN = re.compile(r"(?<![\w-])(--[a-z][a-z0-9-]*|-[A-Za-z])(?![\w-])")
 _EVENT_KIND = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Same shape as the backend host-session model alias
+# (backend/src/cti_app/application/host_session_context.py:62,212-225).
+_MODEL_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+
+
+class CodexProfileConfigError(ValueError):
+    """A host-only Codex profile knob is invalid: the supervisor fails closed.
+
+    Raised while the profile is built (``from_environment`` or the constructor)
+    so a typo in ``AUTOWORK_CODEX_DEFAULT_MODEL``/``AUTOWORK_CODEX_REASONING_EFFORT``
+    refuses to start instead of silently running another model or effort.  The
+    invalid value itself is never echoed into logs.
+    """
+
+    def __init__(self, knob: str) -> None:
+        self.knob = knob
+        super().__init__(f"{knob} is not a valid Codex profile setting")
 
 
 @dataclass(frozen=True)
@@ -203,6 +238,8 @@ class CodexProfile:
         bwrap: Path | None = None,
         auth_file: Path | None = None,
         resume_proven: bool = False,
+        default_model: str | None = None,
+        reasoning_effort: str | None = None,
         probe_timeout_seconds: float = PROBE_TIMEOUT_SECONDS,
         network_mode: str = process.NETWORK_MODE_ISOLATED_EGRESS,
         network_probe: Callable[[], process.NetworkIsolationAttestation] | None = None,
@@ -216,6 +253,8 @@ class CodexProfile:
         self._bwrap = None if bwrap is None else Path(bwrap)
         self._auth_file = None if auth_file is None else Path(auth_file)
         self._resume_proven = resume_proven
+        self._default_model = _validated_default_model(default_model)
+        self._reasoning_effort = _validated_reasoning_effort(reasoning_effort)
         self._probe_timeout_seconds = probe_timeout_seconds
         self._network_mode = network_mode
         self._network_probe = network_probe
@@ -232,6 +271,8 @@ class CodexProfile:
             bwrap=_environment_path("AUTOWORK_CODEX_BWRAP"),
             auth_file=_environment_path("AUTOWORK_CODEX_AUTH_FILE"),
             resume_proven=resume,
+            default_model=os.environ.get(DEFAULT_MODEL_ENV),
+            reasoning_effort=os.environ.get(REASONING_EFFORT_ENV),
             network_mode=process.network_mode_from_environment(),
         )
 
@@ -587,8 +628,11 @@ class CodexProfile:
         if not context.resume:
             # `exec resume --help` prints no -C/--cd; the process cwd is the root.
             argv.extend(("-C", str(context.work_directory)))
-        if context.record.model is not None:
-            argv.extend(("-m", context.record.model))
+        # An explicit session model always wins; the host default only fills a
+        # session that carries none (the UI sends ``model: null``).
+        model = context.record.model if context.record.model is not None else self._default_model
+        if model is not None:
+            argv.extend(("-m", model))
         if not self._resume_proven:
             # Without a proven resume there is no session to keep: persist nothing.
             argv.append("--ephemeral")
@@ -657,10 +701,16 @@ class CodexProfile:
                 (BROKER_SOCKET_ENV, str(_broker_socket_path(context))),
             )
         )
+        reasoning = ""
+        if self._reasoning_effort is not None:
+            # A top-level key must precede every table.  The effect of this key
+            # on codex 0.163.0 is UNPROVEN; it is a config value, never a -c flag.
+            reasoning = f"model_reasoning_effort = {_toml_string(self._reasoning_effort)}\n"
         content = (
             "# Generated by the AutoWork session supervisor (M24-05 H4).\n"
             "# UNPROVEN pending the H0 host spike: the mcp_servers TOML schema and\n"
             "# whether `codex exec` exposes MCP servers to the model turn.\n"
+            f"{reasoning}"
             "[mcp_servers.autowork]\n"
             f"command = {_toml_string(SHIM_PYTHON)}\n"
             f"args = [{_toml_string(str(context.config_directory / SHIM_FILE_NAME))}]\n"
@@ -758,6 +808,35 @@ def _environment_path(name: str) -> Path | None:
     if not path.is_absolute():
         raise ValueError(f"{name} must be an absolute path")
     return path
+
+
+def _validated_default_model(raw: str | None) -> str | None:
+    """Normalise the host default model; an invalid alias refuses the profile.
+
+    Mirrors the backend's ``_model_alias``: strip surrounding whitespace, treat
+    blank as "not configured" (an unset session model means "host default"),
+    and require ``^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$``.
+    """
+    if raw is None:
+        return None
+    normalized = raw.strip()
+    if not normalized:
+        return None
+    if _MODEL_ALIAS_PATTERN.fullmatch(normalized) is None:
+        raise CodexProfileConfigError(DEFAULT_MODEL_ENV)
+    return normalized
+
+
+def _validated_reasoning_effort(raw: str | None) -> str | None:
+    """Normalise the reasoning effort against the closed, lowercase set."""
+    if raw is None:
+        return None
+    normalized = raw.strip()
+    if not normalized:
+        return None
+    if normalized not in REASONING_EFFORTS:
+        raise CodexProfileConfigError(REASONING_EFFORT_ENV)
+    return normalized
 
 
 def _probe_home() -> Path:

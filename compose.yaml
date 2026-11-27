@@ -186,6 +186,11 @@ services:
       # mounted read-only below. Never the workspace tree.
       WORKSPACE_AGENT_SOCKET: /run/workspace-agent/workspace-agent.sock
       WORKSPACE_AGENT_TOKEN_FILE: /run/workspace-agent/auth-token
+      # M24-05B1/D7: exactly 32 ASCII characters; empty keeps agent sessions
+      # fail-closed. `make up` fills it through scripts/host-agent.sh.
+      M24_AGENT_SESSION_KEY: ${M24_AGENT_SESSION_KEY:-}
+      # Local single-owner opt-in (loopback identities only); never in production.
+      AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY: ${AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY:-false}
       PDF_MAX_DOCUMENT_BYTES: ${PDF_MAX_DOCUMENT_BYTES:-26214400}
       PDF_MAX_PAGES: ${PDF_MAX_PAGES:-200}
       PDF_PARSE_TIMEOUT_SECONDS: ${PDF_PARSE_TIMEOUT_SECONDS:-90}

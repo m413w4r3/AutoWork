@@ -1,0 +1,12 @@
+{
+  "schema": "autowork-session-egress.v1",
+  "profiles": {
+    "codex": {
+      "hosts": [
+        "chatgpt.com",
+        "auth.openai.com",
+        "api.openai.com"
+      ]
+    }
+  }
+}

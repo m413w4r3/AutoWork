@@ -97,6 +97,76 @@ For development, run the same module without a unit:
 scripts/workspace-agent-dev.sh   # ./var/run/workspace-agent + ./var/workspace-agent-root
 ```
 
+## Start with `make up`
+
+`make up` starts the host agent **before** the Docker stack, because Docker
+creates a missing socket source directory as root and the agent then refuses a
+runtime directory owned by another uid:
+
+```bash
+make up              # ensure-env, start the agent, then docker compose up
+make down            # docker compose down, then stop the agent this script started
+make status          # containers plus agent state
+make host-agent-status
+make host-agent-logs
+```
+
+`scripts/host-agent.sh` owns the lifecycle:
+
+| Command | Effect |
+|---|---|
+| `ensure-env` | Appends the missing keys to the env file: `M24_AGENT_SESSION_KEY` (exactly 32 ASCII characters, `openssl rand -hex 16`), `AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY=true` (preceded by `# local single-owner use`), `AUTOWORK_CODEX_DEFAULT_MODEL=gpt-6-luna` and `AUTOWORK_CODEX_REASONING_EFFORT=xhigh`. Only key names are printed; values are never displayed. |
+| `start` | No-op when `/health` answers or when the installed `autowork-workspace-agent.service` is active. Otherwise starts a transient `systemd-run --user` unit named `autowork-host-agent`. When systemd `--user` is unavailable it falls back to `nohup`, a pidfile at `<socket-dir>/../host-agent.pid` and a log at `<socket-dir>/../host-agent.log`. Waits up to 20 s for `/health`. |
+| `stop` | Stops only the transient unit or the pidfile created by this script. The installed unit is never stopped here. |
+| `status` / `logs` | Agent state; last 50 journal (`journalctl --user -u autowork-host-agent`) or logfile lines. |
+
+`--dry-run` prints the exact command that would run, without writing anything
+or calling systemd, Docker or the agent.
+
+Configuration is read from `${AUTOWORK_ENV_FILE:-<repository>/.env}`. Only
+`AUTOWORK_*` and `AGENT_SESSIONS_*` assignment lines are inspected — the file
+is never sourced — and the process environment takes precedence. Script
+controls:
+
+| Variable | Default |
+|---|---|
+| `AUTOWORK_HOST_AGENT_ENABLED` | `true`; `false` makes `start`/`stop` a no-op with a message |
+| `AUTOWORK_HOST_AGENT_ROOT` | `~/work/autowork` (created `0700` when absent) |
+| `AUTOWORK_WORKSPACE_SOCKET_DIR` | `<repository>/var/run/workspace-agent`; must be the directory Compose mounts, created `0750` |
+| `AUTOWORK_WORKSPACE_GID` | unset; `--group` is added only when `getent group` finds it |
+| `AUTOWORK_PYTHON` | `/usr/bin/python3.12` |
+| `AUTOWORK_HOST_AGENT_LOG_LEVEL` | `INFO` |
+| `AUTOWORK_HOST_AGENT_LAUNCHER` | `auto`; `systemd` or `nohup` forces a launcher |
+
+Only this whitelist reaches the agent, via `--setenv` (values are never
+printed; credential-named values are redacted in `--dry-run` output):
+
+| Variable | Source |
+|---|---|
+| `AUTOWORK_CODEX_BINARY` | env, else `command -v codex` |
+| `AUTOWORK_CODEX_AUTH_FILE` | env, else `~/.codex/auth.json` when that file exists (tested with `test -f`, never read) |
+| `AUTOWORK_CODEX_DEFAULT_MODEL`, `AUTOWORK_CODEX_REASONING_EFFORT` | env |
+| `AUTOWORK_CLAUDE_BINARY` | env, else `command -v claude` |
+| `AUTOWORK_CLAUDE_CREDENTIALS_FILE` | env |
+| `AGENT_SESSIONS_CLI_NETWORK_MODE`, `AGENT_SESSIONS_BROKER_BACKEND_URL` | env |
+| `AGENT_SESSIONS_EGRESS_PROFILE_FILE` | env, else `infra/host-agent/egress-profile.json` when present |
+| `AUTOWORK_SESSIONS_SKILLS_ROOT` | env |
+
+The backend container receives `M24_AGENT_SESSION_KEY` and
+`AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY` through `compose.yaml`; without them
+agent sessions stay fail-closed (`503`). `AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY`
+is an isolated local single-owner opt-in, not a production setting.
+
+### Troubleshooting `make up`
+
+| Symptom | Check |
+|---|---|
+| works from a shell, but the agent started by `make up` cannot find `codex`/`claude` | the systemd user manager does not inherit the shell `PATH` (nvm, `~/.local/bin`); the script passes `--setenv=PATH="$PATH"`, so run `make up` from the shell that has them and confirm with `make host-agent-logs` |
+| `avertissement: groupe '…' introuvable` | the configured `AUTOWORK_WORKSPACE_GID` does not exist here; `--group` is omitted. Create it with the installer and re-login, or unset the variable |
+| `/health` never answers within 20 s | `make host-agent-logs`; a root-owned socket directory, a changed `AUTOWORK_WORKSPACE_SOCKET_DIR`, or an already-running installed unit are the usual causes |
+| `systemd --user` unavailable (no login session) | the script falls back to `nohup` and the pidfile; `make host-agent-down` stops it |
+| `up` fails before Compose starts | this is deliberate: Compose must not create the socket directory as root |
+
 ## Configure the backend mount
 
 The backend container mounts the socket directory read-only at

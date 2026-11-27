@@ -166,6 +166,10 @@ CLEAN_PATHS := \
 	disk-check \
 	docker-gc \
 	disk-preflight \
+	host-agent-up \
+	host-agent-down \
+	host-agent-status \
+	host-agent-logs \
 	up \
 	down \
 	dev \
@@ -330,12 +334,28 @@ stack-clean-stale: disk-preflight ## Retire les conteneurs jamais démarrés et 
 		done; \
 	done
 
-up: stack-clean-stale ## Démarre la stack applicative
+# L'agent hôte doit précéder la pile : si le répertoire socket n'existe pas,
+# Docker le crée en root et l'agent refuse ensuite de démarrer.
+host-agent-up: ## Démarre l'agent hôte du workspace avant la pile Docker
+	scripts/host-agent.sh ensure-env
+	scripts/host-agent.sh start
+
+host-agent-down: ## Arrête l'agent hôte démarré par make up
+	scripts/host-agent.sh stop
+
+host-agent-status: ## Affiche l'état de l'agent hôte du workspace
+	scripts/host-agent.sh status
+
+host-agent-logs: ## Affiche les derniers journaux de l'agent hôte
+	scripts/host-agent.sh logs
+
+up: host-agent-up stack-clean-stale ## Démarre la stack applicative
 	@echo "Stack: compose.models.yaml override = $(COMPOSE_MODELS_ACTIVE)"
 	$(STACK_COMPOSE) up -d --build --wait
 
-down: ## Arrête la stack applicative
+down: ## Arrête la stack applicative et l'agent hôte
 	$(STACK_COMPOSE) down
+	scripts/host-agent.sh stop
 
 dev: disk-preflight ## Démarre la stack au premier plan
 	@echo "Stack: compose.models.yaml override = $(COMPOSE_MODELS_ACTIVE)"
@@ -343,8 +363,9 @@ dev: disk-preflight ## Démarre la stack au premier plan
 
 stop: down ## Alias de make down
 
-status: ## Affiche l'état des conteneurs
+status: ## Affiche l'état des conteneurs et de l'agent hôte
 	$(STACK_COMPOSE) ps
+	scripts/host-agent.sh status
 
 logs: ## Suit les logs principaux
 	$(STACK_COMPOSE) logs --tail=200 -f \
