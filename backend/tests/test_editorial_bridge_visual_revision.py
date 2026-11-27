@@ -1123,7 +1123,7 @@ def test_visual_prompt_contract_exposes_current_element_and_variant_rules() -> N
         operations=("rewrite_chart", "update_visual_caption"),
     )
 
-    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "9"
+    assert EDITORIAL_DISCUSSION_PROMPT_VERSION == "10"
     data = _editorial_discussion_data(
         "Corrige le graphique.", discussion_context, EditorialDiscussionObjective.PROPOSAL
     )
@@ -1267,6 +1267,129 @@ def test_create_diagram_prompt_example_matches_strict_proposal_schema() -> None:
     reply_diagram["edges"][0]["to"] = reply_diagram["edges"][0].pop("target_node_id")
     with pytest.raises(ValidationError):
         EditorialEnrichmentProposalV1.model_validate(reply_shape)
+
+
+def test_create_table_prompt_example_matches_strict_proposal_schema() -> None:
+    handles = _fixture(EditorialEnrichmentElementKind.DIAGRAM)[-1]
+    admitted_handles = list(handles.values())
+    assert len(admitted_handles) >= 2
+    admitted_evidence = tuple(
+        json.dumps(
+            {"handle": handle, "evidence": f"Élément synthétique {index}"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        for index, handle in enumerate(admitted_handles)
+    )
+    context = EditorialDiscussionContext(
+        section_title="Section synthétique",
+        block_text="Paragraphe synthétique",
+        adjacent_paragraphs=(),
+        admitted_evidence=admitted_evidence,
+        history=(),
+        evidence_pack_hash="b" * 64,
+        context_sha256="c" * 64,
+        effective_tlp=TLP.AMBER,
+        proposal_snapshot_id=_SNAPSHOT_ID,
+        proposal_target_path="synthesis/tables",
+        proposal_operations=("create_table",),
+        proposal_before_hash="d" * 64,
+        proposal_base_sha256=_base_sha(),
+        proposal_enrichment_context={"anchor_block_id": str(ANCHOR)},
+    )
+    current_instruction = "Présente les éléments selon la demande de l'opérateur."
+    dossier = _editorial_discussion_data(
+        current_instruction, context, EditorialDiscussionObjective.PROPOSAL
+    )
+    assert dossier["current_instruction"] == current_instruction
+    assert {json.loads(record)["handle"] for record in dossier["admitted_evidence"]} == set(
+        admitted_handles
+    )
+
+    prompt = _editorial_discussion_prompt(
+        current_instruction,
+        context,
+        objective=EditorialDiscussionObjective.PROPOSAL,
+        nonce="0" * 32,
+    )
+    assert '"current_instruction"' in prompt
+    assert "au moins deux colonnes et deux lignes" in prompt
+    assert "doit contenir autant de valeurs cells qu'il y a de columns" in prompt
+    assert (
+        "doivent apparaître dans les handles de admitted_evidence fournis dans le dossier" in prompt
+    )
+    assert "current_instruction pilote le contenu et l'angle" in prompt
+    assert "n'ajoutez aucun fait" in prompt
+    assert (
+        "kind=commands|dropped_files|tools|techniques|infrastructure|timeline|configuration|custom"
+        in prompt
+    )
+    assert "placement kind=after_lead|after_section|after_paragraph|after_timeline|end" in prompt
+    match = re.search(r"Exemple JSON complet.*?: `(\{.*\})`\. Valeurs enum", prompt)
+    assert match is not None
+    example = json.loads(match.group(1))
+
+    assert set(example) == {
+        "tables",
+        "charts",
+        "diagrams",
+        "annotations",
+        "figures",
+        "resource_needs",
+    }
+    assert len(example["tables"]) == 1
+    assert all(
+        example[key] == []
+        for key in ("charts", "diagrams", "annotations", "figures", "resource_needs")
+    )
+    table = example["tables"][0]
+    assert set(table) == {
+        "key",
+        "kind",
+        "title",
+        "caption",
+        "columns",
+        "rows",
+        "placement",
+        "purpose",
+    }
+    assert set(table["columns"][0]) == {"key", "label"}
+    assert set(table["rows"][0]) == {"cells", "evidence_handles"}
+    assert set(table["placement"]) == {"kind", "section_index", "anchor_block_id"}
+    assert set(table["purpose"]) == {
+        "question",
+        "available_data",
+        "comprehension_gain",
+        "scope",
+        "evidence_handles",
+        "knowledge_limits",
+        "placement_reason",
+    }
+    assert len(table["columns"]) == 2
+    assert len(table["rows"]) == 2
+    assert all(len(row["cells"]) == len(table["columns"]) for row in table["rows"])
+
+    encoded = json.dumps(example)
+    encoded = encoded.replace('"HANDLE_1"', json.dumps(admitted_handles[0]))
+    encoded = encoded.replace('"HANDLE_2"', json.dumps(admitted_handles[1]))
+    encoded = encoded.replace("00000000-0000-4000-8000-000000000000", str(ANCHOR))
+    valid_example = json.loads(encoded)
+    EditorialEnrichmentProposalV1.model_validate(valid_example)
+    assert all(
+        set(row["evidence_handles"]) <= set(admitted_handles)
+        for row in valid_example["tables"][0]["rows"]
+    )
+    assert set(valid_example["tables"][0]["purpose"]["evidence_handles"]) <= set(admitted_handles)
+
+    invalid_missing = json.loads(json.dumps(valid_example))
+    del invalid_missing["tables"][0]["kind"]
+    with pytest.raises(ValidationError):
+        EditorialEnrichmentProposalV1.model_validate(invalid_missing)
+
+    invalid_extra = json.loads(json.dumps(valid_example))
+    invalid_extra["tables"][0]["unexpected"] = "not allowed"
+    with pytest.raises(ValidationError):
+        EditorialEnrichmentProposalV1.model_validate(invalid_extra)
 
 
 def test_tolerant_parser_strips_fences_and_keeps_visual_refusal_codes() -> None:

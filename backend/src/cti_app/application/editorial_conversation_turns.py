@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from cti_app.domain.production_synthesis import ExtractionEvidenceRefV1
     from cti_app.domain.publication_kind import PublicationKind
 
-EDITORIAL_DISCUSSION_PROMPT_VERSION = "9"
+EDITORIAL_DISCUSSION_PROMPT_VERSION = "10"
 MAX_EDITORIAL_HISTORY_MESSAGES = 20
 MAX_EDITORIAL_HISTORY_CHARS = 16_000
 
@@ -194,11 +194,33 @@ def _editorial_discussion_prompt(
     if objective is EditorialDiscussionObjective.PROPOSAL:
         table_instructions = (
             " Pour create_table, AFTER doit être un objet JSON EditorialEnrichmentProposalV1 "
-            "avec exactement une table, charts/diagrams/annotations/figures/resource_needs vides, "
-            "des colonnes {key,label}, des lignes {cells,evidence_handles}, et une purpose "
-            "avec evidence_handles. Chaque ligne doit citer au moins un handle admis. Le placement "
-            "doit être {kind: after_paragraph, anchor_block_id: l'UUID exact fourni}. Aucun champ "
-            "de cellule ne peut contenir de HTML, SVG, Typst ou autre balisage."
+            "avec exactement une table et les tableaux charts, diagrams, annotations, figures et "
+            "resource_needs vides. Il faut au moins deux colonnes et deux lignes; chaque ligne "
+            "doit contenir autant de valeurs cells qu'il y a de columns. Chaque ligne cite "
+            "au moins un evidence_handle, et tous les evidence_handles des lignes et de purpose "
+            "doivent apparaître dans les handles de admitted_evidence fournis dans le dossier. "
+            "L'indication de l'opérateur current_instruction pilote le contenu et l'angle; "
+            "n'ajoutez aucun fait et ne déduisez rien qui ne soit étayé par les preuves citées. "
+            "Le placement doit être {kind: after_paragraph, section_index: null, "
+            "anchor_block_id: l'UUID exact fourni}. caption est facultatif et, s'il est fourni, "
+            "reste en texte brut. Aucun champ de cellule ne peut contenir de HTML, SVG, Typst ou "
+            "autre balisage. Exemple JSON complet (remplacez HANDLE_1/HANDLE_2 et l'UUID par les "
+            "valeurs admises) : "
+            '`{"tables":[{"key":"table_key","kind":"custom","title":"Synthèse admise",'
+            '"caption":"Résumé des éléments cités","columns":[{"key":"item",'
+            '"label":"Élément"},{"key":"detail","label":"Détail"}],"rows":['
+            '{"cells":["Élément attesté","Détail attesté"],"evidence_handles":['
+            '"HANDLE_1"]},{"cells":["Autre élément attesté","Autre détail attesté"],'
+            '"evidence_handles":["HANDLE_2"]}],"placement":{"kind":"after_paragraph",'
+            '"section_index":null,"anchor_block_id":"00000000-0000-4000-8000-'
+            '000000000000"},"purpose":{"question":"Quels éléments sont attestés ?",'
+            '"available_data":"Deux éléments admis","comprehension_gain":"Comparer les '
+            'éléments cités","scope":"Éléments attestés","evidence_handles":['
+            '"HANDLE_1","HANDLE_2"],"knowledge_limits":"Aucun fait supplémentaire",'
+            '"placement_reason":"Après le paragraphe concerné"}}],"charts":[],"diagrams":[],'
+            '"annotations":[],"figures":[],"resource_needs":[]}`. Valeurs enum autorisées : '
+            "kind=commands|dropped_files|tools|techniques|infrastructure|timeline|configuration|"
+            "custom; placement kind=after_lead|after_section|after_paragraph|after_timeline|end."
             if "create_table" in context.proposal_operations
             else ""
         )
