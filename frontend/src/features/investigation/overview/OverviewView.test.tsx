@@ -14,17 +14,19 @@ import type {
   BootstrapEnvelopeApprovalV1,
   BootstrapEnvelopeProposalV1,
   BootstrapIocV1,
+  BootstrapPlanV1,
   BootstrapSnapshotV1,
   IOCInventoryV1,
 } from "../api/bootstrap";
 import type { InvestigationEnvelopeView } from "../../../api/investigationGovernance";
+import type { AgentSessionView } from "../api/agentSessions";
 import type {
   WorkspaceEnsureResultV1,
   WorkspaceStatusV1,
 } from "../api/workspace";
 import type { WorkspaceAgentStatusResponse } from "../api/workspaceAgent";
 import type { TaskView } from "../api/tasks";
-import { makeTask } from "../tasks/testFixtures";
+import { makeSession, makeTask } from "../tasks/testFixtures";
 import { OverviewView } from "./OverviewView";
 import { WorkshopCockpit } from "../shell/WorkshopCockpit";
 
@@ -43,6 +45,7 @@ const URLS = {
   workspace: `/api/investigations/${INVESTIGATION_ID}/workspace`,
   ensure: `/api/investigations/${INVESTIGATION_ID}/workspace/ensure`,
   inventory: `/api/investigations/${INVESTIGATION_ID}/bootstrap/inventory`,
+  plan: `/api/investigations/${INVESTIGATION_ID}/bootstrap/plan`,
   snapshot: `/api/investigations/${INVESTIGATION_ID}/bootstrap/snapshot`,
   proposal: `/api/investigations/${INVESTIGATION_ID}/bootstrap/envelope-proposal`,
   approve: `/api/investigations/${INVESTIGATION_ID}/bootstrap/envelope/approve`,
@@ -183,6 +186,28 @@ function makeSnapshot(): BootstrapSnapshotV1 {
       operations_recorded: 0,
       operations_truncated: false,
       stopped_reason: null,
+    },
+    limitations: [],
+  };
+}
+
+function makePlan(): BootstrapPlanV1 {
+  return {
+    schema_version: "vt-bootstrap-plan.v1",
+    generated_at: "2026-11-22T09:35:00Z",
+    investigation_id: INVESTIGATION_ID,
+    state: "awaiting_g2",
+    envelope_version: null,
+    envelope_approval_decision_id: null,
+    disclosure_tlp: "amber",
+    budget: { vt_units_remaining: 6, downloads_remaining: 1 },
+    operations: [],
+    coverage: [],
+    limits: {
+      max_operations: 20,
+      operations_planned: 0,
+      operations_truncated: false,
+      max_relationships_per_object: 25,
     },
     limitations: [],
   };
@@ -382,6 +407,7 @@ interface FetchOptions {
       "id" | "title" | "status" | "result_verification_status" | "result_refs"
     >
   >;
+  sessions?: AgentSessionView[];
 }
 
 function urlOf(input: RequestInfo | URL): string {
@@ -437,7 +463,8 @@ function createFetch(options: FetchOptions) {
           total: options.tasks?.length ?? 0,
         }),
       );
-    if (url === URLS.sessions) return Promise.resolve(Response.json([]));
+    if (url === URLS.sessions)
+      return Promise.resolve(Response.json(options.sessions ?? []));
     if (url === URLS.proposals) return Promise.resolve(Response.json([]));
     if (url === URLS.conflicts)
       return Promise.resolve(
@@ -456,6 +483,7 @@ function createFetch(options: FetchOptions) {
       return Promise.resolve(
         Response.json(options.inventory ?? makeInventory()),
       );
+    if (url === URLS.plan) return Promise.resolve(Response.json(makePlan()));
     if (url === URLS.snapshot)
       return Promise.resolve(Response.json(options.snapshot ?? makeSnapshot()));
     if (url === URLS.envelope && init?.method !== "POST") {
@@ -566,6 +594,65 @@ describe("OverviewView", () => {
     expect(decisionTile).toHaveTextContent("0");
   });
 
+  it("affiche les prochaines étapes humaines tant qu’aucune session n’est active", async () => {
+    renderOverview({
+      proposal: makeProposal({ already_approved: true }),
+      envelope: makeGovernanceEnvelope(true),
+    });
+
+    const nextSteps = await screen.findByRole("region", {
+      name: "Prochaines étapes de l’atelier",
+    });
+    expect(
+      within(nextSteps).getByText(
+        "Rien ne s’exécute automatiquement : chaque étape ci-dessous demande une action humaine.",
+      ),
+    ).toBeVisible();
+    await waitFor(() => {
+      const items = within(nextSteps).getAllByRole("listitem");
+      expect(items).toHaveLength(5);
+      expect(items[0]).toHaveTextContent("Terminé");
+      expect(items[1]).toHaveTextContent("Terminé");
+      // Le snapshot par défaut est `awaiting_g2` : un lot refusé sans appel
+      // fournisseur ne compte pas comme exécuté.
+      expect(items[2]).toHaveTextContent("À faire");
+      expect(items[3]).toHaveTextContent("À faire");
+      expect(items[4]).toHaveTextContent("À faire");
+    });
+  });
+
+  it("marque le lot de lectures VT terminé seulement pour un snapshot dont le plan était prêt", async () => {
+    renderOverview({
+      proposal: makeProposal({ already_approved: true }),
+      envelope: makeGovernanceEnvelope(true),
+      snapshot: { ...makeSnapshot(), plan_state: "ready" },
+    });
+
+    const nextSteps = await screen.findByRole("region", {
+      name: "Prochaines étapes de l’atelier",
+    });
+    await waitFor(() => {
+      const items = within(nextSteps).getAllByRole("listitem");
+      expect(items[2]).toHaveTextContent("Lot de lectures VT exécuté");
+      expect(items[2]).toHaveTextContent("Terminé");
+    });
+  });
+
+  it("garde le statut en cours et masque les étapes quand une session est active", async () => {
+    renderOverview({ sessions: [makeSession()] });
+
+    await waitFor(() => {
+      expect(screen.getByText("Statut :").parentElement).toHaveTextContent(
+        "En cours",
+      );
+      expect(
+        screen.queryByRole("region", {
+          name: "Prochaines étapes de l’atelier",
+        }),
+      ).toBeNull();
+    });
+  });
+
   it("traduit l’événement d’enquête et garde le jeton brut dans les détails techniques", async () => {
     const user = userEvent.setup();
     renderOverview({
@@ -667,8 +754,10 @@ describe("OverviewView", () => {
     expect(
       await screen.findByRole("heading", { name: "Article article-1" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Statut :").parentElement).toHaveTextContent(
-      "En cours",
+    await waitFor(() =>
+      expect(screen.getByText("Statut :").parentElement).toHaveTextContent(
+        "En attente d’actions humaines",
+      ),
     );
     expect(
       screen.getByText(/Dernier événement :/).parentElement,

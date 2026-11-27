@@ -38,9 +38,11 @@ import {
   EnvelopeLifecycleSection,
 } from "./EnvelopeLifecycleSection";
 import { EnvelopeSection } from "./EnvelopeSection";
+import { NextStepsSection } from "./NextStepsSection";
 import { usePendingDecisions } from "./usePendingDecisions";
 import {
   AGENT_STATUS_LABELS,
+  deriveNextSteps,
   isActiveAgentSession,
   isActiveTask,
   PLAN_STATE_LABELS,
@@ -88,6 +90,8 @@ export function OverviewView({
     decisions,
     decisionsLoaded,
     decisionsPending,
+    envelopeProposal,
+    envelopeAccessKind,
   } = pendingDecisionState;
   const ensureWorkspace = useEnsureWorkspace(investigationId);
   const sessionsQuery = useAgentSessions(investigationId);
@@ -112,8 +116,16 @@ export function OverviewView({
     : "Article de l’enquête";
   const currentStatus =
     activityQuery.data?.investigation.status ?? investigation?.status;
+  const awaitingHumanActions =
+    currentStatus === "running" &&
+    sessionsQuery.data !== undefined &&
+    tasksQuery.data !== undefined &&
+    activeSessions.length === 0 &&
+    activeTasks.length === 0;
   const investigationStatus = currentStatus
-    ? INVESTIGATION_STATUS_LABELS[currentStatus]
+    ? awaitingHumanActions
+      ? "En attente d’actions humaines"
+      : INVESTIGATION_STATUS_LABELS[currentStatus]
     : "Indisponible";
   const latestEventAt =
     latestActivity?.updated_at ?? activityQuery.data?.last_activity_at;
@@ -122,12 +134,28 @@ export function OverviewView({
       activityQuery.data?.last_activity_source ??
       "Aucun événement consigné",
   );
+  const nextSteps = deriveNextSteps({
+    agentStatus: agentQuery.data?.status ?? null,
+    workspace: workspace ?? null,
+    envelopeProposal,
+    envelopeAccessKind,
+    // Un snapshot `awaiting_g2` consigne un lot refusé sans appel fournisseur :
+    // seul un plan `ready` au moment du snapshot prouve que le lot a tourné.
+    hasBootstrapSnapshot: snapshotQuery.data?.plan_state === "ready",
+    planCount: workspace?.counts.plans ?? 0,
+    taskCount: tasks.length,
+    hasActiveSession: activeSessions.length > 0,
+  });
+  const showNextSteps =
+    activeSessions.length === 0 &&
+    nextSteps.some((step) => step.state !== "done");
 
   return (
     <section
       className="workshop-overview"
       aria-label="Vue d’ensemble de l’enquête"
     >
+      {showNextSteps ? <NextStepsSection steps={nextSteps} /> : null}
       <header className="job-card" aria-labelledby="overview-article-heading">
         <p>ARTICLE</p>
         <h2 id="overview-article-heading">{articleTitle}</h2>

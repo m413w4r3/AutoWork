@@ -3,14 +3,22 @@
  *
  * Les lectures sont bornées : l’inventaire complet et le snapshot restent
  * canoniques côté serveur, l’écran n’en affiche qu’un extrait daté avec les
- * limites déclarées par l’API.
+ * limites déclarées par l’API. Le lancement du lot de lectures VT exige un
+ * plan READY (enveloppe G2 approuvée), une confirmation explicite et une clé
+ * d’idempotence générée par le client.
  */
+
+import { useRef, useState } from "react";
+import type { FormEvent } from "react";
 
 import { toWorkshopApiError } from "../api/client";
 import {
   useBootstrapInventory,
+  useBootstrapPlan,
   useBootstrapSnapshot,
+  useRunBootstrap,
   type BootstrapIocV1,
+  type BootstrapPlanV1,
   type BootstrapSnapshotIocV1,
   type BootstrapSnapshotV1,
   type IOCInventoryV1,
@@ -33,6 +41,7 @@ import {
   PLAN_STATE_LABELS,
   REASON_LABELS,
   bounded,
+  bootstrapRunBlockedReason,
   formatCount,
   redactTechnicalIdentifiers,
 } from "./overviewPresentation";
@@ -46,6 +55,7 @@ export function BootstrapSection({
   investigationId: string;
 }) {
   const inventoryQuery = useBootstrapInventory(investigationId);
+  const planQuery = useBootstrapPlan(investigationId);
   const snapshotQuery = useBootstrapSnapshot(investigationId);
 
   return (
@@ -55,9 +65,202 @@ export function BootstrapSection({
     >
       <h2 id="overview-bootstrap-heading">Bootstrap et inventaire IOC</h2>
       <InventoryPanel query={inventoryQuery} />
+      <BootstrapRunPanel
+        investigationId={investigationId}
+        planQuery={planQuery}
+      />
       <SnapshotPanel query={snapshotQuery} />
     </section>
   );
+}
+
+function BootstrapRunPanel({
+  investigationId,
+  planQuery,
+}: {
+  investigationId: string;
+  planQuery: ReturnType<typeof useBootstrapPlan>;
+}) {
+  const run = useRunBootstrap(investigationId);
+  const [confirming, setConfirming] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const submittingRef = useRef(false);
+
+  const plan = planQuery.data ?? null;
+  const planError = planQuery.isError
+    ? toWorkshopApiError(planQuery.error)
+    : null;
+  const runError = run.error ? toWorkshopApiError(run.error) : null;
+  const blockedReason = plan === null ? null : bootstrapRunBlockedReason(plan);
+  // Le plan marque `pending` (raison `pending`) les seules opérations
+  // autorisées par l’enveloppe approuvée et couvertes par son budget.
+  const coveredOperations =
+    plan === null
+      ? 0
+      : plan.operations.filter(
+          (operation) =>
+            operation.status === "pending" && operation.reason === "pending",
+        ).length;
+  const canStart =
+    plan !== null && !planError && blockedReason === null && !run.isPending;
+  const canConfirm = canStart && confirmed;
+
+  const openConfirmation = () => {
+    run.reset();
+    setConfirmed(false);
+    setConfirming(true);
+  };
+
+  const closeConfirmation = () => {
+    if (run.isPending) return;
+    setConfirming(false);
+    setConfirmed(false);
+  };
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (submittingRef.current || !canConfirm) return;
+    submittingRef.current = true;
+    try {
+      await run.mutateAsync();
+      setConfirming(false);
+      setConfirmed(false);
+    } catch {
+      // L’erreur typée est rendue depuis `run.error`.
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  return (
+    <section aria-labelledby="overview-bootstrap-run-heading">
+      <h3 id="overview-bootstrap-run-heading">Lot de lectures VT</h3>
+      {planQuery.isPending ? (
+        <WorkshopLoadingState label="Chargement du plan de bootstrap…" />
+      ) : planError ? (
+        <WorkshopTypedErrorState
+          error={planError}
+          title="Plan de bootstrap indisponible"
+          onRetry={() => void planQuery.refetch()}
+          retryLabel="Recharger le plan"
+        />
+      ) : plan ? (
+        <>
+          <dl className="workshop-meta">
+            <dt>État du plan</dt>
+            <dd>{PLAN_STATE_LABELS[plan.state]}</dd>
+            <dt>Opérations couvertes</dt>
+            <dd>
+              {formatCount(coveredOperations)} sur{" "}
+              {formatCount(plan.limits.operations_planned)} planifiée(s)
+              {plan.limits.operations_truncated ? " · plan tronqué" : ""}
+            </dd>
+            <dt>Budget restant</dt>
+            <dd>{runBudgetSummary(plan)}</dd>
+          </dl>
+
+          {confirming ? (
+            <form
+              className="workshop-approval-form"
+              onSubmit={(event) => void submit(event)}
+            >
+              <p role="note">
+                Le lot effectue des lectures et téléchargements VirusTotal
+                réels, dans les limites de l’enveloppe G2 approuvée. Opérations
+                couvertes : {formatCount(coveredOperations)} sur{" "}
+                {formatCount(plan.limits.operations_planned)} planifiée(s) ·{" "}
+                {runBudgetSummary(plan)}. Aucun résultat n’est simulé.
+              </p>
+              <label className="workshop-approval-form__confirm">
+                <input
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(event) =>
+                    setConfirmed(event.currentTarget.checked)
+                  }
+                />
+                <span>
+                  Je confirme lancer le lot de lectures VT dans les limites de
+                  l’enveloppe G2.
+                </span>
+              </label>
+              <div>
+                <button
+                  type="submit"
+                  className="button button--secondary"
+                  disabled={!canConfirm}
+                >
+                  {run.isPending
+                    ? "Lancement en cours…"
+                    : "Confirmer le lancement"}
+                </button>{" "}
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={run.isPending}
+                  onClick={closeConfirmation}
+                >
+                  Annuler
+                </button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {blockedReason !== null ? (
+                <p role="note">{blockedReason}</p>
+              ) : (
+                <p role="note">
+                  Le lot n’est exécuté que sur un plan prêt ; il consomme les
+                  budgets VT et téléchargements restants affichés.
+                </p>
+              )}
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={!canStart}
+                onClick={openConfirmation}
+              >
+                Lancer le lot de lectures VT
+              </button>
+            </>
+          )}
+
+          {runError ? (
+            <WorkshopTypedErrorState
+              error={runError}
+              title="Lot de lectures VT refusé"
+            />
+          ) : null}
+
+          {run.isSuccess ? (
+            <WorkshopStateBanner
+              tone="success"
+              title="Lot de lectures VT exécuté"
+              live
+            >
+              <p>
+                Le snapshot bootstrap a été enregistré ; les lectures et
+                téléchargements sont consignés avec leurs preuves dans le
+                snapshot ci-dessous.
+              </p>
+            </WorkshopStateBanner>
+          ) : null}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function runBudgetSummary(plan: BootstrapPlanV1): string {
+  const units =
+    plan.budget.vt_units_remaining === null
+      ? "unités VT illimitées"
+      : `${formatCount(plan.budget.vt_units_remaining)} unité(s) VT restante(s)`;
+  const downloads =
+    plan.budget.downloads_remaining === null
+      ? "téléchargements illimités"
+      : `${formatCount(plan.budget.downloads_remaining)} téléchargement(s) restant(s)`;
+  return `${units} · ${downloads}`;
 }
 
 function InventoryPanel({
