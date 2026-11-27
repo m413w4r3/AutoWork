@@ -32,7 +32,7 @@ from cti_app.application.editorial_proposals import (
     EditorialProposalService,
 )
 from cti_app.application.editorial_visual_revision import VisualRevisionContextLoader
-from cti_app.application.media_assets import MediaAssetStore
+from cti_app.application.media_assets import MediaAssetStore, SourceFigureIngestor
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_editorial_enrichment import (
     ProductionEditorialEnrichmentService,
@@ -167,6 +167,7 @@ def _services(
         inputs=adoption_inputs,
         synthesis_writer=synthesis_writer,
         enrichment_writer=enrichment_writer,
+        source_figure_ingestor=SourceFigureIngestor(MediaAssetStore(artifact_store, uow_factory)),
     )
     return workspace_service, proposal_service, adoption_service
 
