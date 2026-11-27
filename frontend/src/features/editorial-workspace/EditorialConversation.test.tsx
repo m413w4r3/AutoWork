@@ -14,9 +14,15 @@ import { EditorialConversation } from "./EditorialConversation";
 import { EditorialConversationComposer } from "./EditorialConversationComposer";
 import {
   sendEditorialThreadMessage,
+  type EditorialWorkspaceBlock,
+  type EditorialWorkspaceSnapshot,
   type EditorialThreadRead,
 } from "../../api/editorialWorkspace";
 import { editorialWorkspaceQueryKeys } from "./editorialWorkspaceQueries";
+import {
+  VisualWorkspaceContext,
+  type VisualWorkspaceContextValue,
+} from "./visualWorkspaceContext";
 
 const binding = {
   subject_id: "subject-1",
@@ -75,6 +81,89 @@ function threadResponse(read: EditorialThreadRead) {
   });
 }
 
+type ConversationTargetKind =
+  "paragraph" | "figure" | "chart" | "table" | "diagram";
+
+function visualTargetBlock(
+  kind: ConversationTargetKind,
+): EditorialWorkspaceBlock {
+  const isVisual = kind !== "paragraph";
+  return {
+    block_id: binding.occurrence_id,
+    kind,
+    parent_block_id: null,
+    position: 0,
+    text: kind === "figure" ? "Figure archivée" : "Texte de la cible",
+    evidence_refs: [],
+    chart: null,
+    revision_target: {
+      block_id: binding.occurrence_id,
+      legacy_target_id: null,
+    },
+    before_hash: "a".repeat(64),
+    allowed_operations: ["update_visual_caption"],
+    revision_status: "ready",
+    ...(isVisual ? { element_kind: kind, element_key: `${kind}-key` } : {}),
+  };
+}
+
+function renderConversationWithVisualTarget(
+  blockKind: ConversationTargetKind,
+  allowedOperations: readonly string[] = ["update_visual_caption"],
+) {
+  const response: EditorialThreadRead = {
+    kind: "unopened",
+    binding,
+    current: binding,
+    bridge_status: "ready",
+    event_sequence: 0,
+    timeline: [],
+    etag: '"thread-visual-empty"',
+  };
+  const fetchMock = vi.fn<typeof fetch>(() =>
+    Promise.resolve(threadResponse(response)),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchInterval: false } },
+  });
+  const snapshot = {
+    blocks: [visualTargetBlock(blockKind)],
+  } as EditorialWorkspaceSnapshot;
+  const context: VisualWorkspaceContextValue = {
+    snapshot,
+    readOnly: false,
+    restoreElementSelection: vi.fn(),
+    anchorLabel: () => null,
+    visualActions: {
+      selectBlock: vi.fn(),
+      requestReplace: vi.fn(),
+      requestRemove: vi.fn(),
+      requestCaption: vi.fn(),
+      requestMove: vi.fn(),
+    },
+    visualMove: null,
+    chooseMoveAnchor: vi.fn(),
+    confirmMove: vi.fn(),
+    cancelMove: vi.fn(),
+  };
+  render(
+    <QueryClientProvider client={client}>
+      <VisualWorkspaceContext.Provider value={context}>
+        <EditorialConversation
+          subjectId={binding.subject_id}
+          occurrenceId={binding.occurrence_id}
+          snapshotId="snapshot-1"
+          targetLabel="Cible de discussion"
+          allowedOperations={allowedOperations}
+          onChangeTarget={vi.fn()}
+        />
+      </VisualWorkspaceContext.Provider>
+    </QueryClientProvider>,
+  );
+  return fetchMock;
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -104,6 +193,163 @@ describe("EditorialConversation", () => {
       screen.queryByRole("button", { name: "Générer une proposition" }),
     ).toBeNull();
   });
+
+  it("prefills an editable image annotation request without sending it", async () => {
+    const fetchMock = renderConversationWithVisualTarget("figure");
+    const prefill = await screen.findByRole("button", {
+      name: "Demander au Bridge d’annoter l’image",
+    });
+    const callCount = fetchMock.mock.calls.length;
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Joindre l’image à Bridge",
+    });
+
+    expect(checkbox).not.toBeChecked();
+    expect(
+      screen.getByText(
+        "L’image archivée de cette figure sera transmise à Bridge si la politique de diffusion le permet.",
+      ),
+    ).toBeVisible();
+    fireEvent.click(prefill);
+
+    expect(
+      screen.getByRole("textbox", { name: "Votre message à Bridge" }),
+    ).toHaveValue(
+      "Observe l’image de cette figure et propose une légende descriptive et factuelle, en t’appuyant uniquement sur le contexte archivé. N’invente rien qui ne soit visible ou étayé.",
+    );
+    expect(checkbox).toBeChecked();
+    expect(fetchMock).toHaveBeenCalledTimes(callCount);
+  });
+
+  it("sends the archived image only when the figure checkbox stays checked", async () => {
+    const fetchMock = renderConversationWithVisualTarget("figure");
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Demander au Bridge d’annoter l’image",
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Générer une proposition" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([, init]) => init?.method === "POST"),
+      ).toBe(true);
+    });
+    const postCall = fetchMock.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    );
+    expect(postCall?.[1]?.body).toBe(
+      JSON.stringify({
+        kind: "propose",
+        text: "Observe l’image de cette figure et propose une légende descriptive et factuelle, en t’appuyant uniquement sur le contexte archivé. N’invente rien qui ne soit visible ou étayé.",
+        include_image: true,
+      }),
+    );
+  });
+
+  it("omits image attachment after the operator unticks its checkbox", async () => {
+    const fetchMock = renderConversationWithVisualTarget("figure");
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Demander au Bridge d’annoter l’image",
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "Joindre l’image à Bridge" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Générer une proposition" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([, init]) => init?.method === "POST"),
+      ).toBe(true);
+    });
+    const postCall = fetchMock.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    );
+    expect(postCall?.[1]?.body).toBe(
+      JSON.stringify({
+        kind: "propose",
+        text: "Observe l’image de cette figure et propose une légende descriptive et factuelle, en t’appuyant uniquement sur le contexte archivé. N’invente rien qui ne soit visible ou étayé.",
+      }),
+    );
+  });
+
+  it.each(["paragraph", "chart", "table", "diagram"] as const)(
+    "hides image annotation controls for %s targets",
+    async (kind) => {
+      renderConversationWithVisualTarget(kind);
+
+      await screen.findByRole("textbox", { name: "Votre message à Bridge" });
+      expect(
+        screen.queryByRole("button", {
+          name: "Demander au Bridge d’annoter l’image",
+        }),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("checkbox", { name: "Joindre l’image à Bridge" }),
+      ).toBeNull();
+    },
+  );
+
+  it("hides image annotation controls for figures without caption permission", async () => {
+    renderConversationWithVisualTarget("figure", []);
+
+    await screen.findByRole("textbox", { name: "Votre message à Bridge" });
+    expect(
+      screen.queryByRole("button", {
+        name: "Demander au Bridge d’annoter l’image",
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("checkbox", { name: "Joindre l’image à Bridge" }),
+    ).toBeNull();
+  });
+
+  it.each([
+    {
+      body: "La politique de diffusion ne permet pas d’envoyer ce contenu au Bridge.",
+      expected:
+        "L’envoi à un modèle externe est interdit pour ce sujet (politique de diffusion ou TLP). L’image n’a pas été transmise.",
+    },
+    {
+      body: "L’image archivée de cette figure n’est pas disponible pour ce tour.",
+      expected:
+        "L’image archivée de cette figure n’est pas disponible pour ce tour. Rien n’a été transmis.",
+    },
+  ])(
+    "shows precise copy for thread refusal: $body",
+    async ({ body, expected }) => {
+      renderConversation({
+        kind: "open",
+        thread_id: "thread-refusal",
+        origin: binding,
+        current: binding,
+        binding_state: "valid",
+        bridge_status: "refused",
+        event_sequence: 1,
+        timeline: [
+          {
+            id: "event-refusal",
+            sequence: 1,
+            kind: "refused",
+            actor_id: null,
+            proposal_id: null,
+            created_at: "2026-11-27T00:00:00Z",
+            body,
+          },
+        ],
+        etag: '"thread-refusal"',
+        previous_sessions: [],
+      });
+
+      expect(await screen.findByText(expected)).toBeVisible();
+    },
+  );
 
   it.each([
     {
@@ -930,10 +1176,18 @@ describe("EditorialConversation", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    await sendEditorialThreadMessage("subject-1", "occurrence-1", "Clarifier.");
+    await sendEditorialThreadMessage("subject-1", "occurrence-1", {
+      kind: "message",
+      text: "Clarifier.",
+      include_image: false,
+    });
 
     expect(key).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.body)).toEqual([
+      JSON.stringify({ kind: "message", text: "Clarifier." }),
+      JSON.stringify({ kind: "message", text: "Clarifier." }),
+    ]);
     expect(
       fetchMock.mock.calls.map(([, init]) =>
         new Headers(init?.headers).get("Idempotency-Key"),

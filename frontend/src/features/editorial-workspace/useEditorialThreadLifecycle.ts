@@ -9,6 +9,7 @@ import {
   sendEditorialThreadMessage,
   startNewEditorialThreadSession,
   type EditorialThreadBridgeStatus,
+  type EditorialThreadEntryPayload,
   type EditorialThreadRead,
   type EditorialThreadSendResult,
   type EditorialThreadTimelineEvent,
@@ -24,6 +25,7 @@ interface ThreadTarget {
 interface SendMessageVariables extends ThreadTarget {
   text: string;
   kind: "message" | "propose";
+  includeImage?: boolean;
 }
 
 type ReconcileVariables = ThreadTarget;
@@ -142,13 +144,16 @@ export function useEditorialThreadLifecycle({
       occurrenceId: targetOccurrenceId,
       text,
       kind,
-    }: SendMessageVariables) =>
-      sendEditorialThreadMessage(
+      includeImage,
+    }: SendMessageVariables) => {
+      const payload: EditorialThreadEntryPayload = { kind, text };
+      if (includeImage) payload.include_image = true;
+      return sendEditorialThreadMessage(
         targetSubjectId,
         targetOccurrenceId,
-        text,
-        kind,
-      ),
+        payload,
+      );
+    },
     onSuccess: (result, variables) => {
       onMessageSent(variables.occurrenceId);
       const targetQueryKey = threadQueryKey(variables);
@@ -321,6 +326,7 @@ export function useEditorialThreadLifecycle({
   function submitMessage(
     text: string,
     kind: "message" | "propose" = "message",
+    includeImage = false,
   ): boolean {
     const message = text.trim();
     if (!message || sendMutation.isPending || active) return false;
@@ -332,6 +338,7 @@ export function useEditorialThreadLifecycle({
       snapshotId,
       text: message,
       kind,
+      includeImage: includeImage && kind === "propose",
     });
     return true;
   }

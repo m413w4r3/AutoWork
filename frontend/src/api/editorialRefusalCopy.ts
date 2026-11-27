@@ -61,6 +61,12 @@ export const EDITORIAL_REFUSAL_MESSAGES = {
     "Cette proposition repose sur une version qui a changé. Elle n’a pas été appliquée. Actualisez le document, puis comparez et formulez une nouvelle proposition.",
   proposal_base_unavailable:
     "Le texte de référence de cette proposition est indisponible.",
+  external_llm_blocked:
+    "L’envoi à un modèle externe est interdit pour ce sujet (politique de diffusion ou TLP). L’image n’a pas été transmise.",
+  editorial_image_unavailable:
+    "L’image archivée de cette figure n’est pas disponible pour ce tour. Rien n’a été transmis.",
+  editorial_image_attachment_not_allowed:
+    "L’image ne peut être jointe qu’à une proposition de légende pour une figure intégrée.",
 } as const satisfies Record<string, string>;
 
 export type EditorialRefusalCode = keyof typeof EDITORIAL_REFUSAL_MESSAGES;
@@ -78,4 +84,28 @@ export function editorialRefusalMessage(
     return fallback;
   }
   return EDITORIAL_REFUSAL_MESSAGES[code as EditorialRefusalCode];
+}
+
+const EDITORIAL_THREAD_REFUSAL_CODES_BY_BODY = {
+  "La politique de diffusion ne permet pas d’envoyer ce contenu au Bridge.":
+    "external_llm_blocked",
+  "L’image archivée de cette figure n’est pas disponible pour ce tour.":
+    "editorial_image_unavailable",
+} as const satisfies Record<string, EditorialRefusalCode>;
+
+/** Translates known backend refusal text while preserving unrecognized messages. */
+export function editorialThreadRefusalMessage(body: string): string {
+  if (
+    !Object.prototype.hasOwnProperty.call(
+      EDITORIAL_THREAD_REFUSAL_CODES_BY_BODY,
+      body,
+    )
+  ) {
+    return body;
+  }
+  const code =
+    EDITORIAL_THREAD_REFUSAL_CODES_BY_BODY[
+      body as keyof typeof EDITORIAL_THREAD_REFUSAL_CODES_BY_BODY
+    ];
+  return editorialRefusalMessage(code, body);
 }

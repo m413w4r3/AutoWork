@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { EditorialConversationComposer } from "./EditorialConversationComposer";
+import {
+  EditorialConversationComposer,
+  FIGURE_IMAGE_ANNOTATION_PROMPT,
+} from "./EditorialConversationComposer";
 import { EditorialConversationStatus } from "./EditorialConversationStatus";
 import { EditorialConversationTimeline } from "./EditorialConversationTimeline";
 import { EditorialProposalCard } from "./EditorialProposalCard";
@@ -54,6 +57,9 @@ export function EditorialConversation({
   const canProposeVisual = Boolean(
     visualKind && allowedOperations.includes(visualBridgeOperation(visualKind)),
   );
+  const canAnnotateFigure =
+    visualKind === "figure" &&
+    allowedOperations.includes("update_visual_caption");
   const discussionTargetLabel =
     visualBlock && visualKind
       ? `${visualElementTitle(visualBlock)} — ${visualElementKindLabel(visualBlock)}`
@@ -61,6 +67,7 @@ export function EditorialConversation({
   const [proposalStates, setProposalStates] = useState<
     Record<string, EditorialProposalState>
   >({});
+  const [includeImage, setIncludeImage] = useState(false);
   const reportProposalState = useCallback(
     (proposalId: string, state: EditorialProposalState) => {
       setProposalStates((current) =>
@@ -73,6 +80,7 @@ export function EditorialConversation({
   );
   useEffect(() => {
     setProposalStates({});
+    setIncludeImage(false);
   }, [occurrenceId]);
   useEffect(() => {
     if (!onPendingProposalsChange) return;
@@ -119,7 +127,11 @@ export function EditorialConversation({
 
   function submitMessage(kind: "message" | "propose") {
     if (
-      lifecycle.submitMessage(drafts.draft, kind) &&
+      lifecycle.submitMessage(
+        drafts.draft,
+        kind,
+        kind === "propose" && includeImage,
+      ) &&
       document.activeElement !== composerRef.current
     ) {
       composerRef.current?.focus({ preventScroll: true });
@@ -130,6 +142,13 @@ export function EditorialConversation({
     if (!drafts.draft.trim()) {
       drafts.setDraft("Propose une variante à partir de la version actuelle.");
     }
+    lifecycle.clearSendResult();
+    composerRef.current?.focus({ preventScroll: true });
+  }
+
+  function requestImageAnnotation() {
+    drafts.setDraft(FIGURE_IMAGE_ANNOTATION_PROMPT);
+    setIncludeImage(true);
     lifecycle.clearSendResult();
     composerRef.current?.focus({ preventScroll: true });
   }
@@ -245,6 +264,8 @@ export function EditorialConversation({
                   operation === "create_diagram",
               )
             }
+            canAnnotateFigure={canAnnotateFigure}
+            includeImage={includeImage}
             controlsLocked={lifecycle.controlsLocked}
             hasQueryError={lifecycle.threadQuery.isError}
             sendPending={lifecycle.sendState.isPending}
@@ -267,6 +288,8 @@ export function EditorialConversation({
               drafts.setDraft(value);
               composerRef.current?.focus();
             }}
+            onRequestImageAnnotation={requestImageAnnotation}
+            onIncludeImageChange={setIncludeImage}
             onSubmit={submitMessage}
           />
         </>
