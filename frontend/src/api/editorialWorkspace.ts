@@ -1564,6 +1564,7 @@ export function saveManualEditorialEdit(
     snapshot_id: string;
     operation: EditorialManualEditOperation;
     text: string;
+    evidence_refs?: EditorialEvidenceReference[];
   },
 ): Promise<EditorialManualEditResult> {
   return request<EditorialManualEditResult>(

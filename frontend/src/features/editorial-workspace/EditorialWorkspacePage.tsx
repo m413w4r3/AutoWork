@@ -327,7 +327,7 @@ function CurrentEditorialWorkspacePage({
         onRefresh={() => void snapshotQuery.refetch()}
         onRefreshPdfStatus={() => void pdfStatusQuery.refetch()}
         onRegeneratePdf={() => regeneratePdfMutation.mutate()}
-        onSave={async (blockId, text) => {
+        onSave={async (blockId, text, evidenceRefs) => {
           const block = snapshot.blocks.find(
             (item) => item.block_id === blockId,
           );
@@ -343,6 +343,7 @@ function CurrentEditorialWorkspacePage({
             snapshotId: snapshot.snapshot_id,
             operation,
             text,
+            evidenceRefs,
           });
           setSavedManualEdit({
             proposalId: accepted.id,

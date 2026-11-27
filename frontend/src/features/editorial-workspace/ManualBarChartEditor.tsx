@@ -1,6 +1,7 @@
 import type { Ref } from "react";
 
-import type { AdmittedEvidence } from "./ManualTableEditor";
+import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
+import type { AdmittedEvidence } from "./insertionEvidence";
 import {
   ManualBarChartPreview,
   type BarChartPreviewEvidence,
@@ -168,35 +169,16 @@ export function ManualBarChartEditor({
                 }
               />
             </label>
-            <fieldset
+            <AdmittedEvidencePicker
               className="editorial-visual-insertion__evidence"
               aria-label={`Preuves du point ${pointIndex + 1}`}
-            >
-              <legend>Preuves admises pour ce point</legend>
-              {admitted.length > 0 ? (
-                admitted.map((item) => (
-                  <label key={item.identity}>
-                    <input
-                      type="checkbox"
-                      checked={point.evidenceIdentities.includes(item.identity)}
-                      onChange={(event) =>
-                        onTogglePointEvidence(
-                          pointIndex,
-                          item.identity,
-                          event.currentTarget.checked,
-                        )
-                      }
-                    />
-                    <span>
-                      <strong>{item.label}</strong>
-                      {item.passage ? <small>: {item.passage}</small> : null}
-                    </span>
-                  </label>
-                ))
-              ) : (
-                <p>Aucune preuve admise n’est disponible pour ce paragraphe.</p>
-              )}
-            </fieldset>
+              legend="Preuves admises pour ce point"
+              admitted={admitted}
+              selectedIdentities={point.evidenceIdentities}
+              onToggle={(identity, checked) =>
+                onTogglePointEvidence(pointIndex, identity, checked)
+              }
+            />
           </section>
         ))}
         <button

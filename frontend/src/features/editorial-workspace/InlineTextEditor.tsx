@@ -4,8 +4,12 @@ import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import { ApiError } from "../../api/editions";
 import {
   EditorialManualEditApiError,
+  type EditorialEvidenceReference,
+  type EditorialManualEditOperation,
   type EditorialUnsupportedLiteral,
 } from "../../api/editorialWorkspace";
+import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
+import type { AdmittedEvidence } from "./insertionEvidence";
 
 const UNSUPPORTED_LITERAL_LABELS: Record<
   EditorialUnsupportedLiteral["kind"],
@@ -91,9 +95,15 @@ export interface InlineTextEditorProps {
   staleDraft: boolean;
   onChange: (value: string) => void;
   onCancel: () => void;
-  onSave?: (blockId: string, value: string) => void | Promise<number | void>;
+  onSave?: (
+    blockId: string,
+    value: string,
+    evidenceRefs?: EditorialEvidenceReference[],
+  ) => void | Promise<number | void>;
   onAskBridge?: (message: string) => void;
   onShowSources?: () => void;
+  editOperation?: EditorialManualEditOperation | null;
+  admittedEvidence?: AdmittedEvidence[];
 }
 
 export function InlineTextEditor({
@@ -106,6 +116,8 @@ export function InlineTextEditor({
   onSave,
   onAskBridge,
   onShowSources,
+  editOperation,
+  admittedEvidence = [],
 }: InlineTextEditorProps) {
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const [saving, setSaving] = useState(false);
@@ -113,6 +125,13 @@ export function InlineTextEditor({
   const [announcementIsError, setAnnouncementIsError] = useState(false);
   const [unsupportedRefusal, setUnsupportedRefusal] =
     useState<UnsupportedLiteralRefusal | null>(null);
+  const [evidencePickerOpen, setEvidencePickerOpen] = useState(false);
+  const [selectedEvidenceIdentities, setSelectedEvidenceIdentities] = useState<
+    string[]
+  >([]);
+  const selectedEvidence = admittedEvidence.filter((item) =>
+    selectedEvidenceIdentities.includes(item.identity),
+  );
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -121,7 +140,7 @@ export function InlineTextEditor({
     editor.setSelectionRange(editor.value.length, editor.value.length);
   }, []);
 
-  const save = async () => {
+  const save = async (evidenceRefs?: EditorialEvidenceReference[]) => {
     if (staleDraft) return;
     if (!onSave) {
       setAnnouncement(
@@ -131,6 +150,8 @@ export function InlineTextEditor({
     }
     if (saving) return;
 
+    const previousRefusal = unsupportedRefusal;
+    const submittedText = editorRef.current?.value ?? value;
     const block = editorRef.current?.closest<HTMLElement>(
       ".editorial-document__block",
     );
@@ -139,17 +160,33 @@ export function InlineTextEditor({
     setAnnouncementIsError(false);
     setUnsupportedRefusal(null);
     try {
-      await onSave(blockId, value);
+      if (evidenceRefs === undefined) {
+        await onSave(blockId, submittedText);
+      } else {
+        await onSave(blockId, submittedText, evidenceRefs);
+      }
       window.requestAnimationFrame(() => block?.focus({ preventScroll: true }));
     } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.code === "manual_edit_evidence_not_admitted" &&
+        previousRefusal
+      ) {
+        setSelectedEvidenceIdentities([]);
+        setEvidencePickerOpen(true);
+        setUnsupportedRefusal(previousRefusal);
+        setAnnouncement(error.message);
+        setAnnouncementIsError(true);
+        return;
+      }
       if (
         error instanceof EditorialManualEditApiError &&
         error.code === "manual_edit_new_fact_unadmitted" &&
         error.unsupported_literals.length > 0 &&
-        editorRef.current?.value === value
+        editorRef.current?.value === submittedText
       ) {
         setUnsupportedRefusal({
-          text: value,
+          text: submittedText,
           literals: error.unsupported_literals,
         });
         setAnnouncement("");
@@ -216,10 +253,26 @@ export function InlineTextEditor({
       unsupportedRefusal.literals,
     );
     onChange(removeRanges(currentText, ranges));
+    setSelectedEvidenceIdentities([]);
+    setEvidencePickerOpen(false);
     setUnsupportedRefusal(null);
     setAnnouncement("");
     setAnnouncementIsError(false);
     window.requestAnimationFrame(() => editorRef.current?.focus());
+  };
+
+  const toggleEvidence = (identity: string, checked: boolean) => {
+    setSelectedEvidenceIdentities((current) =>
+      checked
+        ? [...new Set([...current, identity])]
+        : current.filter((item) => item !== identity),
+    );
+  };
+
+  const removeEvidence = (identity: string) => {
+    setSelectedEvidenceIdentities((current) =>
+      current.filter((item) => item !== identity),
+    );
   };
 
   const askBridgeToRewrite = () => {
@@ -338,7 +391,64 @@ export function InlineTextEditor({
                 Voir les sources du bloc
               </button>
             ) : null}
+            {editOperation === "rewrite_paragraph" ? (
+              <button
+                className="button button--secondary"
+                type="button"
+                aria-expanded={evidencePickerOpen}
+                onClick={() => setEvidencePickerOpen((open) => !open)}
+              >
+                Joindre une preuve admise
+              </button>
+            ) : null}
           </div>
+          {editOperation === "rewrite_paragraph" && evidencePickerOpen ? (
+            <div className="editorial-inline-editor__evidence-picker">
+              <p>
+                La preuve jointe sera rattachée au paragraphe ; la valeur n’est
+                acceptée que si elle figure dans la preuve choisie.
+              </p>
+              <AdmittedEvidencePicker
+                className="editorial-inline-editor__evidence"
+                aria-label="Preuves admises pour le paragraphe"
+                legend="Choisir une ou plusieurs preuves admises"
+                admitted={admittedEvidence}
+                selectedIdentities={selectedEvidenceIdentities}
+                onToggle={toggleEvidence}
+              />
+              {selectedEvidence.length > 0 ? (
+                <ul
+                  className="editorial-inline-editor__evidence-chips"
+                  aria-label="Preuves jointes"
+                >
+                  {selectedEvidence.map((item) => (
+                    <li key={item.identity}>
+                      <span>{item.label}</span>
+                      <button
+                        className="button button--secondary"
+                        type="button"
+                        disabled={saving}
+                        aria-label={`Retirer la preuve ${item.label}`}
+                        onClick={() => removeEvidence(item.identity)}
+                      >
+                        Retirer
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              <button
+                className="button"
+                type="button"
+                disabled={saving || selectedEvidence.length === 0}
+                onClick={() =>
+                  void save(selectedEvidence.map((item) => item.reference))
+                }
+              >
+                Réessayer avec ces preuves
+              </button>
+            </div>
+          ) : null}
         </section>
       ) : null}
       <div className="editorial-inline-editor__actions">

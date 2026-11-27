@@ -3,17 +3,25 @@ import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import { ApiError } from "../../api/editions";
 import {
   EditorialManualEditApiError,
   type EditorialUnsupportedLiteral,
 } from "../../api/editorialWorkspace";
-import { InlineTextEditor } from "./InlineTextEditor";
+import {
+  InlineTextEditor,
+  type InlineTextEditorProps,
+} from "./InlineTextEditor";
+import type { AdmittedEvidence } from "./insertionEvidence";
 
 interface HarnessProps {
   initialText: string;
   literals: EditorialUnsupportedLiteral[];
   onAskBridge?: (message: string) => void;
   onShowSources?: () => void;
+  onSave?: NonNullable<InlineTextEditorProps["onSave"]>;
+  editOperation?: InlineTextEditorProps["editOperation"];
+  admittedEvidence?: AdmittedEvidence[];
 }
 
 function EditorHarness({
@@ -21,6 +29,9 @@ function EditorHarness({
   literals,
   onAskBridge,
   onShowSources,
+  onSave,
+  editOperation,
+  admittedEvidence,
 }: HarnessProps) {
   const [text, setText] = useState(initialText);
   return (
@@ -31,17 +42,22 @@ function EditorHarness({
       staleDraft={false}
       onChange={setText}
       onCancel={() => undefined}
-      onSave={() => {
-        throw new EditorialManualEditApiError(
-          "Refus synthétique",
-          "manual_edit_new_fact_unadmitted",
-          422,
-          null,
-          literals,
-        );
-      }}
+      onSave={
+        onSave ??
+        (() => {
+          throw new EditorialManualEditApiError(
+            "Refus synthétique",
+            "manual_edit_new_fact_unadmitted",
+            422,
+            null,
+            literals,
+          );
+        })
+      }
       onAskBridge={onAskBridge}
       onShowSources={onShowSources}
+      editOperation={editOperation}
+      admittedEvidence={admittedEvidence}
     />
   );
 }
@@ -50,6 +66,22 @@ async function triggerRefusal(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Enregistrer" }));
   return screen.findByRole("alert");
 }
+
+const admittedProof: AdmittedEvidence = {
+  reference: {
+    source_document_id: "source-1",
+    kind: "fact",
+    evidence_key: "a".repeat(64),
+  },
+  identity: `source-1:fact:${"a".repeat(64)}`,
+  label: "Rapport initial — fact",
+  passage: "Connexion observée depuis 203.0.113.8",
+};
+
+const unsupportedIp = (text: string, value: string) => {
+  const start = text.indexOf(value);
+  return [{ kind: "ipv4" as const, value, start, end: start + value.length }];
+};
 
 describe("InlineTextEditor unsupported literal refusal", () => {
   it("keeps the draft, lists values, and highlights valid and fallback ranges accessibly", async () => {
@@ -194,5 +226,219 @@ describe("InlineTextEditor unsupported literal refusal", () => {
       within(alert).getByRole("button", { name: "Voir les sources du bloc" }),
     );
     expect(onShowSources).toHaveBeenCalledOnce();
+  });
+
+  it("shows the searchable evidence picker only for paragraph rewrites and retries the same draft with selected references", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8";
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus synthétique",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        unsupportedIp(text, "203.0.113.8"),
+      ),
+    );
+    save.mockResolvedValueOnce(undefined);
+
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={unsupportedIp(text, "203.0.113.8")}
+        onSave={save}
+        editOperation="rewrite_paragraph"
+        admittedEvidence={[admittedProof]}
+      />,
+    );
+    const alert = await triggerRefusal(user);
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Joindre une preuve admise",
+      }),
+    );
+    expect(
+      within(alert).getByText(
+        "La preuve jointe sera rattachée au paragraphe ; la valeur n’est acceptée que si elle figure dans la preuve choisie.",
+      ),
+    ).toBeVisible();
+    await user.type(
+      within(alert).getByRole("searchbox", {
+        name: "Rechercher une preuve admise",
+      }),
+      "Connexion observée",
+    );
+    await user.click(
+      within(alert).getByRole("checkbox", {
+        name: /Rapport initial — fact.*Connexion observée/,
+      }),
+    );
+    expect(
+      within(alert).getByRole("button", {
+        name: "Retirer la preuve Rapport initial — fact",
+      }),
+    ).toBeVisible();
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Réessayer avec ces preuves",
+      }),
+    );
+
+    await vi.waitFor(() =>
+      expect(save).toHaveBeenNthCalledWith(2, "block-1", text, [
+        admittedProof.reference,
+      ]),
+    );
+    expect(screen.getByRole("textbox", { name: "Texte du bloc" })).toHaveValue(
+      text,
+    );
+  });
+
+  it("keeps selected evidence and replaces unsupported values after a second refusal", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8 puis 198.51.100.4";
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus initial",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        unsupportedIp(text, "203.0.113.8"),
+      ),
+    );
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus après preuve",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        unsupportedIp(text, "198.51.100.4"),
+      ),
+    );
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={unsupportedIp(text, "203.0.113.8")}
+        onSave={save}
+        editOperation="rewrite_paragraph"
+        admittedEvidence={[admittedProof]}
+      />,
+    );
+    const initialAlert = await triggerRefusal(user);
+    await user.click(
+      within(initialAlert).getByRole("button", {
+        name: "Joindre une preuve admise",
+      }),
+    );
+    await user.click(
+      within(initialAlert).getByRole("checkbox", {
+        name: /Rapport initial — fact/,
+      }),
+    );
+    await user.click(
+      within(initialAlert).getByRole("button", {
+        name: "Réessayer avec ces preuves",
+      }),
+    );
+
+    const updatedAlert = screen.getByRole("alert");
+    await vi.waitFor(() =>
+      expect(within(updatedAlert).getAllByText("198.51.100.4")).toHaveLength(2),
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Retirer la preuve Rapport initial — fact",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("203.0.113.8", { selector: "code" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not offer evidence attachment for non-paragraph edits", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8";
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={unsupportedIp(text, "203.0.113.8")}
+        editOperation="rewrite_title"
+        admittedEvidence={[admittedProof]}
+      />,
+    );
+    const alert = await triggerRefusal(user);
+    expect(alert).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Joindre une preuve admise" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Texte du bloc" })).toHaveValue(
+      text,
+    );
+  });
+
+  it("clears the selected proof and explains when the server rejects its admission", async () => {
+    const user = userEvent.setup();
+    const text = "Connexion à 203.0.113.8";
+    const save = vi.fn<NonNullable<InlineTextEditorProps["onSave"]>>();
+    save.mockRejectedValueOnce(
+      new EditorialManualEditApiError(
+        "Refus initial",
+        "manual_edit_new_fact_unadmitted",
+        422,
+        null,
+        unsupportedIp(text, "203.0.113.8"),
+      ),
+    );
+    save.mockRejectedValueOnce(
+      new ApiError(
+        "La preuve sélectionnée n’est pas admise pour ce sujet. Choisissez une preuve admise, puis réessayez.",
+        "manual_edit_evidence_not_admitted",
+        422,
+      ),
+    );
+    render(
+      <EditorHarness
+        initialText={text}
+        literals={unsupportedIp(text, "203.0.113.8")}
+        onSave={save}
+        editOperation="rewrite_paragraph"
+        admittedEvidence={[admittedProof]}
+      />,
+    );
+    const alert = await triggerRefusal(user);
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Joindre une preuve admise",
+      }),
+    );
+    await user.click(
+      within(alert).getByRole("checkbox", {
+        name: /Rapport initial — fact/,
+      }),
+    );
+    await user.click(
+      within(alert).getByRole("button", {
+        name: "Réessayer avec ces preuves",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "La preuve sélectionnée n’est pas admise pour ce sujet. Choisissez une preuve admise, puis réessayez.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: "Retirer la preuve Rapport initial — fact",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: /Rapport initial — fact/ }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Texte du bloc" })).toHaveValue(
+      text,
+    );
   });
 });

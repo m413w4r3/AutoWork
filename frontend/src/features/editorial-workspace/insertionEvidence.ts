@@ -2,8 +2,14 @@ import type {
   EditorialEvidenceReference,
   EditorialWorkspaceBlock,
 } from "../../api/editorialWorkspace";
-import type { AdmittedEvidence } from "./ManualTableEditor";
 import { evidenceReferenceLabel } from "./evidenceDisplay";
+
+export interface AdmittedEvidence {
+  reference: EditorialEvidenceReference;
+  identity: string;
+  label: string;
+  passage: string | null;
+}
 
 const evidenceKinds = new Set<EditorialEvidenceReference["kind"]>([
   "fact",

@@ -16,6 +16,32 @@ afterEach(() => {
 });
 
 describe("saveManualEditorialEdit refusal details", () => {
+  it("sends selected evidence references with the manual edit request", async () => {
+    const fetchStub = vi.fn<typeof fetch>(() =>
+      Promise.resolve(Response.json({ accepted: true }, { status: 200 })),
+    );
+    vi.stubGlobal("fetch", fetchStub);
+    const evidenceReference = {
+      source_document_id: "source-1",
+      kind: "fact" as const,
+      evidence_key: "a".repeat(64),
+    };
+
+    await saveManualEditorialEdit("subject-1", "block-1", "key-1", {
+      ...request,
+      evidence_refs: [evidenceReference],
+    });
+
+    const init = fetchStub.mock.calls[0]?.[1];
+    const body = init?.body;
+    expect(typeof body).toBe("string");
+    if (typeof body !== "string") throw new Error("Expected JSON request body");
+    expect(JSON.parse(body)).toEqual({
+      ...request,
+      evidence_refs: [evidenceReference],
+    });
+  });
+
   it("exposes only validated unsupported literals on the thrown error", async () => {
     vi.stubGlobal(
       "fetch",
@@ -101,6 +127,11 @@ describe("saveManualEditorialEdit refusal details", () => {
         message:
           "Cette opération n’est pas prise en charge pour la modification de ce texte.",
       },
+      {
+        code: "manual_edit_evidence_not_admitted",
+        message:
+          "La preuve sélectionnée n’est pas admise pour ce sujet. Choisissez une preuve admise, puis réessayez.",
+      },
     ];
 
     for (const item of cases) {
@@ -109,7 +140,15 @@ describe("saveManualEditorialEdit refusal details", () => {
         vi.fn<typeof fetch>(() =>
           Promise.resolve(
             Response.json(
-              { detail: { code: item.code, message: "ignored" } },
+              {
+                detail: {
+                  code: item.code,
+                  message:
+                    item.code === "manual_edit_evidence_not_admitted"
+                      ? item.message
+                      : "ignored",
+                },
+              },
               { status: 422 },
             ),
           ),

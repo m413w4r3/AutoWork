@@ -1,19 +1,13 @@
 import type { Ref } from "react";
 
-import type { EditorialEvidenceReference } from "../../api/editorialWorkspace";
 import {
   MIN_TABLE_DATA_ROWS,
   ManualTablePreview,
   type TableColumnDraft,
   type TableRowDraft,
 } from "./ManualTablePreview";
-
-export interface AdmittedEvidence {
-  reference: EditorialEvidenceReference;
-  identity: string;
-  label: string;
-  passage: string | null;
-}
+import { AdmittedEvidencePicker } from "./AdmittedEvidencePicker";
+import type { AdmittedEvidence } from "./insertionEvidence";
 
 interface ManualTableEditorProps {
   instruction: string;
@@ -161,35 +155,16 @@ export function ManualTableEditor({
                 </label>
               ))}
             </div>
-            <fieldset
+            <AdmittedEvidencePicker
               className="editorial-visual-insertion__evidence"
               aria-label={`Preuves ligne ${rowIndex + 1}`}
-            >
-              <legend>Preuves admises pour cette ligne</legend>
-              {admitted.length > 0 ? (
-                admitted.map((item) => (
-                  <label key={item.identity}>
-                    <input
-                      type="checkbox"
-                      checked={row.evidenceIdentities.includes(item.identity)}
-                      onChange={(event) =>
-                        onToggleRowEvidence(
-                          rowIndex,
-                          item.identity,
-                          event.currentTarget.checked,
-                        )
-                      }
-                    />
-                    <span>
-                      <strong>{item.label}</strong>
-                      {item.passage ? <small>: {item.passage}</small> : null}
-                    </span>
-                  </label>
-                ))
-              ) : (
-                <p>Aucune preuve admise n’est disponible pour ce paragraphe.</p>
-              )}
-            </fieldset>
+              legend="Preuves admises pour cette ligne"
+              admitted={admitted}
+              selectedIdentities={row.evidenceIdentities}
+              onToggle={(identity, checked) =>
+                onToggleRowEvidence(rowIndex, identity, checked)
+              }
+            />
           </section>
         ))}
         {rows.length < MIN_TABLE_DATA_ROWS ? (

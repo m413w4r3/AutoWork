@@ -638,12 +638,20 @@ export function EditorialWorkspaceLayout({
     localDrafts.updateDraft(blockId, value, block.text ?? "");
   };
 
-  const saveDraft = async (blockId: string, value: string) => {
+  const saveDraft = async (
+    blockId: string,
+    value: string,
+    evidenceRefs?: Parameters<NonNullable<InlineTextEditorProps["onSave"]>>[2],
+  ) => {
     if (!onSave) return;
     setManualSaving(true);
     setManualConflict(false);
     try {
-      await onSave(blockId, value);
+      if (evidenceRefs === undefined) {
+        await onSave(blockId, value);
+      } else {
+        await onSave(blockId, value, evidenceRefs);
+      }
       cancelDraft(blockId);
     } catch (error) {
       setManualConflict(error instanceof ApiError && error.status === 409);
