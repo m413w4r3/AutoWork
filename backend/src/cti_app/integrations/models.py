@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -227,7 +228,9 @@ class HttpResponsesTransport:
         is_responses_submission = method.upper() == "POST" and _is_responses_submission_path(
             self._base_url, path
         )
-        if self._external_effect_coordinator is not None and is_responses_submission:
+        is_chat_completion_submission = method.upper() == "POST" and path == "/chat/completions"
+        is_generation_submission = is_responses_submission or is_chat_completion_submission
+        if self._external_effect_coordinator is not None and is_generation_submission:
             raise _bridge_external_effect_refusal()
         # Exactly one HTTP attempt: whether a failed POST may be replayed is a
         # gateway decision taken from the typed error, never an implicit loop.
@@ -258,11 +261,11 @@ class HttpResponsesTransport:
                         headers=headers,
                         timeout=timeout,
                     )
-                    if is_responses_submission:
+                    if is_generation_submission:
                         mark_request_submission_started()
                     response = await send(request, follow_redirects=False)
                 else:
-                    if is_responses_submission:
+                    if is_generation_submission:
                         mark_request_submission_started()
                     response = await self._client.request(
                         method,
@@ -284,7 +287,7 @@ class HttpResponsesTransport:
                         headers=headers,
                         timeout=timeout,
                     )
-                    if is_responses_submission:
+                    if is_generation_submission:
                         mark_request_submission_started()
                     response = await client.send(request, follow_redirects=False)
         except httpx.UnsupportedProtocol as exc:
@@ -294,15 +297,15 @@ class HttpResponsesTransport:
                 retryable=False,
                 phase=phase,
                 submission_state=(
-                    "pre_submission" if is_responses_submission or phase == "preflight" else None
+                    "pre_submission" if is_generation_submission or phase == "preflight" else None
                 ),
             ) from exc
         except (TypeError, ValueError, httpx.InvalidURL) as exc:
             state = (
                 "submission_attempted"
-                if is_responses_submission and submission_started
+                if is_generation_submission and submission_started
                 else "pre_submission"
-                if is_responses_submission or phase == "preflight"
+                if is_generation_submission or phase == "preflight"
                 else None
             )
             raise BridgeTransportError(
@@ -324,7 +327,7 @@ class HttpResponsesTransport:
                 retryable=True,
                 phase=phase,
                 submission_state=(
-                    "pre_submission" if phase == "preflight" or is_responses_submission else None
+                    "pre_submission" if phase == "preflight" or is_generation_submission else None
                 ),
             ) from exc
         except httpx.ConnectError as exc:
@@ -334,7 +337,7 @@ class HttpResponsesTransport:
                 retryable=True,
                 phase=phase,
                 submission_state=(
-                    "pre_submission" if phase == "preflight" or is_responses_submission else None
+                    "pre_submission" if phase == "preflight" or is_generation_submission else None
                 ),
             ) from exc
         except httpx.ReadTimeout as exc:
@@ -359,7 +362,7 @@ class HttpResponsesTransport:
                 retryable=True,
                 phase=phase,
                 submission_state=(
-                    "pre_submission" if phase == "preflight" or is_responses_submission else None
+                    "pre_submission" if phase == "preflight" or is_generation_submission else None
                 ),
             ) from exc
         except httpx.RequestError as exc:
@@ -371,7 +374,7 @@ class HttpResponsesTransport:
                 phase=phase,
                 submission_state=(
                     "submission_attempted"
-                    if is_responses_submission
+                    if is_generation_submission
                     else ("pre_submission" if phase == "preflight" else None)
                 ),
             ) from exc
@@ -380,7 +383,7 @@ class HttpResponsesTransport:
                 response,
                 1,
                 default_phase=phase,
-                submission_request=is_responses_submission,
+                submission_request=is_generation_submission,
             )
         try:
             value = response.json()
@@ -409,6 +412,7 @@ class HttpResponsesTransport:
         idempotency_key: str | None,
         timeout_seconds: float | None,
         binding: BridgeExternalEffectBinding,
+        endpoint: str = "/responses",
     ) -> dict[str, Any]:
         coordinator = self._external_effect_coordinator
         if coordinator is None:
@@ -479,7 +483,7 @@ class HttpResponsesTransport:
             try:
                 request = client.build_request(
                     "POST",
-                    f"{self._base_url}/responses",
+                    f"{self._base_url}{endpoint}",
                     json=payload,
                     headers=headers,
                     timeout=timeout,
@@ -545,7 +549,7 @@ class HttpResponsesTransport:
                     ),
                 ) from None
 
-            physical_transport = _CoordinatedResponsesPoster(client, request)
+            physical_transport = _CoordinatedBridgePoster(client, request)
             try:
                 outcome = await coordinator.send_one(
                     binding.authority,
@@ -691,7 +695,7 @@ class BridgeTransportError(ModelGatewayError):
         self.failure_reason = failure_reason
 
 
-class _CoordinatedResponsesPoster:
+class _CoordinatedBridgePoster:
     """Private single-call transport for one coordinator-held Bridge request."""
 
     def __init__(
@@ -1344,7 +1348,61 @@ def _archive_response_error(
 
 
 class ChatGPTBridgeClient(HttpResponsesTransport):
-    """Responses data plane plus Bridge-only control and recovery operations."""
+    """Bridge Responses data plane, attachment chat route, and control operations."""
+
+    async def create_chat_completion(
+        self,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str,
+        timeout_seconds: float | None = None,
+        bridge_external_effect_binding: BridgeExternalEffectBinding | None = None,
+    ) -> dict[str, Any]:
+        """Submit one Bridge chat run without the Responses reconciliation path."""
+        if not idempotency_key or not idempotency_key.strip():
+            raise BridgeTransportError(
+                "bridge_request_identity_missing",
+                "La soumission Bridge ne possède pas d'identité persistée.",
+                retryable=False,
+                phase="pre_submission",
+                submission_state="pre_submission",
+            )
+        try:
+            if self._external_effect_coordinator is not None:
+                if bridge_external_effect_binding is None:
+                    raise _bridge_external_effect_refusal(
+                        failure_stage="binding_missing",
+                        failure_reason="bridge_external_effect_binding_missing",
+                    )
+                return await self._coordinated_create(
+                    payload,
+                    idempotency_key=idempotency_key,
+                    timeout_seconds=timeout_seconds,
+                    binding=bridge_external_effect_binding,
+                    endpoint="/chat/completions",
+                )
+            if bridge_external_effect_binding is not None:
+                raise _bridge_external_effect_refusal(
+                    failure_stage="binding_invalid",
+                    failure_reason="coordinator_unavailable_for_binding",
+                )
+            return await self._request(
+                "POST",
+                "/chat/completions",
+                json_body=payload,
+                idempotency_key=idempotency_key,
+                timeout_seconds=timeout_seconds,
+            )
+        except BridgeTransportError as exc:
+            exc.bridge_request_id = bridge_request_fingerprint(idempotency_key)
+            # Relay reconciliation for chat runs is unverified. Keep ambiguous
+            # sends reviewable without issuing a GET or another POST here.
+            if exc.failure_stage is None and _should_reconcile_bridge_submission(exc):
+                raise _ambiguous_bridge_submission_error(
+                    exc,
+                    idempotency_key=idempotency_key,
+                ) from None
+            raise
 
     async def preview_visible_recovery(self, bridge_run_id: str) -> dict[str, Any]:
         return await self._request("POST", f"/bridge/runs/{bridge_run_id}/recovery/visible")
@@ -1398,7 +1456,7 @@ def create_coordinated_http_responses_transport(
     capabilities_timeout_seconds: float = 2,
     archive_timeout_seconds: float = 60,
 ) -> ChatGPTBridgeClient:
-    """Build the private, one-POST-at-a-time gated Bridge Responses client."""
+    """Build the private, one-POST-at-a-time gated Bridge client."""
     return ChatGPTBridgeClient(
         base_url,
         api_key=api_key,
@@ -1743,6 +1801,90 @@ class OpenAIResearchAdapter:
         if not callable(reconcile):
             raise ModelGatewayError("Bridge transport does not support read-only reconciliation")
         return _responses_result(await reconcile(idempotency_key), self.provider)
+
+
+class OpenAIBridgeAttachmentAdapter:
+    """Bridge-only, one-shot chat route for verified image attachments."""
+
+    provider = ModelProvider.OPENAI
+    backend = ModelBackend.CHATGPT_BRIDGE
+    transport = ModelTransport.OPENAI_CHAT_COMPLETIONS
+    capabilities = ModelCapabilities(attachments=True)
+    is_external = True
+
+    def __init__(self, transport: ChatGPTBridgeClient, *, model: str) -> None:
+        self._transport = transport
+        self.requested_model = model
+
+    @property
+    def is_configured(self) -> bool:
+        return self._transport.is_configured
+
+    async def preflight(self) -> None:
+        await self._transport.preflight()
+
+    async def invoke(
+        self,
+        request: SafeModelRequest,
+        *,
+        role: ModelRole,
+        output_schema: type[BaseModel] | None = None,
+    ) -> AdapterResult:
+        del role
+        if not request.attachments:
+            raise ModelCapabilityError(
+                "The Bridge chat attachment adapter requires a verified image.",
+                backend=self.backend,
+                capability="attachments",
+            )
+        if output_schema is not None:
+            raise ModelCapabilityError(
+                "The Bridge chat attachment adapter does not support structured output.",
+                backend=self.backend,
+                capability="structured_output",
+            )
+        if not request.request_id or not request.request_id.strip():
+            raise BridgeTransportError(
+                "bridge_request_identity_missing",
+                "La soumission Bridge ne possède pas d'identité persistée.",
+                retryable=False,
+                phase="pre_submission",
+                submission_state="pre_submission",
+            )
+
+        content: list[dict[str, Any]] = [{"type": "text", "text": request.text}]
+        for attachment in request.attachments:
+            data = base64.b64encode(attachment.content).decode("ascii")
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{attachment.mime_type};base64,{data}"},
+                }
+            )
+        payload: dict[str, Any] = {
+            "model": self.requested_model,
+            "messages": [{"role": "user", "content": content}],
+            "new_chat": True,
+        }
+        payload.update(_allowed_parameters(request.parameters, _CHAT_PARAMETERS))
+        create_kwargs: dict[str, Any] = {
+            "idempotency_key": request.request_id,
+            "bridge_external_effect_binding": request.bridge_external_effect_binding,
+        }
+        if request.timeout_seconds is not None:
+            create_kwargs["timeout_seconds"] = request.timeout_seconds
+        raw = await self._transport.create_chat_completion(payload, **create_kwargs)
+        return _bridge_chat_completion_result(raw, self.provider, self.requested_model)
+
+    async def resume(
+        self,
+        response_id: str,
+        *,
+        role: ModelRole,
+        output_schema: type[BaseModel] | None = None,
+    ) -> AdapterResult:
+        del response_id, role, output_schema
+        raise ModelGatewayError("Bridge chat attachment runs do not support background resume")
 
 
 class OpenAIStructuredAdapter:
@@ -2374,6 +2516,27 @@ def _chat_output_text(raw: dict[str, Any]) -> str:
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise ModelGatewayError("Chat Completions response does not contain text")
     return str(message["content"])
+
+
+def _bridge_chat_completion_result(
+    raw: dict[str, Any], provider: ModelProvider, requested_model: str
+) -> AdapterResult:
+    status = raw.get("status")
+    if status is not None and status != "completed":
+        raise ModelGatewayError("Bridge chat completion did not reach completed status")
+    output_text = _chat_output_text(raw)
+    if not output_text:
+        raise ModelGatewayError("Bridge chat completion contains empty output text")
+    reported_model = _optional_string(raw.get("model"))
+    return AdapterResult(
+        status=AdapterResultStatus.COMPLETED,
+        provider=provider,
+        requested_model=requested_model,
+        actual_model_version=_observed_model_version(reported_model),
+        response_id=_optional_string(raw.get("id")),
+        usage=_usage(raw.get("usage")),
+        output_text=output_text,
+    )
 
 
 def _usage(raw: Any) -> ModelUsage:

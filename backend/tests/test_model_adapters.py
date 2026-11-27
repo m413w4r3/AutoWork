@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,6 +16,7 @@ from pydantic import BaseModel
 
 from cti_app.application.model_gateway import (
     AdapterResultStatus,
+    ModelAttachment,
     ModelCapabilities,
     ModelCapabilityError,
     ModelGatewayError,
@@ -28,6 +31,7 @@ from cti_app.integrations.models import (
     ChatGPTBridgeClient,
     FakeModelAdapter,
     HttpChatCompletionsTransport,
+    OpenAIBridgeAttachmentAdapter,
     OpenAICompatibleChatAdapter,
     OpenAIResearchAdapter,
     OpenAIStructuredAdapter,
@@ -96,6 +100,18 @@ def safe_request(
         authorized_input_hash="b" * 64,
         timeout_seconds=timeout_seconds,
     )
+
+
+def safe_request_with_image() -> SafeModelRequest:
+    content = b"verified png bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    return replace(safe_request(), attachments=(attachment,), request_id="run:a1")
 
 
 AdapterFactory = Callable[[], tuple[object, ModelRole, type[BaseModel] | None]]
@@ -228,6 +244,123 @@ async def test_chatgpt_bridge_client_uses_standard_responses_endpoints() -> None
 
     assert [request.url.path for request in requests] == ["/v1/responses", "/v1/responses/resp_1"]
     assert requests[0].headers["X-Idempotency-Key"] == "run:a1"
+
+
+async def test_bridge_attachment_adapter_posts_one_chat_image_request() -> None:
+    requests: list[httpx.Request] = []
+    raw = {
+        "id": "chatcmpl_1",
+        "status": "completed",
+        "model": "gpt-5.1",
+        "choices": [{"message": {"content": "Légende proposée"}}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=raw)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        bridge = ChatGPTBridgeClient("http://bridge.test/v1", client=client)
+        adapter = OpenAIBridgeAttachmentAdapter(bridge, model="chatgpt-web")
+        result = await adapter.invoke(safe_request_with_image(), role=ModelRole.DRAFTING)
+
+    assert [request.url.path for request in requests] == ["/v1/chat/completions"]
+    assert requests[0].headers["X-Idempotency-Key"] == "run:a1"
+    payload = json.loads(requests[0].content)
+    image_url = "data:image/png;base64," + base64.b64encode(b"verified png bytes").decode("ascii")
+    assert payload == {
+        "model": "chatgpt-web",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Texte autorisé"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }
+        ],
+        "new_chat": True,
+    }
+    assert "response_format" not in payload
+    assert "conversation" not in payload
+    assert "input" not in payload
+    assert result.status is AdapterResultStatus.COMPLETED
+    assert result.output_text == "Légende proposée"
+    assert result.response_id == "chatcmpl_1"
+    assert result.actual_model_version == "gpt-5.1"
+    assert result.usage.input_tokens == 4
+    assert result.usage.output_tokens == 2
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"id": "chatcmpl_empty", "choices": []},
+        {
+            "id": "chatcmpl_running",
+            "status": "running",
+            "choices": [{"message": {"content": "partial"}}],
+        },
+    ],
+)
+async def test_bridge_attachment_adapter_rejects_incomplete_chat_results(
+    raw: dict[str, Any],
+) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=raw)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OpenAIBridgeAttachmentAdapter(
+            ChatGPTBridgeClient("http://bridge.test/v1", client=client), model="chatgpt-web"
+        )
+        with pytest.raises(ModelGatewayError):
+            await adapter.invoke(safe_request_with_image(), role=ModelRole.DRAFTING)
+
+
+async def test_bridge_attachment_timeout_is_ambiguous_without_retry_or_reconcile() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ReadTimeout("response timed out after send", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OpenAIBridgeAttachmentAdapter(
+            ChatGPTBridgeClient("http://bridge.test/v1", client=client), model="chatgpt-web"
+        )
+        with pytest.raises(BridgeTransportError) as caught:
+            await adapter.invoke(safe_request_with_image(), role=ModelRole.DRAFTING)
+
+    assert caught.value.submission_state == "external_state_unknown"
+    assert caught.value.bridge_request_id == (
+        f"sha256:{hashlib.sha256(b'run:a1').hexdigest()[:16]}"
+    )
+    assert len(requests) == 1
+    assert requests[0].url.path == "/v1/chat/completions"
+
+
+async def test_bridge_no_attachment_adapter_keeps_responses_endpoint() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"id": "resp_text", "status": "completed", "output_text": "answer"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OpenAIResearchAdapter(
+            ChatGPTBridgeClient("http://bridge.test/v1", client=client), model="chatgpt-web"
+        )
+        result = await adapter.invoke(safe_request(), role=ModelRole.RESEARCH)
+
+    assert [request.url.path for request in requests] == ["/v1/responses"]
+    assert result.output_text == "answer"
+    assert OpenAIBridgeAttachmentAdapter.capabilities.attachments is True
+    assert OpenAIResearchAdapter.capabilities.attachments is False
+    assert OpenAIStructuredAdapter.capabilities.attachments is False
 
 
 async def test_failed_bridge_response_preserves_typed_diagnostics_without_resubmission() -> None:
