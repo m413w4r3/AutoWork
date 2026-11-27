@@ -443,12 +443,14 @@ export function DiagramInsertionProposalDiff({
     (edge.label === undefined ||
       edge.label === null ||
       typeof edge.label === "string")
-      ? [{
-          source_node_id: edge.source_node_id,
-          target_node_id: edge.target_node_id,
-          label: typeof edge.label === "string" ? edge.label : null,
-          evidence_refs: [],
-        }]
+      ? [
+          {
+            source_node_id: edge.source_node_id,
+            target_node_id: edge.target_node_id,
+            label: typeof edge.label === "string" ? edge.label : null,
+            evidence_refs: [],
+          },
+        ]
       : [],
   );
   if (
