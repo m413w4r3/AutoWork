@@ -64,6 +64,7 @@ from cti_app.integrations.models import (
     FakeModelAdapter,
     HttpChatCompletionsTransport,
     InMemoryModelOutputStore,
+    OpenAIBridgeAttachmentAdapter,
     OpenAICompatibleChatAdapter,
     OpenAIResearchAdapter,
     OpenAIStructuredAdapter,
@@ -1241,6 +1242,170 @@ async def test_attachment_bytes_are_rehashed_before_supported_adapter_invocation
     assert caught.value.code == "model_attachment_integrity_failed"
     assert adapter.calls == []
     assert model_uow.state == {}
+
+
+def test_router_uses_bridge_chat_only_for_nonempty_drafting_attachments() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    bridge = ChatGPTBridgeClient("http://bridge.test/v1")
+    bridge_responses = OpenAIResearchAdapter(bridge, model="chatgpt-web")
+    bridge_drafting = OpenAIResearchAdapter(bridge, model="drafting-model")
+    bridge_attachments = OpenAIBridgeAttachmentAdapter(bridge, model="drafting-model")
+    qwen = QwenAdapter(NoCallChatTransport(), model="Qwen3-32B", is_external=False)
+    fake = FakeModelAdapter()
+    router = ModelRouter(
+        openai_research=bridge_responses,
+        openai_structured=OpenAIStructuredAdapter(bridge, model="chatgpt-web"),
+        openai_drafting=bridge_drafting,
+        openai_attachments=bridge_attachments,
+        qwen=qwen,
+        fake=fake,
+    )
+    text_request = request(external_llm_allowed=True)
+    image_request = replace(text_request, attachments=(attachment,))
+    non_bridge_image_request = replace(image_request, backend=ModelBackend.QWEN)
+
+    assert router.select(image_request, ModelRole.DRAFTING) is bridge_attachments
+    assert router.select(text_request, ModelRole.DRAFTING) is bridge_drafting
+    assert router.select(non_bridge_image_request, ModelRole.DRAFTING) is qwen
+    assert bridge_attachments.capabilities.attachments is True
+    assert bridge_drafting.capabilities.attachments is False
+    assert router.select(image_request, ModelRole.DRAFTING).transport is (
+        ModelTransport.OPENAI_CHAT_COMPLETIONS
+    )
+
+
+async def test_bridge_attachment_timeout_needs_review_without_repost_or_reconcile() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    requests: list[httpx.Request] = []
+
+    async def handler(http_request: httpx.Request) -> httpx.Response:
+        requests.append(http_request)
+        if http_request.url.path == "/v1/bridge/capabilities":
+            return httpx.Response(200, json={"transport": "chatgpt_web_ui"})
+        if http_request.url.path == "/v1/chat/completions":
+            raise httpx.ReadTimeout("response timed out after send", request=http_request)
+        raise AssertionError(f"Unexpected Bridge request path: {http_request.url.path}")
+
+    bridge = ChatGPTBridgeClient(
+        "http://bridge.test/v1", http_transport=httpx.MockTransport(handler)
+    )
+    model_uow = InMemoryModelRunUnitOfWorkFactory()
+    gateway = ModelGateway(
+        ModelRouter(
+            openai_research=OpenAIResearchAdapter(bridge, model="chatgpt-web"),
+            openai_structured=OpenAIStructuredAdapter(bridge, model="chatgpt-web"),
+            openai_drafting=OpenAIResearchAdapter(bridge, model="drafting-model"),
+            openai_attachments=OpenAIBridgeAttachmentAdapter(bridge, model="drafting-model"),
+            qwen=QwenAdapter(NoCallChatTransport(), model="Qwen3-32B", is_external=False),
+            fake=FakeModelAdapter(),
+        ),
+        model_uow,
+        InMemoryModelOutputStore(),
+    )
+
+    with pytest.raises(ModelSubmissionReconciliationRequiredError):
+        await gateway.draft(
+            replace(
+                request(external_llm_allowed=True, backend=ModelBackend.CHATGPT_BRIDGE),
+                attachments=(attachment,),
+            )
+        )
+
+    assert [item.url.path for item in requests].count("/v1/chat/completions") == 1
+    assert "/v1/responses" not in [item.url.path for item in requests]
+    assert "/v1/bridge/runs/" not in [item.url.path for item in requests]
+    assert len(model_uow.state) == 1
+    run = next(iter(model_uow.state.values()))
+    assert run.status is ModelRunStatus.NEEDS_REVIEW
+    assert run.submission_state.value == "external_state_unknown"
+    assert run.transport is ModelTransport.OPENAI_CHAT_COMPLETIONS
+
+
+async def test_bridge_attachment_terminal_failure_is_not_automatically_retried() -> None:
+    content = b"verified image bytes"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    requests: list[httpx.Request] = []
+
+    async def handler(http_request: httpx.Request) -> httpx.Response:
+        requests.append(http_request)
+        if http_request.url.path == "/v1/bridge/capabilities":
+            return httpx.Response(200, json={"transport": "chatgpt_web_ui"})
+        if http_request.url.path == "/v1/chat/completions":
+            if sum(item.url.path == "/v1/chat/completions" for item in requests) == 1:
+                return httpx.Response(
+                    502,
+                    json={
+                        "detail": {
+                            "code": "bridge_ui_timeout",
+                            "status": "failed",
+                            "id": "run_image_terminal",
+                            "verified_no_answer": True,
+                            "submission_state": "post_submission",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "unexpected_retry",
+                    "choices": [{"message": {"content": "must not retry"}}],
+                },
+            )
+        raise AssertionError(f"Unexpected Bridge request path: {http_request.url.path}")
+
+    bridge = ChatGPTBridgeClient(
+        "http://bridge.test/v1", http_transport=httpx.MockTransport(handler)
+    )
+    model_uow = InMemoryModelRunUnitOfWorkFactory()
+    gateway = ModelGateway(
+        ModelRouter(
+            openai_research=OpenAIResearchAdapter(bridge, model="chatgpt-web"),
+            openai_structured=OpenAIStructuredAdapter(bridge, model="chatgpt-web"),
+            openai_drafting=OpenAIResearchAdapter(bridge, model="drafting-model"),
+            openai_attachments=OpenAIBridgeAttachmentAdapter(bridge, model="drafting-model"),
+            qwen=QwenAdapter(NoCallChatTransport(), model="Qwen3-32B", is_external=False),
+            fake=FakeModelAdapter(),
+        ),
+        model_uow,
+        InMemoryModelOutputStore(),
+    )
+
+    with pytest.raises(BridgeTransportError):
+        await gateway.draft(
+            replace(
+                request(external_llm_allowed=True, backend=ModelBackend.CHATGPT_BRIDGE),
+                attachments=(attachment,),
+            )
+        )
+
+    chat_requests = [item for item in requests if item.url.path == "/v1/chat/completions"]
+    assert len(chat_requests) == 1
+    assert "/v1/responses" not in [item.url.path for item in requests]
+    assert "/v1/bridge/runs/run_image_terminal" not in [item.url.path for item in requests]
+    run = next(iter(model_uow.state.values()))
+    assert run.status is ModelRunStatus.FAILED
+    assert run.submission_attempt == 1
+    assert run.response_id == "run_image_terminal"
 
 
 def test_router_sends_bulk_and_premium_drafting_to_the_bridge() -> None:

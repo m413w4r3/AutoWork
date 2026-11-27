@@ -959,6 +959,63 @@ async def test_coordinated_bridge_posts_the_same_json_bytes_and_hides_authorizat
 
 
 @pytest.mark.asyncio
+async def test_coordinated_bridge_chat_requires_binding_and_posts_to_chat_route() -> None:
+    payload = {
+        "model": "chatgpt-web",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Authorized prompt."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
+                    },
+                ],
+            }
+        ],
+        "new_chat": True,
+    }
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={"id": "chatcmpl-test", "choices": [{"message": {"content": "ok"}}]},
+        )
+
+    store = FakeStore()
+    transport = create_coordinated_http_responses_transport(
+        "https://bridge.test/v1",
+        api_key=None,
+        coordinator=_coordinator(store),
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(BridgeTransportError) as missing_binding:
+        await transport.create_chat_completion(payload, idempotency_key="bridge-image-a1")
+    assert missing_binding.value.code == "external_effect_authority_required"
+    assert captured == []
+    assert store.events == []
+
+    result = await transport.create_chat_completion(
+        payload,
+        idempotency_key="bridge-image-a1",
+        bridge_external_effect_binding=_bridge_external_effect_binding(),
+    )
+
+    assert result["id"] == "chatcmpl-test"
+    assert len(captured) == 1
+    assert captured[0].url.path == "/v1/chat/completions"
+    assert captured[0].headers["X-Idempotency-Key"] == "bridge-image-a1"
+    assert json.loads(captured[0].content) == payload
+    assert store._prepared_request is not None
+    assert store._prepared_request.application_request.target == b"/v1/chat/completions"
+    assert store._prepared_request.application_request.body == captured[0].content
+
+
+@pytest.mark.asyncio
 async def test_production_bridge_allows_unbound_request_but_investigation_gate_refuses_it() -> None:
     calls: list[httpx.Request] = []
 

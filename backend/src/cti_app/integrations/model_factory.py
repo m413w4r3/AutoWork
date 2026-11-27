@@ -20,6 +20,7 @@ from cti_app.integrations.models import (
     ChatGPTBridgeClient,
     FakeModelAdapter,
     HttpChatCompletionsTransport,
+    OpenAIBridgeAttachmentAdapter,
     OpenAICompatibleChatAdapter,
     OpenAIResearchAdapter,
     OpenAIStructuredAdapter,
@@ -83,6 +84,9 @@ def create_model_gateway(
         bridge_transport, model=settings.openai_structured_model
     )
     openai_drafting = OpenAIResearchAdapter(bridge_transport, model=settings.openai_drafting_model)
+    openai_attachments = OpenAIBridgeAttachmentAdapter(
+        bridge_transport, model=settings.openai_drafting_model
+    )
     # Drafting structuré : même modèle que le drafting textuel, mais un transport
     # qui porte le contrat JSON (le bridge valide côté client, pas nativement).
     openai_structured_drafting = OpenAIStructuredAdapter(
@@ -127,6 +131,7 @@ def create_model_gateway(
         openai_research=openai_research,
         openai_structured=openai_structured,
         openai_drafting=openai_drafting,
+        openai_attachments=openai_attachments,
         openai_structured_drafting=openai_structured_drafting,
         openai_critic=openai_critic,
         qwen=qwen,

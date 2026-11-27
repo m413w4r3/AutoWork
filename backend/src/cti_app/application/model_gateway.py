@@ -532,6 +532,7 @@ class ModelRouter:
         openai_research: ModelAdapter,
         openai_structured: ModelAdapter,
         openai_drafting: ModelAdapter | None = None,
+        openai_attachments: ModelAdapter | None = None,
         openai_structured_drafting: ModelAdapter | None = None,
         openai_critic: ModelAdapter | None = None,
         qwen: ModelAdapter,
@@ -549,6 +550,7 @@ class ModelRouter:
         self._openai_research = openai_research
         self._openai_structured = openai_structured
         self._openai_drafting = openai_drafting or openai_research
+        self._openai_attachments = openai_attachments
         self._openai_structured_drafting = openai_structured_drafting or openai_structured
         self._openai_critic = openai_critic or openai_research
         self._adapters[ModelBackend.CHATGPT_BRIDGE] = openai_research
@@ -572,13 +574,25 @@ class ModelRouter:
         structured_output: bool = False,
     ) -> ModelAdapter:
         if request.backend is not None:
-            return self.by_backend(request.backend, role, structured_output=structured_output)
-        if request.provider is not None:
-            return self.by_provider(request.provider, role, structured_output=structured_output)
-        if self._forced_backend is not None:
-            return self.by_backend(self._forced_backend, role, structured_output=structured_output)
-        backend = self._routing[request.routing_hint]
-        return self.by_backend(backend, role, structured_output=structured_output)
+            adapter = self.by_backend(request.backend, role, structured_output=structured_output)
+        elif request.provider is not None:
+            adapter = self.by_provider(request.provider, role, structured_output=structured_output)
+        elif self._forced_backend is not None:
+            adapter = self.by_backend(
+                self._forced_backend, role, structured_output=structured_output
+            )
+        else:
+            backend = self._routing[request.routing_hint]
+            adapter = self.by_backend(backend, role, structured_output=structured_output)
+        if (
+            request.attachments
+            and adapter.backend is ModelBackend.CHATGPT_BRIDGE
+            and role is ModelRole.DRAFTING
+            and not structured_output
+            and self._openai_attachments is not None
+        ):
+            return self._openai_attachments
+        return adapter
 
     def by_backend(
         self,
@@ -1636,7 +1650,11 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
                     conversation_mode=(request.conversation.mode if request.conversation else None),
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 )
-                if retries_left > 0 and _is_confirmed_terminal_bridge_failure(exc, request):
+                if (
+                    retries_left > 0
+                    and not request.attachments
+                    and _is_confirmed_terminal_bridge_failure(exc, request)
+                ):
                     retries_left -= 1
                     reopened = await self._reopen_after_terminal_failure(run.id, exc)
                     if reopened is not None:

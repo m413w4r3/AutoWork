@@ -207,21 +207,19 @@ class ModelRun:
                 self.provider, (self.backend, self.transport)
             )
         expected = {
-            ModelProvider.OPENAI: (
-                ModelBackend.CHATGPT_BRIDGE,
-                ModelTransport.OPENAI_RESPONSES,
-            ),
-            ModelProvider.GEMINI: (
-                ModelBackend.GEMINI_WEBAI,
-                ModelTransport.OPENAI_CHAT_COMPLETIONS,
-            ),
-            ModelProvider.QWEN: (
-                ModelBackend.QWEN,
-                ModelTransport.OPENAI_CHAT_COMPLETIONS,
-            ),
-            ModelProvider.FAKE: (ModelBackend.FAKE, ModelTransport.FAKE),
+            ModelProvider.OPENAI: {
+                (ModelBackend.CHATGPT_BRIDGE, ModelTransport.OPENAI_RESPONSES),
+                (ModelBackend.CHATGPT_BRIDGE, ModelTransport.OPENAI_CHAT_COMPLETIONS),
+            },
+            ModelProvider.GEMINI: {
+                (ModelBackend.GEMINI_WEBAI, ModelTransport.OPENAI_CHAT_COMPLETIONS),
+            },
+            ModelProvider.QWEN: {
+                (ModelBackend.QWEN, ModelTransport.OPENAI_CHAT_COMPLETIONS),
+            },
+            ModelProvider.FAKE: {(ModelBackend.FAKE, ModelTransport.FAKE)},
         }[self.provider]
-        if (self.backend, self.transport) != expected:
+        if (self.backend, self.transport) not in expected:
             raise ValueError("Model provider, backend and transport are inconsistent")
         if not self.requested_model.strip():
             raise ValueError("Requested model must not be empty")
