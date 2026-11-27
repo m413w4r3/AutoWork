@@ -84,7 +84,7 @@ def test_editorial_operation_vocabulary_matches_domain_check_and_api_literal() -
     api_values = set(get_args(EditorialHistoryItemView.model_fields["operation"].annotation))
 
     assert enum_values == check_values == api_values
-    assert len(enum_values) == 28
+    assert len(enum_values) == 29
     assert {
         "update_visual_caption",
         "move_enrichment_element",
