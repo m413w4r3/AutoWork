@@ -474,6 +474,63 @@ def _insert_paragraph_pointer_shift(
     return shift
 
 
+def _delete_paragraph_pointer_shift(
+    base_entries: Sequence[BlockRegistryEntry],
+    base_payload: Mapping[str, Any],
+    candidate_payload: Mapping[str, Any],
+    *,
+    target_block_id: UUID,
+) -> dict[str, str]:
+    """Map later registered paragraphs to their verified pointers after one deletion."""
+    targets = [
+        entry
+        for entry in base_entries
+        if entry.block_id == target_block_id
+        and entry.kind in {EditorialBlockKind.PARAGRAPH, EditorialBlockKind.LEAD_PARAGRAPH}
+    ]
+    if len(targets) != 1:
+        raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
+    target = targets[0]
+    prefix, _, raw_index = target.structural_pointer.rpartition("/")
+    if not raw_index.isdigit():
+        raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
+    deleted_index = int(raw_index)
+
+    try:
+        base_list = read_pointer(base_payload, prefix)
+        candidate_list = read_pointer(candidate_payload, prefix)
+    except (EditorialRegistryConflictError, IndexError, KeyError, TypeError, ValueError):
+        raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable") from None
+    if (
+        not isinstance(base_list, list)
+        or not isinstance(candidate_list, list)
+        or deleted_index >= len(base_list)
+        or canonical_content_sha256(base_list[deleted_index]) != target.content_sha256
+        or len(candidate_list) != len(base_list) - 1
+    ):
+        raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
+    base_hashes = [canonical_content_sha256(item) for item in base_list]
+    candidate_hashes = [canonical_content_sha256(item) for item in candidate_list]
+    expected_hashes = base_hashes[:deleted_index] + base_hashes[deleted_index + 1 :]
+    if candidate_hashes != expected_hashes:
+        raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
+
+    shift: dict[str, str] = {}
+    for entry in base_entries:
+        if entry.kind not in {
+            EditorialBlockKind.PARAGRAPH,
+            EditorialBlockKind.LEAD_PARAGRAPH,
+        }:
+            continue
+        entry_prefix, _, entry_index = entry.structural_pointer.rpartition("/")
+        if entry_prefix != prefix or not entry_index.isdigit():
+            continue
+        index = int(entry_index)
+        if index > deleted_index:
+            shift[entry.structural_pointer] = f"{prefix}/{index - 1}"
+    return shift
+
+
 class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs):
     """Rebuild candidate evidence before the adoption UOW and recheck DB fences in it.
 
@@ -664,6 +721,12 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 if manual_text_without_evidence
                 else _proposal_evidence_texts(evidence_pack, proposal.evidence_refs)
             )
+            manual_paragraph_delete = (
+                operation is TargetedEditorialRevisionOperation.DELETE_PARAGRAPH
+                and proposal.origin is EditorialProposalOrigin.MANUAL_PATCH
+            )
+            if manual_paragraph_delete and proposal.evidence_refs:
+                raise EditorialProposalAdoptionError("proposal_patch_invalid")
             raw_human_override = getattr(proposal, "diagnostics", {}).get("human_override")
             human_override = HumanOverrideAudit.from_json(raw_human_override)
             if raw_human_override is not None and human_override is None:
@@ -724,21 +787,22 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                     allow_newline_tab=True,
                     allowed_unsupported_literals=allowed_literals,
                 )
-            elif operation in {
-                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
-                TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
-            }:
-                _validate_editorial_paragraph_wire_grounding(
-                    after,
-                    admitted_evidence_texts=admitted_evidence_texts,
-                    allowed_unsupported_literals=allowed_literals,
-                )
-            else:
-                _validate_editorial_text_grounding(
-                    after,
-                    admitted_evidence_texts=admitted_evidence_texts,
-                    allowed_unsupported_literals=allowed_literals,
-                )
+            elif not manual_paragraph_delete:
+                if operation in {
+                    TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    TargetedEditorialRevisionOperation.INSERT_PARAGRAPH,
+                }:
+                    _validate_editorial_paragraph_wire_grounding(
+                        after,
+                        admitted_evidence_texts=admitted_evidence_texts,
+                        allowed_unsupported_literals=allowed_literals,
+                    )
+                else:
+                    _validate_editorial_text_grounding(
+                        after,
+                        admitted_evidence_texts=admitted_evidence_texts,
+                        allowed_unsupported_literals=allowed_literals,
+                    )
             canonical_target = resolve_target(base_payload, resolved.target, operation)
             wire_patch = WirePatch(
                 target=canonical_target.path,
@@ -2242,10 +2306,23 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             pointer_shift = _insert_paragraph_pointer_shift(
                 base_entries, base_payload, candidate_payload
             )
+        elif operation is TargetedEditorialRevisionOperation.DELETE_PARAGRAPH:
+            pointer_shift = _delete_paragraph_pointer_shift(
+                base_entries,
+                base_payload,
+                candidate_payload,
+                target_block_id=target_block_id,
+            )
 
         lineage: list[Mapping[str, object]] = []
         claimed: set[str] = set()
         for entry in base_entries:
+            if (
+                operation is TargetedEditorialRevisionOperation.DELETE_PARAGRAPH
+                and entry.block_id == target_block_id
+            ):
+                lineage.append({"block_id": str(entry.block_id), "transition": "delete"})
+                continue
             candidate_pointer = pointer_shift.get(
                 entry.structural_pointer, entry.structural_pointer
             )
@@ -2257,13 +2334,8 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 lineage.append({"block_id": str(entry.block_id), "transition": "delete"})
                 continue
             if candidate_entry is None:
-                if (
-                    operation
-                    in {
-                        TargetedEditorialRevisionOperation.DELETE_PARAGRAPH,
-                        TargetedEditorialRevisionOperation.DELETE_SECTION,
-                    }
-                    and entry.block_id == target_block_id
+                if operation is TargetedEditorialRevisionOperation.DELETE_SECTION and (
+                    entry.block_id == target_block_id
                 ):
                     lineage.append({"block_id": str(entry.block_id), "transition": "delete"})
                     continue

@@ -122,6 +122,7 @@ interface EditorialDocumentProps {
   onInsertParagraph?: (
     input: InsertEditorialParagraphInput,
   ) => Promise<unknown>;
+  onRequestDeleteParagraph?: (blockId: string) => void;
   readOnly?: boolean;
   onStartEditing?: (blockId: string) => void;
   onDiscuss?: (blockId: string) => void;
@@ -172,6 +173,7 @@ function BlockActionBar({
   onAskBridge,
   onRefresh,
   onInsertParagraph,
+  onRequestDeleteParagraph,
 }: {
   snapshot: EditorialWorkspaceSnapshot;
   block: EditorialWorkspaceBlock;
@@ -185,6 +187,7 @@ function BlockActionBar({
   onInsertParagraph?: (
     input: InsertEditorialParagraphInput,
   ) => Promise<unknown>;
+  onRequestDeleteParagraph?: (blockId: string) => void;
 }) {
   const operation = manualEditOperationFor(block);
   const canModify = Boolean(
@@ -208,6 +211,11 @@ function BlockActionBar({
     onInsertParagraph &&
     insertParagraphPositionsFor(block).length > 0,
   );
+  const canDeleteParagraph = Boolean(
+    !readOnly &&
+    onRequestDeleteParagraph &&
+    block.allowed_operations.includes("delete_paragraph"),
+  );
   const canViewSources = Boolean(
     block.evidence_refs.length > 0 && onOpenSources,
   );
@@ -215,6 +223,7 @@ function BlockActionBar({
     ...(operation ? [operation] : []),
     ...(canInsertAfter ? INSERTION_OPERATIONS : []),
     ...(canInsertParagraph ? ["insert_paragraph"] : []),
+    ...(canDeleteParagraph ? ["delete_paragraph"] : []),
   ]);
   const unsupportedOperations = block.allowed_operations.filter(
     (candidate) =>
@@ -229,6 +238,7 @@ function BlockActionBar({
     !canModify &&
     !canDiscuss &&
     !canInsertAfter &&
+    !canDeleteParagraph &&
     !canViewSources &&
     !canOpenMore
   ) {
@@ -277,6 +287,15 @@ function BlockActionBar({
           onClick={() => onOpenSources?.(block.block_id)}
         >
           Sources
+        </button>
+      ) : null}
+      {canDeleteParagraph ? (
+        <button
+          className="button button--danger"
+          type="button"
+          onClick={() => onRequestDeleteParagraph?.(block.block_id)}
+        >
+          Supprimer ce paragraphe
         </button>
       ) : null}
       {canOpenMore ? (
@@ -547,6 +566,7 @@ export function EditorialDocument({
   onCancelDraft,
   onSave,
   onInsertParagraph,
+  onRequestDeleteParagraph,
   readOnly = false,
   onStartEditing,
   onDiscuss,
@@ -856,6 +876,7 @@ export function EditorialDocument({
                 onAskBridge={onAskBridge}
                 onRefresh={onRefresh}
                 onInsertParagraph={onInsertParagraph}
+                onRequestDeleteParagraph={onRequestDeleteParagraph}
               />
             ) : null}
             {!editing &&

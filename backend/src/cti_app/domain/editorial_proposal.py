@@ -360,6 +360,15 @@ class ManualInsertParagraphPatch:
 
 
 @dataclass(frozen=True, slots=True)
+class ManualDeleteParagraphPatch:
+    """Delete one registered synthesis paragraph without requiring evidence."""
+
+    @property
+    def operation(self) -> TargetedEditorialRevisionOperation:
+        return TargetedEditorialRevisionOperation.DELETE_PARAGRAPH
+
+
+@dataclass(frozen=True, slots=True)
 class ManualTablePatch:
     """A typed, evidence-cited table insertion at one registered paragraph."""
 
@@ -460,6 +469,7 @@ class ManualPatch:
         ManualTextPatch
         | ManualSetTextStylePatch
         | ManualInsertParagraphPatch
+        | ManualDeleteParagraphPatch
         | ManualTablePatch
         | ManualBarChartPatch
         | ManualSourceFigurePatch

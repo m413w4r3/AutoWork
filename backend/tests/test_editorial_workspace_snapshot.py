@@ -922,6 +922,10 @@ def test_identical_paragraphs_in_one_section_get_distinct_occurrence_targets() -
     for entry in paragraphs:
         assert allowed_operations(entry, content) == (
             "rewrite_paragraph",
+            "set_text_style",
+        )
+        assert allowed_operations(entry, content, allow_manual_paragraph_deletion=True) == (
+            "rewrite_paragraph",
             "delete_paragraph",
             "set_text_style",
         )
@@ -936,9 +940,28 @@ def test_identical_paragraphs_in_one_section_get_distinct_occurrence_targets() -
     projected = [block for block in blocks if block["kind"] == "paragraph"]
     assert len(projected) == 2
     assert all(
-        block["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
+        block["allowed_operations"] == ["rewrite_paragraph", "set_text_style"]
         for block in projected
     )
+    deletion_blocks, _enrichments, _outline = project_blocks(
+        entries=entries,
+        synthesis=content,
+        enrichment=None,
+        allow_manual_paragraph_deletion=True,
+    )
+    assert all(
+        block["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
+        for block in deletion_blocks
+        if block["kind"] == "paragraph"
+    )
+    read_only_blocks, _enrichments, _outline = project_blocks(
+        entries=entries,
+        synthesis=content,
+        enrichment=None,
+        allow_operations=False,
+        allow_manual_paragraph_deletion=True,
+    )
+    assert all(not block["allowed_operations"] for block in read_only_blocks)
     assert all(
         block["revision_target"]
         == {
