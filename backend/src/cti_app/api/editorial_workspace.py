@@ -731,6 +731,73 @@ class EditorialPdfStatusView(BaseModel):
     pdf_url: str | None
 
 
+class EditorialHumanOverrideLiteralView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    value: str
+    start: int = Field(ge=0)
+    end: int = Field(ge=1)
+
+
+class EditorialHumanOverrideView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor_id: UUID
+    reason: str
+    literals: list[EditorialHumanOverrideLiteralView]
+    request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_synthesis_artifact_id: UUID
+    base_synthesis_artifact_version: int = Field(ge=1)
+    base_synthesis_artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    target_occurrence_id: UUID
+    text_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime
+
+
+class EditorialHistoryHumanOverrideView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor_display: str
+    reason: str
+    literals: list[EditorialHumanOverrideLiteralView]
+
+
+class EditorialManualUnsupportedLiteralRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(min_length=1, max_length=32)
+    value: str = Field(min_length=1, max_length=256)
+
+    def to_domain(self) -> Any:
+        from cti_app.domain.editorial_proposal import ManualUnsupportedLiteral
+
+        return ManualUnsupportedLiteral(kind=self.kind, value=self.value)
+
+
+class EditorialManualUnsupportedOverrideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=20, max_length=1000)
+    literals: list[EditorialManualUnsupportedLiteralRequest] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def _distinct_literals(self) -> EditorialManualUnsupportedOverrideRequest:
+        if len(self.reason.strip()) < 20 or len(
+            {(item.kind, item.value) for item in self.literals}
+        ) != len(self.literals):
+            raise ValueError("manual_edit_override_invalid")
+        return self
+
+    def to_domain(self) -> Any:
+        from cti_app.domain.editorial_proposal import ManualUnsupportedOverride
+
+        return ManualUnsupportedOverride(
+            reason=self.reason,
+            literals=tuple(item.to_domain() for item in self.literals),
+        )
+
+
 class EditorialHistoryItemView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -781,6 +848,7 @@ class EditorialHistoryItemView(BaseModel):
     canonical_result_stage: str | None
     thread_id: UUID | None
     thread_url: str | None
+    human_override: EditorialHistoryHumanOverrideView | None = None
 
     @classmethod
     def from_domain(cls, item: EditorialHistoryItem) -> EditorialHistoryItemView:
@@ -801,6 +869,23 @@ class EditorialHistoryItemView(BaseModel):
             canonical_result_stage=item.canonical_result_stage,
             thread_id=item.thread_id,
             thread_url=item.thread_url,
+            human_override=(
+                EditorialHistoryHumanOverrideView(
+                    actor_display=item.human_override.actor_display,
+                    reason=item.human_override.reason,
+                    literals=[
+                        EditorialHumanOverrideLiteralView(
+                            kind=literal.kind,
+                            value=literal.value,
+                            start=literal.start,
+                            end=literal.end,
+                        )
+                        for literal in item.human_override.literals
+                    ],
+                )
+                if item.human_override is not None
+                else None
+            ),
         )
 
 
@@ -1083,6 +1168,7 @@ class EditorialProposalView(BaseModel):
     patch_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     patch: dict[str, object] | None
     diagnostics: dict[str, object]
+    human_override: EditorialHumanOverrideView | None = None
     created_at: str
 
 
@@ -1130,6 +1216,7 @@ class EditorialManualEditRequest(BaseModel):
     operation: Literal["rewrite_title", "rewrite_lead", "rewrite_paragraph"]
     text: str = Field(min_length=1)
     evidence_refs: list[EditorialTableEvidenceReferenceRequest] = Field(default_factory=list)
+    unsupported_override: EditorialManualUnsupportedOverrideRequest | None = None
 
 
 class EditorialTableColumnRequest(BaseModel):
@@ -1664,6 +1751,11 @@ _ERROR_MESSAGES = {
         "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. "
         "Modifiez le passage ou ajoutez une source autorisée."
     ),
+    "manual_edit_override_mismatch": (
+        "Les valeurs non étayées ont changé. Vérifiez le passage et confirmez-les à nouveau."
+    ),
+    "manual_edit_override_unneeded": ("Aucune valeur non étayée ne nécessite de dérogation."),
+    "manual_edit_override_invalid": "La justification de la dérogation est invalide.",
     "manual_edit_evidence_not_admitted": (
         "Cette preuve n'est plus disponible ou autorisée pour ce document. Actualisez l'atelier."
     ),
@@ -4307,6 +4399,11 @@ async def manually_edit_editorial_block(
                     evidence_refs=tuple(
                         reference.to_domain() for reference in payload.evidence_refs
                     ),
+                    unsupported_override=(
+                        payload.unsupported_override.to_domain()
+                        if payload.unsupported_override is not None
+                        else None
+                    ),
                 )
             ),
         )
@@ -4363,6 +4460,9 @@ async def manually_edit_editorial_block(
         elif code in {
             "manual_edit_no_change",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_override_mismatch",
+            "manual_edit_override_unneeded",
+            "manual_edit_override_invalid",
             "manual_edit_evidence_not_admitted",
             "manual_edit_patch_invalid",
             "proposal_operation_unsupported",
@@ -4390,8 +4490,8 @@ async def manually_edit_editorial_block(
             ),
         }
         if (
-            error.code == "manual_edit_new_fact_unadmitted"
-            and code == "manual_edit_new_fact_unadmitted"
+            error.code in {"manual_edit_new_fact_unadmitted", "manual_edit_override_mismatch"}
+            and code in {"manual_edit_new_fact_unadmitted", "manual_edit_override_mismatch"}
             and error.unsupported_literals
         ):
             response_detail["details"] = {
@@ -4419,6 +4519,9 @@ async def manually_edit_editorial_block(
             "synthesis_unknown_technical_value",
             "synthesis_unknown_date",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_override_mismatch",
+            "manual_edit_override_unneeded",
+            "manual_edit_override_invalid",
         }:
             response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
         elif code == "publication_kind_unresolved":

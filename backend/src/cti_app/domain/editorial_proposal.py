@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -23,6 +24,204 @@ from cti_app.domain.production_synthesis import (
 )
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True, slots=True)
+class ManualUnsupportedLiteral:
+    """One literal the editor explicitly consents to override."""
+
+    kind: str
+    value: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.kind, str)
+            or not self.kind.strip()
+            or not isinstance(self.value, str)
+            or not self.value.strip()
+            or len(self.value) > 256
+        ):
+            raise EditorialProposalError("manual_edit_override_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class ManualUnsupportedOverride:
+    """Typed consent to retain the exact unsupported literals in one manual edit."""
+
+    reason: str
+    literals: tuple[ManualUnsupportedLiteral, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.reason, str)
+            or len(self.reason.strip()) < 20
+            or len(self.reason) > 1000
+            or not isinstance(self.literals, tuple)
+            or not self.literals
+            or len(self.literals) > 20
+            or any(not isinstance(item, ManualUnsupportedLiteral) for item in self.literals)
+            or len({(item.kind, item.value) for item in self.literals}) != len(self.literals)
+        ):
+            raise EditorialProposalError("manual_edit_override_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class HumanOverrideLiteral:
+    """Server-derived literal occurrence recorded in the human audit sidecar."""
+
+    kind: str
+    value: str
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.kind, str)
+            or not self.kind
+            or not isinstance(self.value, str)
+            or not self.value
+            or type(self.start) is not int
+            or self.start < 0
+            or type(self.end) is not int
+            or self.end <= self.start
+        ):
+            raise EditorialProposalError("manual_edit_override_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class HumanOverrideAudit:
+    """Immutable audit data for one exact, target-bound manual override."""
+
+    actor_id: UUID
+    reason: str
+    literals: tuple[HumanOverrideLiteral, ...]
+    request_sha256: str
+    base_synthesis_artifact_id: UUID
+    base_synthesis_artifact_version: int
+    base_synthesis_artifact_sha256: str
+    target_occurrence_id: UUID
+    text_sha256: str
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.actor_id, UUID)
+            or not isinstance(self.reason, str)
+            or len(self.reason.strip()) < 20
+            or len(self.reason) > 1000
+            or not isinstance(self.literals, tuple)
+            or not self.literals
+            or any(not isinstance(item, HumanOverrideLiteral) for item in self.literals)
+            or not isinstance(self.base_synthesis_artifact_id, UUID)
+            or not isinstance(self.target_occurrence_id, UUID)
+            or type(self.base_synthesis_artifact_version) is not int
+            or self.base_synthesis_artifact_version < 1
+            or any(
+                not isinstance(value, str) or not _SHA256.fullmatch(value)
+                for value in (
+                    self.request_sha256,
+                    self.base_synthesis_artifact_sha256,
+                    self.text_sha256,
+                )
+            )
+            or not isinstance(self.created_at, datetime)
+            or self.created_at.tzinfo is None
+            or self.created_at.utcoffset() is None
+        ):
+            raise EditorialProposalError("manual_edit_override_invalid")
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "actor_id": str(self.actor_id),
+            "reason": self.reason,
+            "literals": [
+                {
+                    "kind": literal.kind,
+                    "value": literal.value,
+                    "start": literal.start,
+                    "end": literal.end,
+                }
+                for literal in self.literals
+            ],
+            "request_sha256": self.request_sha256,
+            "base_synthesis_artifact_id": str(self.base_synthesis_artifact_id),
+            "base_synthesis_artifact_version": self.base_synthesis_artifact_version,
+            "base_synthesis_artifact_sha256": self.base_synthesis_artifact_sha256,
+            "target_occurrence_id": str(self.target_occurrence_id),
+            "text_sha256": self.text_sha256,
+            "created_at": self.created_at.isoformat(),
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> HumanOverrideAudit | None:
+        if not isinstance(value, Mapping):
+            return None
+        try:
+            if set(value) != {
+                "actor_id",
+                "reason",
+                "literals",
+                "request_sha256",
+                "base_synthesis_artifact_id",
+                "base_synthesis_artifact_version",
+                "base_synthesis_artifact_sha256",
+                "target_occurrence_id",
+                "text_sha256",
+                "created_at",
+            }:
+                return None
+            literal_values = value["literals"]
+            if not isinstance(literal_values, list):
+                return None
+            literals = tuple(
+                HumanOverrideLiteral(
+                    kind=item["kind"],
+                    value=item["value"],
+                    start=item["start"],
+                    end=item["end"],
+                )
+                for item in literal_values
+                if isinstance(item, Mapping)
+                and set(item) == {"kind", "value", "start", "end"}
+                and isinstance(item.get("kind"), str)
+                and isinstance(item.get("value"), str)
+                and type(item.get("start")) is int
+                and type(item.get("end")) is int
+            )
+            if len(literals) != len(literal_values):
+                return None
+            if not all(
+                isinstance(value.get(key), str)
+                for key in (
+                    "actor_id",
+                    "reason",
+                    "request_sha256",
+                    "base_synthesis_artifact_id",
+                    "base_synthesis_artifact_sha256",
+                    "target_occurrence_id",
+                    "text_sha256",
+                    "created_at",
+                )
+            ):
+                return None
+            created_at = datetime.fromisoformat(value["created_at"])
+            version = value["base_synthesis_artifact_version"]
+            if type(version) is not int:
+                return None
+            return cls(
+                actor_id=UUID(value["actor_id"]),
+                reason=value["reason"],
+                literals=literals,
+                request_sha256=value["request_sha256"],
+                base_synthesis_artifact_id=UUID(value["base_synthesis_artifact_id"]),
+                base_synthesis_artifact_version=version,
+                base_synthesis_artifact_sha256=value["base_synthesis_artifact_sha256"],
+                target_occurrence_id=UUID(value["target_occurrence_id"]),
+                text_sha256=value["text_sha256"],
+                created_at=created_at,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 class EditorialProposalError(ValueError):
@@ -57,6 +256,7 @@ class ManualTextPatch:
     operation: TargetedEditorialRevisionOperation
     text: str
     evidence_refs: tuple[ExtractionEvidenceRefV1, ...] = ()
+    unsupported_override: ManualUnsupportedOverride | None = None
 
     def __post_init__(self) -> None:
         if self.operation not in {
@@ -71,6 +271,10 @@ class ManualTextPatch:
             not isinstance(reference, ExtractionEvidenceRefV1) for reference in self.evidence_refs
         ):
             raise EditorialProposalError("proposal_patch_invalid")
+        if self.unsupported_override is not None and not isinstance(
+            self.unsupported_override, ManualUnsupportedOverride
+        ):
+            raise EditorialProposalError("manual_edit_override_invalid")
         object.__setattr__(
             self,
             "evidence_refs",

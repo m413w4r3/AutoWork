@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
@@ -20,8 +20,16 @@ from cti_app.application.editorial_workspace.registry import resolve_workspace_t
 from cti_app.config import Settings
 from cti_app.domain.classification import TLP
 from cti_app.domain.collection import CollectionState
-from cti_app.domain.editorial_proposal import EditorialProposalOrigin
-from cti_app.domain.editorial_workspace import EditorialSourceStage, bootstrap_block_registry
+from cti_app.domain.editorial_proposal import (
+    EditorialProposalOrigin,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
+)
+from cti_app.domain.editorial_workspace import (
+    EditorialSourceStage,
+    bootstrap_block_registry,
+    canonical_content_sha256,
+)
 from cti_app.domain.production import (
     ProductionArtifactStage,
     ProductionArtifactStatus,
@@ -980,3 +988,155 @@ async def test_synthesis_adoption_uses_canonical_target_path_for_title_and_parag
     wire_patch = captured[0]["patch"]
     assert wire_patch.target == canonical_target.path
     assert wire_patch.action is operation
+
+
+@pytest.mark.asyncio
+async def test_manual_override_spans_reach_adoption_synthesis_revision_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proposal's exact override spans reach the real revision patch validator."""
+    from cti_app.domain.production_synthesis import production_synthesis_to_json
+    from tests import test_production_synthesis_application as revision_test_support
+
+    world, base_synthesis, evidence_pack, handle = (
+        revision_test_support._targeted_article_revision_fixture()
+    )
+    inputs, proposal, resolution, _uow, context = _revalidation_fixture()
+    base_payload = production_synthesis_to_json(base_synthesis)
+    base_hash = canonical_content_sha256(base_payload)
+    base_artifact = context.base_artifact
+    base_artifact.metadata = {}
+    base_artifact.version = 1
+    base_artifact.input_hash = proposal.base_input_hash
+    proposal.base_canonical_sha256 = base_hash
+    proposal.base_artifact_version = base_artifact.version
+    proposal.operation = TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value
+    proposal.actor_id = uuid4()
+    proposal.request_sha256 = "d" * 64
+    proposal.origin = EditorialProposalOrigin.MANUAL_PATCH
+
+    entries = bootstrap_block_registry(
+        artifact_id=base_artifact.id,
+        canonical_sha256=base_hash,
+        source_stage=EditorialSourceStage.SYNTHESIS,
+        canonical_content=base_payload,
+    )
+    entry = next(item for item in entries if item.structural_pointer == "/sections/0/paragraphs/0")
+    resolution.entry = entry
+    resolution.record.publication_kind = PublicationKind.ARTICLE
+    resolution.record.block_registry = entries
+    proposal.occurrence_id = entry.block_id
+    workspace_target = resolve_workspace_target(
+        entry=entry,
+        canonical_content=base_payload,
+        operation=proposal.operation,
+    )
+    proposal.target_id = workspace_target.target_id
+    proposal.before_hash = workspace_target.before_hash
+
+    literal = "203.0.113.99"
+    claim_text = f"Victimologie : le rapport décrit FooRAT. {literal}"
+    literal_start = claim_text.index(literal)
+    proposal.diagnostics = {
+        "human_override": HumanOverrideAudit(
+            actor_id=proposal.actor_id,
+            reason="The analyst reviewed this address and accepts the residual uncertainty.",
+            literals=(
+                HumanOverrideLiteral(
+                    kind="ipv4",
+                    value=literal,
+                    start=literal_start,
+                    end=literal_start + len(literal),
+                ),
+            ),
+            request_sha256=proposal.request_sha256,
+            base_synthesis_artifact_id=base_artifact.id,
+            base_synthesis_artifact_version=base_artifact.version,
+            base_synthesis_artifact_sha256=base_hash,
+            target_occurrence_id=entry.block_id,
+            text_sha256=hashlib.sha256(claim_text.encode("utf-8")).hexdigest(),
+            created_at=datetime.now(UTC),
+        ).to_json()
+    }
+    evidence_ref = evidence_pack.resolve_handle(handle)
+    proposal.evidence_refs = (
+        {
+            "source_document_id": str(evidence_ref.source_document_id),
+            "kind": evidence_ref.kind.value,
+            "evidence_key": evidence_ref.evidence_key,
+        },
+    )
+
+    async def load_base_context(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        return context.run, world.snapshot, context.extraction_artifact, None, base_artifact
+
+    async def load_extraction(*_args: Any, **_kwargs: Any) -> tuple[Any, str]:
+        return world.extraction, "e" * 64
+
+    async def access_policy(*_args: Any, **_kwargs: Any) -> tuple[Any, int]:
+        return SimpleNamespace(effective_tlp=TLP.CLEAR, external_llm_allowed=True), (
+            world.snapshot.subject_version
+        )
+
+    async def routing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(inputs, "_load_base_context", load_base_context)
+    monkeypatch.setattr(inputs, "_access_policy", access_policy)
+    monkeypatch.setattr(inputs, "_routing", routing)
+    monkeypatch.setattr(inputs, "_synthesis_lineage", lambda *_args, **_kwargs: ())
+    inputs._synthesis_loader = SimpleNamespace(_load_extraction=load_extraction)
+    monkeypatch.setattr(
+        adoption_inputs_module,
+        "build_synthesis_evidence_pack",
+        lambda *_args, **_kwargs: evidence_pack,
+    )
+
+    after = (
+        "@@SECTION overview S001@@\n@@CLAIM C001@@\n"
+        f"EVIDENCE: {handle}\nTEXT: {claim_text}\n@@END SECTION@@"
+    )
+    proposal_inputs = await inputs.synthesis_inputs(
+        proposal,
+        {
+            "target": workspace_target.target.to_json(),
+            "after": after,
+            "rationale": "The analyst approved this exact value.",
+            "evidence_refs": list(proposal.evidence_refs),
+        },
+        base_artifact=base_artifact,
+        base_payload=base_payload,
+        base_bytes=b"synthetic canonical synthesis",
+        resolution=resolution,
+    )
+    assert proposal_inputs.apply_patch.keywords["manual_override_spans"] == (
+        (literal_start, literal_start + len(literal)),
+    )
+
+    applied, revised_payload, _before_hash = proposal_inputs.apply_patch(
+        base_synthesis=proposal_inputs.base_synthesis,
+        base_payload=proposal_inputs.base_payload,
+        target=proposal_inputs.target,
+        operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+        patch=adoption_inputs_module.WirePatch(
+            target=resolve_target(
+                base_payload,
+                proposal_inputs.target,
+                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+            ).path,
+            action=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+            base_artifact_hash=proposal.base_canonical_sha256,
+            before_hash=proposal.before_hash,
+            after=after,
+            rationale="The analyst approved this exact value.",
+        ),
+        evidence_pack=proposal_inputs.evidence_pack,
+        extraction=proposal_inputs.extraction,
+        snapshot=proposal_inputs.snapshot,
+        publication_kind=proposal_inputs.publication_kind,
+    )
+
+    paragraph = applied.sections[0].paragraphs[0]
+    assert paragraph.text == claim_text
+    assert paragraph.evidence_refs == (evidence_ref,)
+    assert revised_payload["sections"][0]["paragraphs"][0]["text"] == claim_text

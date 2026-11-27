@@ -306,6 +306,7 @@ def _parse_after_claims(
     require_claim_scopes: bool = False,
     base_synthesis: ProductionSynthesisV1 | None = None,
     snapshot: ProductionInputSnapshot | None = None,
+    manual_override_spans: tuple[tuple[int, int], ...] = (),
 ) -> tuple[SynthesisProposalV1, tuple[SynthesisParagraphV1, ...], tuple[SynthesisSectionV1, ...]]:
     has_lead = re.search(r"(?im)^\s*@@\s*LEAD\s*@@", raw) is not None
     parsed = parse_synthesis_proposal_wire(raw, require_lead=has_lead)
@@ -330,15 +331,64 @@ def _parse_after_claims(
         require_claim_scopes=require_claim_scopes,
         base_synthesis=base_synthesis,
         snapshot=snapshot,
+        manual_override_spans=manual_override_spans,
     )
     try:
-        lead, sections = validate_synthesis_proposal(parsed.proposal, evidence_pack, extraction)
+        validation_proposal = _mask_manual_override_literals(parsed.proposal, manual_override_spans)
+        lead, sections = validate_synthesis_proposal(validation_proposal, evidence_pack, extraction)
+        if manual_override_spans:
+            if parsed.proposal.lead:
+                lead = (replace(lead[0], text=parsed.proposal.lead[0].text),)
+            else:
+                original_claim = parsed.proposal.sections[0].claims[0]
+                sections = (
+                    replace(
+                        sections[0],
+                        paragraphs=(replace(sections[0].paragraphs[0], text=original_claim.text),),
+                    ),
+                )
     except SynthesisProposalControlError as exc:
         raise TargetedSynthesisRevisionValidationError(
             exc.code.value,
             details={"reason": exc.reason},
         ) from exc
     return parsed.proposal, lead, sections
+
+
+def _mask_manual_override_text(
+    text: str,
+    spans: tuple[tuple[int, int], ...],
+) -> str:
+    if not spans:
+        return text
+    characters = list(text)
+    for start, end in spans:
+        if start < 0 or end <= start or end > len(characters):
+            raise TargetedSynthesisRevisionValidationError("manual_edit_override_mismatch")
+        length = end - start
+        neutral = ("cela" + " " * length)[:length]
+        characters[start:end] = neutral
+    return "".join(characters)
+
+
+def _mask_manual_override_literals(
+    proposal: SynthesisProposalV1,
+    spans: tuple[tuple[int, int], ...],
+) -> SynthesisProposalV1:
+    if not spans:
+        return proposal
+    claims = [*proposal.lead, *(claim for section in proposal.sections for claim in section.claims)]
+    if len(claims) != 1:
+        raise TargetedSynthesisRevisionValidationError("manual_edit_override_mismatch")
+    masked_text = _mask_manual_override_text(claims[0].text, spans)
+    masked_claim = claims[0].model_copy(update={"text": masked_text})
+    if proposal.lead:
+        return proposal.model_copy(update={"lead": (masked_claim,)})
+    sections = tuple(
+        section.model_copy(update={"claims": (masked_claim,)}) if section.claims else section
+        for section in proposal.sections
+    )
+    return proposal.model_copy(update={"sections": sections})
 
 
 _GROUNDING_STOP_WORDS = frozenset(
@@ -854,6 +904,7 @@ def _assert_claim_handles_and_relations_supported(
     require_claim_scopes: bool = False,
     base_synthesis: ProductionSynthesisV1 | None = None,
     snapshot: ProductionInputSnapshot | None = None,
+    manual_override_spans: tuple[tuple[int, int], ...] = (),
 ) -> None:
     """Enforce grounding v3 without widening the dedicated scope checks.
 
@@ -947,8 +998,13 @@ def _assert_claim_handles_and_relations_supported(
             for value in extraction_evidence_text_by_document.get(document_id, ())
         )
         evidence_text = " ".join(evidence_values)
+        grounding_text = claim.text
+        if manual_override_spans:
+            if len(claims) != 1:
+                raise TargetedSynthesisRevisionValidationError("manual_edit_override_mismatch")
+            grounding_text = _mask_manual_override_text(claim.text, manual_override_spans)
         unsupported_distinctive = _unsupported_distinctive_claim_terms(
-            claim.text,
+            grounding_text,
             evidence_text,
             context_texts=_claim_grounding_context(evidence_pack, base_synthesis, snapshot),
             source_label_terms=_source_emitter_grounding_keys(evidence_pack, extraction, snapshot),
@@ -1005,6 +1061,7 @@ def _apply_wire_patch(
     publication_kind: PublicationKind | None = None,
     source_addition_document_ids: frozenset[UUID] = frozenset(),
     require_claim_scopes: bool = False,
+    manual_override_spans: tuple[tuple[int, int], ...] = (),
 ) -> tuple[ProductionSynthesisV1, dict[str, Any], str]:
     resolved = _resolve_target(base_payload, target, operation)
     if patch.before_hash != resolved.before_hash:
@@ -1089,6 +1146,7 @@ def _apply_wire_patch(
             require_claim_scopes=require_claim_scopes,
             base_synthesis=base_synthesis,
             snapshot=snapshot,
+            manual_override_spans=manual_override_spans,
         )
         if operation is TargetedEditorialRevisionOperation.REWRITE_LEAD:
             if not parsed_lead or parsed_sections:
@@ -3349,7 +3407,7 @@ class ProductionSynthesisRevisionService:
                         "source_figures": [item.key for item in rebased.source_figures],
                         "annotations": [item.paragraph_anchor for item in rebased.annotations],
                     },
-                }
+                },
             },
             expected_current_artifact_id=enrichment_artifact.id,
             expected_current_input_hash=enrichment_artifact.input_hash,

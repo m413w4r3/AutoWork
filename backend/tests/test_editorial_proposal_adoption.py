@@ -6,7 +6,7 @@ import json
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
@@ -62,6 +62,8 @@ from cti_app.domain.editorial_proposal import (
     EditorialProposalEventKind,
     EditorialProposalOrigin,
     EditorialProposalState,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
 )
 from cti_app.domain.editorial_proposal_impact import EditorialProposalImpact
 from cti_app.domain.editorial_workspace import (
@@ -1055,6 +1057,79 @@ async def test_adopt_cas_appends_artifact_lineage_registry_and_outbox_atomically
     assert stored.impacts[fixture.proposal.id].sequence == 1
     assert stored.impacts[fixture.proposal.id].accepted_snapshot_id == result.snapshot.snapshot_id
     assert fixture.factory.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_adoption_copies_human_override_to_accept_event_and_artifact_metadata() -> None:
+    fixture = _fixture(service_type=EditorialProposalAdoptionService)
+    proposal = fixture.proposal
+    literal_text = "203.0.113.17"
+    audit = HumanOverrideAudit(
+        actor_id=fixture.actor_id,
+        reason="The analyst reviewed the value and records the remaining uncertainty.",
+        literals=(
+            HumanOverrideLiteral(
+                kind="ipv4",
+                value=literal_text,
+                start=0,
+                end=len(literal_text),
+            ),
+        ),
+        request_sha256=proposal.request_sha256,
+        base_synthesis_artifact_id=proposal.base_artifact_id,
+        base_synthesis_artifact_version=proposal.base_artifact_version,
+        base_synthesis_artifact_sha256=proposal.base_canonical_sha256,
+        target_occurrence_id=proposal.occurrence_id,
+        text_sha256=hashlib.sha256(literal_text.encode()).hexdigest(),
+        created_at=datetime.now(UTC),
+    )
+    fixture.proposal = replace(proposal, diagnostics={"human_override": audit.to_json()})
+    fixture.factory.state.proposals[proposal.id] = fixture.proposal
+
+    result = await fixture.adopt()
+
+    accepted_audit = fixture.factory.state.events[0].diagnostics["human_override"]
+    artifact_audit = result.artifact.metadata["editorial_adoption"]["human_override"]
+    assert accepted_audit == audit.to_json()
+    assert artifact_audit == audit.to_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy_field", "policy_value", "expected_code"),
+    (
+        ("source_tlp", TLP.RED, "external_llm_tlp_blocked"),
+        ("external_llm_allowed", False, "external_llm_blocked"),
+    ),
+)
+async def test_human_override_does_not_bypass_adoption_policy_gates(
+    policy_field: str,
+    policy_value: Any,
+    expected_code: str,
+) -> None:
+    fixture = _fixture()
+    proposal = fixture.proposal
+    audit = HumanOverrideAudit(
+        actor_id=fixture.actor_id,
+        reason="The analyst reviewed the value and records the remaining uncertainty.",
+        literals=(HumanOverrideLiteral("ipv4", "203.0.113.17", 0, 12),),
+        request_sha256=proposal.request_sha256,
+        base_synthesis_artifact_id=proposal.base_artifact_id,
+        base_synthesis_artifact_version=proposal.base_artifact_version,
+        base_synthesis_artifact_sha256=proposal.base_canonical_sha256,
+        target_occurrence_id=proposal.occurrence_id,
+        text_sha256=hashlib.sha256(b"203.0.113.17").hexdigest(),
+        created_at=datetime.now(UTC),
+    )
+    fixture.proposal = replace(proposal, diagnostics={"human_override": audit.to_json()})
+    fixture.factory.state.proposals[proposal.id] = fixture.proposal
+    setattr(fixture.inputs, policy_field, policy_value)
+
+    with pytest.raises(EditorialProposalAdoptionError, match=expected_code):
+        await fixture.adopt()
+
+    assert fixture.factory.state.proposals[proposal.id].state is EditorialProposalState.PROPOSED
+    assert fixture.factory.state.impacts == {}
 
 
 @pytest.mark.asyncio

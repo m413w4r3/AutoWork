@@ -3154,10 +3154,11 @@ def _normalized_url(value: str) -> str:
         return value.casefold()
 
 
-def _technical_literals(text: str) -> set[tuple[str, str]]:
-    literals: set[tuple[str, str]] = set()
+def _technical_literal_occurrences(text: str) -> tuple[tuple[str, str, int, int], ...]:
+    """Return normalized technical literals with their source-text ranges."""
+    occurrences: list[tuple[str, str, int, int]] = []
 
-    def add(kind: str, raw: str) -> None:
+    def add(kind: str, raw: str, start: int) -> None:
         value = _trim_literal(raw)
         if not value:
             return
@@ -3172,25 +3173,25 @@ def _technical_literals(text: str) -> set[tuple[str, str]]:
             value = value.rstrip(".").casefold()
         else:
             value = value.casefold()
-        literals.add((kind, value))
+        occurrences.append((kind, value, start, start + len(_trim_literal(raw))))
 
-    for match in _URL.finditer(text):
-        add("url", match.group())
-    for match in _CVE.finditer(text):
-        add("cve", match.group())
-    for match in _ATTACK_ID.finditer(text):
-        add("attack", match.group())
-    for match in _IPV4.finditer(text):
-        add("ipv4", match.group())
-    for match in _IPV6.finditer(text):
-        add("ipv6", match.group())
-    for match in _EMAIL.finditer(text):
-        add("email", match.group())
-    for match in _DOMAIN.finditer(text):
-        add("domain", match.group())
-    for match in _HASH.finditer(text):
-        add("hash", match.group())
-    return literals
+    for kind, pattern in (
+        ("url", _URL),
+        ("cve", _CVE),
+        ("attack", _ATTACK_ID),
+        ("ipv4", _IPV4),
+        ("ipv6", _IPV6),
+        ("email", _EMAIL),
+        ("domain", _DOMAIN),
+        ("hash", _HASH),
+    ):
+        for match in pattern.finditer(text):
+            add(kind, match.group(), match.start())
+    return tuple(occurrences)
+
+
+def _technical_literals(text: str) -> set[tuple[str, str]]:
+    return {(kind, value) for kind, value, _start, _end in _technical_literal_occurrences(text)}
 
 
 def _technical_literal_aliases(literal: tuple[str, str]) -> set[tuple[str, str]]:

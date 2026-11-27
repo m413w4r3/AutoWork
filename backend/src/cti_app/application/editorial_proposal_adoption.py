@@ -101,6 +101,7 @@ from cti_app.domain.editorial_proposal import (
     EditorialProposalEvent,
     EditorialProposalEventKind,
     EditorialProposalState,
+    HumanOverrideAudit,
 )
 from cti_app.domain.editorial_proposal_impact import EditorialProposalImpact
 from cti_app.domain.editorial_thread import EditorialThreadEventKind
@@ -1089,6 +1090,10 @@ class EditorialProposalAdoptionService:
             )
             decision_id = uuid4()
             accepted = locked.transition(EditorialProposalState.ACCEPTED)
+            override_value = locked.diagnostics.get("human_override")
+            human_override = HumanOverrideAudit.from_json(override_value)
+            if override_value is not None and human_override is None:
+                raise EditorialProposalAdoptionError("manual_edit_override_mismatch")
             event = EditorialProposalEvent(
                 id=uuid4(),
                 proposal_id=locked.id,
@@ -1100,6 +1105,11 @@ class EditorialProposalAdoptionService:
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
                 patch_sha256=patch_sha256,
+                diagnostics=(
+                    {"human_override": human_override.to_json()}
+                    if human_override is not None
+                    else {}
+                ),
             )
             stored, changed = await uow.editorial_proposals.transition_if_current(
                 subject_id=subject_id,
@@ -1172,7 +1182,7 @@ class EditorialProposalAdoptionService:
         proposal: EditorialProposal,
         patch_sha256: str,
     ) -> ProductionArtifact:
-        revision = {
+        revision: dict[str, object] = {
             "proposal_id": str(proposal.id),
             "occurrence_id": str(proposal.occurrence_id),
             "target_id": proposal.target_id,
@@ -1184,6 +1194,12 @@ class EditorialProposalAdoptionService:
             "after_hash": plan.candidate.canonical_sha256,
             "result_artifact_id": str(_candidate_artifact_id(plan)),
         }
+        override_value = proposal.diagnostics.get("human_override")
+        human_override = HumanOverrideAudit.from_json(override_value)
+        if override_value is not None and human_override is None:
+            raise EditorialProposalAdoptionError("manual_edit_override_mismatch")
+        if human_override is not None:
+            revision["human_override"] = human_override.to_json()
         if isinstance(plan, _SynthesisCandidatePlan):
             metadata = dict(plan.persistence.metadata_extra or {})
             metadata["editorial_adoption"] = revision
