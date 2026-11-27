@@ -34,6 +34,7 @@ import {
   visualMutationUnavailableReason,
   visualOperationAvailability,
 } from "./visualElementOperations";
+import { semanticRoleClass, styledSemanticTerms } from "./semanticFormatting";
 
 export type InspectorTab =
   "discussion" | "modifier" | "visuels" | "sources" | "historique";
@@ -313,6 +314,9 @@ export function EditorialInspector({
 
   const panelId = (tab: InspectorTab) => `editorial-inspector-panel-${tab}`;
   const tabId = (tab: InspectorTab) => `editorial-inspector-tab-${tab}`;
+  const semanticTerms = block
+    ? styledSemanticTerms(block.text, block.semantic_spans)
+    : null;
 
   return (
     <aside className="editorial-inspector" aria-label="Inspecteur éditorial">
@@ -340,6 +344,40 @@ export function EditorialInspector({
               Section : {sectionTitle ?? "Document"}
             </p>
             <p className="editorial-inspector__selected-text">{block.text}</p>
+            <section
+              className="semantic-inspector"
+              aria-labelledby="semantic-inspector-title"
+            >
+              <h3 id="semantic-inspector-title">Mise en forme de ce bloc</h3>
+              {semanticTerms === null ? (
+                <p>Mise en forme indisponible pour ce bloc.</p>
+              ) : (
+                <>
+                  {semanticTerms.length === 0 ? (
+                    <p>Aucun terme mis en forme dans ce bloc.</p>
+                  ) : (
+                    <ul className="semantic-inspector__terms">
+                      {semanticTerms.map((term) => (
+                        <li key={`${term.role}:${term.text}`}>
+                          <span className={semanticRoleClass(term.role)}>
+                            {term.text}
+                          </span>
+                          <span>{term.label}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="semantic-inspector__note">
+                    Ces styles sont calculés automatiquement à partir de faits
+                    vérifiés et servent uniquement à la présentation, pas de
+                    preuve. Les éléments techniques sont en monospace sur fond
+                    gris, sans soulignement, comme dans le PDF. Le rendu du
+                    texte peut différer légèrement du PDF jusqu’à sa
+                    régénération.
+                  </p>
+                </>
+              )}
+            </section>
             <div
               className="editorial-inspector-tabs"
               role="tablist"

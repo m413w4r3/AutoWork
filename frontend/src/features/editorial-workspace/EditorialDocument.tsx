@@ -35,6 +35,7 @@ import {
   visualElementsSharingAnchor,
 } from "./visualElementOperations";
 import { VisualInsertionComposer } from "./VisualInsertionComposer";
+import { SemanticText } from "./SemanticText";
 
 function EditorialSourceFigure({
   subjectId,
@@ -363,6 +364,7 @@ function EditorialDiagramSummary({
 function blockContent(
   subjectId: string,
   block: EditorialWorkspaceSnapshot["blocks"][number],
+  showSemanticFormatting: boolean,
 ) {
   const className = "editorial-document__text";
   if (block.kind === "figure" && block.figure?.status === "included") {
@@ -467,17 +469,47 @@ function blockContent(
     );
   }
   if (block.kind === "title")
-    return <h2 className={className}>{block.text}</h2>;
+    return (
+      <h2 className={className}>
+        <SemanticText
+          text={block.text}
+          spans={block.semantic_spans}
+          styled={showSemanticFormatting}
+        />
+      </h2>
+    );
   if (block.kind === "section_heading") {
-    return <h3 className={className}>{block.text}</h3>;
+    return (
+      <h3 className={className}>
+        <SemanticText
+          text={block.text}
+          spans={block.semantic_spans}
+          styled={showSemanticFormatting}
+        />
+      </h3>
+    );
   }
   if (block.kind === "lead_paragraph") {
     return (
-      <p className={`${className} editorial-document__lead`}>{block.text}</p>
+      <p className={`${className} editorial-document__lead`}>
+        <SemanticText
+          text={block.text}
+          spans={block.semantic_spans}
+          styled={showSemanticFormatting}
+        />
+      </p>
     );
   }
   if (block.kind === "paragraph")
-    return <p className={className}>{block.text}</p>;
+    return (
+      <p className={className}>
+        <SemanticText
+          text={block.text}
+          spans={block.semantic_spans}
+          styled={showSemanticFormatting}
+        />
+      </p>
+    );
   return (
     <div className={`${className} editorial-document__structured`}>
       <span>{BLOCK_KIND_LABELS[block.kind]}</span>
@@ -523,6 +555,7 @@ export function EditorialDocument({
   onRequestReplace,
   onAskBridgeVisual,
 }: EditorialDocumentProps) {
+  const [showSemanticFormatting, setShowSemanticFormatting] = useState(true);
   const [hoveredBlockId, setHoveredBlockId] = useState<string | null>(null);
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
   // The selected block keeps its in-flow action bar while the pointer travels
@@ -554,6 +587,19 @@ export function EditorialDocument({
 
   return (
     <article className="editorial-document" aria-label="Document éditorial">
+      <div className="editorial-document__format-toggle">
+        <label>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={showSemanticFormatting}
+            onChange={(event) =>
+              setShowSemanticFormatting(event.currentTarget.checked)
+            }
+          />
+          <span>Mise en forme</span>
+        </label>
+      </div>
       {moveState && moveElement ? (
         <MoveModeBanner
           element={moveElement}
@@ -682,7 +728,7 @@ export function EditorialDocument({
                 }
               />
             ) : (
-              blockContent(snapshot.subject_id, block)
+              blockContent(snapshot.subject_id, block, showSemanticFormatting)
             )}
             {isMoveAnchorCandidate ? (
               <p className="visual-move-target-hint">

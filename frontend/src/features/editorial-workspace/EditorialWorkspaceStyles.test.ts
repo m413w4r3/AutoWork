@@ -21,6 +21,7 @@ const contrastTokenMap = {
     "warning",
     "danger",
     "technical",
+    "malware",
   ],
   surfaces: [
     "page",
