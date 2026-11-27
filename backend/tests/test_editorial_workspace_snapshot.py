@@ -23,6 +23,11 @@ from cti_app.application.editorial_workspace.service import (
     EditorialWorkspaceService,
     advance_workspace_registry,
 )
+from cti_app.application.production_synthesis import canonical_extraction_hash
+from cti_app.application.semantic_annotation import (
+    SemanticAnnotator,
+    semantic_entities_from_extraction,
+)
 from cti_app.domain.collection import CollectionState
 from cti_app.domain.discovery import SourceRole
 from cti_app.domain.editorial_proposal_impact import (
@@ -45,24 +50,40 @@ from cti_app.domain.production import (
     ProductionArtifactStage,
     ProductionArtifactStatus,
     ProductionEvidenceBasis,
+    ProductionInputSnapshot,
 )
-from cti_app.domain.production_editorial_revision import (
-    TargetedEditorialRevisionOperation,
+from cti_app.domain.production_editorial_enrichment import (
+    EditorialEnrichmentV1,
+    editorial_enrichment_to_json,
 )
+from cti_app.domain.production_editorial_revision import TargetedEditorialRevisionOperation
 from cti_app.domain.production_extraction import (
     EXTRACTION_PROFILE_POLICY_VERSION,
     ExtractionEventV1,
     ExtractionFactV1,
+    ExtractionIndicatorStatus,
+    ExtractionIndicatorV1,
     ExtractionReuseState,
     ProductionExtractionV1,
     ProductionSourceExtractionV1,
     production_extraction_to_json,
 )
 from cti_app.domain.production_references import ProductionReferenceKind, ProductionReferenceTier
-from cti_app.domain.production_synthesis import extraction_evidence_elements
+from cti_app.domain.production_synthesis import (
+    ProductionSynthesisV1,
+    SynthesisParagraphV1,
+    SynthesisSectionKind,
+    SynthesisSectionV1,
+    extraction_evidence_elements,
+    extraction_evidence_refs_v1,
+    production_synthesis_to_json,
+)
+from cti_app.domain.publication import ArtifactType
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationRender
+from cti_app.domain.semantic_annotation import SemanticAnnotationProposalV1, SemanticRole
 from cti_app.domain.typst_render import TypstRenderFormat, TypstRenderStatus
+from tests.editorial_enrichment_support import build_empty_editorial_enrichment
 
 
 def _synthesis(paragraphs: tuple[dict[str, object], ...]) -> dict[str, object]:
@@ -504,6 +525,164 @@ def test_snapshot_reload_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
         assert [block["block_id"] for block in reloaded["blocks"]] == [
             block["block_id"] for block in first["blocks"]
         ]
+
+    asyncio.run(exercise())
+
+
+def test_snapshot_semantic_spans_match_publication_annotation_and_stay_out_of_pin_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cti_app.api.editorial_workspace import EditorialWorkspaceSnapshotView
+
+    service, subject_id, repository, artifacts, artifact_store = _workspace_service(
+        _synthesis((_paragraph("placeholder"),)), monkeypatch
+    )
+    from cti_app.application.editorial_workspace import service as service_module
+
+    monkeypatch.setattr(
+        service_module,
+        "resolve_publication_kind",
+        lambda _routing, _publication: (PublicationKind.BRIEF, "d" * 64),
+    )
+    synthesis_artifact = artifacts.current["synthesis"]
+    assert synthesis_artifact is not None
+    run_id = synthesis_artifact.production_run_id
+    assert run_id is not None
+    input_snapshot, extraction, synthesis, enrichment = _semantic_annotation_fixture(
+        subject_id=subject_id,
+        production_run_id=run_id,
+    )
+    synthesis_artifact.content = production_synthesis_to_json(synthesis)
+    synthesis_artifact.stage = ProductionArtifactStage.SYNTHESIS
+    synthesis_artifact.subject_id = subject_id
+    artifact_store.write(synthesis_artifact)
+
+    extraction_artifact = _make_artifact(
+        ProductionArtifactStage.EXTRACTION.value,
+        production_extraction_to_json(extraction),
+        production_run_id=run_id,
+    )
+    extraction_artifact.stage = ProductionArtifactStage.EXTRACTION
+    extraction_artifact.subject_id = subject_id
+    artifacts.current[ProductionArtifactStage.EXTRACTION.value] = extraction_artifact
+    artifact_store.write(extraction_artifact)
+
+    enrichment_artifact = _make_artifact(
+        ProductionArtifactStage.EDITORIAL_ENRICHMENT.value,
+        editorial_enrichment_to_json(enrichment),
+        production_run_id=run_id,
+    )
+    enrichment_artifact.stage = ProductionArtifactStage.EDITORIAL_ENRICHMENT
+    enrichment_artifact.subject_id = subject_id
+    artifacts.current[ProductionArtifactStage.EDITORIAL_ENRICHMENT.value] = enrichment_artifact
+    artifact_store.write(enrichment_artifact)
+
+    uow = service._uow_factory()
+
+    async def get_input_snapshot(_run_id: UUID) -> ProductionInputSnapshot:
+        return input_snapshot
+
+    uow.production_input_snapshots = SimpleNamespace(get_by_run=get_input_snapshot)
+
+    async def exercise() -> None:
+        first = await service.snapshot(subject_id)
+        record = repository.records[0]
+        assert first["snapshot_id"] == str(record.snapshot_id)
+        expected = SemanticAnnotator().annotate_paragraphs(
+            (
+                ("title", synthesis.title),
+                ("lead:0001", synthesis.lead[0].text),
+                ("lead:0002", synthesis.sections[0].paragraphs[0].text),
+            ),
+            entities=semantic_entities_from_extraction(extraction),
+            proposals=enrichment.annotations,
+        )
+        expected_by_anchor = {
+            paragraph.anchor: [
+                {"role": span.role.value, "text": span.text} for span in paragraph.spans
+            ]
+            for paragraph in expected
+        }
+        anchor_by_kind = {
+            "title": "title",
+            "lead_paragraph": "lead:0001",
+            "paragraph": "lead:0002",
+        }
+        displayed = {
+            anchor_by_kind[str(block["kind"])]: block
+            for block in first["blocks"]
+            if block["kind"] in anchor_by_kind
+        }
+        assert set(displayed) == set(expected_by_anchor)
+        response_json = EditorialWorkspaceSnapshotView.model_validate(first).model_dump(mode="json")
+        for anchor, block in displayed.items():
+            spans = block["semantic_spans"]
+            assert spans == expected_by_anchor[anchor]
+            assert "".join(str(span["text"]) for span in spans) == block["text"]
+            response_block = next(
+                item for item in response_json["blocks"] if item["block_id"] == block["block_id"]
+            )
+            assert response_block["semantic_spans"] == expected_by_anchor[anchor]
+
+        role_pairs = {
+            (span["text"], span["role"])
+            for block in displayed.values()
+            for span in block["semantic_spans"]
+        }
+        assert ("APT28", SemanticRole.ACTOR.value) in role_pairs
+        assert ("Emotet", SemanticRole.MALWARE.value) in role_pairs
+        assert ("Mimikatz", SemanticRole.TOOL.value) in role_pairs
+        assert ("command and control", SemanticRole.PROTOCOL_FIELD.value) in role_pairs
+        assert ("payload", SemanticRole.ENGLISH_TERM.value) in role_pairs
+        assert ("203.0.113.10", SemanticRole.IOC.value) in role_pairs
+
+        original_hashes = (
+            record.workspace_pin_hash,
+            record.registry_hash,
+            record.block_registry,
+        )
+
+        async def altered_presentation(**kwargs: object) -> None:
+            candidate_blocks = kwargs.get("blocks")
+            if not isinstance(candidate_blocks, list):
+                return
+            for block in candidate_blocks:
+                if not isinstance(block, dict):
+                    continue
+                text_value = block.get("text")
+                if isinstance(text_value, str):
+                    block["semantic_spans"] = [{"role": "text", "text": text_value}]
+
+        monkeypatch.setattr(service, "_add_semantic_spans", altered_presentation)
+        reloaded = await service.snapshot(subject_id)
+        assert reloaded["snapshot_id"] == first["snapshot_id"]
+        assert reloaded["blocks"][0]["semantic_spans"] != first["blocks"][0]["semantic_spans"]
+        assert len(repository.records) == 1
+        assert (
+            repository.records[0].workspace_pin_hash,
+            repository.records[0].registry_hash,
+            repository.records[0].block_registry,
+        ) == original_hashes
+
+    asyncio.run(exercise())
+
+
+def test_snapshot_semantic_spans_are_null_without_annotation_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, subject_id, _repository, _artifacts, _artifact_store = _workspace_service(
+        _synthesis((_paragraph("No extraction facts are available."),)), monkeypatch
+    )
+
+    async def exercise() -> None:
+        snapshot = await service.snapshot(subject_id)
+        text_blocks = [
+            block
+            for block in snapshot["blocks"]
+            if block["kind"] in {"title", "lead_paragraph", "paragraph"}
+        ]
+        assert text_blocks
+        assert all(block["semantic_spans"] is None for block in text_blocks)
 
     asyncio.run(exercise())
 
@@ -1587,6 +1766,101 @@ def _workspace_service(
         artifact_store=artifact_store,
     )
     return service, subject_id, repository, artifacts, artifact_store
+
+
+def _semantic_annotation_fixture(
+    *,
+    subject_id: UUID,
+    production_run_id: UUID,
+) -> tuple[
+    ProductionInputSnapshot,
+    ProductionExtractionV1,
+    ProductionSynthesisV1,
+    EditorialEnrichmentV1,
+]:
+    from tests.test_publication_assembly import _canonical_inputs
+
+    input_snapshot, _references, extraction, base_synthesis = _canonical_inputs()
+    input_snapshot = replace(
+        input_snapshot,
+        production_run_id=production_run_id,
+        subject_id=subject_id,
+        input_hash="",
+        reuse_basis_hash="",
+    )
+    source = extraction.sources[0]
+    source_document_id = source.source_document_id
+    facts = tuple(
+        ExtractionFactV1(
+            category=category,
+            value=value,
+            attack_id=None,
+            context="",
+            evidence_quote=f"The source identifies {value}.",
+            evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+            source_document_ids=(source_document_id,),
+        )
+        for category, value in (
+            ("actors", "APT28"),
+            ("malware", "Emotet"),
+            ("tools", "Mimikatz"),
+        )
+    )
+    indicator = ExtractionIndicatorV1(
+        value="203.0.113.10",
+        artifact_type=ArtifactType.IP,
+        indicator_status=ExtractionIndicatorStatus.CONFIRMED_IOC,
+        context="Published infrastructure.",
+        evidence_quote="The source identifies 203.0.113.10 as infrastructure.",
+        evidence_basis=ProductionEvidenceBasis.SOURCE_VERIFIED,
+        source_document_ids=(source_document_id,),
+    )
+    extraction = replace(
+        extraction,
+        subject_id=subject_id,
+        production_input_hash=input_snapshot.input_hash,
+        sources=(replace(source, facts=facts, indicators=(indicator,)),),
+    )
+    # The BRIEF builder merges overview paragraphs into its lead, so the
+    # snapshot projector must use the same publication anchor for proposals.
+    lead_refs = extraction_evidence_refs_v1(extraction)
+    synthesis = replace(
+        base_synthesis,
+        subject_id=subject_id,
+        production_input_hash=input_snapshot.input_hash,
+        extraction_hash=canonical_extraction_hash(extraction),
+        title="APT28 deploys Emotet",
+        lead=(
+            SynthesisParagraphV1(
+                "Mimikatz uses command and control to deliver payload.",
+                (lead_refs[0],),
+            ),
+        ),
+        sections=(
+            SynthesisSectionV1(
+                kind=SynthesisSectionKind.OVERVIEW,
+                heading="Overview",
+                paragraphs=(
+                    SynthesisParagraphV1("Emotet connects to 203.0.113.10.", (lead_refs[1],)),
+                ),
+            ),
+        ),
+        timeline=(),
+        uncertainties=(),
+        warnings=(),
+    )
+    enrichment = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
+    enrichment = replace(
+        enrichment,
+        annotations=(
+            SemanticAnnotationProposalV1(
+                paragraph_anchor="lead:0001",
+                role=SemanticRole.PROTOCOL_FIELD,
+                text="command and control",
+            ),
+        ),
+    )
+    return input_snapshot, extraction, synthesis, enrichment
 
 
 class _FakeArtifactStore:
