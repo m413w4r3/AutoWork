@@ -2,6 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import css from "./editorialWorkspace.css?raw";
 
+function readCssRule(selector: string): string {
+  const matchingRule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(
+    ([, selectors]) =>
+      selectors?.split(",").some((candidate) => candidate.trim() === selector),
+  );
+  const declarations = matchingRule?.[2];
+  if (!declarations) throw new Error(`Missing CSS rule: ${selector}`);
+  return declarations.replace(/\s+/g, " ");
+}
+
 const contrastTokenMap = {
   foregrounds: [
     "ink",
@@ -161,5 +171,54 @@ describe("editorial workspace visual accessibility", () => {
     expect(naturalSizeRule).toContain("max-width: none");
     expect(naturalSizeRule).toContain("max-height: none");
     expect(viewportRule).toContain("overflow: auto");
+  });
+
+  it("keeps the desktop inspector wide while preserving the outline and document", () => {
+    const gridRule = readCssRule(".editorial-workspace__grid");
+
+    expect(gridRule).toMatch(
+      /grid-template-columns:\s*minmax\(220px, 250px\)\s+minmax\(0, 1fr\)\s+minmax\(\s*24rem, 30rem\s*\)/,
+    );
+  });
+
+  it("contains proposal content and scrolls wide tables without breaking normal words", () => {
+    const cardRule = readCssRule(".editorial-proposal-card");
+    const tableBoxesRule = readCssRule(
+      ".editorial-proposal-card__table-anchor",
+    );
+    const tableScrollRule = readCssRule(
+      ".editorial-visual-insertion__table-scroll",
+    );
+    const tableRule = readCssRule(
+      ".editorial-visual-insertion__table-scroll table",
+    );
+    const tableCellRule = readCssRule(
+      ".editorial-proposal-card .editorial-visual-insertion__table-scroll th",
+    );
+
+    expect(cardRule).toContain("box-sizing: border-box");
+    expect(cardRule).toContain("min-width: 0");
+    expect(cardRule).toContain("max-width: 100%");
+    expect(tableBoxesRule).toContain("box-sizing: border-box");
+    expect(tableBoxesRule).toContain("min-width: 0");
+    expect(tableBoxesRule).toContain("max-width: 100%");
+    expect(tableScrollRule).toContain("box-sizing: border-box");
+    expect(tableScrollRule).toContain("min-width: 0");
+    expect(tableScrollRule).toContain("max-width: 100%");
+    expect(tableScrollRule).toContain("overflow-x: auto");
+    expect(tableRule).toContain("table-layout: auto");
+    expect(tableCellRule).toContain("overflow-wrap: normal");
+    expect(tableCellRule).toContain("word-break: normal");
+  });
+
+  it("lets a prefilled Bridge message grow within a bounded composer", () => {
+    const composerRule = readCssRule(
+      ".editorial-conversation__composer textarea",
+    );
+
+    expect(composerRule).toContain("field-sizing: content");
+    expect(composerRule).toContain("min-height: 6rem");
+    expect(composerRule).toContain("max-height: 18rem");
+    expect(composerRule).toContain("resize: vertical");
   });
 });
