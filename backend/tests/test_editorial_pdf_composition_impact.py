@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from uuid import UUID, uuid4
 
 import pytest
 
+from cti_app.api.editorial_workspace import EditorialHistoryItemView
 from cti_app.application.edition_composition import (
     CompositionReferenceSnapshot,
     CompositionReferenceState,
@@ -33,6 +35,8 @@ from cti_app.domain.editorial_proposal import (
     EditorialProposal,
     EditorialProposalOrigin,
     EditorialProposalState,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
 )
 from cti_app.domain.editorial_proposal_impact import (
     EditorialPdfPreviewStatus,
@@ -380,12 +384,30 @@ async def test_history_lists_manual_and_bridge_origin_after_reload() -> None:
     instant = datetime(2026, 11, 21, tzinfo=UTC)
     repository = _HistoryRepository(
         (
-            _proposal(
-                subject_id=subject_id,
-                occurrence_id=occurrence_id,
-                origin=EditorialProposalOrigin.MANUAL_PATCH,
-                state=EditorialProposalState.ACCEPTED,
-                created_at=instant,
+            replace(
+                _proposal(
+                    subject_id=subject_id,
+                    occurrence_id=occurrence_id,
+                    origin=EditorialProposalOrigin.MANUAL_PATCH,
+                    state=EditorialProposalState.ACCEPTED,
+                    created_at=instant,
+                ),
+                diagnostics={
+                    "human_override": HumanOverrideAudit(
+                        actor_id=uuid4(),
+                        reason=(
+                            "The analyst reviewed the value and records the remaining uncertainty."
+                        ),
+                        literals=(HumanOverrideLiteral("ipv4", "203.0.113.17", 0, 12),),
+                        request_sha256="a" * 64,
+                        base_synthesis_artifact_id=uuid4(),
+                        base_synthesis_artifact_version=1,
+                        base_synthesis_artifact_sha256="b" * 64,
+                        target_occurrence_id=occurrence_id,
+                        text_sha256="c" * 64,
+                        created_at=instant,
+                    ).to_json()
+                },
             ),
             _proposal(
                 subject_id=subject_id,
@@ -408,6 +430,13 @@ async def test_history_lists_manual_and_bridge_origin_after_reload() -> None:
         f"/api/subjects/{subject_id}/editor/threads/{occurrence_id}"
     )
     assert page.items[1].canonical_result_version is None
+    human_override = page.items[1].human_override
+    assert human_override is not None
+    assert human_override.reason.startswith("The analyst reviewed the value")
+    assert human_override.literals[0].value == "203.0.113.17"
+    history_view = EditorialHistoryItemView.from_domain(page.items[1])
+    assert history_view.human_override is not None
+    assert history_view.human_override.actor_display.startswith("Opérateur · ")
 
 
 @pytest.mark.parametrize("kind", (PublicationKind.ARTICLE, PublicationKind.BRIEF))

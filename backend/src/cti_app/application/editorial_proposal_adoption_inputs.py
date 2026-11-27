@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -32,8 +33,10 @@ from cti_app.application.editorial_proposal_adoption import (
     assert_adoption_rewrite_table_placement,
 )
 from cti_app.application.editorial_proposals import (
+    EditorialProposalApplicationError,
     _validate_editorial_paragraph_wire_grounding,
     _validate_editorial_text_grounding,
+    _validate_human_override_for_text,
 )
 from cti_app.application.editorial_synthesis.candidate import (
     SynthesisCandidatePersistence,
@@ -70,6 +73,7 @@ from cti_app.application.production_synthesis import (
     SynthesisEvidencePackV1,
     build_synthesis_access_policy,
     build_synthesis_evidence_pack,
+    parse_synthesis_proposal_wire,
     synthesis_access_policy_hash,
 )
 from cti_app.application.production_synthesis_revision import _apply_wire_patch
@@ -91,7 +95,11 @@ from cti_app.domain.editorial_enrichment_patch import (
     visual_patch_from_json,
 )
 from cti_app.domain.editorial_figure_keys import adopted_source_figure_key
-from cti_app.domain.editorial_proposal import EditorialProposal, EditorialProposalOrigin
+from cti_app.domain.editorial_proposal import (
+    EditorialProposal,
+    EditorialProposalOrigin,
+    HumanOverrideAudit,
+)
 from cti_app.domain.editorial_workspace import (
     EditorialBlockKind,
     EditorialSourceStage,
@@ -326,6 +334,7 @@ def _manual_text_without_evidence_patch(
     publication_kind: PublicationKind | None = None,
     source_addition_document_ids: frozenset[UUID] = frozenset(),
     require_claim_scopes: bool = False,
+    allowed_unsupported_literals: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[Any, dict[str, Any], str]:
     del evidence_pack, extraction, snapshot, publication_kind
     del source_addition_document_ids, require_claim_scopes
@@ -359,7 +368,11 @@ def _manual_text_without_evidence_patch(
         revised_synthesis = replace(base_synthesis, sections=tuple(sections))
     else:
         raise EditorialProposalAdoptionError("proposal_target_mismatch")
-    _validate_editorial_text_grounding(patch.after, admitted_evidence_texts=())
+    _validate_editorial_text_grounding(
+        patch.after,
+        admitted_evidence_texts=(),
+        allowed_unsupported_literals=allowed_unsupported_literals,
+    )
     return revised_synthesis, production_synthesis_to_json(revised_synthesis), resolved.before_hash
 
 
@@ -576,21 +589,77 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 if manual_text_without_evidence
                 else _proposal_evidence_texts(evidence_pack, proposal.evidence_refs)
             )
+            raw_human_override = getattr(proposal, "diagnostics", {}).get("human_override")
+            human_override = HumanOverrideAudit.from_json(raw_human_override)
+            if raw_human_override is not None and human_override is None:
+                raise EditorialProposalAdoptionError("manual_edit_override_mismatch")
+            if human_override is not None and (
+                proposal.origin is not EditorialProposalOrigin.MANUAL_PATCH
+                or human_override.actor_id != proposal.actor_id
+            ):
+                raise EditorialProposalAdoptionError("manual_edit_override_mismatch")
+            override_text = after
+            if operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH and not (
+                manual_text_without_evidence
+            ):
+                parsed_override_text = parse_synthesis_proposal_wire(
+                    after,
+                    require_lead=(
+                        resolved.target.kind is TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH
+                    ),
+                )
+                parsed_claims = (
+                    (
+                        *parsed_override_text.proposal.lead,
+                        *(
+                            claim
+                            for section in parsed_override_text.proposal.sections
+                            for claim in section.claims
+                        ),
+                    )
+                    if parsed_override_text.proposal is not None
+                    else ()
+                )
+                if human_override is not None and (
+                    parsed_override_text.error_code is not None or len(parsed_claims) != 1
+                ):
+                    raise EditorialProposalAdoptionError("manual_edit_override_mismatch")
+                if len(parsed_claims) == 1:
+                    override_text = parsed_claims[0].text
+            allowed_literals: frozenset[tuple[str, str]] = frozenset()
+            override_spans: tuple[tuple[int, int], ...] = ()
+            if human_override is not None:
+                try:
+                    allowed_literals, override_spans = _validate_human_override_for_text(
+                        human_override,
+                        text=override_text,
+                        admitted_evidence_texts=admitted_evidence_texts,
+                        request_sha256=proposal.request_sha256,
+                        base_artifact_id=base_artifact.id,
+                        base_artifact_version=base_artifact.version,
+                        base_artifact_sha256=proposal.base_canonical_sha256,
+                        occurrence_id=proposal.occurrence_id,
+                    )
+                except EditorialProposalApplicationError as error:
+                    raise EditorialProposalAdoptionError(error.code) from error
             if manual_text_without_evidence:
                 _validate_editorial_text_grounding(
                     after,
                     admitted_evidence_texts=(),
                     allow_newline_tab=True,
+                    allowed_unsupported_literals=allowed_literals,
                 )
             elif operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
                 _validate_editorial_paragraph_wire_grounding(
                     after,
                     admitted_evidence_texts=admitted_evidence_texts,
+                    allowed_unsupported_literals=allowed_literals,
                 )
             else:
                 _validate_editorial_text_grounding(
                     after,
                     admitted_evidence_texts=admitted_evidence_texts,
+                    allowed_unsupported_literals=allowed_literals,
                 )
             canonical_target = resolve_target(base_payload, resolved.target, operation)
             wire_patch = WirePatch(
@@ -613,9 +682,12 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 extraction=extraction,
                 snapshot=snapshot,
                 apply_patch=(
-                    _manual_text_without_evidence_patch
+                    partial(
+                        _manual_text_without_evidence_patch,
+                        allowed_unsupported_literals=allowed_literals,
+                    )
                     if manual_text_without_evidence
-                    else _apply_wire_patch
+                    else partial(_apply_wire_patch, manual_override_spans=override_spans)
                 ),
                 publication_kind=resolution.record.publication_kind,
             )
@@ -680,9 +752,12 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             registry_lineage=lineage,
             publication_kind=resolution.record.publication_kind,
             apply_patch=(
-                _manual_text_without_evidence_patch
+                partial(
+                    _manual_text_without_evidence_patch,
+                    allowed_unsupported_literals=allowed_literals,
+                )
                 if patch.get("manual_text_without_evidence") is True
-                else _apply_wire_patch
+                else partial(_apply_wire_patch, manual_override_spans=override_spans)
             ),
         )
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -15,6 +16,7 @@ from cti_app.api import editorial_workspace as editorial_workspace_api
 from cti_app.application.editorial_proposal_adoption import EditorialProposalAdoptionError
 from cti_app.application.editorial_proposals import (
     EditorialProposalApplicationError,
+    EditorialProposalRead,
     _validate_editorial_text_grounding,
 )
 from cti_app.application.editorial_revision_effects import EditorialConflictReason
@@ -22,6 +24,10 @@ from cti_app.config import Settings
 from cti_app.domain.editorial_proposal import (
     EditorialProposalConflict,
     EditorialProposalOrigin,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
+    ManualUnsupportedLiteral,
+    ManualUnsupportedOverride,
 )
 from cti_app.domain.editorial_workspace import EditorialWorkspaceError
 from cti_app.domain.production_editorial_revision import TargetedEditorialRevisionOperation
@@ -139,7 +145,9 @@ def test_editorial_grounding_diagnostics_are_bounded_and_conservative() -> None:
     assert defanged_error.value.unsupported_literals is not None
     assert defanged_error.value.unsupported_literals
     assert all(
-        item["start"] is None and item["end"] is None
+        item["start"] is not None
+        and item["end"] is not None
+        and 0 <= item["start"] < item["end"] <= len(defanged_text)
         for item in defanged_error.value.unsupported_literals
     )
 
@@ -708,6 +716,8 @@ async def test_manual_route_enforces_raw_request_byte_limit_with_specific_error(
             ("publication_kind_unresolved", 422, "manual_edit_format_uneditable"),
             ("editorial_read_only", 409, "editorial_read_only"),
             ("proposal_target_mismatch", 422, "manual_edit_target_mismatch"),
+            ("manual_edit_override_mismatch", 422, "manual_edit_override_mismatch"),
+            ("manual_edit_override_unneeded", 422, "manual_edit_override_unneeded"),
             ("proposal_base_stale", 409, "manual_edit_stale"),
             ("proposal_state_conflict", 409, "manual_edit_stale"),
         )
@@ -992,6 +1002,292 @@ async def test_manual_paragraph_rewrite_rejects_literal_supported_only_outside_t
     assert error.value.code == "manual_edit_new_fact_unadmitted"
     assert setup.repository.records == []
     assert setup.blob_bytes == {}
+
+
+@pytest.mark.asyncio
+async def test_manual_paragraph_override_requires_exact_set_and_keeps_evidence_separate() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    text = "FooRAT appears in the report (203.0.113.99)."
+    proposal = await setup.service.prepare_manual_patch(
+        subject_id=setup.subject_id,
+        snapshot_id=preparation.snapshot_id,
+        occurrence_id=setup.occurrence_id,
+        actor_id=setup.actor_id,
+        idempotency_key="manual-client-key-override-01",
+        patch=ManualPatch(
+            typed_patch=ManualTextPatch(
+                operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                text=text,
+                unsupported_override=ManualUnsupportedOverride(
+                    reason=(
+                        "The analyst reviewed this address and accepts the residual uncertainty."
+                    ),
+                    literals=(ManualUnsupportedLiteral("ipv4", "203.0.113.99"),),
+                ),
+            )
+        ),
+    )
+
+    assert proposal.state.value == "proposed"
+    audit = proposal.diagnostics["human_override"]
+    assert audit["actor_id"] == str(setup.actor_id)
+    assert audit["reason"] == (
+        "The analyst reviewed this address and accepts the residual uncertainty."
+    )
+    assert audit["base_synthesis_artifact_id"] == str(preparation.base_artifact_id)
+    assert audit["base_synthesis_artifact_version"] == preparation.base_artifact_version
+    assert audit["base_synthesis_artifact_sha256"] == preparation.base_canonical_sha256
+    assert audit["target_occurrence_id"] == str(setup.occurrence_id)
+    assert audit["text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert audit["literals"] == [
+        {
+            "kind": "ipv4",
+            "value": "203.0.113.99",
+            "start": text.index("203.0.113.99"),
+            "end": text.index("203.0.113.99") + len("203.0.113.99"),
+        }
+    ]
+    assert proposal.evidence_refs == tuple(
+        {
+            "source_document_id": str(reference.source_document_id),
+            "kind": reference.kind.value,
+            "evidence_key": reference.evidence_key,
+        }
+        for reference in paragraph_context.evidence_refs
+    )
+    stored_patch = json.loads(setup.blob_bytes[proposal.patch_sha256])
+    assert stored_patch["evidence_refs"] == list(proposal.evidence_refs)
+    assert "human_override" not in stored_patch
+    assert setup.repository.events[-1].diagnostics["human_override"] == audit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "literals",
+    (
+        (ManualUnsupportedLiteral("ipv4", "203.0.113.17"),),
+        (
+            ManualUnsupportedLiteral("ipv4", "203.0.113.17"),
+            ManualUnsupportedLiteral("cve", "CVE-2099-1234"),
+            ManualUnsupportedLiteral("ipv4", "198.51.100.8"),
+        ),
+        (
+            ManualUnsupportedLiteral("ipv4", "203.0.113.98"),
+            ManualUnsupportedLiteral("cve", "CVE-2099-1234"),
+        ),
+    ),
+)
+async def test_manual_override_missing_extra_or_changed_literal_is_refused(literals) -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    with pytest.raises(EditorialProposalApplicationError) as error:
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-override-mismatch",
+            patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    text="203.0.113.99 and CVE-2099-1234 remain unsupported.",
+                    unsupported_override=ManualUnsupportedOverride(
+                        reason=(
+                            "The analyst reviewed the exact values and records the remaining risk."
+                        ),
+                        literals=literals,
+                    ),
+                )
+            ),
+        )
+
+    assert error.value.code == "manual_edit_override_mismatch"
+    assert len(error.value.unsupported_literals or ()) == 2
+    assert setup.repository.records == []
+    assert setup.blob_bytes == {}
+
+
+@pytest.mark.asyncio
+async def test_manual_override_when_no_literal_is_unsupported_is_refused() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    with pytest.raises(EditorialProposalApplicationError, match="manual_edit_override_unneeded"):
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-override-unneeded",
+            patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    text="FooRAT appears in the report.",
+                    unsupported_override=ManualUnsupportedOverride(
+                        reason=(
+                            "The analyst reviewed the exact values and records the remaining risk."
+                        ),
+                        literals=(ManualUnsupportedLiteral("ipv4", "203.0.113.17"),),
+                    ),
+                )
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_manual_override_keeps_unrelated_unsupported_claim_refusal() -> None:
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
+
+    setup = _setup()
+    preparation, _target_handle = _install_paragraph_proposal_context(setup)
+    paragraph_context = preparation.paragraph_evidence_context
+    assert paragraph_context is not None
+
+    class ContextBuilder:
+        async def build_manual(self, _subject_id, _occurrence_id):
+            return SimpleNamespace(
+                proposal_snapshot_id=preparation.snapshot_id,
+                paragraph_evidence_context=paragraph_context,
+            )
+
+    setup.service._discussion_context_builder = ContextBuilder()
+    with pytest.raises(EditorialProposalApplicationError) as error:
+        await setup.service.prepare_manual_patch(
+            subject_id=setup.subject_id,
+            snapshot_id=preparation.snapshot_id,
+            occurrence_id=setup.occurrence_id,
+            actor_id=setup.actor_id,
+            idempotency_key="manual-client-key-override-other-fact",
+            patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation=TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+                    text="UnadmittedFamilyX used 203.0.113.99 as infrastructure.",
+                    unsupported_override=ManualUnsupportedOverride(
+                        reason="The analyst reviewed the exact value and records the risk.",
+                        literals=(ManualUnsupportedLiteral("ipv4", "203.0.113.99"),),
+                    ),
+                )
+            ),
+        )
+
+    assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert setup.repository.records == []
+
+
+def test_manual_override_requires_a_nonempty_twenty_character_justification() -> None:
+    with pytest.raises(ValueError):
+        editorial_workspace_api.EditorialManualUnsupportedOverrideRequest(
+            reason="Too short",
+            literals=[{"kind": "ipv4", "value": "203.0.113.17"}],
+        )
+
+
+def test_manual_request_hash_changes_when_override_reason_changes() -> None:
+    from cti_app.application.editorial_proposals import _manual_request_sha256
+
+    subject_id, snapshot_id, occurrence_id = uuid4(), uuid4(), uuid4()
+    literal = ManualUnsupportedLiteral("ipv4", "203.0.113.17")
+    first = ManualUnsupportedOverride(
+        reason="The analyst reviewed the exact values and records the remaining risk.",
+        literals=(literal,),
+    )
+    second = ManualUnsupportedOverride(
+        reason="The analyst reviewed the exact values and accepts this residual risk.",
+        literals=(literal,),
+    )
+    common = {
+        "subject_id": subject_id,
+        "snapshot_id": snapshot_id,
+        "occurrence_id": occurrence_id,
+        "operation": TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+        "text": "203.0.113.17 remains unsupported.",
+    }
+
+    assert _manual_request_sha256(**common, unsupported_override=first) != _manual_request_sha256(
+        **common, unsupported_override=second
+    )
+
+
+def test_proposal_read_api_exposes_a_typed_human_override() -> None:
+    actor_id = uuid4()
+    override = HumanOverrideAudit(
+        actor_id=actor_id,
+        reason="The analyst reviewed the value and records the remaining uncertainty.",
+        literals=(HumanOverrideLiteral("ipv4", "203.0.113.17", 0, 12),),
+        request_sha256="a" * 64,
+        base_synthesis_artifact_id=uuid4(),
+        base_synthesis_artifact_version=1,
+        base_synthesis_artifact_sha256="b" * 64,
+        target_occurrence_id=uuid4(),
+        text_sha256="c" * 64,
+        created_at=datetime.now(UTC),
+    )
+    read = EditorialProposalRead(
+        id=uuid4(),
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        occurrence_id=override.target_occurrence_id,
+        thread_id=None,
+        origin="manual_patch",
+        state="proposed",
+        state_version=1,
+        operation="rewrite_paragraph",
+        base_artifact_id=override.base_synthesis_artifact_id,
+        base_artifact_version=1,
+        base_canonical_sha256=override.base_synthesis_artifact_sha256,
+        base_text=None,
+        patch_sha256=None,
+        patch=None,
+        diagnostics={},
+        human_override=override,
+        created_at=override.created_at.isoformat(),
+    )
+
+    view = editorial_workspace_api.EditorialProposalView.model_validate(read, from_attributes=True)
+
+    assert view.human_override is not None
+    assert view.human_override.actor_id == actor_id
+    assert view.human_override.reason == override.reason
+    assert view.human_override.literals[0].value == "203.0.113.17"
 
 
 @pytest.mark.asyncio

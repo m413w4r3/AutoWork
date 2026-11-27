@@ -14,10 +14,12 @@ import re
 import sys
 import traceback
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from functools import partial
 from io import BytesIO
 from typing import Any, Literal, TypedDict, cast
 from uuid import UUID, uuid4
@@ -89,6 +91,7 @@ from cti_app.application.production_editorial_enrichment import (
 )
 from cti_app.application.production_synthesis import (
     _all_evidence_entries,
+    _technical_literal_occurrences,
     _technical_literals,
     parse_synthesis_proposal_wire,
 )
@@ -115,12 +118,15 @@ from cti_app.domain.editorial_proposal import (
     EditorialProposalModelRun,
     EditorialProposalOrigin,
     EditorialProposalState,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
     ManualBarChartPatch,
     ManualPatch,
     ManualSourceFigurePatch,
     ManualSourceFigureSelection,
     ManualTablePatch,
     ManualTextPatch,
+    ManualUnsupportedOverride,
     variant_group_identity,
 )
 from cti_app.domain.editorial_thread import EditorialThreadEventKind
@@ -919,31 +925,96 @@ _MAX_UNSUPPORTED_EDITORIAL_LITERALS = 20
 _MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH = 256
 
 
+def _replace_editorial_grounding_text(
+    value: str,
+    source_ranges: list[tuple[int, int]],
+    pattern: re.Pattern[str],
+    replacement: str,
+) -> tuple[str, list[tuple[int, int]]]:
+    output: list[str] = []
+    mapped: list[tuple[int, int]] = []
+    cursor = 0
+    for match in pattern.finditer(value):
+        output.append(value[cursor : match.start()])
+        mapped.extend(source_ranges[cursor : match.start()])
+        output.append(replacement)
+        if match.start() < match.end():
+            start = min(item[0] for item in source_ranges[match.start() : match.end()])
+            end = max(item[1] for item in source_ranges[match.start() : match.end()])
+        else:
+            start = end = 0
+        mapped.extend((start, end) for _ in replacement)
+        cursor = match.end()
+    output.append(value[cursor:])
+    mapped.extend(source_ranges[cursor:])
+    return "".join(output), mapped
+
+
+def _normalize_editorial_grounding_text_with_ranges(
+    value: str,
+) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Normalize text for literal validation while retaining source character ranges."""
+    chunks: list[str] = []
+    ranges: list[tuple[int, int]] = []
+    index = 0
+    while index < len(value):
+        end = index + 1
+        while end < len(value) and unicodedata.combining(value[end]) != 0:
+            end += 1
+        normalized = unicodedata.normalize("NFKC", value[index:end])
+        chunks.append(normalized)
+        ranges.extend((index, end) for _ in normalized)
+        index = end
+    normalized_text = "".join(chunks)
+    normalized_text, ranges = _replace_editorial_grounding_text(
+        normalized_text,
+        ranges,
+        re.compile(r"\bhxxps(?=://)", flags=re.IGNORECASE),
+        "https",
+    )
+    normalized_text, ranges = _replace_editorial_grounding_text(
+        normalized_text,
+        ranges,
+        re.compile(r"\bhxxp(?=://)", flags=re.IGNORECASE),
+        "http",
+    )
+    normalized_text, ranges = _replace_editorial_grounding_text(
+        normalized_text,
+        ranges,
+        re.compile(r"\s*(?:\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\})\s*"),
+        ".",
+    )
+    normalized_text, ranges = _replace_editorial_grounding_text(
+        normalized_text,
+        ranges,
+        re.compile(r"(?<=\d)\s*\.\s*(?=\d)"),
+        ".",
+    )
+    return normalized_text, tuple(ranges)
+
+
+def _editorial_literal_occurrences(
+    submitted_text: str,
+) -> tuple[tuple[str, str, int, int], ...]:
+    normalized_text, source_ranges = _normalize_editorial_grounding_text_with_ranges(submitted_text)
+    occurrences: list[tuple[str, str, int, int]] = []
+    for kind, value, start, end in _technical_literal_occurrences(normalized_text):
+        if start >= end or end > len(source_ranges):
+            continue
+        source_start = min(item[0] for item in source_ranges[start:end])
+        source_end = max(item[1] for item in source_ranges[start:end])
+        occurrences.append((kind, value, source_start, source_end))
+    return tuple(occurrences)
+
+
 def _editorial_literal_span(
     submitted_text: str,
     *,
     kind: str,
     literal: str,
 ) -> tuple[int | None, int | None]:
-    """Locate an exact submitted spelling without guessing through normalization."""
-    if not literal or len(literal) > len(submitted_text):
-        return None, None
-    exact_start = submitted_text.find(literal)
-    candidate_spans: Iterable[tuple[int, int]]
-    if exact_start >= 0:
-        candidate_spans = ((exact_start, exact_start + len(literal)),)
-    elif len(literal) <= _MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH:
-        candidate_spans = (
-            match.span()
-            for match in re.finditer(re.escape(literal), submitted_text, flags=re.IGNORECASE)
-        )
-    else:
-        return None, None
-    for start, end in candidate_spans:
-        observed = _technical_literals(
-            _normalize_editorial_grounding_text(submitted_text[start:end])
-        )
-        if (kind, literal) in observed:
+    for observed_kind, observed_value, start, end in _editorial_literal_occurrences(submitted_text):
+        if (observed_kind, observed_value) == (kind, literal):
             return start, end
     return None, None
 
@@ -977,11 +1048,209 @@ def _unsupported_editorial_literals(
     return tuple(unsupported)
 
 
+def _manual_override_literal_pairs(
+    override: ManualUnsupportedOverride | None,
+) -> frozenset[tuple[str, str]]:
+    if override is None:
+        return frozenset()
+    pairs: set[tuple[str, str]] = set()
+    for submitted in override.literals:
+        if submitted.kind not in _EDITORIAL_TECHNICAL_LITERAL_KINDS:
+            return frozenset()
+        normalized = _technical_literals(_normalize_editorial_grounding_text(submitted.value))
+        matching = {pair for pair in normalized if pair[0] == submitted.kind}
+        if len(matching) != 1:
+            return frozenset()
+        pairs.update(matching)
+    return frozenset(pairs)
+
+
+def _human_override_literal_pairs(
+    override: HumanOverrideAudit,
+) -> frozenset[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+    for literal in override.literals:
+        if literal.kind not in _EDITORIAL_TECHNICAL_LITERAL_KINDS:
+            return frozenset()
+        normalized = _technical_literals(_normalize_editorial_grounding_text(literal.value))
+        matching = {pair for pair in normalized if pair[0] == literal.kind}
+        if len(matching) != 1:
+            return frozenset()
+        pairs.update(matching)
+    return frozenset(pairs)
+
+
+def _validate_human_override_binding(
+    override: HumanOverrideAudit,
+    *,
+    text: str,
+    request_sha256: str,
+    base_artifact_id: UUID,
+    base_artifact_version: int,
+    base_artifact_sha256: str,
+    occurrence_id: UUID,
+) -> tuple[frozenset[tuple[str, str]], tuple[tuple[int, int], ...]]:
+    if (
+        override.request_sha256 != request_sha256
+        or override.base_synthesis_artifact_id != base_artifact_id
+        or override.base_synthesis_artifact_version != base_artifact_version
+        or override.base_synthesis_artifact_sha256 != base_artifact_sha256
+        or override.target_occurrence_id != occurrence_id
+        or override.text_sha256 != hashlib.sha256(text.encode("utf-8")).hexdigest()
+    ):
+        raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+    actual_occurrences = {
+        (kind, value, start, end)
+        for kind, value, start, end in _editorial_literal_occurrences(text)
+        if (kind, value) in _human_override_literal_pairs(override)
+    }
+    recorded_occurrences: set[tuple[str, str, int, int]] = set()
+    for literal in override.literals:
+        if literal.end > len(text) or text[literal.start : literal.end] != literal.value:
+            raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+        matching = {
+            (kind, value)
+            for kind, value in _technical_literals(
+                _normalize_editorial_grounding_text(literal.value)
+            )
+            if kind == literal.kind
+        }
+        if len(matching) != 1:
+            raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+        kind, value = next(iter(matching))
+        recorded_occurrences.add((kind, value, literal.start, literal.end))
+    if recorded_occurrences != actual_occurrences:
+        raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+    pairs = _human_override_literal_pairs(override)
+    if not pairs:
+        raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+    spans = tuple(sorted((start, end) for _kind, _value, start, end in actual_occurrences))
+    return pairs, spans
+
+
+def _unsupported_editorial_literal_pairs(
+    text: str,
+    admitted_evidence_texts: tuple[str, ...] | list[str],
+) -> frozenset[tuple[str, str]]:
+    candidate_literals = _technical_literals(_normalize_editorial_grounding_text(text))
+    admitted_literals = {
+        literal
+        for evidence_text in admitted_evidence_texts
+        for literal in _technical_literals(_normalize_editorial_grounding_text(evidence_text))
+    }
+    return frozenset(candidate_literals - admitted_literals)
+
+
+def _validate_human_override_for_text(
+    override: HumanOverrideAudit,
+    *,
+    text: str,
+    admitted_evidence_texts: tuple[str, ...] | list[str],
+    request_sha256: str,
+    base_artifact_id: UUID,
+    base_artifact_version: int,
+    base_artifact_sha256: str,
+    occurrence_id: UUID,
+) -> tuple[frozenset[tuple[str, str]], tuple[tuple[int, int], ...]]:
+    allowed_literals, spans = _validate_human_override_binding(
+        override,
+        text=text,
+        request_sha256=request_sha256,
+        base_artifact_id=base_artifact_id,
+        base_artifact_version=base_artifact_version,
+        base_artifact_sha256=base_artifact_sha256,
+        occurrence_id=occurrence_id,
+    )
+    unsupported = _unsupported_editorial_literal_pairs(text, admitted_evidence_texts)
+    if not unsupported:
+        raise EditorialProposalApplicationError("manual_edit_override_unneeded")
+    if unsupported != allowed_literals:
+        raise EditorialProposalApplicationError(
+            "manual_edit_override_mismatch",
+            unsupported_literals=_unsupported_editorial_literals(text, set(unsupported)),
+        )
+    return allowed_literals, spans
+
+
+def _human_override_to_json(override: HumanOverrideAudit) -> dict[str, object]:
+    return override.to_json()
+
+
+def _human_override_from_json(value: object) -> HumanOverrideAudit | None:
+    return HumanOverrideAudit.from_json(value)
+
+
+def _validate_manual_override_reason(reason: str) -> None:
+    if (
+        len(reason.strip()) < 20
+        or len(reason) > 1000
+        or re.search(r"<\s*/?\s*[A-Za-z][A-Za-z0-9_.:-]*(?=\s|/?>)", reason)
+        or any(char not in "\n\t" and unicodedata.category(char) in {"Cc", "Cf"} for char in reason)
+    ):
+        raise EditorialProposalApplicationError("manual_edit_override_invalid")
+
+
+def _build_human_override_audit(
+    override: ManualUnsupportedOverride | None,
+    *,
+    text: str,
+    admitted_evidence_texts: tuple[str, ...] | list[str],
+    actor_id: UUID,
+    request_sha256: str,
+    base_artifact_id: UUID,
+    base_artifact_version: int,
+    base_artifact_sha256: str,
+    occurrence_id: UUID,
+) -> HumanOverrideAudit | None:
+    if override is None:
+        return None
+    _validate_manual_override_reason(override.reason)
+    unsupported = set(_unsupported_editorial_literal_pairs(text, admitted_evidence_texts))
+    diagnostics = _unsupported_editorial_literals(text, unsupported)
+    if not unsupported:
+        raise EditorialProposalApplicationError("manual_edit_override_unneeded")
+    if _manual_override_literal_pairs(override) != unsupported:
+        raise EditorialProposalApplicationError(
+            "manual_edit_override_mismatch",
+            unsupported_literals=diagnostics,
+        )
+    occurrences = tuple(
+        HumanOverrideLiteral(
+            kind=kind,
+            value=text[start:end],
+            start=start,
+            end=end,
+        )
+        for kind, value, start, end in _editorial_literal_occurrences(text)
+        if (kind, value) in unsupported
+    )
+    now = datetime.now(UTC)
+    audit = HumanOverrideAudit(
+        actor_id=actor_id,
+        reason=override.reason,
+        literals=occurrences,
+        request_sha256=request_sha256,
+        base_synthesis_artifact_id=base_artifact_id,
+        base_synthesis_artifact_version=base_artifact_version,
+        base_synthesis_artifact_sha256=base_artifact_sha256,
+        target_occurrence_id=occurrence_id,
+        text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        created_at=now,
+    )
+    if _human_override_literal_pairs(audit) != unsupported or not occurrences:
+        raise EditorialProposalApplicationError(
+            "manual_edit_override_mismatch",
+            unsupported_literals=diagnostics,
+        )
+    return audit
+
+
 def _validate_editorial_text_grounding(
     value: str,
     *,
     admitted_evidence_texts: tuple[str, ...] | list[str],
     allow_newline_tab: bool = False,
+    allowed_unsupported_literals: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     """Apply stricter local grounding to editorial patches without changing legacy synthesis."""
     if _editorial_patch_text_violation(value, allow_newline_tab=allow_newline_tab):
@@ -994,7 +1263,7 @@ def _validate_editorial_text_grounding(
         for evidence_text in admitted_evidence_texts
         for literal in _technical_literals(_normalize_editorial_grounding_text(evidence_text))
     }
-    unsupported_literals = candidate_literals - admitted_literals
+    unsupported_literals = candidate_literals - admitted_literals - allowed_unsupported_literals
     if unsupported_literals:
         raise EditorialProposalApplicationError(
             "manual_edit_new_fact_unadmitted",
@@ -1006,6 +1275,7 @@ def _validate_editorial_paragraph_wire_grounding(
     value: str,
     *,
     admitted_evidence_texts: tuple[str, ...] | list[str],
+    allowed_unsupported_literals: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     parsed = parse_synthesis_proposal_wire(value, require_lead=True)
     if parsed.proposal is None or parsed.error_code is not None:
@@ -1019,6 +1289,7 @@ def _validate_editorial_paragraph_wire_grounding(
             claim.text,
             admitted_evidence_texts=admitted_evidence_texts,
             allow_newline_tab=True,
+            allowed_unsupported_literals=allowed_unsupported_literals,
         )
 
 
@@ -1073,6 +1344,7 @@ def _manual_request_sha256(
     operation: TargetedEditorialRevisionOperation,
     text: str,
     evidence_refs: tuple[ExtractionEvidenceRefV1, ...] = (),
+    unsupported_override: ManualUnsupportedOverride | None = None,
 ) -> str:
     identity: dict[str, object] = {
         "subject_id": str(subject_id),
@@ -1086,6 +1358,17 @@ def _manual_request_sha256(
             _evidence_reference_json(reference)
             for reference in sorted(set(evidence_refs), key=evidence_ref_sort_key)
         ]
+    if unsupported_override is not None:
+        identity["unsupported_override"] = {
+            "reason": unsupported_override.reason,
+            "literals": [
+                {"kind": literal.kind, "value": literal.value}
+                for literal in sorted(
+                    unsupported_override.literals,
+                    key=lambda item: (item.kind, item.value),
+                )
+            ],
+        }
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -1895,6 +2178,7 @@ class EditorialProposalPreparation:
     manual_patch: ManualPatch | None = None
     manual_figure_references: tuple[ManualSourceFigureArchiveReference, ...] = ()
     manual_figure_candidates: tuple[SourceFigureCandidateV1, ...] = ()
+    human_override: HumanOverrideAudit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1915,6 +2199,7 @@ class EditorialProposalRead:
     patch_sha256: str | None
     patch: dict[str, object] | None
     diagnostics: dict[str, object]
+    human_override: HumanOverrideAudit | None
     created_at: str
 
 
@@ -2775,6 +3060,7 @@ class EditorialProposalService:
             operation=operation,
             text=received_text,
             evidence_refs=typed_patch.evidence_refs,
+            unsupported_override=typed_patch.unsupported_override,
         )
         async with self._uow_factory() as uow:
             existing = await uow.editorial_proposals.get_by_idempotency_key(
@@ -2853,7 +3139,7 @@ class EditorialProposalService:
         )
         if not isinstance(current_text, str):
             raise EditorialProposalApplicationError("proposal_target_mismatch")
-        if after == current_text.strip():
+        if after == current_text.strip() and typed_patch.unsupported_override is None:
             raise EditorialProposalApplicationError("manual_edit_no_change")
 
         if operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
@@ -2881,6 +3167,21 @@ class EditorialProposalService:
                 evidence_refs=union_refs,
                 evidence_handles=tuple(dict.fromkeys(union_handles)),
             )
+        human_override = _build_human_override_audit(
+            typed_patch.unsupported_override,
+            text=after,
+            admitted_evidence_texts=_admitted_evidence_texts(paragraph_evidence_context),
+            actor_id=actor_id,
+            request_sha256=request_sha256,
+            base_artifact_id=resolved.record.synthesis_artifact_id,
+            base_artifact_version=resolved.record.synthesis_version,
+            base_artifact_sha256=resolved.record.synthesis_canonical_sha256,
+            occurrence_id=occurrence_id,
+        )
+        if after == current_text.strip():
+            raise EditorialProposalApplicationError("manual_edit_no_change")
+        if operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
+            assert paragraph_evidence_context is not None
             after = _manual_paragraph_wire(
                 after=after,
                 target=resolved.target,
@@ -2928,8 +3229,10 @@ class EditorialProposalService:
                     operation,
                     typed_patch.text,
                     evidence_refs=typed_patch.evidence_refs,
+                    unsupported_override=typed_patch.unsupported_override,
                 )
             ),
+            human_override=human_override,
         )
         return await self._prepare_result(preparation, reject_invalid_manual=True)
 
@@ -3632,8 +3935,19 @@ class EditorialProposalService:
                 ) from error
             raise
         patch_payload, state, kind, diagnostics = await self._validate_result(preparation)
+        if preparation.human_override is not None:
+            diagnostics = {
+                **diagnostics,
+                "human_override": _human_override_to_json(preparation.human_override),
+            }
         if reject_invalid_manual and state is not EditorialProposalState.PROPOSED:
             code = str(diagnostics.get("code", "proposal_patch_invalid"))
+            if code in {
+                "manual_edit_override_mismatch",
+                "manual_edit_override_unneeded",
+                "manual_edit_override_invalid",
+            }:
+                raise _manual_table_failure_from_diagnostics(preparation, code, diagnostics)
             if code in {
                 "synthesis_relation_not_evidenced",
                 "synthesis_unknown_evidence",
@@ -4207,7 +4521,10 @@ class EditorialProposalService:
             base_text=base_text,
             patch_sha256=proposal.patch_sha256,
             patch=patch,
-            diagnostics=dict(proposal.diagnostics),
+            diagnostics={
+                key: value for key, value in proposal.diagnostics.items() if key != "human_override"
+            },
+            human_override=_human_override_from_json(proposal.diagnostics.get("human_override")),
             created_at=proposal.created_at.isoformat(),
         )
 
@@ -4593,11 +4910,23 @@ class EditorialProposalService:
                 if preparation.operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
                     return self._validate_rewrite_paragraph_result(preparation, patch)
                 raise EditorialProposalApplicationError("proposal_operation_unsupported")
+            allowed_literals: frozenset[tuple[str, str]] = frozenset()
+            if preparation.human_override is not None:
+                allowed_literals, _ = _validate_human_override_binding(
+                    preparation.human_override,
+                    text=patch.after,
+                    request_sha256=preparation.request_sha256,
+                    base_artifact_id=preparation.base_artifact_id,
+                    base_artifact_version=preparation.base_artifact_version,
+                    base_artifact_sha256=preparation.base_canonical_sha256,
+                    occurrence_id=preparation.occurrence_id,
+                )
             _validate_editorial_text_grounding(
                 patch.after,
                 admitted_evidence_texts=_admitted_evidence_texts(
                     preparation.paragraph_evidence_context
                 ),
+                allowed_unsupported_literals=allowed_literals,
             )
             revised = dict(preparation.base_content)
             revised["title"] = patch.after
@@ -4691,10 +5020,22 @@ class EditorialProposalService:
             preparation.origin is EditorialProposalOrigin.MANUAL_PATCH
             and not context.evidence_handles
         ):
+            allowed_literals: frozenset[tuple[str, str]] = frozenset()
+            if preparation.human_override is not None:
+                allowed_literals, _ = _validate_human_override_binding(
+                    preparation.human_override,
+                    text=patch.after,
+                    request_sha256=preparation.request_sha256,
+                    base_artifact_id=preparation.base_artifact_id,
+                    base_artifact_version=preparation.base_artifact_version,
+                    base_artifact_sha256=preparation.base_canonical_sha256,
+                    occurrence_id=preparation.occurrence_id,
+                )
             _validate_editorial_text_grounding(
                 patch.after,
                 admitted_evidence_texts=(),
                 allow_newline_tab=True,
+                allowed_unsupported_literals=allowed_literals,
             )
             base_payload = dict(preparation.base_content)
             synthesis = production_synthesis_from_json(base_payload)
@@ -4744,6 +5085,8 @@ class EditorialProposalService:
                 },
             )
 
+        allowed_literals = frozenset()
+        override_spans: tuple[tuple[int, int], ...] = ()
         parsed_after = parse_synthesis_proposal_wire(
             patch.after,
             require_lead=(
@@ -4755,12 +5098,25 @@ class EditorialProposalService:
                 *parsed_after.proposal.lead,
                 *(claim for section in parsed_after.proposal.sections for claim in section.claims),
             )
+            if preparation.human_override is not None:
+                if len(claims) != 1:
+                    raise EditorialProposalApplicationError("manual_edit_override_mismatch")
+                allowed_literals, override_spans = _validate_human_override_binding(
+                    preparation.human_override,
+                    text=claims[0].text,
+                    request_sha256=preparation.request_sha256,
+                    base_artifact_id=preparation.base_artifact_id,
+                    base_artifact_version=preparation.base_artifact_version,
+                    base_artifact_sha256=preparation.base_canonical_sha256,
+                    occurrence_id=preparation.occurrence_id,
+                )
             admitted_texts = _admitted_evidence_texts(context)
             for claim in claims:
                 _validate_editorial_text_grounding(
                     claim.text,
                     admitted_evidence_texts=admitted_texts,
                     allow_newline_tab=True,
+                    allowed_unsupported_literals=allowed_literals,
                 )
             admitted_handles = set(context.evidence_handles)
             if any(
@@ -4783,7 +5139,10 @@ class EditorialProposalService:
             evidence_pack=context.evidence_pack,
             extraction=context.extraction,
             snapshot=context.snapshot,
-            apply_patch=_apply_wire_patch,
+            apply_patch=partial(
+                _apply_wire_patch,
+                manual_override_spans=override_spans,
+            ),
             publication_kind=context.publication_kind,
         )
         if candidate.before_hash != preparation.before_hash:

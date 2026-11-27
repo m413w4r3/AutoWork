@@ -31,8 +31,14 @@ def test_manual_edit_request_accepts_the_three_text_operations() -> None:
             snapshot_id="ffffffff-ffff-4fff-8fff-ffffffffffff",
             operation=operation,
             text="Synthetic text.",
+            unsupported_override={
+                "reason": "The analyst reviewed the exact value and records the risk.",
+                "literals": [{"kind": "ipv4", "value": "203.0.113.17"}],
+            },
         )
         assert request.operation == operation
+        assert request.unsupported_override is not None
+        assert request.unsupported_override.literals[0].kind == "ipv4"
 
 
 def test_manual_edit_request_refuses_a_section_rename() -> None:

@@ -8,7 +8,11 @@ from datetime import datetime
 from uuid import UUID
 
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
-from cti_app.domain.editorial_proposal import EditorialProposal
+from cti_app.domain.editorial_proposal import (
+    EditorialProposal,
+    HumanOverrideAudit,
+    HumanOverrideLiteral,
+)
 from cti_app.domain.production import ProductionArtifactStage
 
 MAX_EDITORIAL_HISTORY_PAGE_SIZE = 100
@@ -52,6 +56,13 @@ class EditorialHistoryError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class EditorialHistoryHumanOverride:
+    actor_display: str
+    reason: str
+    literals: tuple[HumanOverrideLiteral, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class EditorialHistoryItem:
     proposal_id: UUID
     subject_id: UUID
@@ -69,6 +80,7 @@ class EditorialHistoryItem:
     canonical_result_stage: str | None
     thread_id: UUID | None
     thread_url: str | None
+    human_override: EditorialHistoryHumanOverride | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +179,16 @@ class EditorialHistoryService:
             else None
         )
         actor_id = proposal.actor_id
+        audit = HumanOverrideAudit.from_json(proposal.diagnostics.get("human_override"))
+        human_override = (
+            EditorialHistoryHumanOverride(
+                actor_display=f"Opérateur · {audit.actor_id.hex[:8]}",
+                reason=audit.reason,
+                literals=audit.literals,
+            )
+            if audit is not None
+            else None
+        )
         return EditorialHistoryItem(
             proposal_id=proposal.id,
             subject_id=proposal.subject_id,
@@ -184,4 +206,5 @@ class EditorialHistoryService:
             canonical_result_stage=result_stage,
             thread_id=proposal.thread_id if thread_url is not None else None,
             thread_url=thread_url,
+            human_override=human_override,
         )
