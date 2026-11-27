@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -67,15 +67,23 @@ class EditorialThreadMessages:
         actor_id: UUID,
         idempotency_key: str,
         request_kind: Literal["message", "proposal"] = "message",
+        include_image: bool = False,
     ) -> EditorialThreadSendResult:
         """Append a message and durable job after resolving the current occurrence."""
+        if type(include_image) is not bool:
+            raise EditorialThreadApplicationError("editorial_message_invalid")
+        if include_image and request_kind != "proposal":
+            raise EditorialThreadApplicationError("editorial_image_attachment_not_allowed")
         if not text.strip() or request_kind not in {"message", "proposal"}:
             raise EditorialThreadApplicationError("editorial_message_invalid")
         if not is_valid_editorial_idempotency_key(idempotency_key):
             raise EditorialThreadApplicationError("idempotency_key_invalid")
+        digest_payload: dict[str, object] = {"kind": request_kind, "text": text}
+        if include_image:
+            digest_payload["include_image"] = True
         payload_digest = hashlib.sha256(
             json.dumps(
-                {"kind": request_kind, "text": text},
+                digest_payload,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -161,6 +169,9 @@ class EditorialThreadMessages:
                     session_number=1,
                 )
 
+        if include_image:
+            await self._validate_image_target(subject_id, occurrence_id)
+
         if self._model_conversations is None:
             raise EditorialThreadApplicationError("editorial_thread_service_unavailable")
         if thread.model_conversation_id is None:
@@ -197,7 +208,7 @@ class EditorialThreadMessages:
                 except Exception:
                     raise EditorialThreadApplicationError("thread_not_found") from None
 
-        body = encode_thread_request(text, request_kind)
+        body = encode_thread_request(text, request_kind, include_image=include_image)
         try:
             blob_id = await self._artifact_store.put_bytes(
                 body,
@@ -264,3 +275,35 @@ class EditorialThreadMessages:
             entry_id=event.id,
             generation=job.state,
         )
+
+    async def _validate_image_target(self, subject_id: UUID, occurrence_id: UUID) -> None:
+        try:
+            snapshot = await self._workspace.snapshot(subject_id)
+        except EditorialWorkspaceError:
+            raise EditorialThreadApplicationError(
+                "editorial_image_attachment_not_allowed"
+            ) from None
+        except Exception:
+            raise EditorialThreadApplicationError("editorial_thread_service_unavailable") from None
+        blocks = snapshot.get("blocks") if isinstance(snapshot, Mapping) else None
+        target = (
+            next(
+                (
+                    block
+                    for block in blocks
+                    if isinstance(block, Mapping) and block.get("block_id") == str(occurrence_id)
+                ),
+                None,
+            )
+            if isinstance(blocks, (list, tuple))
+            else None
+        )
+        allowed_operations = target.get("allowed_operations") if target is not None else None
+        if (
+            target is None
+            or target.get("kind") != "figure"
+            or target.get("element_kind") != "figure"
+            or not isinstance(allowed_operations, (list, tuple))
+            or "update_visual_caption" not in allowed_operations
+        ):
+            raise EditorialThreadApplicationError("editorial_image_attachment_not_allowed")

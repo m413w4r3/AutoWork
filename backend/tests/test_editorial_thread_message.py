@@ -26,7 +26,10 @@ from cti_app.application.editorial_conversation_turns import (
     bound_editorial_discussion_history,
 )
 from cti_app.application.editorial_synthesis.patch_validation import parse_wire_patch_strict
-from cti_app.application.editorial_thread_common import encode_thread_request
+from cti_app.application.editorial_thread_common import (
+    decode_thread_request_envelope,
+    encode_thread_request,
+)
 from cti_app.application.editorial_thread_job_completion import (
     EditorialThreadJobCompletion,
     EditorialThreadSessionLostOutcome,
@@ -1011,7 +1014,13 @@ def make_worker_runtime(
     return worker, repository, artifact_store, model_conversations, message
 
 
-def make_service(monkeypatch: pytest.MonkeyPatch, *, binding_state: str = "valid"):
+def make_service(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    binding_state: str = "valid",
+    target_kind: str = "paragraph",
+    allowed_operations: tuple[str, ...] = (),
+):
     subject_id = uuid4()
     occurrence_id = uuid4()
     run_id = uuid4()
@@ -1035,6 +1044,20 @@ def make_service(monkeypatch: pytest.MonkeyPatch, *, binding_state: str = "valid
     class Workspace:
         async def resolve_occurrence(self, _subject_id: UUID, _occurrence_id: UUID):
             return resolution
+
+        async def snapshot(self, _subject_id: UUID):
+            return {
+                "blocks": [
+                    {
+                        "block_id": str(occurrence_id),
+                        "kind": target_kind,
+                        "element_kind": target_kind
+                        if target_kind in {"table", "chart", "diagram", "figure"}
+                        else None,
+                        "allowed_operations": list(allowed_operations),
+                    }
+                ]
+            }
 
     class ModelConversations:
         def __init__(self) -> None:
@@ -1172,7 +1195,11 @@ async def test_message_enqueues_once_and_replay_returns_same_job(
         transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
     ) as client:
         first = await client.post(url, json=payload, headers=headers)
-        replay = await client.post(url, json=payload, headers=headers)
+        replay = await client.post(
+            url,
+            json={**payload, "include_image": False},
+            headers=headers,
+        )
         conflict = await client.post(
             url,
             json={"kind": "message", "text": "Texte différent."},
@@ -1206,10 +1233,130 @@ async def test_message_enqueues_once_and_replay_returns_same_job(
     event = record.events[0]
     assert event.kind is EditorialThreadEventKind.USER_MESSAGE
     assert event.payload_blob_ref is not None
+    assert _store.payloads[event.payload_blob_ref] == encode_thread_request(
+        payload["text"], "message"
+    )
+    assert (
+        event.request_sha256
+        == hashlib.sha256(
+            json.dumps(
+                {"kind": "message", "text": payload["text"]},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    )
     assert (
         hashlib.sha256(_store.payloads[event.payload_blob_ref]).hexdigest() == event.payload_sha256
     )
     assert "Clarifier le passage" not in repr(event)
+
+
+@pytest.mark.asyncio
+async def test_figure_proposal_includes_image_in_versioned_request_and_idempotency_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, occurrence_id, _service, repository, store, queued, _conversations = make_service(
+        monkeypatch,
+        target_kind="figure",
+        allowed_operations=("update_visual_caption",),
+    )
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "_proposal_adoption_service",
+        lambda _request: SimpleNamespace(adopt=lambda *_args, **_kwargs: None),
+    )
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    url = f"/api/subjects/{subject_id}/editor/threads/{occurrence_id}/entries"
+    headers = {"Idempotency-Key": "figure-caption-image-key-01"}
+    payload = {"kind": "propose", "text": "Proposer une légende.", "include_image": True}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        accepted = await client.post(url, json=payload, headers=headers)
+        conflict = await client.post(
+            url,
+            json={"kind": "propose", "text": "Proposer une légende."},
+            headers=headers,
+        )
+
+    assert accepted.status_code == 202
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "idempotency_conflict"
+    assert len(queued) == 1
+    event = repository.records[0].events[0]
+    assert event.payload_blob_ref is not None
+    request = decode_thread_request_envelope(store.payloads[event.payload_blob_ref])
+    assert request.objective == "proposal"
+    assert request.instruction == "Proposer une légende."
+    assert request.include_image is True
+    assert (
+        event.request_sha256
+        == hashlib.sha256(
+            json.dumps(
+                {"include_image": True, "kind": "proposal", "text": "Proposer une légende."},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    )
+
+
+@pytest.mark.asyncio
+async def test_include_image_rejects_wrong_kind_target_and_non_boolean_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subject_id, occurrence_id, _service, repository, _store, queued, _conversations = make_service(
+        monkeypatch
+    )
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "_proposal_adoption_service",
+        lambda _request: SimpleNamespace(adopt=lambda *_args, **_kwargs: None),
+    )
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    url = f"/api/subjects/{subject_id}/editor/threads/{occurrence_id}/entries"
+    headers = {"Idempotency-Key": "include-image-invalid-key-01"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        message = await client.post(
+            url,
+            json={"kind": "message", "text": "Clarifier.", "include_image": True},
+            headers=headers,
+        )
+        non_boolean = await client.post(
+            url,
+            json={"kind": "propose", "text": "Proposer.", "include_image": 1},
+            headers=headers,
+        )
+        non_figure = await client.post(
+            url,
+            json={"kind": "propose", "text": "Proposer.", "include_image": True},
+            headers={"Idempotency-Key": "include-image-nonfigure-key"},
+        )
+        extra = await client.post(
+            url,
+            json={"kind": "message", "text": "Clarifier.", "unexpected": True},
+            headers={"Idempotency-Key": "include-image-extra-key-01"},
+        )
+
+    assert message.status_code == 422
+    assert message.json()["detail"]["code"] == "editorial_image_attachment_not_allowed"
+    assert non_boolean.status_code == 422
+    assert non_boolean.json()["detail"]["code"] == "editorial_message_invalid"
+    assert non_figure.status_code == 422
+    assert non_figure.json()["detail"]["code"] == "editorial_image_attachment_not_allowed"
+    assert extra.status_code == 422
+    assert extra.json()["detail"]["code"] == "editorial_message_invalid"
+    assert repository.records == []
+    assert queued == []
 
 
 @pytest.mark.asyncio

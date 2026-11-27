@@ -876,13 +876,18 @@ async def test_thread_api_decodes_message_and_proposal_requests_with_legacy_text
     thread = _thread(binding)
     artifact_store = _MemoryArtifactStore({})
     expected_bodies = (
-        ("message", "Texte utilisateur du message."),
-        ("proposal", "Instruction utilisateur pour proposer."),
-        ("message", "Ancien message M2 en texte brut."),
+        ("message", "Texte utilisateur du message.", False),
+        ("proposal", "Instruction utilisateur pour proposer.", False),
+        ("proposal", "Proposition de légende avec figure.", True),
+        ("message", "Ancien message M2 en texte brut.", False),
     )
     events = []
-    for index, (objective, text) in enumerate(expected_bodies, start=1):
-        body = encode_thread_request(text, objective) if index < 3 else text.encode("utf-8")
+    for index, (objective, text, include_image) in enumerate(expected_bodies, start=1):
+        body = (
+            encode_thread_request(text, objective, include_image=include_image)
+            if index < 4
+            else text.encode("utf-8")
+        )
         blob_id = uuid4()
         artifact_store.payloads[blob_id] = body
         thread, event = thread.append_event(
@@ -912,7 +917,8 @@ async def test_thread_api_decodes_message_and_proposal_requests_with_legacy_text
 
     assert response.status_code == 200  # type: ignore[union-attr]
     timeline = json.loads(response.body)["timeline"]  # type: ignore[union-attr]
-    assert [item["body"] for item in timeline] == [text for _, text in expected_bodies]
+    assert [item["body"] for item in timeline] == [text for _, text, _ in expected_bodies]
+    assert [item["include_image"] for item in timeline] == [False, False, True, False]
 
 
 def test_proposal_context_offers_only_operations_with_a_preparation_path() -> None:

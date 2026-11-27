@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -19,13 +20,42 @@ from cti_app.domain.editorial_workspace import EditorialWorkspaceError
 
 # Editorial HTTP idempotency keys are opaque tokens: ^[A-Za-z0-9_-]{16,128}$.
 _EDITORIAL_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{16,128}")
-_EDITORIAL_REQUEST_SCHEMA = "editorial-thread-request-v1"
+_EDITORIAL_REQUEST_SCHEMA_V1 = "editorial-thread-request-v1"
+_EDITORIAL_REQUEST_SCHEMA_V2 = "editorial-thread-request-v2"
 
 
-def encode_thread_request(text: str, objective: Literal["message", "proposal"]) -> bytes:
+@dataclass(frozen=True, slots=True)
+class EditorialThreadRequest:
+    objective: Literal["message", "proposal"]
+    instruction: str
+    include_image: bool = False
+
+
+def encode_thread_request(
+    text: str,
+    objective: Literal["message", "proposal"],
+    *,
+    include_image: bool = False,
+) -> bytes:
+    if type(include_image) is not bool:
+        raise ValueError("editorial_image_attachment_not_allowed")
+    if include_image and objective != "proposal":
+        raise ValueError("editorial_image_attachment_not_allowed")
+    if include_image:
+        return json.dumps(
+            {
+                "schema_version": _EDITORIAL_REQUEST_SCHEMA_V2,
+                "objective": objective,
+                "instruction": text,
+                "include_image": True,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     return json.dumps(
         {
-            "schema_version": _EDITORIAL_REQUEST_SCHEMA,
+            "schema_version": _EDITORIAL_REQUEST_SCHEMA_V1,
             "objective": objective,
             "instruction": text,
         },
@@ -35,23 +65,44 @@ def encode_thread_request(text: str, objective: Literal["message", "proposal"]) 
     ).encode("utf-8")
 
 
-def decode_thread_request(body: bytes) -> tuple[Literal["message", "proposal"], str]:
+def decode_thread_request(
+    body: bytes,
+) -> tuple[Literal["message", "proposal"], str]:
+    """Read the request's historic objective/instruction pair."""
+    request = decode_thread_request_envelope(body)
+    return request.objective, request.instruction
+
+
+def decode_thread_request_envelope(body: bytes) -> EditorialThreadRequest:
     """Read the versioned request envelope and retain compatibility with M2 text blobs."""
     try:
         value = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):
         value = None
+    if isinstance(value, dict) and value.get("schema_version") == _EDITORIAL_REQUEST_SCHEMA_V2:
+        if (
+            value.get("objective") in {"message", "proposal"}
+            and isinstance(value.get("instruction"), str)
+            and type(value.get("include_image")) is bool
+            and set(value) == {"schema_version", "objective", "instruction", "include_image"}
+        ):
+            objective = value["objective"]
+            include_image = value["include_image"]
+            if include_image and objective != "proposal":
+                raise ValueError("editorial_thread_message_corrupt")
+            return EditorialThreadRequest(objective, value["instruction"], include_image)
+        raise ValueError("editorial_thread_message_corrupt")
     if (
         isinstance(value, dict)
-        and value.get("schema_version") == _EDITORIAL_REQUEST_SCHEMA
+        and value.get("schema_version") == _EDITORIAL_REQUEST_SCHEMA_V1
         and value.get("objective") in {"message", "proposal"}
         and isinstance(value.get("instruction"), str)
         and set(value) == {"schema_version", "objective", "instruction"}
     ):
         objective = value["objective"]
-        return objective, value["instruction"]
+        return EditorialThreadRequest(objective, value["instruction"])
     try:
-        return "message", body.decode("utf-8")
+        return EditorialThreadRequest("message", body.decode("utf-8"))
     except UnicodeDecodeError:
         raise ValueError("editorial_thread_message_corrupt") from None
 
