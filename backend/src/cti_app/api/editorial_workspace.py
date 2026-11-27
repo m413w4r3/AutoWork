@@ -1872,6 +1872,10 @@ _ERROR_MESSAGES = {
         "Les données de publication ne peuvent pas être assemblées. Vérifiez les artefacts "
         "courants avant de réessayer."
     ),
+    "assembly_inputs_mismatch": (
+        "Une modification vient d'être enregistrée et son traitement n'est pas terminé. "
+        "Réessayez dans une à deux minutes."
+    ),
     "publication_preview_assembly_failed": (
         "La publication ne peut pas être assemblée. Corrigez les éléments signalés, puis réessayez."
     ),
