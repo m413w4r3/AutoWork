@@ -156,6 +156,7 @@ from cti_app.domain.production_editorial_enrichment import (
 )
 from cti_app.domain.production_synthesis import EvidenceKind, ExtractionEvidenceRefV1
 from cti_app.domain.publication_kind import PublicationKind
+from cti_app.domain.semantic_annotation import SemanticRole
 from cti_app.infrastructure.analytic_chart_renderer import AnalyticChartRenderer
 from cti_app.infrastructure.collection_runtime import create_subject_collection_service
 from cti_app.infrastructure.d2_diagram_compiler import D2DiagramCompiler
@@ -632,6 +633,13 @@ class EditorialWorkspaceDiagram(BaseModel):
     placement: Literal["after_paragraph", "after_lead", "after_timeline", "after_section", "end"]
 
 
+class EditorialWorkspaceSemanticSpan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: SemanticRole
+    text: str
+
+
 class EditorialWorkspaceBlock(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -649,6 +657,7 @@ class EditorialWorkspaceBlock(BaseModel):
     parent_block_id: UUID | None
     position: int
     text: str | None
+    semantic_spans: list[EditorialWorkspaceSemanticSpan] | None = None
     evidence_refs: list[dict[str, object]]
     table: EditorialWorkspaceTable | None = None
     chart: EditorialWorkspaceBarChart | None = None

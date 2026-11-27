@@ -38,7 +38,13 @@ from cti_app.application.editorial_workspace.registry import (
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.application.production_editorial_enrichment import validate_editorial_enrichment
 from cti_app.application.production_routing import get_adopted_production_routing_decision
+from cti_app.application.production_synthesis import canonical_extraction_hash
+from cti_app.application.semantic_annotation import (
+    SemanticAnnotator,
+    semantic_entities_from_extraction,
+)
 from cti_app.application.subject_content import resolve_publication_kind
 from cti_app.domain.collection import CollectionState
 from cti_app.domain.editorial_proposal_impact import (
@@ -61,6 +67,7 @@ from cti_app.domain.production import (
     ProductionArtifact,
     ProductionArtifactStage,
     ProductionArtifactStatus,
+    ProductionInputSnapshot,
 )
 from cti_app.domain.production_editorial_enrichment import (
     SourceFigureInclusionStatus,
@@ -71,9 +78,20 @@ from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionTarget,
 )
 from cti_app.domain.production_extraction import production_extraction_from_json
-from cti_app.domain.production_synthesis import extraction_evidence_elements
+from cti_app.domain.production_synthesis import (
+    ProductionSynthesisV1,
+    SynthesisParagraphV1,
+    extraction_evidence_elements,
+    production_synthesis_from_json,
+    validate_synthesis_lineage,
+)
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationPreviewStatus
+from cti_app.domain.semantic_annotation import (
+    SemanticAnnotationProposalV1,
+    lead_paragraph_anchor,
+    section_paragraph_anchor,
+)
 from cti_app.domain.typst_render import TypstRenderStatus
 
 
@@ -88,6 +106,99 @@ def _snapshot_read_only_reason(
     if not isinstance(value, str):
         return None
     return EditorialLegacyReadOnlyReason(value)
+
+
+def _semantic_annotation_anchor(entry: BlockRegistryEntry) -> str | None:
+    """Map supported synthesis occurrences to the publication annotation anchors."""
+    if entry.source_stage is not EditorialSourceStage.SYNTHESIS:
+        return None
+    parts = entry.structural_pointer.strip("/").split("/")
+    if entry.kind.value == "title" and parts == ["title"]:
+        return "title"
+    if (
+        entry.kind.value == "lead_paragraph"
+        and len(parts) == 2
+        and parts[0] == "lead"
+        and parts[1].isdigit()
+    ):
+        return lead_paragraph_anchor(int(parts[1]) + 1)
+    if (
+        entry.kind.value == "paragraph"
+        and len(parts) == 4
+        and parts[0] == "sections"
+        and parts[1].isdigit()
+        and parts[2] == "paragraphs"
+        and parts[3].isdigit()
+    ):
+        return section_paragraph_anchor(int(parts[1]), int(parts[3]) + 1)
+    return None
+
+
+def _semantic_annotation_anchors(
+    record: WorkspaceSnapshotRecord,
+    synthesis: ProductionSynthesisV1,
+) -> dict[str, str]:
+    """Map workspace occurrences to the anchors used by the selected PDF pipeline."""
+    anchors = {
+        str(entry.block_id): anchor
+        for entry in record.block_registry
+        if (anchor := _semantic_annotation_anchor(entry)) is not None
+    }
+    if record.publication_kind is not PublicationKind.BRIEF:
+        return anchors
+
+    from cti_app.application.brief_publication_builder import merge_brief_narrative_sections
+    from cti_app.domain.publication import (
+        PublicationEvidenceKind,
+        PublicationEvidenceRefV1,
+        PublicationParagraphV1,
+        PublicationSectionKind,
+        PublicationSectionV1,
+    )
+
+    def paragraph(synthesis_paragraph: SynthesisParagraphV1) -> PublicationParagraphV1:
+        refs = tuple(
+            PublicationEvidenceRefV1(
+                source_document_id=reference.source_document_id,
+                kind=PublicationEvidenceKind(reference.kind.value),
+                evidence_key=reference.evidence_key,
+            )
+            for reference in synthesis_paragraph.evidence_refs
+        )
+        return PublicationParagraphV1(synthesis_paragraph.text, refs)
+
+    _merged_lead, _merged_sections, anchor_map = merge_brief_narrative_sections(
+        lead=tuple(paragraph(item) for item in synthesis.lead),
+        sections=tuple(
+            PublicationSectionV1(
+                kind=PublicationSectionKind(section.kind.value),
+                heading=section.heading,
+                paragraphs=tuple(paragraph(item) for item in section.paragraphs),
+            )
+            for section in synthesis.sections
+        ),
+    )
+    entries_by_pointer = {
+        entry.structural_pointer: entry
+        for entry in record.block_registry
+        if entry.source_stage is EditorialSourceStage.SYNTHESIS
+    }
+    for (section_index, paragraph_index), target in anchor_map.section_paragraphs.items():
+        entry = entries_by_pointer.get(f"/sections/{section_index}/paragraphs/{paragraph_index}")
+        if entry is None:
+            continue
+        paragraph_kind, publication_section_index, publication_paragraph_index = target
+        if paragraph_kind == "lead":
+            anchor = lead_paragraph_anchor(publication_paragraph_index + 1)
+        elif paragraph_kind == "section" and publication_section_index is not None:
+            anchor = section_paragraph_anchor(
+                publication_section_index,
+                publication_paragraph_index + 1,
+            )
+        else:
+            continue
+        anchors[str(entry.block_id)] = anchor
+    return anchors
 
 
 @dataclass(frozen=True, slots=True)
@@ -697,11 +808,25 @@ class EditorialWorkspaceService:
                 catalog_figure_ids=catalog_figure_ids,
                 catalog_figure_captions=catalog_figure_captions,
             )
+            for block in (*blocks, *enrichments):
+                block["semantic_spans"] = None
             if include_evidence_display_metadata:
                 await self._add_evidence_display_metadata(
                     uow=uow,
                     subject_id=subject.id,
                     production_run_id=run.id,
+                    blocks=blocks,
+                    enrichments=enrichments,
+                )
+                await self._add_semantic_spans(
+                    uow=uow,
+                    subject_id=subject.id,
+                    production_run_id=run.id,
+                    synthesis=synthesis,
+                    synthesis_artifact=synthesis_artifact,
+                    enrichment=enrichment_content,
+                    enrichment_artifact=enrichment_artifact,
+                    record=record,
                     blocks=blocks,
                     enrichments=enrichments,
                 )
@@ -1107,6 +1232,140 @@ class EditorialWorkspaceService:
                 evidence_payloads=evidence_payloads,
                 source_titles=source_titles,
             )
+
+    async def _add_semantic_spans(
+        self,
+        *,
+        uow: UnitOfWork,
+        subject_id: UUID,
+        production_run_id: UUID,
+        synthesis: Mapping[str, Any],
+        synthesis_artifact: ProductionArtifact,
+        enrichment: Mapping[str, Any] | None,
+        enrichment_artifact: ProductionArtifact | None,
+        record: WorkspaceSnapshotRecord,
+        blocks: list[dict[str, object]],
+        enrichments: list[dict[str, object]],
+    ) -> None:
+        """Project publication-path annotations as response-only presentation data."""
+        for block in (*blocks, *enrichments):
+            block["semantic_spans"] = None
+
+        try:
+            snapshots = getattr(uow, "production_input_snapshots", None)
+            if snapshots is None or not self._artifact_is_verified_for_run(
+                synthesis_artifact,
+                stage=ProductionArtifactStage.SYNTHESIS,
+                subject_id=subject_id,
+                production_run_id=production_run_id,
+            ):
+                return
+            input_snapshot = await snapshots.get_by_run(production_run_id)
+            extraction_artifact = await uow.production_artifacts.get_current(
+                production_run_id, ProductionArtifactStage.EXTRACTION.value
+            )
+            if (
+                not isinstance(input_snapshot, ProductionInputSnapshot)
+                or input_snapshot.subject_id != subject_id
+                or input_snapshot.production_run_id != production_run_id
+                or not self._artifact_is_verified_for_run(
+                    extraction_artifact,
+                    stage=ProductionArtifactStage.EXTRACTION,
+                    subject_id=subject_id,
+                    production_run_id=production_run_id,
+                )
+            ):
+                return
+            assert extraction_artifact is not None
+            assert extraction_artifact.canonical_blob_id is not None
+            extraction_payload = json.loads(
+                await self._artifact_store.read_bytes(extraction_artifact.canonical_blob_id)
+            )
+            if not isinstance(extraction_payload, Mapping):
+                return
+            extraction = production_extraction_from_json(extraction_payload)
+            if (
+                extraction.subject_id != subject_id
+                or extraction.production_input_hash != input_snapshot.input_hash
+            ):
+                return
+
+            parsed_synthesis = production_synthesis_from_json(synthesis)
+            validate_synthesis_lineage(
+                parsed_synthesis,
+                input_snapshot,
+                canonical_extraction_hash(extraction),
+            )
+
+            proposals: tuple[SemanticAnnotationProposalV1, ...] = ()
+            if enrichment_artifact is not None:
+                if enrichment is None or not self._artifact_is_verified_for_run(
+                    enrichment_artifact,
+                    stage=ProductionArtifactStage.EDITORIAL_ENRICHMENT,
+                    subject_id=subject_id,
+                    production_run_id=production_run_id,
+                ):
+                    return
+                parsed_enrichment = editorial_enrichment_from_json(enrichment)
+                validate_editorial_enrichment(
+                    parsed_enrichment,
+                    extraction=extraction,
+                    synthesis=parsed_synthesis,
+                )
+                proposals = parsed_enrichment.annotations
+            elif enrichment is not None:
+                return
+
+            anchors_by_block = _semantic_annotation_anchors(record, parsed_synthesis)
+            annotation_inputs: list[tuple[str, str]] = []
+            blocks_by_anchor: dict[str, list[dict[str, object]]] = {}
+            seen_anchors: set[str] = set()
+            for block in blocks:
+                block_id = block.get("block_id")
+                text_value = block.get("text")
+                anchor = anchors_by_block.get(str(block_id))
+                if anchor is None or not isinstance(text_value, str) or not text_value.strip():
+                    continue
+                if anchor not in seen_anchors:
+                    annotation_inputs.append((anchor, text_value))
+                    seen_anchors.add(anchor)
+                blocks_by_anchor.setdefault(anchor, []).append(block)
+            if not annotation_inputs:
+                return
+
+            annotated = SemanticAnnotator().annotate_paragraphs(
+                tuple(annotation_inputs),
+                entities=semantic_entities_from_extraction(extraction),
+                proposals=proposals,
+            )
+            for paragraph in annotated:
+                for target_block in blocks_by_anchor.get(paragraph.anchor, ()):
+                    if paragraph.text != target_block.get("text"):
+                        continue
+                    target_block["semantic_spans"] = [
+                        {"role": span.role.value, "text": span.text} for span in paragraph.spans
+                    ]
+        except Exception:
+            # Annotation is a presentation projection; malformed or unavailable
+            # provenance must never make the canonical snapshot unreadable.
+            return
+
+    @staticmethod
+    def _artifact_is_verified_for_run(
+        artifact: ProductionArtifact | None,
+        *,
+        stage: ProductionArtifactStage,
+        subject_id: UUID,
+        production_run_id: UUID,
+    ) -> bool:
+        return (
+            artifact is not None
+            and artifact.stage is stage
+            and artifact.subject_id == subject_id
+            and artifact.production_run_id == production_run_id
+            and artifact.status is ProductionArtifactStatus.VERIFIED
+            and artifact.canonical_blob_id is not None
+        )
 
     @staticmethod
     def _assert_record_matches_current(
