@@ -6,6 +6,7 @@ import {
   EXTERNAL_MODEL_POLICY_SOURCE_LABELS,
   HASH_TYPE_LABELS,
   bootstrapProviderLabel,
+  bootstrapRunBlockedReason,
   deriveOverviewDecisions,
   verificationLabel,
 } from "./overviewPresentation";
@@ -29,6 +30,24 @@ describe("labels de source bootstrap", () => {
     expect(bootstrapProviderLabel("vt")).toBe("VirusTotal");
     expect(bootstrapProviderLabel("future_provider")).toBe("Autre fournisseur");
     expect(HASH_TYPE_LABELS.sha256).toBe("SHA-256");
+  });
+});
+
+describe("bootstrapRunBlockedReason", () => {
+  it("n’autorise le lancement que sur un plan prêt", () => {
+    expect(bootstrapRunBlockedReason({ state: "ready" })).toBeNull();
+    expect(bootstrapRunBlockedReason({ state: "empty" })).toMatch(
+      /L’inventaire IOC est vide/,
+    );
+    expect(bootstrapRunBlockedReason({ state: "awaiting_g2" })).toMatch(
+      /Enveloppe G2 non approuvée/,
+    );
+    expect(bootstrapRunBlockedReason({ state: "blocked" })).toMatch(
+      /plan de bootstrap est bloqué/,
+    );
+    expect(bootstrapRunBlockedReason({ state: "unavailable" })).toMatch(
+      /plan de bootstrap est indisponible/,
+    );
   });
 });
 

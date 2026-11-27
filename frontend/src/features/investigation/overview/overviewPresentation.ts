@@ -6,6 +6,7 @@ import type {
   BootstrapExternalModelProposalV1,
   BootstrapCoverageKind,
   BootstrapPlanState,
+  BootstrapPlanV1,
   BootstrapReason,
   BootstrapRouteStatus,
   BootstrapSnapshotIocV1,
@@ -194,6 +195,28 @@ export function bootstrapEnvelopeBlockedReason(
   if (proposal.covered_operations === 0)
     return "Aucune opération n’est couverte par cette proposition : vérifiez l’inventaire et les capacités locales.";
   return null;
+}
+
+/**
+ * Le lot de lectures VT n’est exécuté que sur un plan READY : tout autre état
+ * désactive l’action avec une raison française actionnable. C’est l’approbation
+ * de l’enveloppe G2 qui fait passer un plan `awaiting_g2` à `ready`.
+ */
+export function bootstrapRunBlockedReason(
+  plan: Pick<BootstrapPlanV1, "state">,
+): string | null {
+  switch (plan.state) {
+    case "ready":
+      return null;
+    case "empty":
+      return "L’inventaire IOC est vide : aucune lecture VirusTotal n’est planifiée.";
+    case "awaiting_g2":
+      return "Enveloppe G2 non approuvée : approuvez-la dans la section « Enveloppe G2 initiale » avant de lancer le lot.";
+    case "blocked":
+      return "Le plan de bootstrap est bloqué : vérifiez l’inventaire et les capacités locales.";
+    case "unavailable":
+      return "Le plan de bootstrap est indisponible : le lot de lectures VirusTotal ne peut pas être lancé.";
+  }
 }
 
 /**

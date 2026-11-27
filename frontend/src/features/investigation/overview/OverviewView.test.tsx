@@ -14,6 +14,7 @@ import type {
   BootstrapEnvelopeApprovalV1,
   BootstrapEnvelopeProposalV1,
   BootstrapIocV1,
+  BootstrapPlanV1,
   BootstrapSnapshotV1,
   IOCInventoryV1,
 } from "../api/bootstrap";
@@ -43,6 +44,7 @@ const URLS = {
   workspace: `/api/investigations/${INVESTIGATION_ID}/workspace`,
   ensure: `/api/investigations/${INVESTIGATION_ID}/workspace/ensure`,
   inventory: `/api/investigations/${INVESTIGATION_ID}/bootstrap/inventory`,
+  plan: `/api/investigations/${INVESTIGATION_ID}/bootstrap/plan`,
   snapshot: `/api/investigations/${INVESTIGATION_ID}/bootstrap/snapshot`,
   proposal: `/api/investigations/${INVESTIGATION_ID}/bootstrap/envelope-proposal`,
   approve: `/api/investigations/${INVESTIGATION_ID}/bootstrap/envelope/approve`,
@@ -183,6 +185,28 @@ function makeSnapshot(): BootstrapSnapshotV1 {
       operations_recorded: 0,
       operations_truncated: false,
       stopped_reason: null,
+    },
+    limitations: [],
+  };
+}
+
+function makePlan(): BootstrapPlanV1 {
+  return {
+    schema_version: "vt-bootstrap-plan.v1",
+    generated_at: "2026-11-22T09:35:00Z",
+    investigation_id: INVESTIGATION_ID,
+    state: "awaiting_g2",
+    envelope_version: null,
+    envelope_approval_decision_id: null,
+    disclosure_tlp: "amber",
+    budget: { vt_units_remaining: 6, downloads_remaining: 1 },
+    operations: [],
+    coverage: [],
+    limits: {
+      max_operations: 20,
+      operations_planned: 0,
+      operations_truncated: false,
+      max_relationships_per_object: 25,
     },
     limitations: [],
   };
@@ -456,6 +480,7 @@ function createFetch(options: FetchOptions) {
       return Promise.resolve(
         Response.json(options.inventory ?? makeInventory()),
       );
+    if (url === URLS.plan) return Promise.resolve(Response.json(makePlan()));
     if (url === URLS.snapshot)
       return Promise.resolve(Response.json(options.snapshot ?? makeSnapshot()));
     if (url === URLS.envelope && init?.method !== "POST") {
