@@ -170,6 +170,10 @@ class ModelCapabilityError(ModelGatewayError):
         self.capability = capability
 
 
+class ModelAttachmentIntegrityError(ModelGatewayError):
+    code = "model_attachment_integrity_failed"
+
+
 class BackgroundResponsePendingError(ModelGatewayError):
     def __init__(
         self,
@@ -204,6 +208,25 @@ class ModelCapabilities:
     # This is an AutoWork contract (obtain and validate a structure locally),
     # not a claim that the provider exposes native JSON/schema controls.
     structured_output: bool = False
+    attachments: bool = False
+
+
+_MODEL_ATTACHMENT_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_MAX_MODEL_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class ModelAttachment:
+    """Verified, hash-bound image bytes for an explicitly capable adapter."""
+
+    element_key: str
+    mime_type: str
+    byte_length: int
+    sha256: str
+    content: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _verify_model_attachment(self)
 
 
 class AdapterResultStatus(StrEnum):
@@ -283,6 +306,7 @@ class ModelRequest:
     bridge_external_effect_binding: BridgeExternalEffectBinding | None = field(
         default=None, repr=False, compare=False
     )
+    attachments: tuple[ModelAttachment, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not self.text.strip():
@@ -293,6 +317,12 @@ class ModelRequest:
             raise ValueError("evidence_pack_hash must be a lowercase SHA-256")
         if _contains_binary(self.metadata) or _contains_binary(self.parameters):
             raise BinaryModelInputError("Binary values cannot be sent to a model")
+        if not isinstance(self.attachments, tuple) or any(
+            not isinstance(item, ModelAttachment) for item in self.attachments
+        ):
+            raise ModelAttachmentIntegrityError("Model attachments must be an immutable tuple")
+        for attachment in self.attachments:
+            _verify_model_attachment(attachment)
         if self.timeout_seconds is not None and (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, int | float)
@@ -321,6 +351,7 @@ class SafeModelRequest:
     web_search: bool
     background: bool
     authorized_input_hash: str
+    attachments: tuple[ModelAttachment, ...] = field(default=(), repr=False)
     request_id: str | None = None
     conversation: ConversationContext | None = None
     timeout_seconds: float | None = None
@@ -1849,6 +1880,8 @@ def _ensure_capabilities(
         unsupported.append("conversation")
     if structured_output and not capabilities.structured_output:
         unsupported.append("structured_output")
+    if request.attachments and not capabilities.attachments:
+        unsupported.append("attachments")
     if unsupported:
         raise ModelCapabilityError(
             f"Backend {adapter.backend.value} does not support: {', '.join(unsupported)}",
@@ -1858,6 +1891,8 @@ def _ensure_capabilities(
 
 
 def sanitize_model_request(request: ModelRequest) -> SafeModelRequest:
+    for attachment in request.attachments:
+        _verify_model_attachment(attachment)
     text = _sanitize_text(request.text)
     metadata = _sanitize_mapping(request.metadata)
     parameters = _sanitize_mapping(request.parameters)
@@ -1883,6 +1918,16 @@ def sanitize_model_request(request: ModelRequest) -> SafeModelRequest:
         "requested_model": request.conversation.ui_model if request.conversation else None,
         "external_id": request.conversation.external_id if request.conversation else None,
     }
+    if request.attachments:
+        authorized["attachments"] = [
+            {
+                "element_key": attachment.element_key,
+                "mime_type": attachment.mime_type,
+                "byte_length": attachment.byte_length,
+                "sha256": attachment.sha256,
+            }
+            for attachment in request.attachments
+        ]
     digest = hashlib.sha256(
         json.dumps(authorized, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -1898,10 +1943,30 @@ def sanitize_model_request(request: ModelRequest) -> SafeModelRequest:
         web_search=request.web_search,
         background=request.background,
         authorized_input_hash=digest,
+        attachments=request.attachments,
         conversation=request.conversation,
         timeout_seconds=request.timeout_seconds,
         bridge_external_effect_binding=request.bridge_external_effect_binding,
     )
+
+
+def _verify_model_attachment(attachment: ModelAttachment) -> None:
+    if (
+        not isinstance(attachment.element_key, str)
+        or not attachment.element_key.strip()
+        or len(attachment.element_key) > 256
+        or not isinstance(attachment.mime_type, str)
+        or attachment.mime_type not in _MODEL_ATTACHMENT_MIME_TYPES
+        or isinstance(attachment.byte_length, bool)
+        or not isinstance(attachment.byte_length, int)
+        or not 0 < attachment.byte_length <= _MAX_MODEL_ATTACHMENT_BYTES
+        or not isinstance(attachment.sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", attachment.sha256) is None
+        or not isinstance(attachment.content, bytes)
+        or len(attachment.content) != attachment.byte_length
+        or hashlib.sha256(attachment.content).hexdigest() != attachment.sha256
+    ):
+        raise ModelAttachmentIntegrityError("Model attachment identity or bytes are invalid")
 
 
 def validate_structured_output(text: str, schema: type[BaseModel]) -> BaseModel:

@@ -31,8 +31,10 @@ from cti_app.application.model_conversations import (
     ConversationTurnFailedError,
     ModelConversationService,
 )
+from cti_app.application.model_gateway import ModelAttachment
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.domain.classification import TLP
 from cti_app.domain.editorial_bridge_generation_slot import EditorialBridgeGenerationLease
 from cti_app.domain.editorial_proposal import EditorialProposalState
 from cti_app.domain.editorial_thread import (
@@ -132,10 +134,7 @@ class EditorialThreadWorker:
             if conversation.head_turn_id is not None:
                 async with self._uow_factory() as uow:
                     parent = await uow.model_conversation_turns.get(conversation.head_turn_id)
-                if (
-                    parent is None
-                    or parent.status is not ConversationTurnStatus.SUCCEEDED
-                ):
+                if parent is None or parent.status is not ConversationTurnStatus.SUCCEEDED:
                     await self._close_reconciliation(job_id, record.thread.id, lease_token)
                     return None
                 mode = ConversationMode.CONTINUE
@@ -149,6 +148,25 @@ class EditorialThreadWorker:
             ):
                 await self._close_reconciliation(job_id, record.thread.id, lease_token)
                 return None
+            attachments: tuple[ModelAttachment, ...] = ()
+            if current.include_image:
+                image_context = current.context.proposal_enrichment_context
+                if (
+                    current.objective is not EditorialDiscussionObjective.PROPOSAL
+                    or not current.context.include_image
+                    or image_context is None
+                    or image_context.get("mode") != "element"
+                    or image_context.get("element_kind") != "figure"
+                    or "update_visual_caption" not in current.context.proposal_operations
+                ):
+                    raise EditorialThreadApplicationError("editorial_image_unavailable")
+                if (
+                    not current.external_llm_allowed
+                    or current.context.effective_tlp is TLP.RED
+                    or current.context.subject_tlp_tightened
+                ):
+                    raise EditorialThreadApplicationError("external_llm_blocked")
+                attachments = (await self._context_builder.resolve_image_attachment(current),)
             if current.objective is EditorialDiscussionObjective.PROPOSAL and (
                 self._proposal_service is None
                 or current.context.proposal_snapshot_id is None
@@ -197,6 +215,25 @@ class EditorialThreadWorker:
             bridge_lease = gate_attempt.lease
             if not await self._bridge_gate.is_current_worker(bridge_lease):
                 return None
+            if current.include_image:
+                image_context = current.context.proposal_enrichment_context
+                if (
+                    current.objective is not EditorialDiscussionObjective.PROPOSAL
+                    or not current.context.include_image
+                    or image_context is None
+                    or image_context.get("mode") != "element"
+                    or image_context.get("element_kind") != "figure"
+                    or "update_visual_caption" not in current.context.proposal_operations
+                ):
+                    raise EditorialThreadApplicationError("editorial_image_unavailable")
+                if (
+                    not current.external_llm_allowed
+                    or current.context.effective_tlp is TLP.RED
+                    or current.context.subject_tlp_tightened
+                ):
+                    raise EditorialThreadApplicationError("external_llm_blocked")
+                if len(attachments) != 1:
+                    raise EditorialThreadApplicationError("editorial_image_unavailable")
             turn = await self._model_conversations.add_turn(
                 conversation_id,
                 message=current.instruction,
@@ -210,6 +247,7 @@ class EditorialThreadWorker:
                 _editorial_thread_id=record.thread.id,
                 editorial_objective=current.objective,
                 editorial_context=current.context,
+                attachments=attachments,
             )
         except EditorialThreadApplicationError as error:
             if bridge_lease is not None and turn_idempotency_key is not None:
@@ -395,6 +433,11 @@ class EditorialThreadWorker:
             outcome = EditorialThreadRefusalOutcome(
                 reason_code=error.code,
                 message="Aucune opération de proposition sûre n’est disponible pour ce bloc.",  # noqa: RUF001
+            )
+        elif error.code == "editorial_image_unavailable":
+            outcome = EditorialThreadRefusalOutcome(
+                reason_code=error.code,
+                message="L’image archivée de cette figure n’est pas disponible pour ce tour.",  # noqa: RUF001
             )
         else:
             outcome = EditorialThreadRefusalOutcome(

@@ -24,6 +24,7 @@ from cti_app.application.editorial_conversation_turns import (
 )
 from cti_app.application.model_gateway import (
     BridgeExternalEffectBinding,
+    ModelAttachment,
     ModelExecution,
     ModelGateway,
     ModelGatewayError,
@@ -1118,6 +1119,7 @@ class ModelConversationService:
         _editorial_thread_id: UUID | None = None,
         editorial_objective: EditorialDiscussionObjective | None = None,
         editorial_context: EditorialDiscussionContext | None = None,
+        attachments: tuple[ModelAttachment, ...] = (),
     ) -> ModelConversationTurn:
         return await self._editorial_turns.add_turn(
             self,
@@ -1136,6 +1138,7 @@ class ModelConversationService:
             _editorial_thread_id=_editorial_thread_id,
             editorial_objective=editorial_objective,
             editorial_context=editorial_context,
+            attachments=attachments,
         )
 
     async def _reconcile_editorial_thread_turn(

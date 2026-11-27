@@ -18,12 +18,17 @@ from fastapi import FastAPI
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from cti_app.api import editorial_workspace as editorial_workspace_api
+from cti_app.application import editorial_discussion_context as discussion_context_module
 from cti_app.application.diagnostics import DiagnosticsLog
 from cti_app.application.editorial_bridge_gate import EditorialBridgeGate
 from cti_app.application.editorial_conversation_turns import (
     MAX_EDITORIAL_HISTORY_CHARS,
     MAX_EDITORIAL_HISTORY_MESSAGES,
     bound_editorial_discussion_history,
+)
+from cti_app.application.editorial_discussion_context import (
+    EditorialDiscussionContextBuilder,
+    PreparedEditorialDiscussion,
 )
 from cti_app.application.editorial_synthesis.patch_validation import parse_wire_patch_strict
 from cti_app.application.editorial_thread_common import (
@@ -52,9 +57,11 @@ from cti_app.application.model_conversations import (
 from cti_app.application.model_gateway import (
     AdapterResult,
     AdapterResultStatus,
+    ModelAttachment,
     ModelRequest,
     ModelRoutingHint,
 )
+from cti_app.domain.blobs import BlobDescriptor, BlobRecord
 from cti_app.domain.classification import TLP
 from cti_app.domain.editorial_bridge_generation_slot import (
     BridgeGenerationPreviousOutcome,
@@ -94,6 +101,7 @@ from cti_app.domain.model_runs import (
     ModelUsage,
 )
 from cti_app.domain.production import ProductionArtifactStage, ProductionArtifactStatus
+from cti_app.domain.production_editorial_enrichment import SourceFigureInclusionStatus
 from cti_app.domain.production_extraction import production_extraction_to_json
 from cti_app.domain.production_synthesis import extraction_evidence_refs_v1
 from cti_app.integrations.models import BridgeTransportError, OpenAIResearchAdapter
@@ -4335,3 +4343,340 @@ async def test_editorial_background_progress_metadata_is_not_persisted(tmp_path:
     assert run.status is ModelRunStatus.WAITING_BACKGROUND
     assert run.error_details is None
     assert sentinel not in repr((run.error_message, run.error_code, run.error_details))
+
+
+def _image_attachment_fixture(monkeypatch: pytest.MonkeyPatch, failure: str | None = None):
+    content = b"archived-png"
+    subject_id, run_id, document_id, blob_id = (uuid4() for _ in range(4))
+    element_key = "figure_001"
+    image_sha256 = hashlib.sha256(content).hexdigest()
+    mime_type = "image/svg+xml" if failure == "mime" else "image/png"
+    subject_id_in_artifact = uuid4() if failure == "subject" else subject_id
+    current_run_id = uuid4() if failure == "run" else run_id
+    pointer_key = "other_figure" if failure == "element" else element_key
+    read_content = b"tampered-png" if failure == "sha" else content
+    resolved = SimpleNamespace(
+        source_document_id=document_id,
+        blob_id=blob_id,
+        sha256=image_sha256,
+        mime_type=mime_type,
+        byte_size=len(content),
+    )
+    figure = SimpleNamespace(
+        key=element_key,
+        inclusion_status=SourceFigureInclusionStatus.INCLUDED,
+        source_document_id=document_id,
+        resolved_figure=resolved,
+    )
+    monkeypatch.setattr(
+        discussion_context_module,
+        "editorial_enrichment_from_json",
+        lambda _payload: SimpleNamespace(
+            subject_id=subject_id_in_artifact,
+            production_input_hash="input-hash",
+            source_figures=(figure,),
+        ),
+    )
+    monkeypatch.setattr(
+        discussion_context_module,
+        "read_pointer",
+        lambda _payload, _pointer: {"key": pointer_key},
+    )
+    blob = BlobRecord(
+        id=blob_id,
+        descriptor=BlobDescriptor(
+            sha256=image_sha256,
+            size=len(content),
+            mime_type=mime_type,
+            logical_bucket="source-figures",
+        ),
+    )
+
+    class Store:
+        def __init__(self):
+            self.read_calls = 0
+            self.max_bytes: int | None = None
+
+        async def read_bytes(self, requested_blob_id: UUID, *, max_bytes: int):
+            assert requested_blob_id == blob_id
+            self.read_calls += 1
+            self.max_bytes = max_bytes
+            return read_content
+
+    store = Store()
+    subject = SimpleNamespace(id=subject_id)
+    run = SimpleNamespace(id=current_run_id)
+    source_document = SimpleNamespace(
+        id=document_id,
+        subject_id=subject_id,
+        source_collection_id=None,
+    )
+    uow = SimpleNamespace(
+        subjects=SimpleNamespace(get=lambda _subject_id: _async_value(subject)),
+        production_runs=SimpleNamespace(
+            get_current_for_subject=lambda _subject_id: _async_value(run)
+        ),
+        source_documents=SimpleNamespace(get=lambda _document_id: _async_value(source_document)),
+        source_collections=SimpleNamespace(),
+        blobs=SimpleNamespace(
+            get=lambda _blob_id: _async_value(None if failure == "missing_blob" else blob)
+        ),
+    )
+
+    @asynccontextmanager
+    async def uow_factory():
+        yield uow
+
+    builder = EditorialDiscussionContextBuilder(
+        uow_factory=uow_factory,
+        workspace_service=SimpleNamespace(),
+        artifact_store=store,
+    )
+    identity = {
+        "element_key": element_key,
+        "mime_type": mime_type,
+        "byte_length": len(content),
+        "sha256": image_sha256,
+    }
+    fresh = {
+        "mode": "element",
+        "element_kind": "figure",
+        "element_key": element_key,
+        "base_artifact_id": uuid4(),
+        "base_artifact_version": 1,
+        "base_input_hash": "artifact-input-hash",
+        "base_canonical_sha256": "a" * 64,
+        "production_run_id": run_id,
+        "subject_id": subject_id,
+        "production_input_hash": "input-hash",
+        "image_identity": identity,
+        "base_content": {"source_figures": []},
+        "entry": SimpleNamespace(structural_pointer="/source_figures/0"),
+    }
+    pinned = {key: value for key, value in fresh.items() if key != "base_content"}
+    origin = SimpleNamespace(subject_id=subject_id, production_run_id=run_id)
+    thread = SimpleNamespace(origin=origin)
+    context = SimpleNamespace(
+        proposal_enrichment_context=pinned,
+        include_image=True,
+        effective_tlp=TLP.CLEAR,
+        proposal_operations=("update_visual_caption",),
+    )
+    prepared = SimpleNamespace(
+        record=SimpleNamespace(thread=thread),
+        context=context,
+        objective=EditorialDiscussionObjective.PROPOSAL,
+        include_image=True,
+        external_llm_allowed=True,
+    )
+    current = SimpleNamespace(
+        proposal_enrichment_context=fresh,
+        access_policy=SimpleNamespace(external_llm_allowed=True, effective_tlp=TLP.CLEAR),
+        subject_tlp_tightened=False,
+    )
+
+    async def load_base(_thread, *, require_external_llm):
+        assert require_external_llm is True
+        return current
+
+    builder._load_base = load_base
+    return builder, prepared, store, current, subject_id, current_run_id, content, identity
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["subject", "run", "element", "sha", "mime", "missing_blob"],
+)
+async def test_image_attachment_resolution_fails_closed_on_pin_mismatch(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    builder, prepared, store, _current, *_ = _image_attachment_fixture(monkeypatch, failure)
+
+    with pytest.raises(EditorialThreadApplicationError) as caught:
+        await builder.resolve_image_attachment(prepared)
+
+    assert caught.value.code == "editorial_image_unavailable"
+    assert store.read_calls == (1 if failure == "sha" else 0)
+
+
+async def test_image_attachment_resolution_returns_verified_pinned_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builder, prepared, store, _current, _subject, _run, content, identity = (
+        _image_attachment_fixture(monkeypatch)
+    )
+
+    attachment = await builder.resolve_image_attachment(prepared)
+
+    assert attachment == ModelAttachment(
+        element_key=identity["element_key"],
+        mime_type=identity["mime_type"],
+        byte_length=identity["byte_length"],
+        sha256=identity["sha256"],
+        content=content,
+    )
+    assert store.read_calls == 1
+    assert store.max_bytes == 5 * 1024 * 1024
+
+
+@pytest.mark.parametrize("gate", ["external_revoked", "tlp_red", "tlp_tightened"])
+async def test_image_attachment_rechecks_external_disclosure_gates(
+    monkeypatch: pytest.MonkeyPatch, gate: str
+) -> None:
+    builder, prepared, store, current, *_ = _image_attachment_fixture(monkeypatch)
+    if gate == "external_revoked":
+        prepared.external_llm_allowed = False
+    elif gate == "tlp_red":
+        prepared.context.effective_tlp = TLP.RED
+    else:
+        current.subject_tlp_tightened = True
+
+    with pytest.raises(EditorialThreadApplicationError) as caught:
+        await builder.resolve_image_attachment(prepared)
+
+    assert caught.value.code == "external_llm_blocked"
+    assert store.read_calls == 0
+
+
+def _install_worker_image_context(
+    worker: EditorialThreadWorker,
+    repository: WorkerThreadRepository,
+    message: str,
+    *,
+    external_llm_allowed: bool = True,
+    effective_tlp: TLP = TLP.CLEAR,
+    resolve_error: str | None = None,
+):
+    record = repository.record
+    send_event = next(
+        event
+        for event in reversed(record.events)
+        if event.kind is EditorialThreadEventKind.USER_MESSAGE
+    )
+    context = EditorialDiscussionContext(
+        section_title="Figure section",
+        block_text="An integrated figure.",
+        adjacent_paragraphs=(),
+        admitted_evidence=(),
+        history=(),
+        evidence_pack_hash="b" * 64,
+        context_sha256="c" * 64,
+        effective_tlp=effective_tlp,
+        proposal_snapshot_id=uuid4(),
+        proposal_target_path="editorial_enrichment/source_figures/figure_001",
+        proposal_before_hash="e" * 64,
+        proposal_base_sha256="d" * 64,
+        proposal_operations=("update_visual_caption",),
+        proposal_enrichment_context={
+            "mode": "element",
+            "element_kind": "figure",
+            "element_key": "figure_001",
+            "image_identity": {
+                "element_key": "figure_001",
+                "mime_type": "image/png",
+                "byte_length": 5,
+                "sha256": hashlib.sha256(b"image").hexdigest(),
+            },
+        },
+        include_image=True,
+    )
+    prepared = PreparedEditorialDiscussion(
+        record=record,
+        send_event=send_event,
+        instruction=message,
+        context=context,
+        external_llm_allowed=external_llm_allowed,
+        objective=EditorialDiscussionObjective.PROPOSAL,
+        include_image=True,
+    )
+    content = b"image"
+    attachment = ModelAttachment(
+        element_key="figure_001",
+        mime_type="image/png",
+        byte_length=len(content),
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+
+    class ContextBuilder:
+        def __init__(self):
+            self.resolve_calls = 0
+
+        async def prepare_job(self, _job_id):
+            return prepared
+
+        async def resolve_image_attachment(self, _prepared):
+            self.resolve_calls += 1
+            if resolve_error is not None:
+                raise EditorialThreadApplicationError(resolve_error)
+            return attachment
+
+    context_builder = ContextBuilder()
+    worker._context_builder = context_builder
+    worker._proposal_service = SimpleNamespace()
+    worker._model_conversations.source_docs.requested.append(record.thread.origin.subject_id)
+    return context_builder, attachment
+
+
+@pytest.mark.asyncio
+async def test_worker_passes_verified_image_attachment_once_to_editorial_turn() -> None:
+    worker, repository, _store, model_conversations, message = make_worker_runtime(
+        objective=EditorialDiscussionObjective.PROPOSAL
+    )
+    context_builder, attachment = _install_worker_image_context(worker, repository, message)
+
+    await worker.process(next(iter(repository.jobs)))
+
+    assert context_builder.resolve_calls == 1
+    assert model_conversations.add_calls == 1
+    assert model_conversations.gateway_calls == 1
+    assert model_conversations.add_arguments is not None
+    assert model_conversations.add_arguments["attachments"] == (attachment,)
+
+
+@pytest.mark.parametrize(
+    ("external_llm_allowed", "effective_tlp", "resolve_error", "expected_code"),
+    [
+        (False, TLP.CLEAR, None, "external_llm_blocked"),
+        (True, TLP.RED, None, "external_llm_blocked"),
+        (True, TLP.CLEAR, "external_llm_blocked", "external_llm_blocked"),
+        (True, TLP.CLEAR, "editorial_image_unavailable", "editorial_image_unavailable"),
+    ],
+)
+async def test_worker_persists_closed_image_refusal_without_gateway_call(
+    external_llm_allowed: bool,
+    effective_tlp: TLP,
+    resolve_error: str | None,
+    expected_code: str,
+) -> None:
+    worker, repository, _store, model_conversations, message = make_worker_runtime(
+        objective=EditorialDiscussionObjective.PROPOSAL
+    )
+    context_builder, _attachment = _install_worker_image_context(
+        worker,
+        repository,
+        message,
+        external_llm_allowed=external_llm_allowed,
+        effective_tlp=effective_tlp,
+        resolve_error=resolve_error,
+    )
+    job_id = next(iter(repository.jobs))
+
+    await worker.process(job_id)
+
+    assert model_conversations.add_calls == 0
+    assert model_conversations.gateway_calls == 0
+    assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
+    assert repository.record.thread.bridge_status is EditorialBridgeStatus.REFUSED
+    refused = next(
+        event
+        for event in repository.record.events
+        if event.kind is EditorialThreadEventKind.REFUSED
+    )
+    assert (
+        refused.request_sha256
+        == hashlib.sha256(f"editorial-thread-refusal:{job_id}:{expected_code}".encode()).hexdigest()
+    )
+    assert context_builder.resolve_calls == (
+        0 if not external_llm_allowed or effective_tlp is TLP.RED else 1
+    )

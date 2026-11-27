@@ -29,6 +29,7 @@ from cti_app.application.editorial_workspace.registry import (
     revision_target_path,
     table_insertion_preparation_ready,
 )
+from cti_app.application.model_gateway import ModelAttachment
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.production_editorial_enrichment import (
@@ -41,7 +42,9 @@ from cti_app.application.production_synthesis import (
     canonical_extraction_hash,
     synthesis_access_policy_hash,
 )
+from cti_app.application.source_figure_inventory import MAX_SOURCE_FIGURE_BYTES
 from cti_app.domain.classification import TLP
+from cti_app.domain.collection import CollectionState
 from cti_app.domain.editorial_thread import (
     EditorialBindingState,
     EditorialThread,
@@ -60,6 +63,7 @@ from cti_app.domain.production import (
 from cti_app.domain.production_editorial_enrichment import (
     MAX_BAR_CHART_POINTS,
     EditorialEnrichmentElementKind,
+    SourceFigureInclusionStatus,
     editorial_enrichment_from_json,
 )
 from cti_app.domain.production_editorial_revision import TargetedEditorialRevisionOperation
@@ -78,6 +82,8 @@ from cti_app.domain.production_synthesis import (
     extraction_evidence_refs_v1,
     production_synthesis_from_json,
 )
+
+_EDITORIAL_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 
 class EditorialWorkspaceBlock(TypedDict, total=False):
@@ -126,6 +132,7 @@ class _EditorialDiscussionContextBase:
     admitted_evidence: tuple[dict[str, object], ...]
     access_policy: SynthesisAccessPolicyV1
     current_subject_tlp: TLP
+    subject_tlp_tightened: bool
     proposal_snapshot_id: UUID | None
     proposal_target_path: str | None
     proposal_operations: tuple[str, ...]
@@ -196,7 +203,12 @@ class EditorialDiscussionContextBuilder:
                     prior_text,
                 )
             )
-        context = self._compose_context(context_base, instruction, tuple(history))
+        context = self._compose_context(
+            context_base,
+            instruction,
+            tuple(history),
+            include_image=request.include_image,
+        )
         return PreparedEditorialDiscussion(
             record=record,
             send_event=send_event,
@@ -247,6 +259,159 @@ class EditorialDiscussionContextBuilder:
             include_manual_source_figure=True,
         )
         return self._compose_context(base, "", ())
+
+    async def resolve_image_attachment(
+        self, prepared: PreparedEditorialDiscussion
+    ) -> ModelAttachment:
+        """Recheck disclosure policy and read the target figure's pinned bytes."""
+        context = prepared.context
+        pinned = context.proposal_enrichment_context
+        if (
+            not prepared.include_image
+            or not context.include_image
+            or prepared.objective is not EditorialDiscussionObjective.PROPOSAL
+            or not prepared.external_llm_allowed
+            or context.effective_tlp is TLP.RED
+            or pinned is None
+            or pinned.get("mode") != "element"
+            or pinned.get("element_kind") != EditorialEnrichmentElementKind.FIGURE.value
+            or "update_visual_caption" not in context.proposal_operations
+        ):
+            if not prepared.external_llm_allowed or context.effective_tlp is TLP.RED:
+                raise EditorialThreadApplicationError("external_llm_blocked")
+            raise EditorialThreadApplicationError("editorial_image_unavailable")
+
+        try:
+            current = await self._load_base(prepared.record.thread, require_external_llm=True)
+        except EditorialThreadApplicationError:
+            raise
+        except Exception:
+            raise EditorialThreadApplicationError("editorial_image_unavailable") from None
+        fresh = current.proposal_enrichment_context
+        identity_fields = (
+            "element_key",
+            "base_artifact_id",
+            "base_artifact_version",
+            "base_input_hash",
+            "base_canonical_sha256",
+            "production_run_id",
+            "subject_id",
+            "production_input_hash",
+        )
+        if (
+            not current.access_policy.external_llm_allowed
+            or current.access_policy.effective_tlp is TLP.RED
+            or current.subject_tlp_tightened
+            or fresh is None
+            or fresh.get("element_kind") != EditorialEnrichmentElementKind.FIGURE.value
+            or any(fresh.get(field) != pinned.get(field) for field in identity_fields)
+        ):
+            if (
+                not current.access_policy.external_llm_allowed
+                or current.access_policy.effective_tlp is TLP.RED
+                or current.subject_tlp_tightened
+            ):
+                raise EditorialThreadApplicationError("external_llm_blocked")
+            raise EditorialThreadApplicationError("editorial_image_unavailable")
+
+        try:
+            content = fresh.get("base_content")
+            entry = fresh.get("entry")
+            if not isinstance(content, Mapping) or not hasattr(entry, "structural_pointer"):
+                raise ValueError("pinned_figure_context_invalid")
+            enrichment = editorial_enrichment_from_json(dict(content))
+            origin = prepared.record.thread.origin
+            if (
+                enrichment.subject_id != origin.subject_id
+                or enrichment.production_input_hash != fresh.get("production_input_hash")
+                or fresh.get("production_run_id") != origin.production_run_id
+            ):
+                raise ValueError("pinned_figure_lineage_invalid")
+            element = read_pointer(content, entry.structural_pointer)
+            element_key = fresh.get("element_key")
+            if (
+                not isinstance(element, Mapping)
+                or element.get("key") != element_key
+                or not isinstance(element_key, str)
+            ):
+                raise ValueError("pinned_figure_element_invalid")
+            figures = [item for item in enrichment.source_figures if item.key == element_key]
+            if len(figures) != 1:
+                raise ValueError("pinned_figure_element_missing")
+            figure = figures[0]
+            resolved = figure.resolved_figure
+            if (
+                figure.inclusion_status is not SourceFigureInclusionStatus.INCLUDED
+                or resolved is None
+                or resolved.source_document_id != figure.source_document_id
+                or resolved.mime_type not in _EDITORIAL_IMAGE_MIME_TYPES
+                or resolved.blob_id is None
+                or resolved.sha256 is None
+                or resolved.byte_size is None
+                or not 0 < resolved.byte_size <= MAX_SOURCE_FIGURE_BYTES
+            ):
+                raise ValueError("pinned_figure_asset_invalid")
+            async with self._uow_factory() as uow:
+                subject = await uow.subjects.get(origin.subject_id)
+                run = await uow.production_runs.get_current_for_subject(origin.subject_id)
+                source_document = await uow.source_documents.get(resolved.source_document_id)
+                if (
+                    subject is None
+                    or subject.id != origin.subject_id
+                    or run is None
+                    or run.id != origin.production_run_id
+                    or source_document is None
+                    or source_document.id != resolved.source_document_id
+                    or source_document.subject_id != origin.subject_id
+                ):
+                    raise ValueError("pinned_figure_scope_invalid")
+                if source_document.source_collection_id is not None:
+                    collection = await uow.source_collections.get(
+                        source_document.source_collection_id
+                    )
+                    if (
+                        collection is None
+                        or collection.subject_id != origin.subject_id
+                        or collection.state
+                        not in {
+                            CollectionState.ARCHIVED,
+                            CollectionState.EXTRACTED,
+                            CollectionState.COMPLETED,
+                        }
+                        or (
+                            collection.source_document_id is not None
+                            and collection.source_document_id != source_document.id
+                        )
+                    ):
+                        raise ValueError("pinned_figure_collection_invalid")
+                blob = await uow.blobs.get(resolved.blob_id)
+                if (
+                    blob is None
+                    or blob.descriptor.sha256 != resolved.sha256
+                    or blob.descriptor.size != resolved.byte_size
+                    or blob.descriptor.mime_type != resolved.mime_type
+                    or blob.descriptor.size > MAX_SOURCE_FIGURE_BYTES
+                ):
+                    raise ValueError("pinned_figure_blob_invalid")
+            image_bytes = await self._artifact_store.read_bytes(
+                resolved.blob_id, max_bytes=MAX_SOURCE_FIGURE_BYTES
+            )
+            if (
+                len(image_bytes) != resolved.byte_size
+                or hashlib.sha256(image_bytes).hexdigest() != resolved.sha256
+            ):
+                raise ValueError("pinned_figure_bytes_invalid")
+            return ModelAttachment(
+                element_key=element_key,
+                mime_type=resolved.mime_type,
+                byte_length=len(image_bytes),
+                sha256=resolved.sha256,
+                content=image_bytes,
+            )
+        except EditorialThreadApplicationError:
+            raise
+        except Exception:
+            raise EditorialThreadApplicationError("editorial_image_unavailable") from None
 
     async def _load_base(
         self,
@@ -671,6 +836,7 @@ class EditorialDiscussionContextBuilder:
             admitted_evidence=tuple(entry["payload"] for entry in admitted),
             access_policy=access_policy,
             current_subject_tlp=current_subject.tlp,
+            subject_tlp_tightened=subject_tlp_tightened,
             proposal_snapshot_id=proposal_snapshot_id,
             proposal_target_path=proposal_target_path,
             proposal_operations=proposal_operations,
@@ -689,6 +855,8 @@ class EditorialDiscussionContextBuilder:
         base: _EditorialDiscussionContextBase,
         instruction: str,
         history: tuple[EditorialDiscussionHistoryEntry, ...],
+        *,
+        include_image: bool = False,
     ) -> EditorialDiscussionContext:
         section_title = base.section_title
         target_text = base.block_text
@@ -752,6 +920,8 @@ class EditorialDiscussionContextBuilder:
                 else None
             ),
         }
+        if include_image:
+            context_identity["include_image"] = True
         context_sha256 = hashlib.sha256(
             json.dumps(
                 context_identity,
@@ -781,6 +951,8 @@ class EditorialDiscussionContextBuilder:
             proposal_base_sha256=base.proposal_base_sha256,
             paragraph_evidence_context=base.paragraph_evidence_context,
             proposal_enrichment_context=base.proposal_enrichment_context,
+            include_image=include_image,
+            subject_tlp_tightened=base.subject_tlp_tightened,
         )
 
     async def _read_event_request(
@@ -895,12 +1067,31 @@ async def _element_proposal_context(
         if not isinstance(enrichment_payload, dict):
             raise ValueError("enrichment_payload_invalid")
         base_enrichment = editorial_enrichment_from_json(enrichment_payload)
+        if (
+            base_enrichment.subject_id != record.subject_id
+            or base_enrichment.production_input_hash != production_snapshot.input_hash
+        ):
+            raise ValueError("enrichment_lineage_invalid")
         element_payload = read_pointer(enrichment_payload, resolution.entry.structural_pointer)
         if not isinstance(element_payload, Mapping):
             raise ValueError("element_payload_invalid")
         element_key = element_payload.get("key")
         if not isinstance(element_key, str) or not element_key.strip():
             raise ValueError("element_key_invalid")
+        image_identity: dict[str, object] | None = None
+        if element_kind is EditorialEnrichmentElementKind.FIGURE:
+            matching_figures = [
+                figure for figure in base_enrichment.source_figures if figure.key == element_key
+            ]
+            if len(matching_figures) == 1:
+                resolved_figure = matching_figures[0].resolved_figure
+                if resolved_figure is not None:
+                    image_identity = {
+                        "element_key": element_key,
+                        "mime_type": resolved_figure.mime_type,
+                        "byte_length": resolved_figure.byte_size,
+                        "sha256": resolved_figure.sha256,
+                    }
         evidence_pack = build_editorial_enrichment_evidence_pack(
             production_snapshot,
             extraction,
@@ -948,6 +1139,9 @@ async def _element_proposal_context(
                 "synthesis": synthesis,
                 "figure_catalog": (),
                 "visual_context": visual_context,
+                "subject_id": record.subject_id,
+                "production_input_hash": production_snapshot.input_hash,
+                "image_identity": image_identity,
             },
             admitted,
         )
