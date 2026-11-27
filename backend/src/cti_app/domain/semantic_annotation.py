@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 
@@ -245,12 +245,16 @@ class TextStyleOverrideV1:
 class SemanticTextSpanV1:
     role: SemanticRole
     text: str
+    # Projection-only metadata. The canonical serializer intentionally omits it.
+    forced: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.role, SemanticRole):
             raise ValueError("Semantic text span role is invalid")
         if not isinstance(self.text, str) or (not self.text and self.role is not SemanticRole.TEXT):
             raise ValueError("Only unstyled semantic text spans may be empty")
+        if not isinstance(self.forced, bool):
+            raise ValueError("Semantic text span forced marker must be a boolean")
 
 
 @dataclass(frozen=True, slots=True)

@@ -48,6 +48,7 @@ from cti_app.domain.production import (
     ProductionInputSnapshot,
 )
 from cti_app.domain.production_editorial_enrichment import (
+    EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
     ChartKind,
     ChartPointV1,
     ChartSpecV1,
@@ -138,7 +139,11 @@ from cti_app.domain.publication_document import (
     publication_document_v5_to_json,
 )
 from cti_app.domain.publication_render import compute_publication_render_input_hash
-from cti_app.domain.semantic_annotation import SEMANTIC_ANNOTATION_POLICY_VERSION
+from cti_app.domain.semantic_annotation import (
+    SEMANTIC_ANNOTATION_POLICY_VERSION,
+    SemanticRole,
+    TextStyleOverrideV1,
+)
 from tests.editorial_enrichment_support import build_empty_editorial_enrichment
 
 _EXTRA_SOURCE_ID = UUID(int=20)
@@ -1565,6 +1570,46 @@ def test_publication_v5_applies_deterministic_extraction_roles_without_proposals
     assert "".join(span.text for span in lead_spans) == document.lead[0].text
     assert any(span.text == "Example actor" and span.role.value == "actor" for span in lead_spans)
     assert any(span.text == "example.net" and span.role.value == "technical" for span in lead_spans)
+
+
+def test_publication_v5_projects_editorial_text_style_overrides() -> None:
+    snapshot, references, extraction, synthesis = _canonical_inputs()
+    lead = SynthesisParagraphV1(
+        "Example actor used example.net.",
+        extraction_evidence_refs_v1(extraction),
+    )
+    synthesis = replace(synthesis, lead=(lead,))
+    enrichment = replace(
+        build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis),
+        schema_version=12,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
+        text_style_overrides=(
+            TextStyleOverrideV1("lead:0001", "Example actor", 0, SemanticRole.MALWARE),
+        ),
+    )
+
+    document = build_publication_document_v5(
+        snapshot=snapshot,
+        references=references,
+        extraction=extraction,
+        synthesis=synthesis,
+        editorial_enrichment=enrichment,
+    )
+    lead_spans = next(
+        paragraph.spans
+        for paragraph in document.semantic_text.paragraphs
+        if paragraph.anchor == "lead:0001"
+    )
+
+    assert any(
+        span.text == "Example actor" and span.role is SemanticRole.MALWARE and span.forced
+        for span in lead_spans
+    )
+    assert "".join(span.text for span in lead_spans) == lead.text
+    serialized_spans = publication_document_v5_to_json(document)["rich_text"]["paragraphs"]
+    assert all(
+        "forced" not in span for paragraph in serialized_spans for span in paragraph["spans"]
+    )
 
 
 def test_publication_v5_propagates_a_port_literal_to_every_exact_occurrence() -> None:

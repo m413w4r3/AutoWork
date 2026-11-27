@@ -641,6 +641,7 @@ class EditorialWorkspaceSemanticSpan(BaseModel):
 
     role: SemanticRole
     text: str
+    forced: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class EditorialWorkspaceBlock(BaseModel):

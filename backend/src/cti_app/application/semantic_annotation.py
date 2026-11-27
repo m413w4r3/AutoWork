@@ -29,7 +29,9 @@ from cti_app.domain.semantic_annotation import (
     SemanticParagraphV1,
     SemanticRole,
     SemanticTextSpanV1,
+    TextStyleOverrideV1,
     exact_word_occurrences,
+    term_occurrence_spans,
 )
 
 SEMANTIC_ANNOTATOR_VERSION = "2-document-lexicon-technical-literals"
@@ -440,6 +442,7 @@ class SemanticAnnotator:
         *,
         entities: Sequence[tuple[SemanticRole, str]],
         proposals: Sequence[SemanticAnnotationProposalV1] = (),
+        text_style_overrides: Sequence[TextStyleOverrideV1] = (),
     ) -> tuple[SemanticParagraphV1, ...]:
         """Annotate paragraphs, then propagate every discovered exact term document-wide."""
         paragraph_inputs = tuple(paragraphs)
@@ -468,6 +471,7 @@ class SemanticAnnotator:
                 entities=entities,
                 proposals=proposals,
                 propagated_terms=propagated_terms,
+                text_style_overrides=text_style_overrides,
             )
             for anchor, text in paragraph_inputs
         )
@@ -480,8 +484,14 @@ class SemanticAnnotator:
         entities: Sequence[tuple[SemanticRole, str]],
         proposals: Sequence[SemanticAnnotationProposalV1] = (),
         propagated_terms: Sequence[tuple[SemanticRole, str]] = (),
+        text_style_overrides: Sequence[TextStyleOverrideV1] = (),
     ) -> SemanticParagraphV1:
-        """Build full-coverage spans without changing any source character."""
+        """Build full-coverage spans without changing any source character.
+
+        Overrides apply after all automatic and propagated candidates. They replace
+        only their targeted interval; automatic candidates keep their roles on any
+        fragments outside that interval.
+        """
         candidates: list[_RoleCandidate] = []
         for match in _CITATION.finditer(text):
             candidates.append(_RoleCandidate(match.start(), match.end(), SemanticRole.SOURCE))
@@ -538,15 +548,88 @@ class SemanticAnnotator:
             selected.append(candidate)
         selected.sort(key=lambda item: item.start)
 
+        override_segments = _resolved_override_segments(
+            anchor=anchor,
+            text=text,
+            overrides=text_style_overrides,
+        )
+        partition: list[tuple[int, int, SemanticRole, bool]] = []
+        for candidate in selected:
+            fragments = [(candidate.start, candidate.end)]
+            for override_start, override_end, _role in override_segments:
+                fragments = _subtract_interval(fragments, (override_start, override_end))
+            partition.extend(
+                (start, end, candidate.role, False) for start, end in fragments if start < end
+            )
+        partition.extend((start, end, role, True) for start, end, role in override_segments)
+        partition.sort(key=lambda item: (item[0], item[1], not item[3], item[2].value))
+
         spans: list[SemanticTextSpanV1] = []
         cursor = 0
-        for candidate in selected:
-            if cursor < candidate.start:
-                spans.append(SemanticTextSpanV1(SemanticRole.TEXT, text[cursor : candidate.start]))
-            spans.append(SemanticTextSpanV1(candidate.role, text[candidate.start : candidate.end]))
-            cursor = candidate.end
+        for start, end, role, forced in partition:
+            if cursor < start:
+                spans.append(SemanticTextSpanV1(SemanticRole.TEXT, text[cursor:start]))
+            spans.append(SemanticTextSpanV1(role, text[start:end], forced=forced))
+            cursor = end
         if cursor < len(text):
             spans.append(SemanticTextSpanV1(SemanticRole.TEXT, text[cursor:]))
         if not spans:
             spans.append(SemanticTextSpanV1(SemanticRole.TEXT, text))
         return SemanticParagraphV1(anchor=anchor, spans=tuple(spans))
+
+
+def _resolved_override_segments(
+    *,
+    anchor: str,
+    text: str,
+    overrides: Sequence[TextStyleOverrideV1],
+) -> list[tuple[int, int, SemanticRole]]:
+    """Resolve exact targets; earlier deterministic overrides own any overlap."""
+    targets: list[tuple[int, int, TextStyleOverrideV1]] = []
+    for override in overrides:
+        if override.paragraph_anchor != anchor:
+            continue
+        occurrences = term_occurrence_spans(text, override.term)
+        if override.occurrence_index >= len(occurrences):
+            continue
+        start, end = occurrences[override.occurrence_index]
+        targets.append((start, end, override))
+
+    # Distinct terms can target overlapping text. Keep this projection deterministic:
+    # earlier start wins, then the longer exact target, then lexical override identity.
+    targets.sort(
+        key=lambda item: (
+            item[0],
+            -(item[1] - item[0]),
+            item[2].term,
+            item[2].occurrence_index,
+            "" if item[2].role is None else item[2].role.value,
+        )
+    )
+    resolved: list[tuple[int, int, SemanticRole]] = []
+    for start, end, override in targets:
+        fragments = [(start, end)]
+        for occupied_start, occupied_end, _role in resolved:
+            fragments = _subtract_interval(fragments, (occupied_start, occupied_end))
+        role = SemanticRole.TEXT if override.role is None else override.role
+        resolved.extend(
+            (fragment_start, fragment_end, role) for fragment_start, fragment_end in fragments
+        )
+    return sorted(resolved, key=lambda item: (item[0], item[1], item[2].value))
+
+
+def _subtract_interval(
+    fragments: Sequence[tuple[int, int]], blocked: tuple[int, int]
+) -> list[tuple[int, int]]:
+    """Return the parts of ranges not covered by one interval."""
+    blocked_start, blocked_end = blocked
+    remaining: list[tuple[int, int]] = []
+    for start, end in fragments:
+        if start >= blocked_end or end <= blocked_start:
+            remaining.append((start, end))
+            continue
+        if start < blocked_start:
+            remaining.append((start, blocked_start))
+        if end > blocked_end:
+            remaining.append((blocked_end, end))
+    return remaining
