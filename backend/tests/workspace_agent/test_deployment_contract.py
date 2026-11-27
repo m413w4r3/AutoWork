@@ -20,6 +20,7 @@ COMPOSE_PATH = REPOSITORY_ROOT / "compose.yaml"
 UNIT_PATH = REPOSITORY_ROOT / "infra" / "systemd" / "autowork-workspace-agent.service"
 INSTALL_SCRIPT = REPOSITORY_ROOT / "scripts" / "install-workspace-agent.sh"
 DEV_SCRIPT = REPOSITORY_ROOT / "scripts" / "workspace-agent-dev.sh"
+HOST_AGENT_SCRIPT = REPOSITORY_ROOT / "scripts" / "host-agent.sh"
 ENV_EXAMPLE_PATH = REPOSITORY_ROOT / ".env.example"
 
 SOCKET_MOUNT = "${AUTOWORK_WORKSPACE_SOCKET_DIR:-./var/run/workspace-agent}:/run/workspace-agent:ro"
@@ -27,7 +28,10 @@ SOCKET_MOUNT_TARGET = "/run/workspace-agent"
 BACKEND_ENVIRONMENT = {
     "WORKSPACE_AGENT_SOCKET": "/run/workspace-agent/workspace-agent.sock",
     "WORKSPACE_AGENT_TOKEN_FILE": "/run/workspace-agent/auth-token",
+    "M24_AGENT_SESSION_KEY": "${M24_AGENT_SESSION_KEY:-}",
+    "AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY": "${AGENT_SESSIONS_ALLOW_LOCAL_IDENTITY:-false}",
 }
+SHELL_SCRIPTS = (INSTALL_SCRIPT, DEV_SCRIPT, HOST_AGENT_SCRIPT)
 REQUIRED_UNIT_LINES = frozenset(
     {
         "Type=simple",
@@ -189,7 +193,7 @@ def test_dev_script_runs_the_module_on_the_dev_socket_directory() -> None:
 
 
 def test_shell_scripts_are_executable_and_syntactically_valid() -> None:
-    for script in (INSTALL_SCRIPT, DEV_SCRIPT):
+    for script in SHELL_SCRIPTS:
         assert script.is_file(), script
         assert os.access(script, os.X_OK), f"{script} is not executable"
 
@@ -208,7 +212,7 @@ def test_shell_scripts_are_shellcheck_clean_when_available() -> None:
     if shellcheck is None:
         return
 
-    for script in (INSTALL_SCRIPT, DEV_SCRIPT):
+    for script in SHELL_SCRIPTS:
         result = subprocess.run(
             [shellcheck, "-x", str(script)],
             capture_output=True,
