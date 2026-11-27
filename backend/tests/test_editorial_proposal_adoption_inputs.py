@@ -1140,3 +1140,39 @@ async def test_manual_override_spans_reach_adoption_synthesis_revision_engine(
     assert paragraph.text == claim_text
     assert paragraph.evidence_refs == (evidence_ref,)
     assert revised_payload["sections"][0]["paragraphs"][0]["text"] == claim_text
+
+
+def test_insert_paragraph_pointer_shift_moves_only_later_paragraphs() -> None:
+    from uuid import uuid4
+
+    from cti_app.application.editorial_proposal_adoption_inputs import (
+        _insert_paragraph_pointer_shift,
+    )
+    from cti_app.domain.editorial_workspace import EditorialSourceStage, bootstrap_block_registry
+
+    def payload(paragraphs: list[str]) -> dict[str, object]:
+        return {
+            "title": "T",
+            "lead": [{"text": "L", "evidence_refs": []}],
+            "sections": [
+                {
+                    "kind": "narrative",
+                    "heading": "H",
+                    "paragraphs": [{"text": text, "evidence_refs": []} for text in paragraphs],
+                }
+            ],
+        }
+
+    base = payload(["a", "b", "c"])
+    registry = bootstrap_block_registry(
+        artifact_id=uuid4(),
+        canonical_sha256="0" * 64,
+        source_stage=EditorialSourceStage.SYNTHESIS,
+        canonical_content=base,
+    )
+    shift = _insert_paragraph_pointer_shift(registry, base, payload(["a", "NEW", "b", "c"]))
+    assert shift == {
+        "/sections/0/paragraphs/1": "/sections/0/paragraphs/2",
+        "/sections/0/paragraphs/2": "/sections/0/paragraphs/3",
+    }
+    assert _insert_paragraph_pointer_shift(registry, base, payload(["a", "b", "c", "NEW"])) == {}

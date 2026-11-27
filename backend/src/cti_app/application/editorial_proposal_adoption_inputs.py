@@ -101,7 +101,9 @@ from cti_app.domain.editorial_proposal import (
     HumanOverrideAudit,
 )
 from cti_app.domain.editorial_workspace import (
+    BlockRegistryEntry,
     EditorialBlockKind,
+    EditorialRegistryConflictError,
     EditorialSourceStage,
     bootstrap_block_registry,
     canonical_content_sha256,
@@ -404,6 +406,63 @@ def _proposal_evidence_texts(
         for entry in entries
         if isinstance(entry.get("handle"), str) and entry["handle"] in handles
     )
+
+
+def _insert_paragraph_pointer_shift(
+    base_entries: Sequence[BlockRegistryEntry],
+    base_payload: Mapping[str, Any],
+    candidate_payload: Mapping[str, Any],
+) -> dict[str, str]:
+    """Map base paragraph pointers displaced by one inserted paragraph to their new pointers.
+
+    Identity is never guessed: a container qualifies only when the candidate holds exactly
+    one more paragraph and every paragraph at or after the insertion index is byte-identical
+    (canonical hash) to its predecessor one slot earlier.
+    """
+    containers: dict[str, dict[int, str]] = {}
+    for entry in base_entries:
+        if entry.kind not in {
+            EditorialBlockKind.PARAGRAPH,
+            EditorialBlockKind.LEAD_PARAGRAPH,
+        }:
+            continue
+        prefix, _, raw_index = entry.structural_pointer.rpartition("/")
+        if not raw_index.isdigit():
+            continue
+        containers.setdefault(prefix, {})[int(raw_index)] = entry.structural_pointer
+
+    shift: dict[str, str] = {}
+    for prefix, indexed in containers.items():
+        try:
+            base_list = read_pointer(base_payload, prefix)
+            candidate_list = read_pointer(candidate_payload, prefix)
+        except (EditorialRegistryConflictError, IndexError, KeyError, TypeError, ValueError):
+            continue
+        if (
+            not isinstance(base_list, list)
+            or not isinstance(candidate_list, list)
+            or len(candidate_list) != len(base_list) + 1
+        ):
+            continue
+        base_hashes = [canonical_content_sha256(item) for item in base_list]
+        candidate_hashes = [canonical_content_sha256(item) for item in candidate_list]
+        insertion_index = next(
+            (
+                index
+                for index in range(len(base_hashes))
+                if candidate_hashes[index] != base_hashes[index]
+            ),
+            len(base_hashes),
+        )
+        if any(
+            candidate_hashes[index + 1] != base_hashes[index]
+            for index in range(insertion_index, len(base_hashes))
+        ):
+            raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
+        for index, pointer in indexed.items():
+            if index >= insertion_index:
+                shift[pointer] = f"{prefix}/{index + 1}"
+    return shift
 
 
 class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs):
@@ -1939,10 +1998,19 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 # pinned pointers or the transition is deliberately refused below.
                 replace_prefix = None
 
+        pointer_shift: dict[str, str] = {}
+        if operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH:
+            pointer_shift = _insert_paragraph_pointer_shift(
+                base_entries, base_payload, candidate_payload
+            )
+
         lineage: list[Mapping[str, object]] = []
         claimed: set[str] = set()
         for entry in base_entries:
-            candidate_entry = by_pointer.get(entry.structural_pointer)
+            candidate_pointer = pointer_shift.get(
+                entry.structural_pointer, entry.structural_pointer
+            )
+            candidate_entry = by_pointer.get(candidate_pointer)
             in_replaced_scope = bool(
                 replace_prefix and entry.structural_pointer.startswith(replace_prefix)
             )
@@ -1964,18 +2032,21 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             if candidate_entry.kind is not entry.kind:
                 raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
             old_value = read_pointer(base_payload, entry.structural_pointer)
-            new_value = read_pointer(candidate_payload, entry.structural_pointer)
+            new_value = read_pointer(candidate_payload, candidate_pointer)
             changed = canonical_content_sha256(old_value) != canonical_content_sha256(new_value)
-            if changed and entry.block_id != target_block_id:
+            if changed and (
+                entry.block_id != target_block_id
+                or operation is TargetedEditorialRevisionOperation.INSERT_PARAGRAPH
+            ):
                 raise EditorialProposalAdoptionError("proposal_registry_lineage_unavailable")
             lineage.append(
                 {
                     "block_id": str(entry.block_id),
                     "transition": "rewrite" if changed else "move",
-                    "pointer": entry.structural_pointer,
+                    "pointer": candidate_pointer,
                 }
             )
-            claimed.add(entry.structural_pointer)
+            claimed.add(candidate_pointer)
         for entry in candidates:
             if entry.structural_pointer not in claimed:
                 lineage.append({"transition": "insert", "pointer": entry.structural_pointer})

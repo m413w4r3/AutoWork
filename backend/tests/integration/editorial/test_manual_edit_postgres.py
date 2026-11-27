@@ -330,7 +330,11 @@ async def test_manual_edit_rewrites_one_paragraph_of_a_multi_paragraph_section(
         paragraphs = [block for block in snapshot["blocks"] if block["kind"] == "paragraph"]
         assert [block["position"] for block in paragraphs] == [0, 1, 2]
         target = paragraphs[1]
-        assert target["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph"]
+        assert target["allowed_operations"] == [
+            "rewrite_paragraph",
+            "delete_paragraph",
+            "insert_paragraph",
+        ]
         response = await client.post(
             _manual_path(seeded.subject.id, UUID(target["block_id"])),
             headers={"Idempotency-Key": f"manual-{uuid4().hex}"},
@@ -411,7 +415,12 @@ async def test_manual_insert_paragraph_route_adopts_history_and_advances_registr
         assert "insert_paragraph" in target["allowed_operations"]
         assert target["evidence_refs"]
         original_occurrence_ids = {block["block_id"] for block in snapshot["blocks"]}
-        selected_refs = [target["evidence_refs"][0]]
+        selected_refs = [
+            {
+                key: target["evidence_refs"][0][key]
+                for key in ("source_document_id", "kind", "evidence_key")
+            }
+        ]
         response = await client.post(
             _manual_insert_path(seeded.subject.id, UUID(target["block_id"])),
             headers={"Idempotency-Key": f"manual-insert-{uuid4().hex}"},
@@ -433,7 +442,10 @@ async def test_manual_insert_paragraph_route_adopts_history_and_advances_registr
         ]
         inserted = next(block for block in refreshed_paragraphs if block["text"] == inserted_text)
         assert inserted["position"] == 2
-        assert inserted["evidence_refs"] == selected_refs
+        assert [
+            {key: reference[key] for key in ("source_document_id", "kind", "evidence_key")}
+            for reference in inserted["evidence_refs"]
+        ] == selected_refs
         assert original_occurrence_ids <= {block["block_id"] for block in refreshed["blocks"]}
 
         history = await client.get(
