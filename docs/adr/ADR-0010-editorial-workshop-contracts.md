@@ -30,7 +30,7 @@ Le placement ajouté est `after_paragraph` avec `anchor_block_id` obligatoire, r
 
 ### D6 — Persistance additive
 
-Toute persistance suit la tête Alembic courante, `0018_editorial_enrichment_element_operations` (D6 amendée par M23 ; voir A2 et les Conséquences). Les migrations 0011–0018 sont additives ; `0001_baseline`, les blobs historiques et leurs hashes restent intacts. Prévalider les objets préexistants ; état partiel ou non conforme : échec avant DDL. Protéger le downgrade selon ADR-0007.
+À l’acceptation de cet ADR, toute persistance suit la tête Alembic `0018_editorial_enrichment_element_operations` (D6 amendée par M23 ; voir A2 et les Conséquences). Les migrations 0011–0018 sont additives ; `0001_baseline`, les blobs historiques et leurs hashes restent intacts. Prévalider les objets préexistants ; état partiel ou non conforme : échec avant DDL. Protéger le downgrade selon ADR-0007.
 
 ### D7 — Résolutions M0
 
@@ -85,7 +85,9 @@ La validation et l’application passent par une seule fonction, `plan_visual_re
 
 Le schéma d’enrichissement V11 ajoute un `group_order` entier optionnel par élément (politique `editorial-enrichment-v15-element-order`). Il n’est écrit que si un ordre explicite existe : une réorganisation, ou une création/déplacement dans un groupe déjà ordonné. Seuls les groupes `after_paragraph` sont réorganisables ; une réorganisation normalise le groupe en `0..n-1`, un déplacement efface le `group_order` de l’élément déplacé et un retrait conserve les positions et ordres des autres membres.
 
-La migration `0018_editorial_enrichment_element_operations` est la tête Alembic courante. Elle ne fait qu’étendre le CHECK `ck_editorial_proposals_operation` avec `update_visual_caption`, `move_enrichment_element` et `reorder_enrichment_elements` ; elle prévalide l’état ancien/nouveau, refuse le downgrade tant que des lignes utilisent les nouvelles opérations et laisse `0001_baseline` intacte.
+La migration `0018_editorial_enrichment_element_operations` a étendu le CHECK `ck_editorial_proposals_operation` avec `update_visual_caption`, `move_enrichment_element` et `reorder_enrichment_elements` ; elle prévalide l’état ancien/nouveau, refuse le downgrade tant que des lignes utilisent les nouvelles opérations et laisse `0001_baseline` intacte.
+
+**Amendement F33 — correction de mise en forme :** la révision additive `0030_editorial_text_style_operation`, après la chaîne jusqu’à `0029_note_anchor_identity`, ajoute l’opération manuelle `set_text_style` au même CHECK avec le même préflight et le même garde de downgrade. Elle vise une occurrence littérale dans un paragraphe synthesis, persiste le rôle sémantique comme override d’enrichissement V12, et utilise le libellé d’historique « Correction de mise en forme ». Elle n’appelle aucun modèle et ne modifie ni le texte synthesis ni ses références de preuve.
 
 ### A3 — Sémantique de remplacement et de retrait
 

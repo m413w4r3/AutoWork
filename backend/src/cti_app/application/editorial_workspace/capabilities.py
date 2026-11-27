@@ -28,7 +28,7 @@ INSERTION_OPERATIONS: frozenset[str] = frozenset(
 # list. Never guess the operation from the block kind: a lead paragraph is
 # rewritten through ``rewrite_paragraph``, not the whole-chapeau ``rewrite_lead``.
 MANUAL_TEXT_OPERATIONS: frozenset[str] = frozenset(
-    {"rewrite_title", "rewrite_lead", "rewrite_paragraph"}
+    {"rewrite_title", "rewrite_lead", "rewrite_paragraph", "set_text_style"}
 )
 
 _INSERTION_ANCHOR_KINDS = frozenset({"paragraph", "lead_paragraph"})

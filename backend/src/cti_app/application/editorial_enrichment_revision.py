@@ -126,6 +126,13 @@ def targeted_action(
 
 def validate_targeted_request(request: TargetedEditorialRevisionRequest) -> None:
     target = request.target
+    if request.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
+        if target.kind not in {
+            TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+            TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+        }:
+            raise ValueError("targeted_text_style_target_invalid")
+        return
     if target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER:
         if request.operation is not (
             TargetedEditorialRevisionOperation.REORDER_ENRICHMENT_ELEMENTS

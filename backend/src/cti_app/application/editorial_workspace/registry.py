@@ -544,6 +544,11 @@ def allowed_operations(
             for operation in operations
             if operation != TargetedEditorialRevisionOperation.INSERT_PARAGRAPH.value
         )
+        if (
+            TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH.value in operations
+            and TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value not in operations
+        ):
+            operations = (*operations, TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value)
     if allow_manual_paragraph_insertion and entry.kind in {
         EditorialBlockKind.LEAD_PARAGRAPH,
         EditorialBlockKind.PARAGRAPH,
@@ -673,6 +678,30 @@ def resolve_workspace_target(
             operation,
             target,
             canonical_content_sha256(target.to_json()),
+        )
+    if typed_operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
+        if entry.kind not in {
+            EditorialBlockKind.LEAD_PARAGRAPH,
+            EditorialBlockKind.PARAGRAPH,
+        }:
+            raise EditorialBlockMissingError("editorial_block_missing")
+        try:
+            resolved = resolve_canonical_target(
+                canonical_content,
+                target,
+                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+            )
+        except ValueError as exc:
+            if "ambiguous" in str(exc):
+                raise EditorialIdentityAmbiguousError("editorial_identity_ambiguous") from exc
+            raise EditorialBlockMissingError("editorial_block_missing") from exc
+        return ResolvedWorkspaceTarget(
+            entry.block_id,
+            revision_target_path(entry),
+            resolved.before_hash,
+            operation,
+            target,
+            legacy_target_id,
         )
     if operation not in operations:
         if paragraph_enrichment_element_kind is not None and entry.kind in {

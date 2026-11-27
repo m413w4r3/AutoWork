@@ -22,6 +22,7 @@ from cti_app.domain.production_synthesis import (
     ExtractionEvidenceRefV1,
     evidence_ref_sort_key,
 )
+from cti_app.domain.semantic_annotation import TEXT_STYLE_OVERRIDE_ROLES, SemanticRole
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -230,6 +231,14 @@ class EditorialProposalError(ValueError):
     code = "proposal_patch_invalid"
 
 
+class EditorialTextStylePatchError(EditorialProposalError):
+    """A manual text style request failed its closed field contract."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
 class EditorialProposalConflict(EditorialProposalError):
     code = "proposal_idempotency_conflict"
 
@@ -286,6 +295,41 @@ class ManualInsertParagraphPosition(StrEnum):
     BEFORE = "before"
     AFTER = "after"
     END = "end"
+
+
+@dataclass(frozen=True, slots=True)
+class ManualSetTextStylePatch:
+    """A style choice for one exact occurrence in a synthesis paragraph."""
+
+    term: str
+    occurrence_index: int = 0
+    role: SemanticRole | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.term, str)
+            or not self.term.strip()
+            or len(self.term) > 200
+            or any(ord(character) < 32 or ord(character) == 127 for character in self.term)
+        ):
+            raise EditorialTextStylePatchError("editorial_text_style_term_missing")
+        if type(self.occurrence_index) is not int or self.occurrence_index < 0:
+            raise EditorialTextStylePatchError("editorial_text_style_occurrence_invalid")
+        if self.role is not None and (
+            not isinstance(self.role, SemanticRole) or self.role not in TEXT_STYLE_OVERRIDE_ROLES
+        ):
+            raise EditorialTextStylePatchError("editorial_text_style_role_forbidden")
+
+    @property
+    def operation(self) -> TargetedEditorialRevisionOperation:
+        return TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+
+    def to_json(self) -> dict[str, str | int | None]:
+        return {
+            "term": self.term,
+            "occurrence_index": self.occurrence_index,
+            "role": self.role.value if self.role is not None else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +458,7 @@ class ManualPatch:
 
     typed_patch: (
         ManualTextPatch
+        | ManualSetTextStylePatch
         | ManualInsertParagraphPatch
         | ManualTablePatch
         | ManualBarChartPatch
