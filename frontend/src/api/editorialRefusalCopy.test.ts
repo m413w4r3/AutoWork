@@ -16,6 +16,12 @@ describe("editorialRefusalMessage", () => {
     expect(notEvidenced).toContain("n’est pas étayée");
   });
 
+  it("explains an invalid table shape precisely", () => {
+    expect(editorialRefusalMessage("table_shape_invalid")).toBe(
+      "Le tableau doit comporter au moins 2 lignes de données et chaque ligne doit avoir autant de cellules que d’en-têtes.",
+    );
+  });
+
   it("maps every flagged closed code to precise French copy", () => {
     const codes = [
       "editorial_figure_not_eligible",
