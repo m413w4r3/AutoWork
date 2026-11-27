@@ -30,9 +30,8 @@ from cti_app.domain.production import (
 )
 from cti_app.domain.production_extraction import production_extraction_to_json
 from cti_app.domain.production_synthesis import production_synthesis_to_json
-from tests.integration.editorial.test_editorial_writer_cutover_postgres import (
-    _persist_enrichment_history,
-)
+from cti_app.domain.publication_kind import PublicationKind
+from tests.integration.editorial.acceptance_support import seed_acceptance_workspace
 from tests.integration.editorial.test_proposal_adoption_postgres import _seed
 from tests.test_publication_kind_resolution import _brief_v8_payload
 
@@ -500,31 +499,23 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
     uow_factory: UnitOfWorkFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "get_settings",
-        lambda: Settings(
-            _env_file=None,
-            app_env="development",
-            api_bind_host="127.0.0.1",
-        ),
+    seed = await seed_acceptance_workspace(
+        uow_factory, monkeypatch, publication_kind=PublicationKind.ARTICLE
     )
-    seeded, app, model_gateway = await _ready_for_production_route(uow_factory, article_base=True)
-    _, base_enrichment, _, _ = await _persist_enrichment_history(seeded, uow_factory)
-    monkeypatch.setattr(
-        editorial_workspace_api,
-        "get_settings",
-        lambda: Settings(_env_file=None, editorial_proposal_accept_enabled=True),
+    seeded, app, model_gateway = seed.seeded, seed.app, seed.model_gateway
+    synthesis_before = production_synthesis_to_json(seed.synthesis)
+    seeded_workspace_snapshot = cast(
+        dict[str, Any], await seed.workspace_service.snapshot(seeded.subject.id)
     )
-    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
-    synthesis_before = production_synthesis_to_json(seeded.synthesis)
-    initial_snapshot = None
+    base_enrichment_version = int(seeded_workspace_snapshot["enrichment_version"])
+    initial_snapshot: dict[str, Any] | None = None
     accepted_ids: list[str] = []
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
     ) as client:
         initial_snapshot = await _snapshot(client, seeded.subject.id)
+        assert initial_snapshot["snapshot_id"] == seeded_workspace_snapshot["snapshot_id"]
         target = next(
             block
             for block in initial_snapshot["blocks"]
@@ -547,7 +538,7 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
         assert first.status_code == 200, first.text
         first_result = first.json()
         accepted_ids.append(first_result["id"])
-        assert first_result["artifact_version"] == base_enrichment.version + 1
+        assert first_result["artifact_version"] == base_enrichment_version + 1
 
         # Replaying the same request/key returns the accepted result without a
         # second enrichment version.
@@ -559,6 +550,15 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
         assert replay.status_code == 200, replay.text
         assert replay.json()["id"] == first_result["id"]
         assert replay.json()["artifact_version"] == first_result["artifact_version"]
+
+        actor_snapshot = await _snapshot(client, seeded.subject.id)
+        actor_block = next(
+            block for block in actor_snapshot["blocks"] if block["block_id"] == str(occurrence_id)
+        )
+        assert any(
+            span["role"] == "actor" and span["text"] == term and span.get("forced") is True
+            for span in actor_block["semantic_spans"]
+        )
 
         stale = await client.post(
             style_url,
@@ -616,12 +616,21 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
         accepted_ids.append(second_result["id"])
         assert second_result["artifact_version"] == first_result["artifact_version"] + 1
 
-        third_snapshot = await _snapshot(client, seeded.subject.id)
+        malware_snapshot = await _snapshot(client, seeded.subject.id)
+        malware_block = next(
+            block
+            for block in malware_snapshot["blocks"]
+            if block["block_id"] == str(occurrence_id)
+        )
+        assert any(
+            span["role"] == "malware" and span["text"] == term and span.get("forced") is True
+            for span in malware_block["semantic_spans"]
+        )
         third = await client.post(
             style_url,
             headers={"Idempotency-Key": f"manual-style-remove-{uuid4().hex}"},
             json={
-                "snapshot_id": third_snapshot["snapshot_id"],
+                "snapshot_id": malware_snapshot["snapshot_id"],
                 "term": term,
                 "role": None,
             },
@@ -671,7 +680,8 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
     )
     assert enrichment_versions == [1, 2, 3, 4, 5]
     assert (
-        current_enrichment is not None and current_enrichment.version == base_enrichment.version + 3
+        current_enrichment is not None
+        and current_enrichment.version == base_enrichment_version + 3
     )
     assert current_enrichment.canonical_blob_id is not None
     final_enrichment = await app.state.production_artifact_store.read_json(
@@ -694,6 +704,13 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
     assert current_enrichment.metadata["editorial_adoption"]["actor_id"] == str(
         proposals[-1].actor_id
     )
+    tombstone_block = next(
+        block for block in final_snapshot["blocks"] if block["block_id"] == str(occurrence_id)
+    )
+    assert any(
+        span["role"] == "text" and span["text"] == term and span.get("forced") is True
+        for span in tombstone_block["semantic_spans"]
+    )
     assert current_synthesis is not None
     assert current_synthesis.id == seeded.base_artifact.id
     assert current_synthesis.version == seeded.base_artifact.version
@@ -703,7 +720,13 @@ async def test_manual_text_style_route_versions_enrichment_and_preserves_synthes
     )
     assert synthesis_after == synthesis_before
     assert initial_snapshot is not None
-    assert final_snapshot["blocks"] == initial_snapshot["blocks"]
+    assert [
+        {key: value for key, value in block.items() if key != "semantic_spans"}
+        for block in final_snapshot["blocks"]
+    ] == [
+        {key: value for key, value in block.items() if key != "semantic_spans"}
+        for block in initial_snapshot["blocks"]
+    ]
     assert final_snapshot["synthesis_artifact_id"] == initial_snapshot["synthesis_artifact_id"]
     assert final_snapshot["synthesis_version"] == initial_snapshot["synthesis_version"]
     assert final_snapshot["enrichment_artifact_id"] != initial_snapshot["enrichment_artifact_id"]
