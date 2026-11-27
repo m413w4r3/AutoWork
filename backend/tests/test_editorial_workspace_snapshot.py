@@ -28,6 +28,7 @@ from cti_app.domain.discovery import SourceRole
 from cti_app.domain.editorial_proposal_impact import (
     EditorialProposalImpact,
     EditorialProposalImpactState,
+    editorial_pdf_error_message,
 )
 from cti_app.domain.editorial_workspace import (
     BlockRegistryEntry,
@@ -1229,11 +1230,16 @@ def test_workspace_pin_hash_is_stable_for_same_pins() -> None:
 
 
 @pytest.mark.parametrize(
-    ("render_status", "expected_preview_status", "expected_pdf_status"),
+    ("render_status", "expected_preview_status", "expected_pdf_status", "error_code"),
     [
-        (TypstRenderStatus.SUCCEEDED, "READY", "CURRENT"),
-        (TypstRenderStatus.RUNNING, "GENERATING", "STALE"),
-        (TypstRenderStatus.FAILED, "FAILED", "STALE"),
+        (TypstRenderStatus.SUCCEEDED, "READY", "CURRENT", None),
+        (TypstRenderStatus.RUNNING, "GENERATING", "STALE", None),
+        (
+            TypstRenderStatus.FAILED,
+            "FAILED",
+            "STALE",
+            "publication_render_media_missing",
+        ),
     ],
 )
 def test_workspace_snapshot_reads_publication_render_cycle_without_impact(
@@ -1241,6 +1247,7 @@ def test_workspace_snapshot_reads_publication_render_cycle_without_impact(
     render_status: TypstRenderStatus,
     expected_preview_status: str,
     expected_pdf_status: str,
+    error_code: str | None,
 ) -> None:
     from cti_app.application.editorial_workspace import service as service_module
     from cti_app.domain.publication_kind import PublicationKind
@@ -1256,7 +1263,9 @@ def test_workspace_snapshot_reads_publication_render_cycle_without_impact(
     artifacts.current["publication"] = publication
     artifact_store.write(publication)
     uow = service._uow_factory()
-    uow.publication_render = _publication_render(publication.id, render_status)
+    uow.publication_render = _publication_render(
+        publication.id, render_status, error_code=error_code
+    )
     monkeypatch.setattr(
         service_module,
         "resolve_publication_kind",
@@ -1269,6 +1278,16 @@ def test_workspace_snapshot_reads_publication_render_cycle_without_impact(
         assert snapshot["impact_status"] == "none"
         assert snapshot["preview_status"] == expected_preview_status
         assert snapshot["pdf_status"] == expected_pdf_status
+        if error_code is not None:
+            assert snapshot["pdf_error_code"] == error_code
+            assert snapshot["pdf_error_message"] == editorial_pdf_error_message(error_code)
+            assert "/internal/" not in str(snapshot["pdf_error_message"])
+        (
+            current_snapshot,
+            publication_is_current,
+        ) = await service.snapshot_with_publication_freshness(subject_id)
+        assert current_snapshot["preview_status"] == expected_preview_status
+        assert publication_is_current is True
 
     asyncio.run(exercise())
 
@@ -1293,6 +1312,11 @@ def test_workspace_snapshot_preserves_stale_render_status_without_impact(
         assert snapshot["impact_status"] == "none"
         assert snapshot["preview_status"] == "STALE"
         assert snapshot["pdf_status"] == "STALE"
+        (
+            _current_snapshot,
+            publication_is_current,
+        ) = await service.snapshot_with_publication_freshness(subject_id)
+        assert publication_is_current is False
 
     asyncio.run(exercise())
 
@@ -1462,6 +1486,8 @@ def _make_artifact(
 def _publication_render(
     publication_artifact_id: UUID,
     status: TypstRenderStatus,
+    *,
+    error_code: str | None = None,
 ) -> PublicationRender:
     succeeded = status is TypstRenderStatus.SUCCEEDED
     failed = status is TypstRenderStatus.FAILED
@@ -1485,8 +1511,14 @@ def _publication_render(
         output_sha256="d" * 64 if succeeded else None,
         output_byte_size=128 if succeeded else None,
         status=status,
-        error_code="typst_binary_unavailable" if failed else None,
-        error_message="Typst binary is unavailable" if failed else None,
+        error_code=(error_code or "typst_binary_unavailable") if failed else None,
+        error_message=(
+            "/internal/storage/private/image.png does not exist"
+            if error_code == "publication_render_media_missing"
+            else "Typst binary is unavailable"
+        )
+        if failed
+        else None,
         created_at=now,
         updated_at=now,
     )

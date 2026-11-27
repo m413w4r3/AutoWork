@@ -18,7 +18,6 @@ from cti_app.application.publication_builder import PublicationAssemblyValidatio
 from cti_app.application.publication_rendering import PublicationRenderAttempt
 from cti_app.domain.editorial_proposal_impact import (
     EditorialPdfPreview,
-    EditorialPdfPreviewStatus,
     project_editorial_pdf_preview,
 )
 from cti_app.domain.production import (
@@ -72,35 +71,24 @@ class EditorialPdfPreviewService:
     async def regenerate(self, subject_id: UUID) -> EditorialPdfPreview:
         artifact, canonical_sha256 = await self._assemble_current_publication(subject_id)
         attempt = await self._render_service.render_preview(artifact.id)
-        snapshot = await self._workspace_service.snapshot(subject_id)
-        artifact_is_current = snapshot.get("pdf_status") == "CURRENT" and snapshot.get(
-            "pdf_artifact_id"
+        (
+            snapshot,
+            publication_is_current,
+        ) = await self._workspace_service.snapshot_with_publication_freshness(subject_id)
+        artifact_is_current = publication_is_current and snapshot.get(
+            "publication_artifact_id"
         ) == str(artifact.id)
         render = attempt.render
-        preview = project_editorial_pdf_preview(
+        return project_editorial_pdf_preview(
             subject_id=subject_id,
             current_artifact=artifact if artifact_is_current else None,
             current_canonical_sha256=canonical_sha256 if artifact_is_current else None,
             render=render,
             publication_stale=not artifact_is_current,
+            generation_error_code=(
+                attempt.error_code if attempt.status is TypstRenderStatus.FAILED else None
+            ),
         )
-        if attempt.status is TypstRenderStatus.FAILED and render is None and artifact_is_current:
-            code = attempt.error_code or "publication_preview_generation_failed"
-            return EditorialPdfPreview(
-                status=EditorialPdfPreviewStatus.FAILED,
-                artifact_id=artifact.id,
-                artifact_version=artifact.version,
-                artifact_input_hash=artifact.input_hash,
-                artifact_canonical_sha256=canonical_sha256,
-                render_id=None,
-                render_identity=None,
-                error_code=code,
-                error_message=(
-                    "La génération du PDF a échoué. Vérifiez la configuration Typst puis réessayez."
-                ),
-                pdf_url=None,
-            )
-        return preview
 
     async def _assemble_current_publication(
         self, subject_id: UUID
