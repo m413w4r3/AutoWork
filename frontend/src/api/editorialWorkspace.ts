@@ -1137,7 +1137,31 @@ export type EditorialManualEditOperation =
 
 export type EditorialManualEditResult = EditorialProposalAcceptResult;
 
+export type EditorialManualInsertParagraphPosition = "before" | "after" | "end";
+
+export interface EditorialManualInsertParagraphRequest {
+  snapshot_id: string;
+  position: EditorialManualInsertParagraphPosition;
+  text: string;
+  evidence_refs: EditorialEvidenceReference[];
+}
+
+export type EditorialManualInsertParagraphResult =
+  EditorialProposalAcceptResult;
+
 export class EditorialManualEditApiError extends ApiError {
+  constructor(
+    message: string,
+    code: string,
+    status: number,
+    details: Record<string, unknown> | null,
+    public readonly unsupported_literals: EditorialUnsupportedLiteral[],
+  ) {
+    super(message, code, status, details);
+  }
+}
+
+export class EditorialManualInsertParagraphApiError extends ApiError {
   constructor(
     message: string,
     code: string,
@@ -1195,6 +1219,16 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Le texte n’a pas changé. Aucune nouvelle version n’a été créée.",
   manual_edit_stale:
     "Le document a changé. Actualisez l’atelier, puis réappliquez votre brouillon local.",
+  manual_edit_target_ambiguous:
+    "L’emplacement du bloc est ambigu. Actualisez l’atelier.",
+  manual_edit_target_mismatch:
+    "Le bloc cible n’est pas compatible avec cette insertion.",
+  manual_edit_idempotency_conflict:
+    "Cette clé est déjà associée à un autre texte ou à une autre sélection de preuves. Actualisez l’atelier.",
+  manual_insert_evidence_required:
+    "Sélectionnez au moins une preuve autorisée pour le nouveau paragraphe.",
+  manual_insert_anchor_invalid:
+    "L’emplacement choisi ne correspond pas à un paragraphe ou conteneur éditorial valide.",
   manual_edit_new_fact_unadmitted:
     "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. Modifiez le passage ou ajoutez une source autorisée.",
   manual_edit_override_mismatch:
@@ -1302,6 +1336,36 @@ async function adaptManualEditApiError(
     error.code,
     error.status,
     error.details,
+    unsupportedLiterals,
+  );
+}
+
+async function adaptManualInsertParagraphApiError(
+  response: Response,
+): Promise<EditorialManualInsertParagraphApiError> {
+  const body: unknown = await response.json().catch(() => null);
+  const detail = isRecord(body) && "detail" in body ? body.detail : null;
+  const detailObject = isRecord(detail) ? detail : null;
+  const code =
+    typeof detailObject?.code === "string"
+      ? detailObject.code
+      : "editorial_workspace_error";
+  const serverMessage = detailObject?.message;
+  const message =
+    typeof serverMessage === "string"
+      ? serverMessage
+      : (ERROR_MESSAGES[code] ?? "L’atelier éditorial est indisponible.");
+  const nestedDetails = detailObject?.details;
+  const unsupportedLiterals =
+    code === "manual_edit_new_fact_unadmitted" && isRecord(nestedDetails)
+      ? parseEditorialUnsupportedLiterals(nestedDetails.unsupported_literals)
+      : [];
+
+  return new EditorialManualInsertParagraphApiError(
+    message,
+    code,
+    response.status,
+    detailObject,
     unsupportedLiterals,
   );
 }
@@ -1649,6 +1713,27 @@ export function saveManualEditorialEdit(
       cache: "no-store",
     },
     adaptManualEditApiError,
+  );
+}
+
+export function insertEditorialParagraph(
+  subjectId: string,
+  occurrenceId: string,
+  idempotencyKey: string,
+  input: EditorialManualInsertParagraphRequest,
+): Promise<EditorialManualInsertParagraphResult> {
+  return request<EditorialManualInsertParagraphResult>(
+    `/api/subjects/${encodeURIComponent(subjectId)}/editor/blocks/${encodeURIComponent(occurrenceId)}/insert-paragraph`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(input),
+      cache: "no-store",
+    },
+    adaptManualInsertParagraphApiError,
   );
 }
 

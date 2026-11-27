@@ -107,6 +107,51 @@ describe("EditorialDocument", () => {
     ]);
   });
 
+  it("shows paragraph insertion only when the snapshot advertises it", () => {
+    const insertSnapshot: EditorialWorkspaceSnapshot = {
+      ...snapshot,
+      blocks: snapshot.blocks.map((item, index) =>
+        index === 0
+          ? { ...item, allowed_operations: ["insert_paragraph"] }
+          : item,
+      ),
+    };
+    const props = {
+      snapshot: insertSnapshot,
+      selectedBlockId: "first-occurrence",
+      drafts: {},
+      staleDraftIds: new Set<string>(),
+      editingBlockId: null,
+      onSelectBlock: () => undefined,
+      onDraftChange: () => undefined,
+      onResumeDraft: () => undefined,
+      onCancelDraft: () => undefined,
+      onInsertParagraph: () => Promise.resolve(),
+    };
+    const { rerender } = render(<EditorialDocument {...props} />);
+
+    expect(
+      screen.getByRole("button", { name: "Ajouter un paragraphe" }),
+    ).toBeVisible();
+
+    rerender(
+      <EditorialDocument
+        {...props}
+        snapshot={{
+          ...insertSnapshot,
+          blocks: insertSnapshot.blocks.map((item) =>
+            item.block_id === "first-occurrence"
+              ? { ...item, allowed_operations: [] }
+              : item,
+          ),
+        }}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Ajouter un paragraphe" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("selects the focused occurrence with Enter and Space", () => {
     const onSelectBlock = vi.fn<(blockId: string) => void>();
     const { container } = render(

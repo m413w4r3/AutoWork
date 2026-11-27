@@ -14,6 +14,7 @@ import { EditorialDocument } from "./EditorialDocument";
 import type { DocumentMoveState } from "./EditorialDocument";
 import type { EditorialDraftController } from "./EditorialDrafts";
 import type { InlineTextEditorProps } from "./InlineTextEditor";
+import type { InsertEditorialParagraphInput } from "./useInsertEditorialParagraph";
 import { EditorialInspector } from "./EditorialInspector";
 import type { InspectorTab } from "./EditorialInspector";
 import { manualEditOperationFor } from "./manualEditOperation";
@@ -53,6 +54,9 @@ interface EditorialWorkspaceLayoutProps {
   onRefreshPdfStatus?: () => void;
   onRegeneratePdf?: () => void;
   onSave?: InlineTextEditorProps["onSave"];
+  onInsertParagraph?: (
+    input: InsertEditorialParagraphInput,
+  ) => Promise<unknown>;
 }
 
 type OpenPanel = "outline" | "inspector" | null;
@@ -94,6 +98,7 @@ export function EditorialWorkspaceLayout({
   onRefreshPdfStatus,
   onRegeneratePdf,
   onSave,
+  onInsertParagraph,
 }: EditorialWorkspaceLayoutProps) {
   const [openPanel, setOpenPanel] = useState<OpenPanel>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1040,6 +1045,7 @@ export function EditorialWorkspaceLayout({
               onResumeDraft={resumeDraft}
               onCancelDraft={cancelDraft}
               onSave={onSave ? saveDraft : undefined}
+              onInsertParagraph={onInsertParagraph}
               readOnly={readOnly}
               onStartEditing={startEditing}
               onDiscuss={discussBlock}

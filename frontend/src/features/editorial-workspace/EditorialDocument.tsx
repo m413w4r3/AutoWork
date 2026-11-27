@@ -18,6 +18,9 @@ import {
 import { CaptionEditor } from "./CaptionEditor";
 import { InlineTextEditor } from "./InlineTextEditor";
 import type { InlineTextEditorProps } from "./InlineTextEditor";
+import { InsertParagraphForm } from "./InsertParagraphForm";
+import { insertParagraphPositionsFor } from "./insertParagraphPositions";
+import type { InsertEditorialParagraphInput } from "./useInsertEditorialParagraph";
 import {
   INSERTION_OPERATIONS,
   canInsertAfter as canInsertAfterCapability,
@@ -116,6 +119,9 @@ interface EditorialDocumentProps {
   onResumeDraft: (blockId: string) => void;
   onCancelDraft: (blockId: string) => void;
   onSave?: InlineTextEditorProps["onSave"];
+  onInsertParagraph?: (
+    input: InsertEditorialParagraphInput,
+  ) => Promise<unknown>;
   readOnly?: boolean;
   onStartEditing?: (blockId: string) => void;
   onDiscuss?: (blockId: string) => void;
@@ -165,6 +171,7 @@ function BlockActionBar({
   onOpenHistory,
   onAskBridge,
   onRefresh,
+  onInsertParagraph,
 }: {
   snapshot: EditorialWorkspaceSnapshot;
   block: EditorialWorkspaceBlock;
@@ -175,6 +182,9 @@ function BlockActionBar({
   onOpenHistory?: (blockId: string) => void;
   onAskBridge?: (occurrenceId: string, instruction: string) => void;
   onRefresh?: () => void;
+  onInsertParagraph?: (
+    input: InsertEditorialParagraphInput,
+  ) => Promise<unknown>;
 }) {
   const operation = manualEditOperationFor(block);
   const canModify = Boolean(
@@ -193,12 +203,18 @@ function BlockActionBar({
     read_only: readOnly,
     can_add_enrichment: snapshot.capabilities.can_add_enrichment,
   });
+  const canInsertParagraph = Boolean(
+    !readOnly &&
+    onInsertParagraph &&
+    insertParagraphPositionsFor(block).length > 0,
+  );
   const canViewSources = Boolean(
     block.evidence_refs.length > 0 && onOpenSources,
   );
   const consumed = new Set<string>([
     ...(operation ? [operation] : []),
     ...(canInsertAfter ? INSERTION_OPERATIONS : []),
+    ...(canInsertParagraph ? ["insert_paragraph"] : []),
   ]);
   const unsupportedOperations = block.allowed_operations.filter(
     (candidate) =>
@@ -212,6 +228,7 @@ function BlockActionBar({
   if (
     !canModify &&
     !canDiscuss &&
+    !canInsertParagraph &&
     !canInsertAfter &&
     !canViewSources &&
     !canOpenMore
@@ -242,6 +259,15 @@ function BlockActionBar({
         >
           Discuter
         </button>
+      ) : null}
+      {canInsertParagraph && onInsertParagraph ? (
+        <InsertParagraphForm
+          key={block.block_id}
+          block={block}
+          snapshotId={snapshot.snapshot_id}
+          admittedEvidence={admittedEvidence(block)}
+          onInsert={onInsertParagraph}
+        />
       ) : null}
       {canInsertAfter ? (
         <VisualInsertionComposer
@@ -530,6 +556,7 @@ export function EditorialDocument({
   onResumeDraft,
   onCancelDraft,
   onSave,
+  onInsertParagraph,
   readOnly = false,
   onStartEditing,
   onDiscuss,
@@ -833,6 +860,7 @@ export function EditorialDocument({
                 onOpenHistory={onOpenHistory}
                 onAskBridge={onAskBridge}
                 onRefresh={onRefresh}
+                onInsertParagraph={onInsertParagraph}
               />
             ) : null}
           </div>
