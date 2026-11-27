@@ -4364,15 +4364,24 @@ async def manually_edit_editorial_block(
             code = "manual_edit_stale"
         if response_status == status.HTTP_503_SERVICE_UNAVAILABLE:
             code = "manual_edit_unavailable"
+        response_detail: dict[str, object] = {
+            "code": code,
+            "message": _ERROR_MESSAGES.get(
+                code,
+                "La modification a été refusée. Rechargez l’atelier avant de réessayer.",  # noqa: RUF001
+            ),
+        }
+        if (
+            error.code == "manual_edit_new_fact_unadmitted"
+            and code == "manual_edit_new_fact_unadmitted"
+            and error.unsupported_literals
+        ):
+            response_detail["details"] = {
+                "unsupported_literals": [dict(literal) for literal in error.unsupported_literals]
+            }
         raise HTTPException(
             status_code=response_status,
-            detail={
-                "code": code,
-                "message": _ERROR_MESSAGES.get(
-                    code,
-                    "La modification a été refusée. Rechargez l’atelier avant de réessayer.",  # noqa: RUF001
-                ),
-            },
+            detail=response_detail,
         ) from error
     except EditorialProposalAdoptionError as error:
         code = error.code
