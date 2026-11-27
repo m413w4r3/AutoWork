@@ -107,6 +107,43 @@ def test_editorial_grounding_matches_admitted_evidence_after_normalization() -> 
     )
 
 
+def test_editorial_grounding_diagnostics_are_bounded_and_conservative() -> None:
+    text = " ".join(f"198.51.100.{octet}" for octet in range(1, 22))
+    with pytest.raises(EditorialProposalApplicationError) as capped_error:
+        _validate_editorial_text_grounding(text, admitted_evidence_texts=())
+
+    assert capped_error.value.unsupported_literals is not None
+    assert len(capped_error.value.unsupported_literals) == 20
+    assert all(len(item["value"]) <= 256 for item in capped_error.value.unsupported_literals)
+    assert all(
+        item["start"] is not None and item["end"] is not None
+        for item in capped_error.value.unsupported_literals
+    )
+
+    defanged_text = "Use hxxp://evil[.]example now."
+    with pytest.raises(EditorialProposalApplicationError) as defanged_error:
+        _validate_editorial_text_grounding(defanged_text, admitted_evidence_texts=())
+
+    assert defanged_error.value.unsupported_literals is not None
+    assert defanged_error.value.unsupported_literals
+    assert all(
+        item["start"] is None and item["end"] is None
+        for item in defanged_error.value.unsupported_literals
+    )
+
+    long_domain_text = f"{'a.' * 128}com"
+    with pytest.raises(EditorialProposalApplicationError) as long_domain_error:
+        _validate_editorial_text_grounding(long_domain_text, admitted_evidence_texts=())
+
+    assert long_domain_error.value.unsupported_literals is not None
+    long_domain = next(
+        item for item in long_domain_error.value.unsupported_literals if item["kind"] == "domain"
+    )
+    assert len(long_domain["value"]) == 256
+    assert long_domain["start"] == 0
+    assert long_domain["end"] == len(long_domain_text)
+
+
 @pytest.mark.asyncio
 async def test_manual_patch_preserves_unresolved_publication_kind_cause() -> None:
     from cti_app.domain.editorial_proposal import ManualPatch, ManualTextPatch
@@ -180,12 +217,13 @@ async def test_title_rewrite_rejects_unknown_technical_literals_for_every_origin
     setup = _setup()
     preparation, _handle = _install_paragraph_proposal_context(_setup())
     title = setup.preparation()
+    candidate_text = "[Synthetic actor] CVE-2024-1234 incident"
     raw_response = _manual_wire_response(
         target_path="synthesis.title",
         operation=TargetedEditorialRevisionOperation.REWRITE_TITLE,
         base_sha256=title.base_canonical_sha256,
         before_hash=title.before_hash,
-        after="[Synthetic actor] CVE-2024-1234 incident",
+        after=candidate_text,
     )
     candidate = replace(
         title,
@@ -199,6 +237,69 @@ async def test_title_rewrite_rejects_unknown_technical_literals_for_every_origin
 
     assert state.value == "needs_review"
     assert diagnostics["code"] == "manual_edit_new_fact_unadmitted"
+    literal_start = candidate_text.index("CVE-2024-1234")
+    assert diagnostics["unsupported_literals"] == [
+        {
+            "kind": "cve",
+            "value": "CVE-2024-1234",
+            "start": literal_start,
+            "end": literal_start + len("CVE-2024-1234"),
+        }
+    ]
+    proposal_view = editorial_workspace_api.EditorialProposalView(
+        id=uuid4(),
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        occurrence_id=uuid4(),
+        thread_id=None,
+        origin=origin.value,
+        state="needs_review",
+        state_version=1,
+        operation="rewrite_title",
+        base_artifact_id=uuid4(),
+        base_artifact_version=1,
+        base_canonical_sha256="a" * 64,
+        base_text=None,
+        patch_sha256=None,
+        patch=None,
+        diagnostics=diagnostics,
+        created_at="2026-11-27T00:00:00Z",
+    )
+    assert (
+        proposal_view.model_dump()["diagnostics"]["unsupported_literals"]
+        == diagnostics["unsupported_literals"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_bridge_text_refusal_persists_unsupported_literals_in_diagnostics() -> None:
+    from cti_app.application.editorial_proposals import _manual_wire_response
+
+    setup = _setup()
+    preparation = setup.preparation()
+    candidate_text = "[Synthetic actor] CVE-2024-1234 incident"
+    raw_response = _manual_wire_response(
+        target_path="synthesis.title",
+        operation=TargetedEditorialRevisionOperation.REWRITE_TITLE,
+        base_sha256=preparation.base_canonical_sha256,
+        before_hash=preparation.before_hash,
+        after=candidate_text,
+    )
+    candidate = replace(setup.preparation(raw_response), strict_wire=True)
+
+    proposal = await setup.service.prepare_bridge_result(candidate)
+
+    assert proposal.state.value == "needs_review"
+    assert proposal.diagnostics["code"] == "manual_edit_new_fact_unadmitted"
+    assert proposal.diagnostics["unsupported_literals"] == [
+        {
+            "kind": "cve",
+            "value": "CVE-2024-1234",
+            "start": candidate_text.index("CVE-2024-1234"),
+            "end": candidate_text.index("CVE-2024-1234") + len("CVE-2024-1234"),
+        }
+    ]
+    assert setup.repository.records[-1].diagnostics == proposal.diagnostics
 
 
 @pytest.mark.asyncio
@@ -361,6 +462,86 @@ async def test_unadmitted_new_fact_shows_actionable_error() -> None:
     assert setup.repository.records == []
     assert setup.blob_bytes == {}
     assert setup.canonical_writes == []
+
+
+@pytest.mark.parametrize(
+    ("failure_code", "include_unsupported_literal"),
+    (
+        ("manual_edit_new_fact_unadmitted", True),
+        ("manual_edit_no_change", False),
+    ),
+)
+@pytest.mark.asyncio
+async def test_manual_route_returns_unsupported_literals_only_for_grounding_refusal(
+    failure_code: str,
+    include_unsupported_literal: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "The attacker used 203.0.113.17 as its C2 server."
+    private_evidence_text = "PRIVATE-EVIDENCE-QUOTE-203.0.113.18"
+
+    class IdentityProvider:
+        async def current(self):
+            return SimpleNamespace(actor_id="dev-analyst")
+
+    class ProposalService:
+        async def prepare_manual_patch(self, **kwargs):
+            if include_unsupported_literal:
+                _validate_editorial_text_grounding(
+                    kwargs["patch"].typed_patch.text,
+                    admitted_evidence_texts=(private_evidence_text,),
+                )
+            raise EditorialProposalApplicationError(failure_code)
+
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "get_settings",
+        lambda: Settings(_env_file=None, editorial_proposal_accept_enabled=True),
+    )
+    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "_manual_proposal_service",
+        lambda _request: ProposalService(),
+        raising=False,
+    )
+
+    app = FastAPI()
+    app.include_router(editorial_workspace_api.router)
+    app.state.identity_provider = IdentityProvider()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        response = await client.post(
+            f"/api/subjects/{uuid4()}/editor/blocks/{uuid4()}/manual-edit",
+            headers={"Idempotency-Key": "manual-client-key-unsupported-01"},
+            json={
+                "snapshot_id": str(uuid4()),
+                "operation": "rewrite_paragraph",
+                "text": text,
+            },
+        )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == failure_code
+    if include_unsupported_literal:
+        start = text.index("203.0.113.17")
+        assert detail["details"] == {
+            "unsupported_literals": [
+                {
+                    "kind": "ipv4",
+                    "value": "203.0.113.17",
+                    "start": start,
+                    "end": start + len("203.0.113.17"),
+                }
+            ]
+        }
+        assert response.text.count("203.0.113.17") == 1
+    else:
+        assert "details" not in detail
+    assert private_evidence_text not in response.text
 
 
 @pytest.mark.asyncio

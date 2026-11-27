@@ -14,12 +14,12 @@ import re
 import sys
 import traceback
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from io import BytesIO
-from typing import Any
+from typing import Any, Literal, TypedDict, cast
 from uuid import UUID, uuid4
 
 from cti_app.application.blob_storage import BlobStore
@@ -891,6 +891,91 @@ def _normalize_editorial_grounding_text(value: str) -> str:
     return re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", normalized)
 
 
+EditorialTechnicalLiteralKind = Literal[
+    "url",
+    "cve",
+    "attack",
+    "ipv4",
+    "ipv6",
+    "email",
+    "domain",
+    "hash",
+]
+EditorialUnsupportedLiteralKind = EditorialTechnicalLiteralKind | Literal["technical"]
+
+
+class UnsupportedEditorialLiteral(TypedDict):
+    kind: EditorialUnsupportedLiteralKind
+    value: str
+    start: int | None
+    end: int | None
+
+
+_EDITORIAL_TECHNICAL_LITERAL_KINDS = frozenset(
+    {"url", "cve", "attack", "ipv4", "ipv6", "email", "domain", "hash"}
+)
+_MAX_UNSUPPORTED_EDITORIAL_LITERALS = 20
+_MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH = 256
+
+
+def _editorial_literal_span(
+    submitted_text: str,
+    *,
+    kind: str,
+    literal: str,
+) -> tuple[int | None, int | None]:
+    """Locate an exact submitted spelling without guessing through normalization."""
+    if not literal or len(literal) > len(submitted_text):
+        return None, None
+    exact_start = submitted_text.find(literal)
+    candidate_spans: Iterable[tuple[int, int]]
+    if exact_start >= 0:
+        candidate_spans = ((exact_start, exact_start + len(literal)),)
+    elif len(literal) <= _MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH:
+        candidate_spans = (
+            match.span()
+            for match in re.finditer(re.escape(literal), submitted_text, flags=re.IGNORECASE)
+        )
+    else:
+        return None, None
+    for start, end in candidate_spans:
+        observed = _technical_literals(
+            _normalize_editorial_grounding_text(submitted_text[start:end])
+        )
+        if (kind, literal) in observed:
+            return start, end
+    return None, None
+
+
+def _unsupported_editorial_literals(
+    submitted_text: str,
+    literals: set[tuple[str, str]],
+) -> tuple[UnsupportedEditorialLiteral, ...]:
+    unsupported: list[UnsupportedEditorialLiteral] = []
+    for literal_kind, literal_value in sorted(literals)[:_MAX_UNSUPPORTED_EDITORIAL_LITERALS]:
+        start, end = _editorial_literal_span(
+            submitted_text,
+            kind=literal_kind,
+            literal=literal_value,
+        )
+        kind = cast(
+            EditorialUnsupportedLiteralKind,
+            literal_kind if literal_kind in _EDITORIAL_TECHNICAL_LITERAL_KINDS else "technical",
+        )
+        display_value = (
+            submitted_text[start:end] if start is not None and end is not None else literal_value
+        )
+        unsupported.append(
+            {
+                "kind": kind,
+                "value": display_value[:_MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH],
+                "start": start,
+                "end": end,
+            }
+        )
+    return tuple(unsupported)
+
+
 def _validate_editorial_text_grounding(
     value: str,
     *,
@@ -908,8 +993,12 @@ def _validate_editorial_text_grounding(
         for evidence_text in admitted_evidence_texts
         for literal in _technical_literals(_normalize_editorial_grounding_text(evidence_text))
     }
-    if not candidate_literals <= admitted_literals:
-        raise EditorialProposalApplicationError("manual_edit_new_fact_unadmitted")
+    unsupported_literals = candidate_literals - admitted_literals
+    if unsupported_literals:
+        raise EditorialProposalApplicationError(
+            "manual_edit_new_fact_unadmitted",
+            unsupported_literals=_unsupported_editorial_literals(value, unsupported_literals),
+        )
 
 
 def _validate_editorial_paragraph_wire_grounding(
@@ -1472,6 +1561,7 @@ class EditorialProposalApplicationError(ValueError):
         frame: str | None = None,
         validator_code: str | None = None,
         diagnostics: Mapping[str, object] | None = None,
+        unsupported_literals: tuple[UnsupportedEditorialLiteral, ...] | None = None,
     ) -> None:
         if code == "proposal_base_stale" and (
             reason is None or re.fullmatch(r"[a-z][a-z0-9_]*:[a-z][a-z0-9_]*", reason) is None
@@ -1482,6 +1572,7 @@ class EditorialProposalApplicationError(ValueError):
         self.frame = frame
         self.validator_code = validator_code
         self.diagnostics: dict[str, object] = dict(diagnostics or {})
+        self.unsupported_literals = unsupported_literals
         super().__init__(code)
 
 
@@ -1583,6 +1674,20 @@ def _manual_table_validation_diagnostics(
             "code": code,
             "validator_code": _manual_table_validator_code(error, fallback=code),
         }
+        if (
+            code == "manual_edit_new_fact_unadmitted"
+            and isinstance(error, EditorialProposalApplicationError)
+            and preparation.operation
+            in {
+                TargetedEditorialRevisionOperation.REWRITE_TITLE,
+                TargetedEditorialRevisionOperation.REWRITE_LEAD,
+                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+            }
+            and error.unsupported_literals
+        ):
+            details["unsupported_literals"] = [
+                dict(literal) for literal in error.unsupported_literals
+            ]
         if isinstance(origin_frame, str):
             details["frame"] = origin_frame
         return details
