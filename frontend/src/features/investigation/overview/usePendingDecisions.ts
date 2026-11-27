@@ -46,15 +46,17 @@ export function usePendingDecisions(
     workspaceQuery.isPending ||
     bootstrapEnvelopeQuery.isPending ||
     envelopeQuery.isPending;
+  const envelopeProposal = bootstrapEnvelopeQuery.data ?? null;
+  const envelopeAccessKind = envelopeQuery.data
+    ? envelopeAccessState(envelopeQuery.data).kind
+    : null;
   const decisions = deriveOverviewDecisions({
     tasks,
     proposals,
     conflicts,
     workspace: workspaceQuery.data ?? null,
-    envelopeProposal: bootstrapEnvelopeQuery.data ?? null,
-    envelopeAccessKind: envelopeQuery.data
-      ? envelopeAccessState(envelopeQuery.data).kind
-      : null,
+    envelopeProposal,
+    envelopeAccessKind,
     workspaceViewsAvailable: options.workspaceViewsAvailable,
   });
 
@@ -66,5 +68,7 @@ export function usePendingDecisions(
     decisionsLoaded,
     decisionsPending,
     pendingDecisionCount: decisionsLoaded ? decisions.length : undefined,
+    envelopeProposal,
+    envelopeAccessKind,
   };
 }

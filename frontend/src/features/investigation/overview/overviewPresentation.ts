@@ -302,6 +302,139 @@ export function deriveOverviewDecisions(
   return decisions;
 }
 
+export type NextStepState = "done" | "todo" | "blocked";
+
+export interface NextStep {
+  key: string;
+  label: string;
+  detail: string;
+  state: NextStepState;
+}
+
+export const NEXT_STEP_STATE_LABELS: Record<NextStepState, string> = {
+  done: "Terminé",
+  todo: "À faire",
+  blocked: "Bloqué",
+};
+
+/**
+ * Les données déjà chargées par la vue d’ensemble suffisent : aucun appel
+ * supplémentaire n’est nécessaire pour savoir ce qui manque à l’atelier.
+ */
+export interface NextStepsInput {
+  agentStatus?: WorkspaceAgentStatus | null;
+  workspace?: Pick<
+    WorkspaceStatusV1,
+    "workspace_state" | "workspace_available"
+  > | null;
+  envelopeProposal?: Pick<
+    BootstrapEnvelopeProposalV1,
+    "already_approved"
+  > | null;
+  envelopeAccessKind?: EnvelopeAccessKind | null;
+  hasBootstrapSnapshot?: boolean;
+  planCount?: number;
+  taskCount?: number;
+  hasActiveSession?: boolean;
+}
+
+/**
+ * Une enquête `operator_led` ne progresse que par actions humaines : cette
+ * liste ordonnée les rend explicites au lieu de laisser « En cours » suggérer
+ * une exécution automatique.
+ */
+export function deriveNextSteps(input: NextStepsInput): NextStep[] {
+  const agentStatus = input.agentStatus ?? null;
+  const workspace = input.workspace ?? null;
+  const workspaceBound =
+    workspace?.workspace_state === "bound" && workspace.workspace_available;
+  const envelopeApproved =
+    input.envelopeAccessKind === "active" ||
+    (input.envelopeAccessKind == null &&
+      input.envelopeProposal?.already_approved === true);
+  const hasPlan = (input.planCount ?? 0) > 0;
+  const hasTasks = (input.taskCount ?? 0) > 0;
+  const hasBootstrapSnapshot = input.hasBootstrapSnapshot === true;
+  const hasActiveSession = input.hasActiveSession === true;
+
+  let workspaceState: NextStepState;
+  let workspaceDetail: string;
+  if (workspaceBound && agentStatus === "available") {
+    workspaceState = "done";
+    workspaceDetail = "L’agent hôte répond et le workspace local est lié.";
+  } else if (agentStatus === "unavailable") {
+    workspaceState = "blocked";
+    workspaceDetail =
+      "L’agent hôte du workspace ne répond pas : démarrez-le (docs/operations/workspace-agent.md) puis utilisez « Créer le workspace »";
+  } else if (agentStatus === "unconfigured") {
+    workspaceState = "blocked";
+    workspaceDetail =
+      "L’agent hôte du workspace n’est pas configuré : configurez-le (docs/operations/workspace-agent.md) puis utilisez « Créer le workspace »";
+  } else if (workspaceBound) {
+    workspaceState = "todo";
+    workspaceDetail =
+      "Le workspace local est lié : vérifiez que l’agent hôte répond dans les détails techniques.";
+  } else if (workspace?.workspace_state === "bound") {
+    workspaceState = "todo";
+    workspaceDetail =
+      "Le workspace local est lié mais indisponible : vérifiez l’agent hôte et le montage du workspace.";
+  } else {
+    workspaceState = "todo";
+    workspaceDetail =
+      "Le workspace local n’est pas encore lié : utilisez « Créer le workspace » dans les détails techniques.";
+  }
+
+  const g2Detail = envelopeApproved
+    ? "Les accès externes de l’enveloppe sont actifs."
+    : input.envelopeAccessKind === "revoked"
+      ? "L’enveloppe G2 a été révoquée : une nouvelle décision humaine est requise dans « Autorisations / budgets G2 »."
+      : "Examinez et approuvez l’enveloppe G2 dans « Autorisations / budgets G2 » avant toute lecture externe.";
+
+  const planDetail =
+    hasPlan && hasTasks
+      ? "Un plan Bridge existe et ses tâches sont créées."
+      : hasPlan
+        ? "Acceptez le plan Bridge depuis « Plan et tâches » pour créer les tâches."
+        : "Demandez un plan à Bridge depuis « Plan et tâches », puis acceptez-le pour créer les tâches.";
+
+  return [
+    {
+      key: "host_workspace",
+      label: "Agent hôte joignable et workspace lié",
+      detail: workspaceDetail,
+      state: workspaceState,
+    },
+    {
+      key: "g2_envelope",
+      label: "Enveloppe G2 approuvée",
+      detail: g2Detail,
+      state: envelopeApproved ? "done" : "todo",
+    },
+    {
+      key: "vt_reads",
+      label: "Lot de lectures VT exécuté",
+      detail: hasBootstrapSnapshot
+        ? "Un snapshot de bootstrap consigne le lot de lectures VT exécuté."
+        : "Après l’approbation G2, lancez le lot de lectures VT depuis « Bootstrap et inventaire IOC ».",
+      state: hasBootstrapSnapshot ? "done" : "todo",
+    },
+    {
+      key: "bridge_plan",
+      label: "Plan Bridge demandé et tâches créées",
+      detail: planDetail,
+      state: hasPlan && hasTasks ? "done" : "todo",
+    },
+    {
+      key: "operator_session",
+      label: "Session opérateur active",
+      detail: hasActiveSession
+        ? "Une session Codex CLI ou Claude Code est active."
+        : "Ouvrez la session Codex CLI ou Claude Code depuis une tâche attribuée dans « Plan et tâches ».",
+      state: hasActiveSession ? "done" : "todo",
+    },
+  ];
+}
+
 export const ACTIVE_AGENT_SESSION_STATES: ReadonlySet<
   AgentSessionView["state"]
 > = new Set([
