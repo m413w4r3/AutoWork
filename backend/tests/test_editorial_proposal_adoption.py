@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -15,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+import cti_app.application.editorial_proposal_adoption as adoption_module
 from cti_app.api import editorial_workspace as editorial_workspace_api
 from cti_app.application.editorial_legacy_read_only import EditorialLegacyReadOnlyReason
 from cti_app.application.editorial_proposal_adoption import (
@@ -37,6 +39,7 @@ from cti_app.application.editorial_workspace.registry import (
     WorkspaceSnapshotRecord,
     registry_hash,
 )
+from cti_app.application.media_assets import MAX_SOURCE_FIGURE_BYTES, SourceFigureIngestor
 from cti_app.application.persistence import (
     ProductionUnitOfWorkFactory,
     StaleProductionRoutingDecisionError,
@@ -81,7 +84,12 @@ from cti_app.domain.production import (
 )
 from cti_app.domain.production_editorial_enrichment import (
     EditorialEnrichmentElementKind,
+    ResolvedSourceFigureV1,
+    SourceFigureDecision,
+    SourceFigureInclusionStatus,
+    SourceFigureLocatorV1,
     editorial_enrichment_from_json,
+    source_figure_id,
 )
 from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionOperation,
@@ -435,6 +443,9 @@ class _MemoryBlobStore:
 class _MemoryArtifactStore:
     def __init__(self, canonical_bytes: bytes) -> None:
         self.canonical_bytes = canonical_bytes
+        self.read_overrides: dict[UUID, bytes] = {}
+        self.missing_blob_ids: set[UUID] = set()
+        self.read_limits: list[int | None] = []
         self._uow_open: Callable[[], bool] = lambda: False
         self.calls_while_uow_open = 0
         self.forbid_calls_while_uow_open = False
@@ -442,14 +453,23 @@ class _MemoryArtifactStore:
     def set_uow_probe(self, probe: Callable[[], bool]) -> None:
         self._uow_open = probe
 
-    async def read_bytes(self, _blob_id: UUID, *, max_bytes: int | None = None) -> bytes:
+    async def read_bytes(self, blob_id: UUID, *, max_bytes: int | None = None) -> bytes:
         if self._uow_open():
             self.calls_while_uow_open += 1
             if self.forbid_calls_while_uow_open:
                 raise AssertionError("ArtifactStore called while relational UOW is open")
-        if max_bytes is not None and len(self.canonical_bytes) > max_bytes:
+        if blob_id in self.missing_blob_ids:
+            raise KeyError("synthetic archived blob missing")
+        self.read_limits.append(max_bytes)
+        content = self.read_overrides.get(blob_id, self.canonical_bytes)
+        if max_bytes is not None and len(content) > max_bytes:
             raise ValueError("synthetic_read_limit")
-        return self.canonical_bytes
+        return content
+
+
+class _NoopFigureIngestor:
+    async def ingest(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
 
 class _MemoryWorkspace:
@@ -1853,6 +1873,9 @@ async def test_simple_enrichment_adoption_uses_current_archive_and_candidate_cor
         inputs=cast(EditorialProposalAdoptionInputs, inputs),
         synthesis_writer=cast(Any, fixture.service._synthesis_writer),
         enrichment_writer=cast(EditorialEnrichmentService, object()),
+        source_figure_ingestor=(
+            cast(Any, _NoopFigureIngestor()) if proposal_kind == "figure" else None
+        ),
     )
     if diagram_create:
         lock_run_row = fixture.service._revision_effects.lock_run_row
@@ -2830,3 +2853,287 @@ async def test_create_diagram_candidate_defers_materialization_for_locked_accept
     assert plan.candidate.diagram_materialization is not None
     assert plan.candidate.diagram_materialization.key == "bridge_created_flow"
     assert materialized_ids == []
+
+
+def _source_figure_test_bytes(marker: bytes) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        + marker
+    )
+
+
+def _resolved_source_figure_for_adoption(
+    *, blob_id: UUID, content: bytes, source_document_id: UUID
+) -> ResolvedSourceFigureV1:
+    digest = hashlib.sha256(content).hexdigest()
+    locator = SourceFigureLocatorV1(page=1, figure_label=f"Figure {source_document_id.int}")
+    source = f"https://publisher.test/{source_document_id}.png"
+    return ResolvedSourceFigureV1(
+        figure_id=source_figure_id(
+            source_document_id=source_document_id,
+            sha256=digest,
+            source=source,
+            locator=locator,
+        ),
+        blob_id=blob_id,
+        sha256=digest,
+        mime_type="image/png",
+        byte_size=len(content),
+        source_document_id=source_document_id,
+        source=source,
+        provenance="Archived source figure",
+        locator=locator,
+        decision=SourceFigureDecision.ACCEPTED,
+        decision_reason="matched_archived_blob",
+    )
+
+
+class _IdempotentFigureMediaStore:
+    def __init__(self) -> None:
+        self.assets: dict[tuple[str, str], Any] = {}
+        self.put_calls: list[tuple[str, str]] = []
+
+    async def put(self, content: bytes, **kwargs: Any) -> Any:
+        digest = hashlib.sha256(content).hexdigest()
+        identity = (digest, str(kwargs["mime_type"]))
+        self.put_calls.append(identity)
+        asset = SimpleNamespace(
+            asset_id=uuid4(),
+            sha256=digest,
+            mime_type=identity[1],
+            byte_size=len(content),
+            kind=kwargs["kind"],
+        )
+        return self.assets.setdefault(identity, asset)
+
+
+class _RecordingSourceFigureIngestor(SourceFigureIngestor):
+    def __init__(self, media_asset_store: Any) -> None:
+        super().__init__(media_asset_store)
+        self.calls: list[UUID] = []
+
+    async def ingest(self, figure: ResolvedSourceFigureV1, content: bytes) -> Any:
+        self.calls.append(figure.figure_id)
+        return await super().ingest(figure, content)
+
+
+def _source_figure_adoption_plan(
+    operation: TargetedEditorialRevisionOperation,
+    *,
+    existing: tuple[ResolvedSourceFigureV1, ...],
+    introduced: tuple[ResolvedSourceFigureV1, ...],
+) -> _EnrichmentCandidatePlan:
+    base_figures = tuple(
+        SimpleNamespace(
+            resolved_figure=figure,
+            inclusion_status=SourceFigureInclusionStatus.INCLUDED,
+        )
+        for figure in existing
+    )
+    candidate_figures = (
+        *base_figures,
+        *(
+            SimpleNamespace(
+                resolved_figure=figure,
+                inclusion_status=SourceFigureInclusionStatus.INCLUDED,
+            )
+            for figure in introduced
+        ),
+    )
+    return _EnrichmentCandidatePlan(
+        candidate=cast(
+            Any,
+            SimpleNamespace(enrichment=SimpleNamespace(source_figures=candidate_figures)),
+        ),
+        inputs=cast(
+            Any,
+            SimpleNamespace(
+                targeted_request=SimpleNamespace(operation=operation),
+                base_enrichment=SimpleNamespace(source_figures=base_figures),
+            ),
+        ),
+        registry_lineage=(),
+        retired_block_ids=(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation",
+    [
+        TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
+        TargetedEditorialRevisionOperation.REPLACE_SOURCE_FIGURE,
+    ],
+)
+async def test_adoption_ingests_each_new_source_figure_once_and_retry_is_idempotent(
+    operation: TargetedEditorialRevisionOperation,
+) -> None:
+    existing_bytes = _source_figure_test_bytes(b"old")
+    first_bytes = _source_figure_test_bytes(b"one")
+    second_bytes = _source_figure_test_bytes(b"two")
+    existing = _resolved_source_figure_for_adoption(
+        blob_id=UUID(int=701), content=existing_bytes, source_document_id=UUID(int=801)
+    )
+    first = _resolved_source_figure_for_adoption(
+        blob_id=UUID(int=702), content=first_bytes, source_document_id=UUID(int=802)
+    )
+    second = _resolved_source_figure_for_adoption(
+        blob_id=UUID(int=703), content=second_bytes, source_document_id=UUID(int=803)
+    )
+    assert existing.blob_id is not None
+    assert first.blob_id is not None and first.sha256 is not None
+    assert second.blob_id is not None and second.sha256 is not None
+    archive = _MemoryArtifactStore(b"unused")
+    archive.read_overrides.update({first.blob_id: first_bytes, second.blob_id: second_bytes})
+    media_store = _IdempotentFigureMediaStore()
+    ingestor = _RecordingSourceFigureIngestor(media_store)
+    service = EditorialProposalAdoptionService(
+        uow_factory=cast(Any, object()),
+        blob_store=cast(Any, object()),
+        artifact_store=cast(Any, archive),
+        workspace_service=cast(Any, object()),
+        inputs=cast(Any, object()),
+        synthesis_writer=cast(Any, object()),
+        enrichment_writer=cast(Any, object()),
+        source_figure_ingestor=ingestor,
+    )
+    plan = _source_figure_adoption_plan(operation, existing=(existing,), introduced=(first, second))
+
+    await service._ingest_new_source_figures(plan)
+
+    assert ingestor.calls == [first.figure_id, second.figure_id]
+    assert archive.calls_while_uow_open == 0
+    assert len(media_store.assets) == 2
+    assert media_store.put_calls == [
+        (first.sha256, "image/png"),
+        (second.sha256, "image/png"),
+    ]
+
+    stored_assets = dict(media_store.assets)
+    await service._ingest_new_source_figures(plan)
+
+    assert ingestor.calls == [first.figure_id, second.figure_id] * 2
+    assert len(media_store.assets) == 2
+    assert media_store.assets == stored_assets
+    assert len(media_store.put_calls) == 4
+    assert all(max_bytes == MAX_SOURCE_FIGURE_BYTES for max_bytes in archive.read_limits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archive_state", "expected_code"),
+    [
+        ("tampered", "proposal_source_figure_archive_invalid"),
+        ("missing", "proposal_source_figure_archive_unavailable"),
+    ],
+)
+async def test_tampered_or_missing_archive_refuses_adoption_before_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+    archive_state: str,
+    expected_code: str,
+) -> None:
+    fixture = _fixture()
+    image_bytes = _source_figure_test_bytes(b"good")
+    figure = _resolved_source_figure_for_adoption(
+        blob_id=UUID(int=704), content=image_bytes, source_document_id=UUID(int=804)
+    )
+    assert figure.blob_id is not None
+    archive = cast(_MemoryArtifactStore, fixture.service._artifact_store)
+    if archive_state == "tampered":
+        archive.read_overrides[figure.blob_id] = _source_figure_test_bytes(b"evil")
+    else:
+        archive.missing_blob_ids.add(figure.blob_id)
+    media_store = _IdempotentFigureMediaStore()
+    fixture.service._source_figure_ingestor = _RecordingSourceFigureIngestor(media_store)
+    plan = _source_figure_adoption_plan(
+        TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
+        existing=(),
+        introduced=(figure,),
+    )
+    acceptance_called = False
+    uploads: list[object] = []
+
+    async def load_initial(*_args: Any, **_kwargs: Any) -> Any:
+        proposal = fixture.proposal
+        patch_record = fixture.factory.state.blobs[cast(UUID, proposal.patch_blob_ref)]
+        base = fixture.factory.state.artifacts[proposal.base_artifact_id]
+        return (
+            proposal,
+            patch_record,
+            replace(base, stage=ProductionArtifactStage.EDITORIAL_ENRICHMENT),
+            None,
+        )
+
+    async def resolve_current(*_args: Any, **_kwargs: Any) -> Any:
+        return fixture.service._workspace_service.resolution
+
+    async def build_candidate(*_args: Any, **_kwargs: Any) -> _EnrichmentCandidatePlan:
+        return plan
+
+    async def persist_acceptance(**_kwargs: Any) -> None:
+        nonlocal acceptance_called
+        acceptance_called = True
+
+    async def upload_candidate(_manager: Any, *_args: Any, **_kwargs: Any) -> Any:
+        uploads.append(object())
+        return None
+
+    fixture.service._load_initial = load_initial  # type: ignore[method-assign]
+    fixture.service._resolve_current = resolve_current  # type: ignore[method-assign]
+    fixture.service._build_candidate = build_candidate  # type: ignore[method-assign]
+    fixture.service._persist_acceptance = persist_acceptance  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        type(fixture.service._blobs), "upload_and_verify_candidate", upload_candidate
+    )
+    monkeypatch.setattr(adoption_module, "_proposal_pins_match", lambda *_args: True)
+    monkeypatch.setattr(
+        adoption_module,
+        "_proposal_stage",
+        lambda *_args: ProductionArtifactStage.EDITORIAL_ENRICHMENT,
+    )
+
+    with pytest.raises(EditorialProposalAdoptionError) as rejected:
+        await fixture.adopt()
+
+    assert rejected.value.code == expected_code
+    assert not acceptance_called
+    assert uploads == []
+    assert (
+        fixture.factory.state.proposals[fixture.proposal.id].state
+        is EditorialProposalState.PROPOSED
+    )
+    assert media_store.assets == {}
+
+
+@pytest.mark.asyncio
+async def test_adoption_fails_closed_when_source_figure_media_store_is_unavailable() -> None:
+    content = _source_figure_test_bytes(b"new")
+    figure = _resolved_source_figure_for_adoption(
+        blob_id=UUID(int=705), content=content, source_document_id=UUID(int=805)
+    )
+    assert figure.blob_id is not None
+    archive = _MemoryArtifactStore(b"unused")
+    archive.read_overrides[figure.blob_id] = content
+    service = EditorialProposalAdoptionService(
+        uow_factory=cast(Any, object()),
+        blob_store=cast(Any, object()),
+        artifact_store=cast(Any, archive),
+        workspace_service=cast(Any, object()),
+        inputs=cast(Any, object()),
+        synthesis_writer=cast(Any, object()),
+        enrichment_writer=cast(Any, object()),
+        source_figure_ingestor=None,
+    )
+    plan = _source_figure_adoption_plan(
+        TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
+        existing=(),
+        introduced=(figure,),
+    )
+
+    with pytest.raises(EditorialProposalAdoptionError) as rejected:
+        await service._ingest_new_source_figures(plan)
+
+    assert rejected.value.code == "proposal_source_figure_media_unavailable"
+    assert archive.read_limits == []

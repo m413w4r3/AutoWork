@@ -78,6 +78,10 @@ from cti_app.application.editorial_workspace.registry import (
     WorkspaceOccurrenceResolution,
     WorkspaceSnapshotRecord,
 )
+from cti_app.application.media_assets import (
+    MAX_SOURCE_FIGURE_BYTES,
+    SourceFigureIngestor,
+)
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import (
     MAX_ARTIFACT_BYTES,
@@ -106,6 +110,7 @@ from cti_app.domain.editorial_workspace import (
     EditorialSourceStage,
     EditorialWorkspaceError,
 )
+from cti_app.domain.errors import BlobIntegrityError
 from cti_app.domain.production import (
     ProductionArtifact,
     ProductionArtifactStage,
@@ -116,6 +121,8 @@ from cti_app.domain.production_editorial_enrichment import (
     EditorialEnrichmentElementKind,
     EditorialEnrichmentV1,
     ResolvedSourceFigureV1,
+    SourceFigureDecision,
+    SourceFigureInclusionStatus,
 )
 from cti_app.domain.production_editorial_revision import (
     TargetedEditorialRevisionOperation,
@@ -330,6 +337,7 @@ class EditorialProposalAdoptionService:
         inputs: EditorialProposalAdoptionInputs,
         synthesis_writer: SynthesisService,
         enrichment_writer: EditorialEnrichmentService,
+        source_figure_ingestor: SourceFigureIngestor | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._blobs = EditorialProposalBlobManager(uow_factory, blob_store)
@@ -338,6 +346,7 @@ class EditorialProposalAdoptionService:
         self._inputs = inputs
         self._synthesis_writer = synthesis_writer
         self._enrichment_writer = enrichment_writer
+        self._source_figure_ingestor = source_figure_ingestor
         self._revision_effects = EditorialRevisionEffects(workspace_service=workspace_service)
 
     async def adopt(
@@ -438,6 +447,7 @@ class EditorialProposalAdoptionService:
             base_bytes=base_bytes,
             resolution=resolution,
         )
+        await self._ingest_new_source_figures(plan)
         descriptor: BlobDescriptor | None = None
         uploaded_descriptor: list[BlobDescriptor | None] = [None]
         defer_diagram_materialization = (
@@ -478,6 +488,68 @@ class EditorialProposalAdoptionService:
                 except Exception:
                     pass
             raise
+
+    async def _ingest_new_source_figures(self, plan: _CandidatePlan) -> None:
+        if not isinstance(plan, _EnrichmentCandidatePlan):
+            return
+        operation = plan.inputs.targeted_request.operation
+        if operation not in {
+            TargetedEditorialRevisionOperation.CREATE_SOURCE_FIGURE,
+            TargetedEditorialRevisionOperation.REPLACE_SOURCE_FIGURE,
+        }:
+            return
+
+        existing_figure_ids = {
+            figure.resolved_figure.figure_id
+            for figure in plan.inputs.base_enrichment.source_figures
+            if figure.resolved_figure is not None
+        }
+        new_figures: list[ResolvedSourceFigureV1] = []
+        seen_media: set[tuple[str, str]] = set()
+        for figure in plan.candidate.enrichment.source_figures:
+            resolved = figure.resolved_figure
+            if (
+                resolved is None
+                or figure.inclusion_status is not SourceFigureInclusionStatus.INCLUDED
+                or resolved.figure_id in existing_figure_ids
+            ):
+                continue
+            if resolved.sha256 is None or resolved.mime_type is None:
+                raise EditorialProposalAdoptionError("proposal_source_figure_archive_invalid")
+            media_identity = (resolved.sha256, resolved.mime_type)
+            if media_identity in seen_media:
+                continue
+            seen_media.add(media_identity)
+            new_figures.append(resolved)
+
+        if not new_figures:
+            return
+        if self._source_figure_ingestor is None:
+            raise EditorialProposalAdoptionError("proposal_source_figure_media_unavailable")
+
+        for figure in new_figures:
+            if (
+                figure.decision is not SourceFigureDecision.ACCEPTED
+                or figure.blob_id is None
+                or figure.sha256 is None
+                or figure.mime_type is None
+                or figure.byte_size is None
+            ):
+                raise EditorialProposalAdoptionError("proposal_source_figure_archive_invalid")
+            try:
+                content = await self._artifact_store.read_bytes(
+                    figure.blob_id, max_bytes=MAX_SOURCE_FIGURE_BYTES
+                )
+            except Exception:
+                raise EditorialProposalAdoptionError(
+                    "proposal_source_figure_archive_unavailable"
+                ) from None
+            try:
+                await self._source_figure_ingestor.ingest(figure, content)
+            except (BlobIntegrityError, ValueError):
+                raise EditorialProposalAdoptionError(
+                    "proposal_source_figure_archive_invalid"
+                ) from None
 
     async def _load_initial(
         self,

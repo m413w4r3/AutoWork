@@ -21,6 +21,7 @@ from cti_app.application.publication_assembly import _resolve_editorial_placemen
 from cti_app.config import Settings
 from cti_app.domain.collection import CollectionState
 from cti_app.domain.editorial_proposal import EditorialProposalOrigin, EditorialProposalState
+from cti_app.domain.media_assets import MediaAssetKind, media_asset_id
 from cti_app.domain.production import ProductionArtifactStage
 from cti_app.domain.production_editorial_enrichment import (
     EnrichmentPlacementKind,
@@ -123,16 +124,28 @@ async def test_figure_adoption_makes_zero_gateway_calls(
         assert proposal.origin is EditorialProposalOrigin.MANUAL_PATCH
         assert proposal.model_run_id is None
         assert proposal.model_turn_id is None
+        accept_idempotency_key = f"accept-figures-{uuid4().hex}"
         accepted = await client.post(
             f"/api/subjects/{seeded.subject.id}/editor/threads/{anchor_id}/"
             f"proposals/{proposal_id}/accept",
-            headers={"Idempotency-Key": f"accept-figures-{uuid4().hex}"},
+            headers={"Idempotency-Key": accept_idempotency_key},
             json={
                 "expected_state_version": proposal.state_version,
                 "patch_sha256": proposal.patch_sha256,
             },
         )
         assert accepted.status_code == 200, accepted.text
+        replayed = await client.post(
+            f"/api/subjects/{seeded.subject.id}/editor/threads/{anchor_id}/"
+            f"proposals/{proposal_id}/accept",
+            headers={"Idempotency-Key": accept_idempotency_key},
+            json={
+                "expected_state_version": proposal.state_version,
+                "patch_sha256": proposal.patch_sha256,
+            },
+        )
+        assert replayed.status_code == 200, replayed.text
+        assert replayed.json() == accepted.json()
         updated_snapshot_response = await client.get(
             f"/api/subjects/{seeded.subject.id}/editor/snapshot"
         )
@@ -167,6 +180,18 @@ async def test_figure_adoption_makes_zero_gateway_calls(
     assert [item.order for item in inserted] == [0, 1]
     assert all(item.resolved_figure is not None for item in inserted)
     assert all(item.width is not None and item.height is not None for item in inserted)
+    async with uow_factory() as uow:
+        for item in inserted:
+            figure = item.resolved_figure
+            assert figure is not None
+            assert figure.sha256 is not None and figure.mime_type is not None
+            assert figure.byte_size is not None
+            media = await uow.media_assets.get(media_asset_id(figure.sha256, figure.mime_type))
+            assert media is not None
+            assert media.kind is MediaAssetKind.SOURCE_FIGURE
+            assert media.sha256 == figure.sha256
+            assert media.mime_type == figure.mime_type
+            assert media.byte_size == figure.byte_size
     figure_entries = [
         entry
         for entry in persisted_snapshot.block_registry
