@@ -1108,14 +1108,6 @@ class EditorialProposalAcceptRequest(BaseModel):
     patch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class EditorialManualEditRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    snapshot_id: UUID
-    operation: Literal["rewrite_title", "rewrite_lead", "rewrite_paragraph"]
-    text: str = Field(min_length=1)
-
-
 class EditorialTableEvidenceReferenceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1129,6 +1121,15 @@ class EditorialTableEvidenceReferenceRequest(BaseModel):
             kind=self.kind,
             evidence_key=self.evidence_key,
         )
+
+
+class EditorialManualEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    snapshot_id: UUID
+    operation: Literal["rewrite_title", "rewrite_lead", "rewrite_paragraph"]
+    text: str = Field(min_length=1)
+    evidence_refs: list[EditorialTableEvidenceReferenceRequest] = Field(default_factory=list)
 
 
 class EditorialTableColumnRequest(BaseModel):
@@ -1663,13 +1664,17 @@ _ERROR_MESSAGES = {
         "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. "
         "Modifiez le passage ou ajoutez une source autorisée."
     ),
+    "manual_edit_evidence_not_admitted": (
+        "Cette preuve n'est plus disponible ou autorisée pour ce document. Actualisez l'atelier."
+    ),
     "manual_table_analytic_question_duplicate": (
         "La question analytique existe déjà dans l'enrichissement."
     ),
     "manual_edit_patch_invalid": "Le texte proposé ne respecte pas le format éditorial autorisé.",
     "manual_edit_request_too_large": "La requête de modification dépasse la taille autorisée.",
     "manual_edit_idempotency_conflict": (
-        "Cette clé de modification est déjà associée à un autre texte. Actualisez l’atelier."  # noqa: RUF001
+        "Cette clé est déjà associée à un autre texte ou à une autre sélection de preuves. "
+        "Actualisez l’atelier."  # noqa: RUF001
     ),
     "manual_edit_request_invalid": "La requête de modification est invalide.",
     "manual_table_request_invalid": "La requête de tableau est invalide.",
@@ -4299,6 +4304,9 @@ async def manually_edit_editorial_block(
                 typed_patch=ManualTextPatch(
                     operation=TargetedEditorialRevisionOperation(payload.operation),
                     text=payload.text,
+                    evidence_refs=tuple(
+                        reference.to_domain() for reference in payload.evidence_refs
+                    ),
                 )
             ),
         )
@@ -4355,6 +4363,7 @@ async def manually_edit_editorial_block(
         elif code in {
             "manual_edit_no_change",
             "manual_edit_new_fact_unadmitted",
+            "manual_edit_evidence_not_admitted",
             "manual_edit_patch_invalid",
             "proposal_operation_unsupported",
         }:

@@ -17,6 +17,10 @@ from cti_app.domain.production_editorial_enrichment import (
     TableSpecV1,
 )
 from cti_app.domain.production_editorial_revision import TargetedEditorialRevisionOperation
+from cti_app.domain.production_synthesis import (
+    ExtractionEvidenceRefV1,
+    evidence_ref_sort_key,
+)
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -52,6 +56,7 @@ class ManualTextPatch:
 
     operation: TargetedEditorialRevisionOperation
     text: str
+    evidence_refs: tuple[ExtractionEvidenceRefV1, ...] = ()
 
     def __post_init__(self) -> None:
         if self.operation not in {
@@ -62,6 +67,15 @@ class ManualTextPatch:
             raise EditorialProposalError("proposal_operation_unsupported")
         if not isinstance(self.text, str):
             raise EditorialProposalError("proposal_patch_invalid")
+        if not isinstance(self.evidence_refs, tuple) or any(
+            not isinstance(reference, ExtractionEvidenceRefV1) for reference in self.evidence_refs
+        ):
+            raise EditorialProposalError("proposal_patch_invalid")
+        object.__setattr__(
+            self,
+            "evidence_refs",
+            tuple(sorted(set(self.evidence_refs), key=evidence_ref_sort_key)),
+        )
 
 
 @dataclass(frozen=True, slots=True)

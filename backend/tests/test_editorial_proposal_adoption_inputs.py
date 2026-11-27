@@ -566,6 +566,13 @@ async def test_inputs_adapter_enforces_tlp_revocation_and_external_llm_allowed_i
     kwargs: dict[str, Any], expected_code: str
 ) -> None:
     inputs, proposal, resolution, uow, _context = _revalidation_fixture(**kwargs)
+    proposal.evidence_refs = (
+        {
+            "source_document_id": str(_context.extraction.sources[0].source_document_id),
+            "kind": "fact",
+            "evidence_key": "a" * 64,
+        },
+    )
 
     with pytest.raises(EditorialProposalAdoptionError, match=expected_code):
         await inputs.revalidate_evidence_policy_and_thread(uow, proposal, {}, resolution=resolution)

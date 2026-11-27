@@ -184,6 +184,7 @@ from cti_app.domain.production_synthesis import (
     EvidenceKind,
     ExtractionEvidenceRefV1,
     ProductionSynthesisV1,
+    evidence_ref_sort_key,
     production_synthesis_from_json,
     production_synthesis_to_json,
 )
@@ -1071,17 +1072,46 @@ def _manual_request_sha256(
     occurrence_id: UUID,
     operation: TargetedEditorialRevisionOperation,
     text: str,
+    evidence_refs: tuple[ExtractionEvidenceRefV1, ...] = (),
 ) -> str:
-    identity = {
+    identity: dict[str, object] = {
         "subject_id": str(subject_id),
         "snapshot_id": str(snapshot_id),
         "occurrence_id": str(occurrence_id),
         "operation": operation.value,
         "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
+    if evidence_refs:
+        identity["evidence_refs"] = [
+            _evidence_reference_json(reference)
+            for reference in sorted(set(evidence_refs), key=evidence_ref_sort_key)
+        ]
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _manual_target_paragraph_evidence_refs(
+    canonical_content: Mapping[str, Any],
+    target: TargetedEditorialRevisionTarget,
+    operation: TargetedEditorialRevisionOperation,
+) -> tuple[ExtractionEvidenceRefV1, ...]:
+    """Read the target paragraph's canonical refs from its pinned synthesis."""
+    try:
+        synthesis = production_synthesis_from_json(dict(canonical_content))
+        resolved = resolve_target(canonical_content, target, operation)
+        paragraph_index = resolved.indexes[0]
+        if target.kind is TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH:
+            paragraph = synthesis.lead[paragraph_index]
+        elif target.kind is TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH:
+            if resolved.parent_index is None:
+                raise ValueError("manual_target_paragraph_missing")
+            paragraph = synthesis.sections[resolved.parent_index].paragraphs[paragraph_index]
+        else:
+            raise ValueError("manual_target_paragraph_missing")
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise EditorialProposalApplicationError("proposal_target_mismatch") from None
+    return paragraph.evidence_refs
 
 
 def _visual_revision_request_sha256(
@@ -2744,6 +2774,7 @@ class EditorialProposalService:
             occurrence_id=occurrence_id,
             operation=operation,
             text=received_text,
+            evidence_refs=typed_patch.evidence_refs,
         )
         async with self._uow_factory() as uow:
             existing = await uow.editorial_proposals.get_by_idempotency_key(
@@ -2753,6 +2784,11 @@ class EditorialProposalService:
             if existing.request_sha256 != request_sha256:
                 raise EditorialProposalConflict("proposal_idempotency_conflict")
             return existing
+
+        if typed_patch.evidence_refs and operation is not (
+            TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH
+        ):
+            raise EditorialProposalApplicationError("manual_edit_evidence_not_admitted")
 
         await self._refuse_read_only_context(subject_id, occurrence_id)
         paragraph_evidence_context = None
@@ -2823,6 +2859,28 @@ class EditorialProposalService:
         if operation is TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH:
             if paragraph_evidence_context is None:
                 raise EditorialProposalApplicationError("manual_edit_new_fact_unadmitted")
+            target_refs = _manual_target_paragraph_evidence_refs(
+                resolved.canonical_content,
+                resolved.target,
+                operation,
+            )
+            union_refs = tuple(
+                sorted(set(target_refs) | set(typed_patch.evidence_refs), key=evidence_ref_sort_key)
+            )
+            # This pack is the current subject/snapshot allowlist; the paragraph
+            # context's existing refs are narrower and cannot validate selections alone.
+            evidence_pack = paragraph_evidence_context.evidence_pack
+            union_handles: list[str] = []
+            for reference in union_refs:
+                handle = evidence_pack.handle_for(reference)
+                if not isinstance(handle, str):
+                    raise EditorialProposalApplicationError("manual_edit_evidence_not_admitted")
+                union_handles.append(handle)
+            paragraph_evidence_context = replace(
+                paragraph_evidence_context,
+                evidence_refs=union_refs,
+                evidence_handles=tuple(dict.fromkeys(union_handles)),
+            )
             after = _manual_paragraph_wire(
                 after=after,
                 target=resolved.target,
@@ -2865,7 +2923,13 @@ class EditorialProposalService:
             strict_wire=True,
             paragraph_evidence_context=paragraph_evidence_context,
             origin=EditorialProposalOrigin.MANUAL_PATCH,
-            manual_patch=ManualPatch(typed_patch=ManualTextPatch(operation, typed_patch.text)),
+            manual_patch=ManualPatch(
+                typed_patch=ManualTextPatch(
+                    operation,
+                    typed_patch.text,
+                    evidence_refs=typed_patch.evidence_refs,
+                )
+            ),
         )
         return await self._prepare_result(preparation, reject_invalid_manual=True)
 
