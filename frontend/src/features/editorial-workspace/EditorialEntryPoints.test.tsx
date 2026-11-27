@@ -134,67 +134,82 @@ const snapshot: EditorialWorkspaceSnapshot = {
   snapshot_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
 };
 
+const bridgeInsertionSnapshot: EditorialWorkspaceSnapshot = {
+  ...snapshot,
+  capabilities: {
+    ...snapshot.capabilities,
+    can_discuss: true,
+    can_add_enrichment: true,
+  },
+  blocks: snapshot.blocks.map((block) =>
+    block.block_id === paragraphId
+      ? {
+          ...block,
+          allowed_operations: [...block.allowed_operations, "create_table"],
+        }
+      : block,
+  ),
+};
+
 function renderApp(editorResponseValue: Response | Promise<Response>) {
   window.history.replaceState({}, "", `/subjects/${subjectId}/editor`);
-  vi.stubGlobal(
-    "fetch",
-    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-      if (url.includes("/api/editions")) {
-        return Promise.resolve(
-          Response.json({ items: [], total: 0, page: 1, page_size: 20 }),
-        );
-      }
-      if (url.includes("/editor/threads/")) {
-        const requestUrl = new URL(url, window.location.origin);
-        const afterSequence = Number(
-          requestUrl.searchParams.get("after_sequence") ?? "0",
-        );
-        const headers = new Headers(
-          init?.headers ??
-            (input instanceof Request ? input.headers : undefined),
-        );
-        if (headers.get("If-None-Match") === threadEtag) {
-          return Promise.resolve(
-            new Response(null, { status: 304, headers: { ETag: threadEtag } }),
-          );
-        }
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              ...unopenedThread,
-              timeline: unopenedThread.timeline.filter(
-                (event) => event.sequence > afterSequence,
-              ),
-            }),
-            {
-              status: 200,
-              headers: {
-                "Content-Type": "application/json",
-                ETag: threadEtag,
-              },
-            },
-          ),
-        );
-      }
-      return Promise.resolve(editorResponseValue).then((response) =>
-        response.clone(),
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (url.includes("/api/editions")) {
+      return Promise.resolve(
+        Response.json({ items: [], total: 0, page: 1, page_size: 20 }),
       );
-    }),
-  );
+    }
+    if (url.includes("/editor/threads/")) {
+      const requestUrl = new URL(url, window.location.origin);
+      const afterSequence = Number(
+        requestUrl.searchParams.get("after_sequence") ?? "0",
+      );
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      if (headers.get("If-None-Match") === threadEtag) {
+        return Promise.resolve(
+          new Response(null, { status: 304, headers: { ETag: threadEtag } }),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ...unopenedThread,
+            timeline: unopenedThread.timeline.filter(
+              (event) => event.sequence > afterSequence,
+            ),
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              ETag: threadEtag,
+            },
+          },
+        ),
+      );
+    }
+    return Promise.resolve(editorResponseValue).then((response) =>
+      response.clone(),
+    );
+  });
+  vi.stubGlobal("fetch", fetchMock);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
   });
-  return render(
+  render(
     <QueryClientProvider client={client}>
       <App />
     </QueryClientProvider>,
   );
+  return fetchMock;
 }
 
 function renderWithQueryClient(children: ReactNode) {
@@ -511,6 +526,94 @@ describe("atelier éditorial", () => {
     await user.click(discuss);
 
     expect(composer).toHaveFocus();
+  });
+
+  it("sélectionne le paragraphe survolé et prépare sa demande Bridge", async () => {
+    const fetchMock = renderApp(editorResponse(200, bridgeInsertionSnapshot));
+    const user = userEvent.setup();
+    await screen.findAllByText("Le paragraphe exact reste sélectionné.");
+
+    const block = document.querySelector(`[data-block-id="${paragraphId}"]`);
+    if (!(block instanceof HTMLElement)) {
+      throw new Error("Le paragraphe synthétique est absent du document.");
+    }
+    expect(block).toHaveAttribute("data-selected", "false");
+    fireEvent.mouseEnter(block);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Ajouter après" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Tableau" }));
+    await user.click(
+      screen.getByRole("button", { name: "Demander au Bridge" }),
+    );
+
+    const composer = await screen.findByRole("textbox", {
+      name: "Votre message à Bridge",
+    });
+    await waitFor(() => {
+      expect(block).toHaveAttribute("data-selected", "true");
+      expect(
+        screen.getByRole("tab", { name: "Discussion Bridge" }),
+      ).toHaveAttribute("aria-selected", "true");
+      expect(composer).toHaveValue(
+        "Propose un tableau typé à partir de ce paragraphe et de ses preuves admises, sans ajouter de fait.",
+      );
+    });
+    expect(composer).toHaveFocus();
+    expect(composer).toBeEnabled();
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => init?.method?.toUpperCase() === "POST",
+      ),
+    ).toBe(false);
+  });
+
+  it("revient à Discussion Bridge depuis un autre onglet avant de préremplir le composeur", async () => {
+    const fetchMock = renderApp(editorResponse(200, bridgeInsertionSnapshot));
+    const user = userEvent.setup();
+    await screen.findAllByText("Le paragraphe exact reste sélectionné.");
+
+    const paragraph = document.querySelector(
+      `[data-block-id="${paragraphId}"] .editorial-document__text`,
+    );
+    if (!(paragraph instanceof HTMLElement)) {
+      throw new Error("Le paragraphe synthétique est absent du document.");
+    }
+    await user.click(paragraph);
+    await user.click(screen.getByRole("tab", { name: "Sources" }));
+    expect(screen.getByRole("tab", { name: "Sources" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Ajouter après" }));
+    await user.click(screen.getByRole("menuitem", { name: "Tableau" }));
+    await user.click(
+      screen.getByRole("button", { name: "Demander au Bridge" }),
+    );
+
+    const composer = await screen.findByRole("textbox", {
+      name: "Votre message à Bridge",
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector(`[data-block-id="${paragraphId}"]`),
+      ).toHaveAttribute("data-selected", "true");
+      expect(
+        screen.getByRole("tab", { name: "Discussion Bridge" }),
+      ).toHaveAttribute("aria-selected", "true");
+      expect(composer).toHaveValue(
+        "Propose un tableau typé à partir de ce paragraphe et de ses preuves admises, sans ajouter de fait.",
+      );
+    });
+    expect(composer).toHaveFocus();
+    expect(composer).toBeEnabled();
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => init?.method?.toUpperCase() === "POST",
+      ),
+    ).toBe(false);
   });
 
   it("annonce la sélection comme un statut sans rendre le bloc sélectionné en bouton", async () => {

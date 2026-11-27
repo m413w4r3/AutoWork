@@ -119,7 +119,7 @@ interface EditorialDocumentProps {
   onDiscuss?: (blockId: string) => void;
   onOpenSources?: (blockId: string) => void;
   onOpenHistory?: (blockId: string) => void;
-  onAskBridge?: (instruction: string) => void;
+  onAskBridge?: (occurrenceId: string, instruction: string) => void;
   onRefresh?: () => void;
   captionEditingBlockId?: string | null;
   moveState?: DocumentMoveState | null;
@@ -171,7 +171,7 @@ function BlockActionBar({
   onDiscuss?: (blockId: string) => void;
   onOpenSources?: (blockId: string) => void;
   onOpenHistory?: (blockId: string) => void;
-  onAskBridge?: (instruction: string) => void;
+  onAskBridge?: (occurrenceId: string, instruction: string) => void;
   onRefresh?: () => void;
 }) {
   const operation = manualEditOperationFor(block);
