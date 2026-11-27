@@ -53,6 +53,7 @@ from cti_app.domain.production import (
     ProductionInputSnapshot,
 )
 from cti_app.domain.production_editorial_enrichment import (
+    EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
     EditorialEnrichmentV1,
     editorial_enrichment_to_json,
 )
@@ -81,7 +82,11 @@ from cti_app.domain.production_synthesis import (
 from cti_app.domain.publication import ArtifactType
 from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationRender
-from cti_app.domain.semantic_annotation import SemanticAnnotationProposalV1, SemanticRole
+from cti_app.domain.semantic_annotation import (
+    SemanticAnnotationProposalV1,
+    SemanticRole,
+    TextStyleOverrideV1,
+)
 from cti_app.domain.typst_render import TypstRenderFormat, TypstRenderStatus
 from tests.editorial_enrichment_support import build_empty_editorial_enrichment
 
@@ -596,10 +601,16 @@ def test_snapshot_semantic_spans_match_publication_annotation_and_stay_out_of_pi
             ),
             entities=semantic_entities_from_extraction(extraction),
             proposals=enrichment.annotations,
+            text_style_overrides=enrichment.text_style_overrides,
         )
         expected_by_anchor = {
             paragraph.anchor: [
-                {"role": span.role.value, "text": span.text} for span in paragraph.spans
+                {
+                    "role": span.role.value,
+                    "text": span.text,
+                    **({"forced": True} if span.forced else {}),
+                }
+                for span in paragraph.spans
             ]
             for paragraph in expected
         }
@@ -624,6 +635,11 @@ def test_snapshot_semantic_spans_match_publication_annotation_and_stay_out_of_pi
             )
             assert response_block["semantic_spans"] == expected_by_anchor[anchor]
 
+        overridden = next(
+            span for span in displayed["lead:0001"]["semantic_spans"] if span["text"] == "payload"
+        )
+        assert overridden == {"role": SemanticRole.TOOL.value, "text": "payload", "forced": True}
+
         role_pairs = {
             (span["text"], span["role"])
             for block in displayed.values()
@@ -633,7 +649,7 @@ def test_snapshot_semantic_spans_match_publication_annotation_and_stay_out_of_pi
         assert ("Emotet", SemanticRole.MALWARE.value) in role_pairs
         assert ("Mimikatz", SemanticRole.TOOL.value) in role_pairs
         assert ("command and control", SemanticRole.PROTOCOL_FIELD.value) in role_pairs
-        assert ("payload", SemanticRole.ENGLISH_TERM.value) in role_pairs
+        assert ("payload", SemanticRole.TOOL.value) in role_pairs
         assert ("203.0.113.10", SemanticRole.IOC.value) in role_pairs
 
         original_hashes = (
@@ -1852,6 +1868,8 @@ def _semantic_annotation_fixture(
     enrichment = build_empty_editorial_enrichment(extraction=extraction, synthesis=synthesis)
     enrichment = replace(
         enrichment,
+        schema_version=12,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
         annotations=(
             SemanticAnnotationProposalV1(
                 paragraph_anchor="lead:0001",
@@ -1859,6 +1877,7 @@ def _semantic_annotation_fixture(
                 text="command and control",
             ),
         ),
+        text_style_overrides=(TextStyleOverrideV1("lead:0001", "payload", 0, SemanticRole.TOOL),),
     )
     return input_snapshot, extraction, synthesis, enrichment
 

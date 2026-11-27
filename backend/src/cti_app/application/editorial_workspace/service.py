@@ -88,6 +88,7 @@ from cti_app.domain.publication_kind import PublicationKind
 from cti_app.domain.publication_render import PublicationPreviewStatus
 from cti_app.domain.semantic_annotation import (
     SemanticAnnotationProposalV1,
+    TextStyleOverrideV1,
     lead_paragraph_anchor,
     section_paragraph_anchor,
 )
@@ -1319,6 +1320,7 @@ class EditorialWorkspaceService:
             )
 
             proposals: tuple[SemanticAnnotationProposalV1, ...] = ()
+            text_style_overrides: tuple[TextStyleOverrideV1, ...] = ()
             if enrichment_artifact is not None:
                 if enrichment is None or not self._artifact_is_verified_for_run(
                     enrichment_artifact,
@@ -1334,6 +1336,7 @@ class EditorialWorkspaceService:
                     synthesis=parsed_synthesis,
                 )
                 proposals = parsed_enrichment.annotations
+                text_style_overrides = parsed_enrichment.text_style_overrides
             elif enrichment is not None:
                 return
 
@@ -1358,13 +1361,19 @@ class EditorialWorkspaceService:
                 tuple(annotation_inputs),
                 entities=semantic_entities_from_extraction(extraction),
                 proposals=proposals,
+                text_style_overrides=text_style_overrides,
             )
             for paragraph in annotated:
                 for target_block in blocks_by_anchor.get(paragraph.anchor, ()):
                     if paragraph.text != target_block.get("text"):
                         continue
                     target_block["semantic_spans"] = [
-                        {"role": span.role.value, "text": span.text} for span in paragraph.spans
+                        {
+                            "role": span.role.value,
+                            "text": span.text,
+                            **({"forced": True} if span.forced else {}),
+                        }
+                        for span in paragraph.spans
                     ]
         except Exception:
             # Annotation is a presentation projection; malformed or unavailable

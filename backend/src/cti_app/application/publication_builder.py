@@ -1457,6 +1457,7 @@ def build_publication_document_v5(
             ),
             entities=entities,
             proposals=editorial_enrichment.annotations,
+            text_style_overrides=editorial_enrichment.text_style_overrides,
         ),
     )
     return PublicationDocumentV5(

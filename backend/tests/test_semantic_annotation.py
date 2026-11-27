@@ -14,6 +14,7 @@ from cti_app.domain.semantic_annotation import (
     SEMANTIC_ANNOTATION_SCHEMA_VERSION,
     SEMANTIC_ROLE_TYPST_FUNCTION_V1,
     SemanticRole,
+    TextStyleOverrideV1,
     semantic_text_from_json,
     semantic_text_to_json,
     term_occurrence_spans,
@@ -327,3 +328,94 @@ def test_term_occurrence_spans_count_overlaps_case_sensitively_from_left_to_righ
         (15, 25),
     ]
     assert term_occurrence_spans("ExampleRAT", "examplerat") == []
+
+
+def test_style_override_forces_only_the_selected_repeated_occurrence() -> None:
+    text = "Cobalt Strike and Cobalt Strike."
+    override = TextStyleOverrideV1("lead:0001", "Cobalt Strike", 1, SemanticRole.MALWARE)
+    annotator = SemanticAnnotator(EnglishTermDetector(()))
+
+    annotated = annotator.annotate_paragraphs(
+        (("lead:0001", text),),
+        entities=((SemanticRole.TOOL, "Cobalt Strike"),),
+        text_style_overrides=(override,),
+    )[0]
+
+    styled = [span for span in annotated.spans if span.role is not SemanticRole.TEXT]
+    assert [(span.text, span.role, span.forced) for span in styled] == [
+        ("Cobalt Strike", SemanticRole.TOOL, False),
+        ("Cobalt Strike", SemanticRole.MALWARE, True),
+    ]
+    assert "".join(span.text for span in annotated.spans) == text
+
+
+def test_plain_override_beats_english_detection_and_is_deterministic() -> None:
+    text = "payload and payload."
+    override = TextStyleOverrideV1("lead:0001", "payload", 0, None)
+    annotator = SemanticAnnotator(EnglishTermDetector(("payload",)))
+    paragraphs = (("lead:0001", text),)
+
+    first = annotator.annotate_paragraphs(
+        paragraphs, entities=(), text_style_overrides=(override,)
+    )[0]
+    second = annotator.annotate_paragraphs(
+        paragraphs, entities=(), text_style_overrides=(override,)
+    )[0]
+
+    assert first.spans == second.spans
+    assert [
+        (span.text, span.role, span.forced) for span in first.spans if span.text == "payload"
+    ] == [
+        ("payload", SemanticRole.TEXT, True),
+        ("payload", SemanticRole.ENGLISH_TERM, False),
+    ]
+    assert "".join(span.text for span in first.spans) == text
+
+
+def test_style_override_clips_only_the_overlap_with_a_longer_automatic_span() -> None:
+    text = "Cobalt Strike remains documented."
+    override = TextStyleOverrideV1("lead:0001", "Strike", 0, SemanticRole.PRODUCT)
+    annotated = SemanticAnnotator(EnglishTermDetector(())).annotate_paragraph(
+        anchor="lead:0001",
+        text=text,
+        entities=((SemanticRole.TOOL, "Cobalt Strike"),),
+        text_style_overrides=(override,),
+    )
+
+    assert [(span.text, span.role, span.forced) for span in annotated.spans[:2]] == [
+        ("Cobalt ", SemanticRole.TOOL, False),
+        ("Strike", SemanticRole.PRODUCT, True),
+    ]
+    assert "".join(span.text for span in annotated.spans) == text
+
+
+def test_overrides_do_not_add_terms_to_the_propagated_document_lexicon() -> None:
+    text = "ExampleRAT"
+    annotated = SemanticAnnotator(EnglishTermDetector(())).annotate_paragraphs(
+        (("lead:0001", text), ("lead:0002", text)),
+        entities=(),
+        text_style_overrides=(TextStyleOverrideV1("lead:0001", text, 0, SemanticRole.MALWARE),),
+    )
+
+    assert [(span.role, span.forced) for span in annotated[0].spans] == [
+        (SemanticRole.MALWARE, True)
+    ]
+    assert [(span.role, span.forced) for span in annotated[1].spans] == [(SemanticRole.TEXT, False)]
+    assert all(paragraph.text == text for paragraph in annotated)
+
+
+def test_missing_override_occurrence_or_anchor_is_ignored() -> None:
+    text = "ExampleRAT is present."
+    overrides = (
+        TextStyleOverrideV1("lead:0001", "absent", 0, SemanticRole.TOOL),
+        TextStyleOverrideV1("lead:0002", "ExampleRAT", 0, SemanticRole.TOOL),
+        TextStyleOverrideV1("lead:0001", "ExampleRAT", 1, SemanticRole.TOOL),
+    )
+    annotator = SemanticAnnotator(EnglishTermDetector(()))
+
+    with_overrides = annotator.annotate_paragraphs(
+        (("lead:0001", text),), entities=(), text_style_overrides=overrides
+    )
+    without_overrides = annotator.annotate_paragraphs((("lead:0001", text),), entities=())
+
+    assert with_overrides == without_overrides
