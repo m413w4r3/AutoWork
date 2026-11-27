@@ -34,6 +34,7 @@ from cti_app.application.identity import (
 from cti_app.application.investigation_acquisition import HitAcquisitionService
 from cti_app.application.investigation_acquisition_tools import register_acquisition_tools
 from cti_app.application.investigation_bootstrap import (
+    _MAX_PRE_SEND_ATTEMPTS,
     MAX_INVENTORY_IOCS,
     BootstrapCoverageKind,
     BootstrapExportRefusedError,
@@ -2186,11 +2187,11 @@ async def test_b20_post_send_or_ambiguous_invocation_keeps_base_key(
 
 
 @pytest.mark.asyncio
-async def test_b21_three_pre_send_denials_reuse_the_last_generation() -> None:
+async def test_b21_exhausted_pre_send_generations_reuse_the_last_one() -> None:
     harness = _harness()
     file_report = await _planned_file_report(harness)
     keys = [file_report.operation_key]
-    for attempt in (2, 3):
+    for attempt in range(2, _MAX_PRE_SEND_ATTEMPTS + 1):
         keys.append(
             bootstrap_tool_operation_key(
                 investigation_id=harness.investigation.id,
@@ -2211,11 +2212,15 @@ async def test_b21_three_pre_send_denials_reuse_the_last_generation() -> None:
     snapshot = await harness.run(idempotency_key="exhausted-generations")
 
     invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
-    assert len([item for item in invocations if item.tool_name == "vt.file_report"]) == 3
-    assert not any("[tentative 4]" in item.purpose for item in invocations)
+    assert len([item for item in invocations if item.tool_name == "vt.file_report"]) == (
+        _MAX_PRE_SEND_ATTEMPTS
+    )
+    assert not any(
+        f"[tentative {_MAX_PRE_SEND_ATTEMPTS + 1}]" in item.purpose for item in invocations
+    )
     assert harness.vt.calls["file_report"] == 0
     operation = _snapshot_operations(snapshot)["vt.file_report"]
-    assert operation.operation_key == keys[2]
+    assert operation.operation_key == keys[-1]
     assert operation.status is ToolInvocationStatus.POLICY_DENIED
     assert operation.idempotent_replay is True
 

@@ -140,7 +140,7 @@ _DEFAULT_TOOL_SECONDS = 120
 # was refused before any provider submission, so the same deterministic key may
 # be retried after its cause is fixed.  The cap bounds replay generations; past
 # it the last refused key is reused (its terminal result replays).
-_MAX_PRE_SEND_ATTEMPTS = 3
+_MAX_PRE_SEND_ATTEMPTS = 6
 
 # Framework-attested refusals that invalidate the whole envelope, not one IOC:
 # revoked/reduced authority, an admission CAS conflict, a changed reservation,
