@@ -47,6 +47,7 @@ from cti_app.application.investigation_bootstrap import (
     BootstrapSynthesisPinError,
     BootstrapVtCapabilities,
     InvestigationBootstrapService,
+    bootstrap_tool_operation_key,
 )
 from cti_app.application.investigation_contracts import (
     ArticleClaimV1,
@@ -2091,3 +2092,147 @@ async def test_b18_envelope_revocation_still_stops_the_whole_batch() -> None:
         for ioc in snapshot.iocs
         for operation in ioc.operations
     )
+
+
+async def _seed_file_report_invocation(
+    harness: _Harness,
+    operation_key: str,
+    *,
+    status: ToolInvocationStatus,
+    consumed_budget: dict[BudgetDimension, int] | None = None,
+    purpose: str = "État antérieur du lot VT.",
+) -> ToolInvocation:
+    return await harness.db.invocations.add_if_absent(
+        ToolInvocation(
+            investigation_id=harness.investigation.id,
+            operation_key=operation_key,
+            tool_name="vt.file_report",
+            schema_version="1",
+            normalized_parameters={"file_hash": _DEFAULT_SEED},
+            purpose=purpose,
+            status=status,
+            consumed_budget=consumed_budget or {},
+        )
+    )
+
+
+async def _planned_file_report(harness: _Harness) -> Any:
+    plan = await harness.bootstrap.plan(harness.investigation.id)
+    return next(
+        operation for operation in plan.operations if operation.tool_name == "vt.file_report"
+    )
+
+
+@pytest.mark.asyncio
+async def test_b19_pre_send_denial_is_retried_as_a_new_generation() -> None:
+    harness = _harness()
+    file_report = await _planned_file_report(harness)
+    base_key = file_report.operation_key
+    await _seed_file_report_invocation(
+        harness,
+        base_key,
+        status=ToolInvocationStatus.POLICY_DENIED,
+        purpose="Refus local avant envoi, sans effet fournisseur.",
+    )
+
+    snapshot = await harness.run(idempotency_key="pre-send-retry")
+
+    invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
+    retried = [
+        item
+        for item in invocations
+        if item.tool_name == "vt.file_report" and "[tentative 2]" in item.purpose
+    ]
+    assert len(retried) == 1
+    assert retried[0].operation_key != base_key
+    assert retried[0].status is ToolInvocationStatus.SUCCEEDED
+    assert harness.vt.calls["file_report"] == 1
+    operation = _snapshot_operations(snapshot)["vt.file_report"]
+    assert operation.operation_key == retried[0].operation_key
+    assert operation.status is ToolInvocationStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("status", "consumed_budget"),
+    [
+        (ToolInvocationStatus.SUCCEEDED, {}),
+        (ToolInvocationStatus.FAILED, {}),
+        (ToolInvocationStatus.POLICY_DENIED, {BudgetDimension.VT_UNITS: 1}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_b20_post_send_or_ambiguous_invocation_keeps_base_key(
+    status: ToolInvocationStatus, consumed_budget: dict[BudgetDimension, int]
+) -> None:
+    harness = _harness()
+    file_report = await _planned_file_report(harness)
+    base_key = file_report.operation_key
+    await _seed_file_report_invocation(
+        harness,
+        base_key,
+        status=status,
+        consumed_budget=consumed_budget,
+        purpose="État antérieur non rejouable en nouvelle génération.",
+    )
+
+    snapshot = await harness.run(idempotency_key="terminal-reuse")
+
+    invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
+    assert not any("[tentative" in item.purpose for item in invocations)
+    assert harness.vt.calls["file_report"] == 0
+    operation = _snapshot_operations(snapshot)["vt.file_report"]
+    assert operation.operation_key == base_key
+    assert operation.idempotent_replay is True
+
+
+@pytest.mark.asyncio
+async def test_b21_three_pre_send_denials_reuse_the_last_generation() -> None:
+    harness = _harness()
+    file_report = await _planned_file_report(harness)
+    keys = [file_report.operation_key]
+    for attempt in (2, 3):
+        keys.append(
+            bootstrap_tool_operation_key(
+                investigation_id=harness.investigation.id,
+                tool_name=file_report.tool_name,
+                arguments=file_report.arguments,
+                purpose=f"Refus avant envoi, tentative {attempt}.",
+                attempt=attempt,
+            )
+        )
+    for operation_key in keys:
+        await _seed_file_report_invocation(
+            harness,
+            operation_key,
+            status=ToolInvocationStatus.POLICY_DENIED,
+            purpose=f"Refus avant envoi ({operation_key[:8]}).",
+        )
+
+    snapshot = await harness.run(idempotency_key="exhausted-generations")
+
+    invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
+    assert len([item for item in invocations if item.tool_name == "vt.file_report"]) == 3
+    assert not any("[tentative 4]" in item.purpose for item in invocations)
+    assert harness.vt.calls["file_report"] == 0
+    operation = _snapshot_operations(snapshot)["vt.file_report"]
+    assert operation.operation_key == keys[2]
+    assert operation.status is ToolInvocationStatus.POLICY_DENIED
+    assert operation.idempotent_replay is True
+
+
+@pytest.mark.asyncio
+async def test_b22_no_prior_invocation_uses_the_base_operation_key() -> None:
+    harness = _harness()
+    file_report = await _planned_file_report(harness)
+    base_key = file_report.operation_key
+
+    snapshot = await harness.run(idempotency_key="fresh-key")
+
+    invocations = await harness.db.invocations.list_for_investigation(harness.investigation.id)
+    created = [item for item in invocations if item.tool_name == "vt.file_report"]
+    assert len(created) == 1
+    assert created[0].operation_key == base_key
+    assert "[tentative" not in created[0].purpose
+    operation = _snapshot_operations(snapshot)["vt.file_report"]
+    assert operation.operation_key == base_key
+    assert operation.status is ToolInvocationStatus.SUCCEEDED
