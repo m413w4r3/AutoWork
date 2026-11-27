@@ -924,6 +924,7 @@ class EditorialThreadTimelineEventView(BaseModel):
     proposal_id: UUID | None
     created_at: datetime
     body: str | None
+    include_image: bool = False
     reconciliation_outcome: (
         Literal["reconciled_reply", "not_submitted", "still_unknown", "session_lost"] | None
     ) = None
@@ -1610,6 +1611,9 @@ _ERROR_MESSAGES = {
     "idempotency_key_required": "Une clé d’idempotence est requise pour envoyer ce message.",  # noqa: RUF001
     "idempotency_key_invalid": "La clé d’idempotence est invalide.",  # noqa: RUF001
     "editorial_message_invalid": "Saisissez un message avant de l’envoyer.",  # noqa: RUF001
+    "editorial_image_attachment_not_allowed": (
+        "L'image ne peut être jointe qu'à une proposition de légende pour une figure intégrée."
+    ),
     "editorial_thread_service_unavailable": "La discussion est temporairement indisponible.",
     "proposal_not_found": "Proposition introuvable.",
     "proposal_patch_unavailable": (
@@ -4501,13 +4505,33 @@ async def send_editorial_thread_entry(
         )
     request_kind = payload.get("kind")
     start_new_session = payload.get("start_new_session") is True
-    if request_kind == "propose":
-        _require_proposal_writer(request)
-    allowed_shape = (
-        set(payload) == {"kind", "start_new_session"}
-        if start_new_session
-        else set(payload) == {"kind", "text"}
-    )
+    include_image_value = payload.get("include_image", False)
+    if "include_image" in payload and type(include_image_value) is not bool:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "editorial_message_invalid",
+                "message": _ERROR_MESSAGES["editorial_message_invalid"],
+            },
+        )
+    if include_image_value is True and request_kind != "propose":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "editorial_image_attachment_not_allowed",
+                "message": _ERROR_MESSAGES["editorial_image_attachment_not_allowed"],
+            },
+        )
+    message_shape = {"kind", "text"}
+    proposal_shapes = (message_shape, message_shape | {"include_image"})
+    if start_new_session:
+        allowed_shape = set(payload) == {"kind", "start_new_session"}
+    elif request_kind == "propose":
+        allowed_shape = set(payload) in proposal_shapes
+    else:
+        allowed_shape = set(payload) == message_shape or (
+            set(payload) == (message_shape | {"include_image"}) and include_image_value is False
+        )
     if not allowed_shape or request_kind not in {"message", "propose"}:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -4525,6 +4549,8 @@ async def send_editorial_thread_entry(
                 "message": _ERROR_MESSAGES["editorial_message_invalid"],
             },
         )
+    if request_kind == "propose":
+        _require_proposal_writer(request)
     try:
         actor_id = await _thread_actor_id(request)
         service = _thread_service(request)
@@ -4542,13 +4568,23 @@ async def send_editorial_thread_entry(
         if not isinstance(text_value, str):
             raise EditorialThreadApplicationError("editorial_message_invalid")
         if request_kind == "propose":
-            result = await service.send_proposal(
-                subject_id,
-                occurrence_id,
-                text=text_value,
-                actor_id=actor_id,
-                idempotency_key=idempotency_key,
-            )
+            if include_image_value is True:
+                result = await service.send_proposal(
+                    subject_id,
+                    occurrence_id,
+                    text=text_value,
+                    actor_id=actor_id,
+                    idempotency_key=idempotency_key,
+                    include_image=True,
+                )
+            else:
+                result = await service.send_proposal(
+                    subject_id,
+                    occurrence_id,
+                    text=text_value,
+                    actor_id=actor_id,
+                    idempotency_key=idempotency_key,
+                )
         else:
             result = await service.send_message(
                 subject_id,
@@ -4576,7 +4612,7 @@ async def send_editorial_thread_entry(
             else status.HTTP_400_BAD_REQUEST
             if code == "idempotency_key_invalid"
             else status.HTTP_422_UNPROCESSABLE_ENTITY
-            if code == "editorial_message_invalid"
+            if code in {"editorial_message_invalid", "editorial_image_attachment_not_allowed"}
             else status.HTTP_503_SERVICE_UNAVAILABLE
         )
         raise HTTPException(

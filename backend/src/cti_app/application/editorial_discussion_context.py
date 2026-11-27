@@ -15,7 +15,10 @@ from cti_app.application.editorial_conversation_turns import (
     EditorialParagraphEvidenceContext,
     bound_editorial_discussion_history,
 )
-from cti_app.application.editorial_thread_common import decode_thread_request
+from cti_app.application.editorial_thread_common import (
+    EditorialThreadRequest,
+    decode_thread_request_envelope,
+)
 from cti_app.application.editorial_threads import EditorialThreadApplicationError
 from cti_app.application.editorial_visual_revision import VisualRevisionContext
 from cti_app.application.editorial_workspace import EditorialWorkspaceService
@@ -112,6 +115,7 @@ class PreparedEditorialDiscussion:
     context: EditorialDiscussionContext
     external_llm_allowed: bool
     objective: EditorialDiscussionObjective
+    include_image: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,10 +168,9 @@ class EditorialDiscussionContextBuilder:
         )
         if send_event is None or send_event.payload_blob_ref is None:
             raise EditorialThreadApplicationError("editorial_thread_message_missing")
-        objective_value, instruction = await self._read_event_request(
-            send_event, "editorial_thread_message_corrupt"
-        )
-        objective = EditorialDiscussionObjective(objective_value)
+        request = await self._read_event_request(send_event, "editorial_thread_message_corrupt")
+        objective = EditorialDiscussionObjective(request.objective)
+        instruction = request.instruction
         context_base = await self._load_base(record.thread)
         history: list[EditorialDiscussionHistoryEntry] = []
         for event in record.events:
@@ -179,9 +182,10 @@ class EditorialDiscussionContextBuilder:
             }:
                 continue
             if event.kind is EditorialThreadEventKind.USER_MESSAGE:
-                _prior_objective, prior_text = await self._read_event_request(
+                prior_request = await self._read_event_request(
                     event, "editorial_context_unavailable"
                 )
+                prior_text = prior_request.instruction
             else:
                 prior_text = await self._read_event_text(event, "editorial_context_unavailable")
             history.append(
@@ -200,6 +204,7 @@ class EditorialDiscussionContextBuilder:
             context=context,
             external_llm_allowed=context.effective_tlp is not TLP.RED,
             objective=objective,
+            include_image=request.include_image,
         )
 
     async def build(
@@ -780,10 +785,10 @@ class EditorialDiscussionContextBuilder:
 
     async def _read_event_request(
         self, event: EditorialThreadEvent, error_code: str
-    ) -> tuple[str, str]:
+    ) -> EditorialThreadRequest:
         body = await self._read_event_body(event, error_code)
         try:
-            return decode_thread_request(body)
+            return decode_thread_request_envelope(body)
         except (UnicodeDecodeError, ValueError):
             raise EditorialThreadApplicationError(error_code) from None
 

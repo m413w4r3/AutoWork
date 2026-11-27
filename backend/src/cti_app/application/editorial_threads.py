@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
-from cti_app.application.editorial_thread_common import decode_thread_request
+from cti_app.application.editorial_thread_common import decode_thread_request_envelope
 from cti_app.application.editorial_thread_messages import EditorialThreadMessages
 from cti_app.application.editorial_thread_reconciliation import (
     EditorialThreadReconciliation,
@@ -69,6 +69,7 @@ class EditorialThreadTimelineItem:
     payload_sha256: str | None
     created_at: datetime
     body: str | None = None
+    include_image: bool = False
     reconciliation_outcome: EditorialThreadReconciliationOutcome | None = None
 
 
@@ -397,6 +398,7 @@ class EditorialThreadService:
         actor_id: UUID,
         idempotency_key: str,
         request_kind: Literal["message", "proposal"] = "message",
+        include_image: bool = False,
     ) -> EditorialThreadSendResult:
         return await EditorialThreadMessages(
             uow_factory=self._uow_factory,
@@ -411,6 +413,7 @@ class EditorialThreadService:
             actor_id=actor_id,
             idempotency_key=idempotency_key,
             request_kind=request_kind,
+            include_image=include_image,
         )
 
     async def send_proposal(
@@ -421,6 +424,7 @@ class EditorialThreadService:
         text: str,
         actor_id: UUID,
         idempotency_key: str,
+        include_image: bool = False,
     ) -> EditorialThreadSendResult:
         return await self.send_message(
             subject_id,
@@ -429,6 +433,7 @@ class EditorialThreadService:
             actor_id=actor_id,
             idempotency_key=idempotency_key,
             request_kind="proposal",
+            include_image=include_image,
         )
 
     async def append_event(
@@ -466,6 +471,7 @@ class EditorialThreadService:
         projected: list[EditorialThreadTimelineItem] = []
         for event in events:
             body_text: str | None = None
+            include_image = False
             if event.payload_blob_ref is None or event.payload_sha256 is None:
                 pass
             else:
@@ -477,7 +483,9 @@ class EditorialThreadService:
                     raise EditorialThreadApplicationError("thread_body_hash_mismatch") from None
                 try:
                     if event.kind is EditorialThreadEventKind.USER_MESSAGE:
-                        _objective, body_text = decode_thread_request(body)
+                        request = decode_thread_request_envelope(body)
+                        body_text = request.instruction
+                        include_image = request.include_image
                     else:
                         body_text = body.decode("utf-8")
                 except UnicodeDecodeError:
@@ -496,6 +504,7 @@ class EditorialThreadService:
                     payload_sha256=event.payload_sha256,
                     created_at=event.created_at,
                     body=body_text,
+                    include_image=include_image,
                     reconciliation_outcome=(
                         _reconciliation_outcome(body)
                         if event.kind is EditorialThreadEventKind.RECONCILIATION
