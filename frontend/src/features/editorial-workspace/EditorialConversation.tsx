@@ -134,6 +134,12 @@ export function EditorialConversation({
     composerRef.current?.focus({ preventScroll: true });
   }
 
+  function requestRegeneration(message: string) {
+    drafts.setDraft(message);
+    lifecycle.clearSendResult();
+    composerRef.current?.focus({ preventScroll: true });
+  }
+
   return (
     <section
       className="editorial-conversation"
@@ -187,6 +193,9 @@ export function EditorialConversation({
               anchorText={discussionTargetLabel}
               onRequestVariant={
                 lifecycle.canCompose ? requestVariant : undefined
+              }
+              onRequestRegeneration={
+                lifecycle.canCompose ? requestRegeneration : undefined
               }
               onStateChange={reportProposalState}
             />

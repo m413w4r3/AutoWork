@@ -282,6 +282,103 @@ describe("EditorialConversation", () => {
     ).toBe(true);
   });
 
+  it("prefills Bridge regeneration without sending a network request", async () => {
+    const proposalId = "proposal-refused-diagram";
+    const proposal = {
+      id: proposalId,
+      subject_id: binding.subject_id,
+      production_run_id: binding.production_run_id,
+      occurrence_id: binding.occurrence_id,
+      thread_id: "thread-1",
+      origin: "bridge_draft",
+      state: "refused",
+      state_version: 1,
+      operation: "create_diagram",
+      base_artifact_id: binding.artifact_id,
+      base_artifact_version: binding.artifact_version,
+      base_canonical_sha256: binding.canonical_sha256,
+      base_text: null,
+      patch_sha256: null,
+      patch: null,
+      diagnostics: {
+        code: "revision_not_applicable",
+        reason: "diagram_validation_rejected",
+        rejections: ["editorial_enrichment_unknown_evidence"],
+      },
+      created_at: "2026-11-19T12:00:00Z",
+    };
+    const thread: EditorialThreadRead = {
+      kind: "open",
+      thread_id: "thread-1",
+      origin: binding,
+      current: binding,
+      binding_state: "valid",
+      bridge_status: "ready",
+      event_sequence: 1,
+      timeline: [
+        {
+          id: "event-refused-diagram",
+          sequence: 1,
+          kind: "proposal",
+          actor_id: null,
+          proposal_id: proposalId,
+          created_at: "2026-11-19T12:00:00Z",
+          body: null,
+        },
+      ],
+      etag: '"thread-refused-diagram"',
+      previous_sessions: [],
+    };
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      if (requestUrl(input).includes(`/proposals/${proposalId}`)) {
+        return Promise.resolve(
+          new Response(JSON.stringify(proposal), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(threadResponse(thread));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchInterval: false } },
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <EditorialConversation
+          subjectId={binding.subject_id}
+          occurrenceId={binding.occurrence_id}
+          snapshotId="snapshot-1"
+          targetLabel="Diagramme éditorial"
+          allowedOperations={["rewrite_diagram"]}
+          onChangeTarget={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const regenerateButton = await screen.findByRole("button", {
+      name: "Régénérer avec Bridge",
+    });
+    const fetchCallCount = fetchMock.mock.calls.length;
+    fireEvent.click(regenerateButton);
+
+    const composer = screen.getByRole("textbox", {
+      name: "Votre message à Bridge",
+    });
+    expect((composer as HTMLTextAreaElement).value).toContain(
+      "Un identifiant de preuve cité n’existe pas",
+    );
+    expect(document.activeElement).toBe(composer);
+    expect(fetchMock).toHaveBeenCalledTimes(fetchCallCount);
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        requestUrl(input).includes("/messages"),
+      ),
+    ).toBe(false);
+  });
+
   it("resolves the second variant reference to its proposal UUID", async () => {
     const proposalIds = ["proposal-first", "proposal-second"];
     const proposalPayload = (proposalId: string, text: string) => ({
