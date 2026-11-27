@@ -11168,7 +11168,16 @@ def test_targeted_revision_supports_legacy_sections_without_headings() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["title", "legacy_anchor", "rename_section", "section_paragraph", "delete_section"],
+    [
+        "title",
+        "legacy_anchor",
+        "rename_section",
+        "section_paragraph",
+        "delete_section",
+        "override_edit_elsewhere",
+        "override_term_removed",
+        "override_anchor_gone",
+    ],
 )
 async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependencies(
     change: str,
@@ -11179,10 +11188,12 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
         ProductionSynthesisRevisionService,
     )
     from cti_app.domain.production_editorial_enrichment import (
-        EDITORIAL_ENRICHMENT_V3_POLICY_VERSION,
+        EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
         DiagramEdgeV1,
         DiagramNodeV1,
+        DiagramProfile,
         DiagramSpecV1,
+        EditorialAnalyticPurposeV1,
         EditorialEnrichmentV1,
         EnrichmentDiagramDirection,
         EnrichmentDiagramKind,
@@ -11190,7 +11201,11 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
         EnrichmentPlacementV1,
         editorial_enrichment_to_json,
     )
-    from cti_app.domain.semantic_annotation import SemanticAnnotationProposalV1, SemanticRole
+    from cti_app.domain.semantic_annotation import (
+        SemanticAnnotationProposalV1,
+        SemanticRole,
+        TextStyleOverrideV1,
+    )
 
     world, base, evidence_pack, handle = _targeted_revision_fixture()
     if change == "legacy_anchor":
@@ -11220,18 +11235,19 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
     )
     evidence_ref = evidence_pack.resolve_handle(handle)
     enrichment = EditorialEnrichmentV1(
-        schema_version=3,
+        schema_version=12,
         subject_id=world.snapshot.subject_id,
         production_input_hash=world.snapshot.input_hash,
         extraction_hash=canonical_extraction_hash(world.extraction),
         synthesis_hash=canonical_synthesis_hash(base),
         publication_language=world.snapshot.publication_language,
-        enrichment_policy_version=EDITORIAL_ENRICHMENT_V3_POLICY_VERSION,
+        enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
         tables=(),
         diagrams=(
             DiagramSpecV1(
                 key="dependency-diagram",
                 kind=EnrichmentDiagramKind.CUSTOM,
+                profile=DiagramProfile.FLOW,
                 title="FooRAT and the report",
                 caption="FooRAT command flow",
                 direction=EnrichmentDiagramDirection.LEFT_TO_RIGHT,
@@ -11248,6 +11264,15 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
                     ),
                 ),
                 groups=(),
+                purpose=EditorialAnalyticPurposeV1(
+                    question="Which documented relationship connects FooRAT and the report?",
+                    available_data="The report identifies FooRAT.",
+                    comprehension_gain="The diagram makes the named relationship visible.",
+                    scope="The single documented relation between tool and report.",
+                    evidence_refs=(evidence_ref,),
+                    knowledge_limits="No additional relationship is asserted.",
+                    placement_reason="Place the diagram beside the matching section.",
+                ),
                 placement=EnrichmentPlacementV1(
                     kind=EnrichmentPlacementKind.AFTER_SECTION,
                     section_index=1,
@@ -11262,6 +11287,7 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
                 text="FooRAT",
             ),
         ),
+        text_style_overrides=(TextStyleOverrideV1("lead:0001", "FooRAT", 0, None),),
         warnings=(),
     )
     enrichment_blob = artifact_store.add_json(editorial_enrichment_to_json(enrichment))
@@ -11346,17 +11372,35 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
             "@@SECTION overview S001@@\n@@CLAIM C001@@\n"
             f"EVIDENCE: {handle}\nTEXT: The report identifies FooRAT.\n@@END SECTION@@"
         )
-    patch = _targeted_wire_patch(base_payload, target, operation, after)
-    revised, _, _ = synthesis_revision_module._apply_wire_patch(
-        base_synthesis=base,
-        base_payload=base_payload,
-        target=target,
-        operation=operation,
-        patch=patch,
-        evidence_pack=evidence_pack,
-        extraction=world.extraction,
-        snapshot=world.snapshot,
-    )
+    if change == "override_edit_elsewhere":
+        revised = replace(
+            base,
+            lead=(
+                replace(
+                    base.lead[0],
+                    text="Updated wording: FooRAT was identified in the report.",
+                ),
+            ),
+        )
+    elif change == "override_term_removed":
+        revised = replace(
+            base,
+            lead=(replace(base.lead[0], text="The report describes a separate intrusion."),),
+        )
+    elif change == "override_anchor_gone":
+        revised = replace(base, lead=())
+    else:
+        patch = _targeted_wire_patch(base_payload, target, operation, after)
+        revised, _, _ = synthesis_revision_module._apply_wire_patch(
+            base_synthesis=base,
+            base_payload=base_payload,
+            target=target,
+            operation=operation,
+            patch=patch,
+            evidence_pack=evidence_pack,
+            extraction=world.extraction,
+            snapshot=world.snapshot,
+        )
     revised_artifact = ProductionArtifact(
         id=uuid4(),
         production_run_id=world.run.id,
@@ -11394,12 +11438,26 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
     assert rebased_artifact is not None
     assert rebased is not None
     assert rebased_artifact.metadata["revision_rebase"]["model_call_count"] == 0
-    if change in {"title", "legacy_anchor", "rename_section"}:
+    if change not in {"section_paragraph", "delete_section"}:
         assert [diagram.key for diagram in rebased.diagrams] == ["dependency-diagram"]
         assert [item.paragraph_anchor for item in rebased.annotations] == [
             "diagram:dependency-diagram:caption"
         ]
-        assert rebased_artifact.metadata["revision_rebase"]["stale_blocks"] == []
+        if change in {"override_term_removed", "override_anchor_gone"}:
+            assert rebased_artifact.metadata["revision_rebase"]["stale_blocks"] == [
+                {
+                    "kind": "text_style_override",
+                    "key": "lead:0001:FooRAT:0",
+                    "reason": (
+                        "text_style_occurrence_missing"
+                        if change == "override_term_removed"
+                        else "paragraph_anchor_changed"
+                    ),
+                    "source_artifact_id": str(enrichment_artifact.id),
+                }
+            ]
+        else:
+            assert rebased_artifact.metadata["revision_rebase"]["stale_blocks"] == []
         assert rebased_artifact.metadata["revision_rebase"]["adopted_blocks"]["diagrams"] == [
             "dependency-diagram"
         ]
@@ -11420,3 +11478,8 @@ async def test_synthesis_revision_rebases_only_enrichments_with_valid_dependenci
             },
         ]
         assert rebased.annotations == ()
+
+    if change in {"override_term_removed", "override_anchor_gone"}:
+        assert rebased.text_style_overrides == ()
+    else:
+        assert rebased.text_style_overrides == enrichment.text_style_overrides

@@ -24,14 +24,19 @@ from cti_app.domain.production_synthesis import (
 )
 from cti_app.domain.semantic_annotation import (
     SemanticAnnotationProposalV1,
+    TextStyleOverrideV1,
     semantic_annotation_proposal_from_json,
     semantic_annotation_proposal_to_json,
+    text_style_override_from_json,
+    text_style_override_to_json,
 )
 
-# V11 is readable and editable but is only written when an element carries an
-# explicit ``group_order`` (reorder, or a create/move into an already ordered group).
+# V11 is written by existing visual-order edits when an element carries an
+# explicit ``group_order``. V12 adds occurrence-specific text style overrides.
 EDITORIAL_ENRICHMENT_SCHEMA_VERSION = 10
+# Existing visual-order operations use V11 as their write ceiling; the codec can decode V12.
 EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION = 11
+EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION = 12
 EDITORIAL_ENRICHMENT_V1_POLICY_VERSION = "editorial-enrichment-v1"
 EDITORIAL_ENRICHMENT_V2_POLICY_VERSION = "editorial-enrichment-v2-semantic-annotations"
 EDITORIAL_ENRICHMENT_V3_POLICY_VERSION = "editorial-enrichment-v3-figures-resource-proposals"
@@ -46,6 +51,7 @@ EDITORIAL_ENRICHMENT_V8_CURRENT_POLICY_VERSION = (
 EDITORIAL_ENRICHMENT_V9_POLICY_VERSION = "editorial-enrichment-v13-after-paragraph-anchors"
 EDITORIAL_ENRICHMENT_V10_POLICY_VERSION = "editorial-enrichment-v14-evidence-backed-bar-charts"
 EDITORIAL_ENRICHMENT_V11_POLICY_VERSION = "editorial-enrichment-v15-element-order"
+EDITORIAL_ENRICHMENT_V12_POLICY_VERSION = "editorial-enrichment-v16-text-style-overrides"
 EDITORIAL_ENRICHMENT_POLICY_VERSION = EDITORIAL_ENRICHMENT_V10_POLICY_VERSION
 BAR_CHART_INSUFFICIENT_DATA_MESSAGE = (
     "Aucun graphique quantitatif vérifiable ne peut être créé à partir des preuves actuelles. "
@@ -991,6 +997,7 @@ class EditorialEnrichmentV1:
     resource_needs: tuple[EditorialResourceNeedV1, ...] = ()
     resource_proposals: tuple[EditorialResourceProposalV1, ...] = ()
     charts: tuple[ChartSpecV1, ...] = ()
+    text_style_overrides: tuple[TextStyleOverrideV1, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version not in {
@@ -1005,6 +1012,7 @@ class EditorialEnrichmentV1:
             9,
             10,
             11,
+            12,
         }:
             raise ValueError("Editorial enrichment schema version is unsupported")
         if not isinstance(self.subject_id, UUID):
@@ -1040,6 +1048,8 @@ class EditorialEnrichmentV1:
             if self.schema_version == 10
             else {EDITORIAL_ENRICHMENT_V11_POLICY_VERSION}
             if self.schema_version == 11
+            else {EDITORIAL_ENRICHMENT_V12_POLICY_VERSION}
+            if self.schema_version == 12
             else {expected_policy}
         )
         if self.enrichment_policy_version not in supported_policies:
@@ -1083,6 +1093,18 @@ class EditorialEnrichmentV1:
             raise ValueError("Editorial enrichment annotations have an invalid type")
         if self.schema_version == 1 and self.annotations:
             raise ValueError("V1 editorial enrichment cannot contain semantic annotations")
+        if not isinstance(self.text_style_overrides, tuple) or any(
+            not isinstance(override, TextStyleOverrideV1) for override in self.text_style_overrides
+        ):
+            raise ValueError("Editorial enrichment text style overrides have an invalid type")
+        if self.schema_version < 12 and self.text_style_overrides:
+            raise ValueError("Legacy editorial enrichment cannot contain text style overrides")
+        override_keys = [
+            (override.paragraph_anchor, override.term, override.occurrence_index)
+            for override in self.text_style_overrides
+        ]
+        if len(override_keys) != len(set(override_keys)):
+            raise ValueError("Editorial enrichment text style override keys must be unique")
         if self.schema_version < 3 and (
             self.figure_decisions or self.resource_needs or self.resource_proposals
         ):
@@ -1153,6 +1175,20 @@ class EditorialEnrichmentV1:
             if any(not question for question in questions) or len(questions) != len(set(questions)):
                 raise ValueError("Editorial enrichment analytic questions must be distinct")
         object.__setattr__(self, "warnings", tuple(sorted(set(self.warnings))))
+        object.__setattr__(
+            self,
+            "text_style_overrides",
+            tuple(
+                sorted(
+                    self.text_style_overrides,
+                    key=lambda override: (
+                        override.paragraph_anchor,
+                        override.term,
+                        override.occurrence_index,
+                    ),
+                )
+            ),
+        )
 
 
 ENRICHMENT_ELEMENT_FAMILY_ORDER: tuple[EditorialEnrichmentElementKind, ...] = (
@@ -1672,7 +1708,7 @@ def chart_spec_to_json(chart: ChartSpecV1) -> dict[str, Any]:
 
 def chart_spec_from_json(raw: Any) -> ChartSpecV1:
     """Parse the persisted chart form produced by :func:`chart_spec_to_json`."""
-    return _chart_from_json(raw, schema_version=EDITORIAL_ENRICHMENT_MAX_SCHEMA_VERSION)
+    return _chart_from_json(raw, schema_version=EDITORIAL_ENRICHMENT_MAX_SUPPORTED_SCHEMA_VERSION)
 
 
 def diagram_spec_to_json(diagram: DiagramSpecV1) -> dict[str, Any]:
@@ -1886,6 +1922,10 @@ def editorial_enrichment_to_json(enrichment: EditorialEnrichmentV1) -> dict[str,
             )
             for chart in enrichment.charts
         ]
+    if enrichment.schema_version >= 12:
+        payload["text_style_overrides"] = [
+            text_style_override_to_json(override) for override in enrichment.text_style_overrides
+        ]
     return payload
 
 
@@ -1914,6 +1954,7 @@ _ROOT_KEYS_V8 = _ROOT_KEYS_V7
 _ROOT_KEYS_V9 = _ROOT_KEYS_V8
 _ROOT_KEYS_V10 = _ROOT_KEYS_V9
 _ROOT_KEYS_V11 = _ROOT_KEYS_V10
+_ROOT_KEYS_V12 = _ROOT_KEYS_V11 | {"text_style_overrides"}
 _REF_KEYS = frozenset({"source_document_id", "kind", "evidence_key"})
 _PLACEMENT_BASE_KEYS = frozenset({"kind", "section_index"})
 _PLACEMENT_KEYS = _PLACEMENT_BASE_KEYS | {"anchor_block_id"}
@@ -2539,7 +2580,7 @@ def _resource_proposal_from_json(raw: Any) -> EditorialResourceProposalV1:
 
 
 def editorial_enrichment_from_json(payload: Mapping[str, Any]) -> EditorialEnrichmentV1:
-    """Decode strict V1-V11 payloads; older artifacts retain empty review data."""
+    """Decode strict V1-V12 payloads; older artifacts retain empty review data."""
     if not isinstance(payload, Mapping):
         raise ValueError("Editorial enrichment must be an object")
     raw_version = payload.get("schema_version")
@@ -2557,6 +2598,7 @@ def editorial_enrichment_from_json(payload: Mapping[str, Any]) -> EditorialEnric
         9: _ROOT_KEYS_V9,
         10: _ROOT_KEYS_V10,
         11: _ROOT_KEYS_V11,
+        12: _ROOT_KEYS_V12,
     }.get(raw_version)
     if root_keys is None:
         raise ValueError("Editorial enrichment schema version is unsupported")
@@ -2641,6 +2683,14 @@ def editorial_enrichment_from_json(payload: Mapping[str, Any]) -> EditorialEnric
                 for value in _array(body["charts"], "Editorial charts")
             )
             if schema_version >= 7
+            else ()
+        ),
+        text_style_overrides=(
+            tuple(
+                text_style_override_from_json(value)
+                for value in _array(body["text_style_overrides"], "Text style overrides")
+            )
+            if schema_version >= 12
             else ()
         ),
     )

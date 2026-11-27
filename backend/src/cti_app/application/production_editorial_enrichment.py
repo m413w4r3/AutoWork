@@ -195,6 +195,7 @@ from cti_app.domain.semantic_annotation import (
     SemanticRole,
     lead_paragraph_anchor,
     section_paragraph_anchor,
+    term_occurrence_spans,
     timeline_anchor,
 )
 from cti_app.domain.source_media import (
@@ -8993,6 +8994,17 @@ def validate_editorial_enrichment(
             raise EditorialEnrichmentValidationError(
                 "editorial_enrichment_annotation_invalid",
                 "Semantic annotation does not match its anchored synthesis paragraph",
+            )
+
+    synthesis_only_paragraphs = semantic_annotation_anchor_texts(synthesis)
+    for override in enrichment.text_style_overrides:
+        paragraph_text = synthesis_only_paragraphs.get(override.paragraph_anchor)
+        if paragraph_text is None or override.occurrence_index >= len(
+            term_occurrence_spans(paragraph_text, override.term)
+        ):
+            raise EditorialEnrichmentValidationError(
+                "editorial_enrichment_text_style_override_invalid",
+                "Text style override does not match an exact occurrence in its synthesis paragraph",
             )
 
     unknown_refs = editorial_enrichment_evidence_refs(enrichment) - set(

@@ -138,6 +138,7 @@ from cti_app.domain.production_synthesis import (
     validate_synthesis_section_headings,
 )
 from cti_app.domain.publication_kind import PublicationKind
+from cti_app.domain.semantic_annotation import term_occurrence_spans
 from cti_app.integrations.models import BridgeTransportError
 
 TargetedSynthesisRevisionValidationError = (
@@ -3319,7 +3320,44 @@ class ProductionSynthesisRevisionService:
                     )
                     continue
                 annotations.append(annotation)
-            rebased = replace(provisional, annotations=tuple(annotations))
+            after_synthesis_anchors = semantic_annotation_anchor_texts(revised_synthesis)
+            text_style_overrides = []
+            for override in enrichment.text_style_overrides:
+                after_text = after_synthesis_anchors.get(override.paragraph_anchor)
+                if after_text is None:
+                    stale_blocks.append(
+                        {
+                            "kind": "text_style_override",
+                            "key": (
+                                f"{override.paragraph_anchor}:{override.term}:"
+                                f"{override.occurrence_index}"
+                            ),
+                            "reason": "paragraph_anchor_changed",
+                            "source_artifact_id": str(enrichment_artifact.id),
+                        }
+                    )
+                    continue
+                if override.occurrence_index >= len(
+                    term_occurrence_spans(after_text, override.term)
+                ):
+                    stale_blocks.append(
+                        {
+                            "kind": "text_style_override",
+                            "key": (
+                                f"{override.paragraph_anchor}:{override.term}:"
+                                f"{override.occurrence_index}"
+                            ),
+                            "reason": "text_style_occurrence_missing",
+                            "source_artifact_id": str(enrichment_artifact.id),
+                        }
+                    )
+                    continue
+                text_style_overrides.append(override)
+            rebased = replace(
+                provisional,
+                annotations=tuple(annotations),
+                text_style_overrides=tuple(text_style_overrides),
+            )
             validate_editorial_enrichment(
                 rebased, extraction=extraction, synthesis=revised_synthesis
             )
@@ -3406,6 +3444,10 @@ class ProductionSynthesisRevisionService:
                         "charts": [item.key for item in rebased.charts],
                         "source_figures": [item.key for item in rebased.source_figures],
                         "annotations": [item.paragraph_anchor for item in rebased.annotations],
+                        "text_style_overrides": [
+                            f"{item.paragraph_anchor}:{item.term}:{item.occurrence_index}"
+                            for item in rebased.text_style_overrides
+                        ],
                     },
                 },
             },
