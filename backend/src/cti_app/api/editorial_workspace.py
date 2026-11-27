@@ -841,6 +841,7 @@ class EditorialHistoryItemView(BaseModel):
         "update_visual_caption",
         "move_enrichment_element",
         "reorder_enrichment_elements",
+        "set_text_style",
     ]
     operation_label: str
     actor_id: UUID
@@ -1230,6 +1231,32 @@ class EditorialManualInsertParagraphRequest(BaseModel):
     position: Literal["before", "after", "end"]
     text: str = Field(min_length=1)
     evidence_refs: list[EditorialTableEvidenceReferenceRequest]
+
+
+class EditorialSetTextStyleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    snapshot_id: UUID
+    term: str | None = None
+    occurrence_index: int = Field(default=0, json_schema_extra={"minimum": 0})
+    role: str | None = Field(
+        json_schema_extra={
+            "enum": [
+                "actor",
+                "campaign",
+                "malware",
+                "tool",
+                "product",
+                "proper_name",
+                "english_term",
+                "technical",
+                "path",
+                "command",
+                "protocol_field",
+                None,
+            ]
+        }
+    )
 
 
 class EditorialTableColumnRequest(BaseModel):
@@ -1760,6 +1787,18 @@ _ERROR_MESSAGES = {
     ),
     "manual_edit_target_mismatch": "Le bloc cible n'est pas compatible avec cette modification.",
     "manual_edit_target_ambiguous": "L'emplacement du bloc est ambigu. Actualisez l'atelier.",
+    "editorial_text_style_term_missing": "Le terme exact n'existe pas dans ce paragraphe.",
+    "editorial_text_style_occurrence_invalid": "Cette occurrence n'existe pas dans ce paragraphe.",
+    "editorial_text_style_occurrence_ambiguous": (
+        "Le paragraphe est ambigu. Actualisez l'atelier."
+    ),
+    "editorial_text_style_role_forbidden": "Ce rôle de mise en forme n'est pas autorisé.",
+    "editorial_text_style_snapshot_stale": (
+        "Le document a changé. Actualisez l'atelier avant de corriger la mise en forme."
+    ),
+    "editorial_text_style_unavailable": (
+        "La correction de mise en forme est temporairement indisponible."
+    ),
     "manual_edit_new_fact_unadmitted": (
         "Cette nouvelle valeur technique n'est pas étayée par les preuves disponibles. "
         "Modifiez le passage ou ajoutez une source autorisée."
@@ -3633,6 +3672,259 @@ async def insert_manual_editorial_paragraph(
             detail={
                 "code": "manual_edit_unavailable",
                 "message": _ERROR_MESSAGES["manual_edit_unavailable"],
+            },
+        ) from error
+
+    await _purge_decided_server_draft(request, subject_id, occurrence_id)
+    return EditorialProposalAcceptView(
+        id=result.proposal.id,
+        state="accepted",
+        state_version=result.proposal.state_version,
+        artifact_id=result.artifact.id,
+        artifact_version=result.artifact.version,
+        snapshot_id=result.snapshot.snapshot_id,
+        impact_id=result.impact.impact_id,
+        impact_state=result.impact.state.value,
+    )
+
+
+@router.post(
+    "/subjects/{subject_id}/editor/blocks/{occurrence_id}/text-style",
+    response_model=EditorialProposalAcceptView,
+)
+async def set_manual_editorial_text_style(
+    subject_id: UUID,
+    occurrence_id: UUID,
+    request: Request,
+    payload: EditorialSetTextStyleRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> EditorialProposalAcceptView:
+    if idempotency_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_required",
+                "message": _ERROR_MESSAGES["idempotency_key_required"],
+            },
+        )
+    if not is_valid_editorial_idempotency_key(idempotency_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "idempotency_key_invalid",
+                "message": _ERROR_MESSAGES["idempotency_key_invalid"],
+            },
+        )
+    if not _proposal_impact_consumer_wired():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "editorial_text_style_unavailable",
+                "message": _ERROR_MESSAGES["editorial_text_style_unavailable"],
+            },
+        )
+    if (
+        payload.term is None
+        or not payload.term.strip()
+        or len(payload.term) > 200
+        or any(ord(character) < 32 or ord(character) == 127 for character in payload.term)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "editorial_text_style_term_missing",
+                "message": _ERROR_MESSAGES["editorial_text_style_term_missing"],
+            },
+        )
+    if type(payload.occurrence_index) is not int or payload.occurrence_index < 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "editorial_text_style_occurrence_invalid",
+                "message": _ERROR_MESSAGES["editorial_text_style_occurrence_invalid"],
+            },
+        )
+
+    from cti_app.domain.editorial_proposal import ManualPatch, ManualSetTextStylePatch
+    from cti_app.domain.semantic_annotation import TEXT_STYLE_OVERRIDE_ROLES, SemanticRole
+
+    role = None
+    if payload.role is not None:
+        try:
+            role = SemanticRole(payload.role)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "editorial_text_style_role_forbidden",
+                    "message": _ERROR_MESSAGES["editorial_text_style_role_forbidden"],
+                },
+            ) from None
+        if role not in TEXT_STYLE_OVERRIDE_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "editorial_text_style_role_forbidden",
+                    "message": _ERROR_MESSAGES["editorial_text_style_role_forbidden"],
+                },
+            )
+
+    actor_id = await _thread_actor_id(request)
+    try:
+        proposal = await _manual_proposal_service(request).prepare_manual_patch(
+            subject_id=subject_id,
+            snapshot_id=payload.snapshot_id,
+            occurrence_id=occurrence_id,
+            actor_id=actor_id,
+            idempotency_key=idempotency_key,
+            patch=ManualPatch(
+                typed_patch=ManualSetTextStylePatch(
+                    term=payload.term,
+                    occurrence_index=payload.occurrence_index,
+                    role=role,
+                )
+            ),
+        )
+        if proposal.patch_sha256 is None:
+            raise EditorialProposalApplicationError("proposal_patch_invalid")
+        result = await _proposal_adoption_service(request).adopt(
+            subject_id,
+            occurrence_id,
+            proposal.id,
+            actor_id=actor_id,
+            expected_state_version=1,
+            patch_sha256=proposal.patch_sha256,
+            idempotency_key=editorial_manual_decision_idempotency_key(idempotency_key),
+        )
+    except HTTPException:
+        raise
+    except EditorialProposalConflict as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "manual_edit_idempotency_conflict",
+                "message": _ERROR_MESSAGES["manual_edit_idempotency_conflict"],
+            },
+        ) from error
+    except EditorialProposalApplicationError as error:
+        code = error.code
+        response_status = status.HTTP_409_CONFLICT
+        if code == "idempotency_key_invalid":
+            response_status = status.HTTP_400_BAD_REQUEST
+        elif code in {
+            "editorial_text_style_term_missing",
+            "editorial_text_style_occurrence_invalid",
+            "editorial_text_style_role_forbidden",
+        }:
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif code in {
+            "proposal_base_stale",
+            "proposal_state_conflict",
+            "proposal_stale",
+            "editorial_anchor_stale",
+        }:
+            code = "editorial_text_style_snapshot_stale"
+        elif code == "proposal_target_ambiguous":
+            code = "editorial_text_style_occurrence_ambiguous"
+        elif code in {"proposal_target_mismatch", "proposal_operation_unsupported"}:
+            code = "editorial_text_style_occurrence_invalid"
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif code in {"proposal_idempotency_conflict", "proposal_patch_hash_mismatch"}:
+            code = "manual_edit_idempotency_conflict"
+        elif code in {
+            "proposal_workspace_unavailable",
+            "proposal_base_unavailable",
+            "proposal_patch_storage_unavailable",
+            "proposal_patch_payload_missing",
+        }:
+            code = "editorial_text_style_unavailable"
+            response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif code == "proposal_patch_invalid":
+            code = "editorial_text_style_occurrence_invalid"
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        raise HTTPException(
+            status_code=response_status,
+            detail={
+                "code": code,
+                "message": _ERROR_MESSAGES.get(
+                    code, _ERROR_MESSAGES["editorial_text_style_unavailable"]
+                ),
+            },
+        ) from error
+    except EditorialProposalAdoptionError as error:
+        code = error.code
+        response_status = status.HTTP_409_CONFLICT
+        if code in {
+            "editorial_text_style_term_missing",
+            "editorial_text_style_occurrence_invalid",
+            "editorial_text_style_role_forbidden",
+            "proposal_patch_invalid",
+            "proposal_target_mismatch",
+            "proposal_operation_unsupported",
+        }:
+            response_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        if code in {
+            "proposal_base_stale",
+            "proposal_state_conflict",
+            "proposal_stale",
+            "editorial_anchor_stale",
+        }:
+            code = "editorial_text_style_snapshot_stale"
+        elif code == "proposal_target_ambiguous":
+            code = "editorial_text_style_occurrence_ambiguous"
+        elif code in {"proposal_idempotency_conflict", "proposal_patch_hash_mismatch"}:
+            code = "manual_edit_idempotency_conflict"
+        elif code in {
+            "proposal_patch_unavailable",
+            "proposal_base_unavailable",
+            "proposal_base_hash_mismatch",
+            "proposal_policy_unavailable",
+            "proposal_candidate_blob_unavailable",
+            "proposal_candidate_blob_hash_mismatch",
+            "proposal_acceptance_incomplete",
+            "proposal_registry_lineage_unavailable",
+        }:
+            code = "editorial_text_style_unavailable"
+            response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif code == "proposal_patch_invalid":
+            code = "editorial_text_style_occurrence_invalid"
+        elif code == "proposal_target_mismatch":
+            code = "editorial_text_style_occurrence_invalid"
+        raise HTTPException(
+            status_code=response_status,
+            detail={
+                "code": code,
+                "message": _ERROR_MESSAGES.get(
+                    code, _ERROR_MESSAGES["editorial_text_style_unavailable"]
+                ),
+            },
+        ) from error
+    except SQLAlchemyError as error:
+        logger.warning(
+            "manual_text_style_unavailable class=%s subject_id=%s occurrence_id=%s",
+            type(error).__name__,
+            subject_id,
+            occurrence_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "editorial_text_style_unavailable",
+                "message": _ERROR_MESSAGES["editorial_text_style_unavailable"],
+            },
+        ) from error
+    except Exception as error:
+        logger.warning(
+            "manual_text_style_unavailable class=%s subject_id=%s occurrence_id=%s",
+            type(error).__name__,
+            subject_id,
+            occurrence_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "editorial_text_style_unavailable",
+                "message": _ERROR_MESSAGES["editorial_text_style_unavailable"],
             },
         ) from error
 

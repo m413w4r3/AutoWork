@@ -778,13 +778,16 @@ class EditorialProposalAdoptionService:
         if request.operation is not operation:
             raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:operation")
         visual_revision = operation in IMPLEMENTED_VISUAL_REVISION_OPERATIONS
-        if not visual_revision and request.target.element_kind is not (
+        whole_enrichment_revision = (
+            visual_revision or operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+        )
+        if not whole_enrichment_revision and request.target.element_kind is not (
             enrichment_inputs.element_kind
         ):
             raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:element_kind")
         if patch.get("target") != request.target.to_json():
             raise EditorialProposalAdoptionError("proposal_target_mismatch")
-        if visual_revision:
+        if whole_enrichment_revision:
             revised_enrichment = enrichment_inputs.revised_enrichment
             if revised_enrichment is None:
                 raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:planner")
@@ -1194,6 +1197,8 @@ class EditorialProposalAdoptionService:
             "after_hash": plan.candidate.canonical_sha256,
             "result_artifact_id": str(_candidate_artifact_id(plan)),
         }
+        if proposal.operation == TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value:
+            revision["actor_id"] = str(proposal.actor_id)
         override_value = proposal.diagnostics.get("human_override")
         human_override = HumanOverrideAudit.from_json(override_value)
         if override_value is not None and human_override is None:
@@ -1372,6 +1377,21 @@ def _proposal_stage(
     if not isinstance(target, Mapping):
         raise EditorialProposalAdoptionError("proposal_patch_invalid")
     target_kind = target.get("kind")
+    operation = TargetedEditorialRevisionOperation(proposal.operation)
+    if operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
+        if (
+            target_kind
+            not in {
+                TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH.value,
+                TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH.value,
+            }
+            or resolution.entry is None
+            or resolution.entry.source_stage is not EditorialSourceStage.SYNTHESIS
+            or resolution.entry.kind.value not in {"paragraph", "lead_paragraph"}
+            or resolution.entry.block_id != proposal.occurrence_id
+        ):
+            raise EditorialProposalAdoptionError("editorial_anchor_stale")
+        return ProductionArtifactStage.EDITORIAL_ENRICHMENT
     if target_kind == TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER.value:
         placement = target.get("placement")
         if (
@@ -1387,7 +1407,6 @@ def _proposal_stage(
     if target_kind == TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT.value:
         stage = ProductionArtifactStage.EDITORIAL_ENRICHMENT
         placement = target.get("placement")
-        operation = TargetedEditorialRevisionOperation(proposal.operation)
         paragraph_enrichment_element_kind = operation.paragraph_enrichment_element_kind
         is_paragraph_enrichment_create = (
             paragraph_enrichment_element_kind is not None
@@ -1438,6 +1457,18 @@ def _proposal_pins_match(
         return False
     operation = TargetedEditorialRevisionOperation(proposal.operation)
     if operation.paragraph_enrichment_element_kind is not None:
+        return (
+            resolution.entry.source_stage is EditorialSourceStage.SYNTHESIS
+            and resolution.entry.kind.value in {"paragraph", "lead_paragraph"}
+            and resolution.artifact_id == record.synthesis_artifact_id
+            and resolution.artifact_version == record.synthesis_version
+            and resolution.canonical_sha256 == record.synthesis_canonical_sha256
+            and record.enrichment_artifact_id == proposal.base_artifact_id
+            and record.enrichment_version == proposal.base_artifact_version
+            and record.enrichment_input_hash == proposal.base_input_hash
+            and record.enrichment_canonical_sha256 == proposal.base_canonical_sha256
+        )
+    if operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
         return (
             resolution.entry.source_stage is EditorialSourceStage.SYNTHESIS
             and resolution.entry.kind.value in {"paragraph", "lead_paragraph"}

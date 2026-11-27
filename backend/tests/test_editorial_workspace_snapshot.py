@@ -923,6 +923,7 @@ def test_identical_paragraphs_in_one_section_get_distinct_occurrence_targets() -
         assert allowed_operations(entry, content) == (
             "rewrite_paragraph",
             "delete_paragraph",
+            "set_text_style",
         )
         assert "create_table" in allowed_operations(entry, content, allow_table_insertion=True)
         assert "create_diagram" in allowed_operations(entry, content, allow_diagram_insertion=True)
@@ -935,7 +936,7 @@ def test_identical_paragraphs_in_one_section_get_distinct_occurrence_targets() -
     projected = [block for block in blocks if block["kind"] == "paragraph"]
     assert len(projected) == 2
     assert all(
-        block["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph"]
+        block["allowed_operations"] == ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
         for block in projected
     )
     assert all(

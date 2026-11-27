@@ -182,12 +182,13 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
         assert isinstance(operations, list)
         operations_by_kind.setdefault(kind, operations)  # documents the first occurrence
         if kind == "paragraph":
-            assert operations == ["rewrite_paragraph", "delete_paragraph"]
+            assert operations == ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
 
     assert operations_by_kind["title"] == ["rewrite_title"]
     assert operations_by_kind["lead_paragraph"] == [
         "rewrite_paragraph",
         "delete_paragraph",
+        "set_text_style",
     ]
     assert operations_by_kind["section_heading"] == [
         "rewrite_section",
@@ -209,11 +210,13 @@ def test_the_snapshot_advertises_the_manual_operation_the_ui_derives() -> None:
     assert wired_operations["lead_paragraph"] == [
         "rewrite_paragraph",
         "delete_paragraph",
+        "set_text_style",
         "insert_paragraph",
     ]
     assert wired_operations["paragraph"] == [
         "rewrite_paragraph",
         "delete_paragraph",
+        "set_text_style",
         "insert_paragraph",
     ]
     assert wired_operations["section_heading"] == [

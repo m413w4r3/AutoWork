@@ -18,6 +18,7 @@ from cti_app.domain.production import ProductionArtifactStage
 MAX_EDITORIAL_HISTORY_PAGE_SIZE = 100
 
 _OPERATION_LABELS = {
+    "set_text_style": "Correction de mise en forme",
     "rewrite_title": "Réécriture du titre",
     "rewrite_lead": "Réécriture du chapeau",
     "rewrite_paragraph": "Réécriture du paragraphe",

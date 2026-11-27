@@ -124,7 +124,7 @@ def test_alembic_script_has_one_head() -> None:
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(_alembic_config("postgresql://unused/unused"))
-    assert script.get_heads() == ["0029_note_anchor_identity"]
+    assert script.get_heads() == ["0030_editorial_text_style_operation"]
 
 
 pytestmark = pytest.mark.integration
@@ -1461,7 +1461,7 @@ def test_fresh_install_and_repeated_upgrade_are_conflict_free(
     command.upgrade(config, "head")
     command.current(config)
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0029_note_anchor_identity"
+    assert _head_revision() == "0030_editorial_text_style_operation"
     assert asyncio.run(_alembic_version_column_length(temporary_postgres_url)) == 64
 
     collection_attempt_columns = asyncio.run(
@@ -1809,6 +1809,77 @@ def test_editorial_enrichment_element_operation_downgrades_when_unused(
     assert asyncio.run(_editorial_proposal_operations(temporary_postgres_url)) == ["rewrite_table"]
 
 
+def test_editorial_text_style_operation_check_extends_on_nonempty_table(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "0029_note_anchor_identity")
+    before = asyncio.run(_check_constraints(temporary_postgres_url, "editorial_proposals"))[
+        "ck_editorial_proposals_operation"
+    ]
+    assert "'set_text_style'" not in before
+
+    asyncio.run(_drop_editorial_proposal_parent_fks(temporary_postgres_url))
+    with pytest.raises(DBAPIError) as exc_info:
+        asyncio.run(_insert_editorial_proposal_row(temporary_postgres_url, "set_text_style"))
+    assert _sqlstate(exc_info.value) == "23514"
+    asyncio.run(_insert_editorial_proposal_row(temporary_postgres_url, "rewrite_table"))
+
+    command.upgrade(config, "head")
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
+    expanded = asyncio.run(_check_constraints(temporary_postgres_url, "editorial_proposals"))[
+        "ck_editorial_proposals_operation"
+    ]
+    assert "'set_text_style'" in expanded
+    asyncio.run(_insert_editorial_proposal_row(temporary_postgres_url, "set_text_style"))
+    assert asyncio.run(_editorial_proposal_operations(temporary_postgres_url)) == [
+        "rewrite_table",
+        "set_text_style",
+    ]
+
+
+def test_editorial_text_style_operation_downgrades_when_unused(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "head")
+    asyncio.run(_drop_editorial_proposal_parent_fks(temporary_postgres_url))
+    asyncio.run(_insert_editorial_proposal_row(temporary_postgres_url, "rewrite_table"))
+
+    command.downgrade(config, "0029_note_anchor_identity")
+
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == "0029_note_anchor_identity"
+    restored = asyncio.run(_check_constraints(temporary_postgres_url, "editorial_proposals"))[
+        "ck_editorial_proposals_operation"
+    ]
+    assert "'set_text_style'" not in restored
+    assert "'reorder_enrichment_elements'" in restored
+
+
+def test_editorial_text_style_operation_downgrade_refuses_matching_rows(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "head")
+    asyncio.run(_drop_editorial_proposal_parent_fks(temporary_postgres_url))
+    asyncio.run(_insert_editorial_proposal_row(temporary_postgres_url, "set_text_style"))
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "refusing to downgrade ck_editorial_proposals_operation while "
+            "set_text_style proposals exist"
+        ),
+    ):
+        command.downgrade(config, "0029_note_anchor_identity")
+
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
+    expanded = asyncio.run(_check_constraints(temporary_postgres_url, "editorial_proposals"))[
+        "ck_editorial_proposals_operation"
+    ]
+    assert "'set_text_style'" in expanded
+
+
 def test_fresh_upgrade_stamps_acquisition_revisions_without_truncation(
     temporary_postgres_url: str,
 ) -> None:
@@ -1842,7 +1913,7 @@ def test_frozen_collection_attempt_baseline_precedes_acquisition_additions(
 
     command.upgrade(config, "head")
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0029_note_anchor_identity"
+    assert _head_revision() == "0030_editorial_text_style_operation"
     final_schema = asyncio.run(_database_snapshot(temporary_postgres_url))["collection_attempts"]
     table = Base.metadata.tables["collection_attempts"]
     assert final_schema["columns"] == _expected_columns(table)

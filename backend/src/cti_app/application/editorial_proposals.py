@@ -124,6 +124,7 @@ from cti_app.domain.editorial_proposal import (
     ManualInsertParagraphPatch,
     ManualInsertParagraphPosition,
     ManualPatch,
+    ManualSetTextStylePatch,
     ManualSourceFigurePatch,
     ManualSourceFigureSelection,
     ManualTablePatch,
@@ -197,6 +198,7 @@ from cti_app.domain.production_synthesis import (
     production_synthesis_to_json,
 )
 from cti_app.domain.publication_kind import PublicationKind
+from cti_app.domain.semantic_annotation import term_occurrence_spans
 
 _PATCH_BUCKET = "editorial-proposal-patches"
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
@@ -3123,6 +3125,15 @@ class EditorialProposalService:
                 idempotency_key=idempotency_key,
                 typed_patch=typed_patch,
             )
+        if isinstance(typed_patch, ManualSetTextStylePatch):
+            return await self._prepare_manual_set_text_style_patch(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                occurrence_id=occurrence_id,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
+                typed_patch=typed_patch,
+            )
         if isinstance(typed_patch, ManualInsertParagraphPatch):
             return await self._prepare_manual_insert_paragraph_patch(
                 subject_id=subject_id,
@@ -3342,6 +3353,135 @@ class EditorialProposalService:
                 )
             ),
             human_override=human_override,
+        )
+        return await self._prepare_result(preparation, reject_invalid_manual=True)
+
+    async def _prepare_manual_set_text_style_patch(
+        self,
+        *,
+        subject_id: UUID,
+        snapshot_id: UUID,
+        occurrence_id: UUID,
+        actor_id: UUID,
+        idempotency_key: str,
+        typed_patch: ManualSetTextStylePatch,
+    ) -> EditorialProposal:
+        if self._workspace_service is None:
+            raise EditorialProposalApplicationError("proposal_workspace_unavailable")
+        patch_text = json.dumps(typed_patch.to_json(), sort_keys=True, separators=(",", ":"))
+        preparation_key = _manual_idempotency_key("prepare", idempotency_key)
+        request_sha256 = _manual_request_sha256(
+            subject_id=subject_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            operation=typed_patch.operation,
+            text=patch_text,
+        )
+        async with self._uow_factory() as uow:
+            existing = await uow.editorial_proposals.get_by_idempotency_key(
+                subject_id, actor_id, preparation_key
+            )
+        if existing is not None:
+            if existing.request_sha256 != request_sha256:
+                raise EditorialProposalConflict("proposal_idempotency_conflict")
+            return existing
+
+        await self._refuse_read_only_context(subject_id, occurrence_id)
+        try:
+            resolved = await self._workspace_service.resolve_revision_target(
+                subject_id=subject_id,
+                snapshot_id=snapshot_id,
+                block_id=occurrence_id,
+                operation=typed_patch.operation.value,
+            )
+        except EditorialWorkspaceError as error:
+            read_only = _editorial_read_only_failure(error)
+            if read_only is not None:
+                raise read_only from error
+            workspace_code = _editorial_workspace_error_code(error)
+            if workspace_code == "editorial_snapshot_stale":
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="workspace:snapshot_stale"
+                ) from error
+            if workspace_code == "editorial_identity_ambiguous":
+                raise EditorialProposalApplicationError("proposal_target_ambiguous") from error
+            if workspace_code == "editorial_block_missing":
+                raise EditorialProposalApplicationError(
+                    "editorial_text_style_occurrence_invalid"
+                ) from error
+            raise EditorialProposalApplicationError("proposal_target_mismatch") from error
+
+        record = resolved.record
+        entry = resolved.occurrence.entry
+        if (
+            entry is None
+            or entry.kind not in {EditorialBlockKind.LEAD_PARAGRAPH, EditorialBlockKind.PARAGRAPH}
+            or resolved.occurrence.binding_state != "valid"
+        ):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+        if (
+            record.enrichment_artifact_id is None
+            or record.enrichment_version is None
+            or record.enrichment_input_hash is None
+            or record.enrichment_canonical_sha256 is None
+        ):
+            raise EditorialProposalApplicationError("proposal_base_unavailable")
+        current_value = read_pointer(resolved.canonical_content, entry.structural_pointer)
+        current_text = (
+            current_value
+            if isinstance(current_value, str)
+            else current_value.get("text")
+            if isinstance(current_value, Mapping)
+            else None
+        )
+        if not isinstance(current_text, str):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+        spans = term_occurrence_spans(current_text, typed_patch.term)
+        if not spans:
+            raise EditorialProposalApplicationError("editorial_text_style_term_missing")
+        if typed_patch.occurrence_index >= len(spans):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+
+        paragraph_target = resolve_target(
+            resolved.canonical_content,
+            resolved.target,
+            TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+        )
+        raw_response = _manual_wire_response(
+            target_path=paragraph_target.path,
+            operation=typed_patch.operation,
+            base_sha256=record.enrichment_canonical_sha256,
+            before_hash=resolved.before_hash,
+            after=patch_text,
+        )
+        preparation = EditorialProposalPreparation(
+            subject_id=subject_id,
+            production_run_id=record.production_run_id,
+            snapshot_id=snapshot_id,
+            occurrence_id=occurrence_id,
+            thread_id=None,
+            base_artifact_id=record.enrichment_artifact_id,
+            base_artifact_version=record.enrichment_version,
+            base_input_hash=record.enrichment_input_hash,
+            base_canonical_sha256=record.enrichment_canonical_sha256,
+            base_pin_hash=record.workspace_pin_hash,
+            routing_decision_hash=record.routing_decision_hash,
+            target_id=resolved.target_id,
+            target=resolved.target,
+            operation=typed_patch.operation,
+            before_hash=resolved.before_hash,
+            # The proposal is based on the enrichment artifact while its
+            # occurrence and exact term validation come from canonical synthesis.
+            base_content=resolved.canonical_content,
+            raw_response=raw_response,
+            model_run_id=None,
+            model_turn_id=None,
+            actor_id=actor_id,
+            idempotency_key=preparation_key,
+            request_sha256=request_sha256,
+            strict_wire=False,
+            origin=EditorialProposalOrigin.MANUAL_PATCH,
+            manual_patch=ManualPatch(typed_patch=typed_patch),
         )
         return await self._prepare_result(preparation, reject_invalid_manual=True)
 
@@ -4221,6 +4361,8 @@ class EditorialProposalService:
             }
         if reject_invalid_manual and state is not EditorialProposalState.PROPOSED:
             code = str(diagnostics.get("code", "proposal_patch_invalid"))
+            if preparation.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
+                raise EditorialProposalApplicationError(code)
             if code in {
                 "manual_edit_override_mismatch",
                 "manual_edit_override_unneeded",
@@ -4344,6 +4486,7 @@ class EditorialProposalService:
             raise EditorialProposalApplicationError(code, reason=reason) from error
 
         record = resolved.record
+        is_text_style = preparation.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
         is_enrichment_insertion = (
             preparation.operation
             in {
@@ -4354,6 +4497,7 @@ class EditorialProposalService:
             }
             and preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT
         )
+        is_enrichment_base = is_enrichment_insertion or is_text_style
         if record.snapshot_id != preparation.snapshot_id:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale", reason="snapshot:id_mismatch"
@@ -4375,64 +4519,79 @@ class EditorialProposalService:
                 "proposal_base_stale", reason="routing:decision_hash"
             )
         expected_artifact_id = (
-            record.enrichment_artifact_id
-            if is_enrichment_insertion
-            else record.synthesis_artifact_id
+            record.enrichment_artifact_id if is_enrichment_base else record.synthesis_artifact_id
         )
         expected_artifact_version = (
-            record.enrichment_version if is_enrichment_insertion else record.synthesis_version
+            record.enrichment_version if is_enrichment_base else record.synthesis_version
         )
         expected_input_hash = (
-            record.enrichment_input_hash if is_enrichment_insertion else record.synthesis_input_hash
+            record.enrichment_input_hash if is_enrichment_base else record.synthesis_input_hash
         )
         expected_sha256 = (
             record.enrichment_canonical_sha256
-            if is_enrichment_insertion
+            if is_enrichment_base
             else record.synthesis_canonical_sha256
         )
         if expected_artifact_id != preparation.base_artifact_id:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale",
                 reason="pins:enrichment_artifact_id"
-                if is_enrichment_insertion
+                if is_enrichment_base
                 else "pins:synthesis_artifact_id",
             )
         if expected_artifact_version != preparation.base_artifact_version:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale",
                 reason="pins:enrichment_version"
-                if is_enrichment_insertion
+                if is_enrichment_base
                 else "pins:synthesis_version",
             )
         if expected_input_hash != preparation.base_input_hash:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale",
                 reason="pins:enrichment_input_hash"
-                if is_enrichment_insertion
+                if is_enrichment_base
                 else "pins:synthesis_input_hash",
             )
         if expected_sha256 != preparation.base_canonical_sha256:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale",
                 reason="pins:enrichment_canonical_sha256"
-                if is_enrichment_insertion
+                if is_enrichment_base
                 else "pins:synthesis_canonical_sha256",
             )
 
         authoritative_content: Mapping[str, Any] = resolved.canonical_content
-        if is_enrichment_insertion:
+        if is_enrichment_base:
+            entry_kind = (
+                getattr(resolved.occurrence.entry.kind, "value", resolved.occurrence.entry.kind)
+                if resolved.occurrence.entry is not None
+                else None
+            )
             if (
-                preparation.target.placement is None
-                or preparation.target.placement.anchor_block_id != preparation.occurrence_id
-                or preparation.enrichment_context is None
-                or preparation.enrichment_context.get("anchor_block_id")
-                != str(preparation.occurrence_id)
-                or resolved.occurrence.entry is None
+                resolved.occurrence.entry is None
                 or resolved.occurrence.binding_state != "valid"
-                or getattr(resolved.occurrence.entry.kind, "value", resolved.occurrence.entry.kind)
-                not in {"paragraph", "lead_paragraph"}
+                or entry_kind not in {"paragraph", "lead_paragraph"}
                 or resolved.occurrence.entry.content_sha256 != preparation.before_hash
                 or resolved.occurrence.canonical_sha256 != record.synthesis_canonical_sha256
+                or (
+                    is_enrichment_insertion
+                    and (
+                        preparation.target.placement is None
+                        or preparation.target.placement.anchor_block_id != preparation.occurrence_id
+                        or preparation.enrichment_context is None
+                        or preparation.enrichment_context.get("anchor_block_id")
+                        != str(preparation.occurrence_id)
+                    )
+                )
+                or (
+                    is_text_style
+                    and preparation.target.kind
+                    not in {
+                        TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+                        TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+                    }
+                )
             ):
                 raise EditorialProposalApplicationError("editorial_anchor_stale")
             if self._artifact_store is None or record.enrichment_artifact_id is None:
@@ -4461,7 +4620,15 @@ class EditorialProposalService:
                 raise EditorialProposalApplicationError("proposal_base_unavailable") from None
             if not isinstance(enrichment_content, Mapping):
                 raise EditorialProposalApplicationError("proposal_base_hash_mismatch")
-            authoritative_content = enrichment_content
+            enrichment_content_sha256 = hashlib.sha256(
+                ProductionArtifactStore.canonical_json_bytes(dict(enrichment_content))
+            ).hexdigest()
+            if enrichment_content_sha256 != expected_sha256:
+                raise EditorialProposalApplicationError(
+                    "proposal_base_stale", reason="pins:enrichment_canonical_sha256"
+                )
+            if is_enrichment_insertion:
+                authoritative_content = enrichment_content
 
         supplied_base_sha256 = hashlib.sha256(
             ProductionArtifactStore.canonical_json_bytes(dict(preparation.base_content))
@@ -4469,11 +4636,14 @@ class EditorialProposalService:
         resolved_base_sha256 = hashlib.sha256(
             ProductionArtifactStore.canonical_json_bytes(dict(authoritative_content))
         ).hexdigest()
-        if supplied_base_sha256 != expected_sha256:
+        expected_content_sha256 = (
+            record.synthesis_canonical_sha256 if is_text_style else expected_sha256
+        )
+        if supplied_base_sha256 != expected_content_sha256:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale", reason="base:supplied_sha256"
             )
-        if resolved_base_sha256 != expected_sha256:
+        if resolved_base_sha256 != expected_content_sha256:
             raise EditorialProposalApplicationError(
                 "proposal_base_stale", reason="base:resolved_sha256"
             )
@@ -5188,6 +5358,8 @@ class EditorialProposalService:
                 raise EditorialProposalApplicationError(
                     "proposal_base_stale", reason="patch:base_hash"
                 )
+            if preparation.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE:
+                return self._validate_manual_set_text_style_result(preparation, patch)
             if preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT:
                 return await self._validate_enrichment_result(preparation, patch)
             resolved = resolve_target(
@@ -5286,6 +5458,83 @@ class EditorialProposalService:
                 EditorialProposalEventKind.NEEDS_REVIEW,
                 _manual_table_validation_diagnostics(preparation, error, code=str(code)),
             )
+
+    def _validate_manual_set_text_style_result(
+        self, preparation: EditorialProposalPreparation, patch: Any
+    ) -> tuple[
+        dict[str, object] | None,
+        EditorialProposalState,
+        EditorialProposalEventKind,
+        dict[str, object],
+    ]:
+        typed_patch = (
+            preparation.manual_patch.typed_patch if preparation.manual_patch is not None else None
+        )
+        if (
+            preparation.origin is not EditorialProposalOrigin.MANUAL_PATCH
+            or not isinstance(typed_patch, ManualSetTextStylePatch)
+            or preparation.target.kind
+            not in {
+                TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+                TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+            }
+        ):
+            raise EditorialProposalApplicationError("proposal_operation_unsupported")
+        try:
+            resolved = resolve_target(
+                preparation.base_content,
+                preparation.target,
+                TargetedEditorialRevisionOperation.REWRITE_PARAGRAPH,
+            )
+        except (TypeError, ValueError):
+            raise EditorialProposalApplicationError(
+                "editorial_text_style_occurrence_invalid"
+            ) from None
+        if patch.target != resolved.path or resolved.before_hash != preparation.before_hash:
+            raise EditorialProposalApplicationError("proposal_base_stale", reason="patch:base_hash")
+
+        if preparation.target.kind is TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH:
+            paragraphs = preparation.base_content.get("lead")
+            paragraph_index = resolved.indexes[0] if resolved.indexes else -1
+        else:
+            sections = preparation.base_content.get("sections")
+            if not isinstance(sections, list) or resolved.parent_index is None:
+                raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+            section = sections[resolved.parent_index]
+            paragraphs = section.get("paragraphs") if isinstance(section, Mapping) else None
+            paragraph_index = resolved.indexes[0] if resolved.indexes else -1
+        if (
+            not isinstance(paragraphs, list)
+            or paragraph_index < 0
+            or paragraph_index >= len(paragraphs)
+            or not isinstance(paragraphs[paragraph_index], Mapping)
+        ):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+        current_text = paragraphs[paragraph_index].get("text")
+        if not isinstance(current_text, str):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+        spans = term_occurrence_spans(current_text, typed_patch.term)
+        if not spans:
+            raise EditorialProposalApplicationError("editorial_text_style_term_missing")
+        if typed_patch.occurrence_index >= len(spans):
+            raise EditorialProposalApplicationError("editorial_text_style_occurrence_invalid")
+        expected_after = json.dumps(typed_patch.to_json(), sort_keys=True, separators=(",", ":"))
+        if patch.after != expected_after:
+            raise EditorialProposalApplicationError("proposal_patch_invalid")
+        return (
+            {
+                "schema_version": "editorial-patch-v1",
+                "operation": preparation.operation.value,
+                "target": preparation.target.to_json(),
+                "target_id": preparation.target_id,
+                "occurrence_id": str(preparation.occurrence_id),
+                "before_hash": preparation.before_hash,
+                "text_style_patch": typed_patch.to_json(),
+            },
+            EditorialProposalState.PROPOSED,
+            EditorialProposalEventKind.PREPARED,
+            {},
+        )
 
     def _validate_insert_paragraph_result(
         self, preparation: EditorialProposalPreparation, patch: Any
@@ -6163,11 +6412,16 @@ class EditorialProposalService:
         is_enrichment_order = (
             preparation.target.kind is TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER
         )
-        is_enrichment_target = preparation.target.kind in {
-            TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
-            TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER,
-        }
-        occurrence_is_synthesis = is_enrichment_insertion or is_enrichment_order
+        is_enrichment_target = (
+            preparation.target.kind
+            in {
+                TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
+                TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER,
+            }
+            or preparation.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+        )
+        is_text_style = preparation.operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+        occurrence_is_synthesis = is_enrichment_insertion or is_enrichment_order or is_text_style
         await uow.production_runs.lock_creation_for_subject(preparation.subject_id)
         snapshot = await uow.editorial_workspace_snapshots.get_by_id(preparation.snapshot_id)
         latest_snapshot = await uow.editorial_workspace_snapshots.latest_for_run(
@@ -6293,10 +6547,21 @@ class EditorialProposalService:
             or preparation.target.placement.anchor_block_id != preparation.occurrence_id
         ):
             raise EditorialProposalApplicationError("editorial_anchor_stale")
+        if is_text_style and (
+            resolution.entry.source_stage is not EditorialSourceStage.SYNTHESIS
+            or resolution.entry.content_sha256 != preparation.before_hash
+            or preparation.target.kind
+            not in {
+                TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+                TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+            }
+        ):
+            raise EditorialProposalApplicationError("editorial_anchor_stale")
         if (
             is_enrichment_target
             and not is_enrichment_insertion
             and not is_enrichment_order
+            and not is_text_style
             and (
                 resolution.entry.source_stage is not EditorialSourceStage.EDITORIAL_ENRICHMENT
                 or resolution.entry.content_sha256 != preparation.before_hash

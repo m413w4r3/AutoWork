@@ -247,7 +247,7 @@ def test_unique_neighbour_stays_editable_next_to_equal_paragraphs() -> None:
     )
     projected = [block for block in blocks if block["kind"] == "paragraph"]
     assert [block["allowed_operations"] for block in projected] == [
-        ["rewrite_paragraph", "delete_paragraph"]
+        ["rewrite_paragraph", "delete_paragraph", "set_text_style"]
     ] * 3
 
 

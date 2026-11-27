@@ -43,6 +43,7 @@ EXPECTED_CHAIN = (
     "0027_instruction_delivery",
     "0028_task_context_consultations",
     "0029_note_anchor_identity",
+    "0030_editorial_text_style_operation",
 )
 
 BAR_CHART_MIGRATION = importlib.import_module(
@@ -50,6 +51,9 @@ BAR_CHART_MIGRATION = importlib.import_module(
 )
 ENRICHMENT_ELEMENT_MIGRATION = importlib.import_module(
     "migrations.versions.0018_editorial_enrichment_element_operations"
+)
+TEXT_STYLE_MIGRATION = importlib.import_module(
+    "migrations.versions.0030_editorial_text_style_operation"
 )
 
 
@@ -183,6 +187,46 @@ def test_enrichment_element_operation_preflight_extends_bar_chart_values(
         )
 
 
+def test_text_style_operation_preflight_extends_enrichment_element_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enrichment_values = re.findall(
+        r"'([a-z_]+)'", ENRICHMENT_ELEMENT_MIGRATION._NEW_OPERATION_VALUES
+    )
+    old_values = re.findall(r"'([a-z_]+)'", TEXT_STYLE_MIGRATION._OLD_OPERATION_VALUES)
+    new_values = re.findall(r"'([a-z_]+)'", TEXT_STYLE_MIGRATION._NEW_OPERATION_VALUES)
+
+    assert set(old_values) == set(enrichment_values)
+    assert len(old_values) == len(set(old_values)) == 28
+    assert set(new_values) - set(old_values) == {"set_text_style"}
+    assert len(new_values) == len(set(new_values)) == 29
+
+    postgres_values = ", ".join(f"'{value}'::character varying" for value in new_values)
+    postgres_check = f"((operation)::text = ANY ((ARRAY[{postgres_values}])::text[]))"
+    assert (
+        _operation_check_state_for(
+            f"operation IN ({TEXT_STYLE_MIGRATION._OLD_OPERATION_VALUES})",
+            monkeypatch,
+            migration=TEXT_STYLE_MIGRATION,
+        )
+        == "old"
+    )
+    assert (
+        _operation_check_state_for(
+            postgres_check,
+            monkeypatch,
+            migration=TEXT_STYLE_MIGRATION,
+        )
+        == "new"
+    )
+    with pytest.raises(RuntimeError, match="unexpected definition"):
+        _operation_check_state_for(
+            "operation IN ('rewrite_title', 'set_text_style')",
+            monkeypatch,
+            migration=TEXT_STYLE_MIGRATION,
+        )
+
+
 def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
     config = Config(BACKEND_ROOT / "alembic.ini")
     scripts = ScriptDirectory.from_config(config)
@@ -190,13 +234,14 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
     revision_ids = [script.revision for script in revisions]
 
     assert scripts.get_heads() == [scripts.get_current_head()]
-    assert scripts.get_current_head() == "0029_note_anchor_identity"
+    assert scripts.get_current_head() == "0030_editorial_text_style_operation"
     assert all(revision_id for revision_id in revision_ids)
     assert {revision_id for revision_id in revision_ids if len(revision_id) > 32} == {
         "0009_acquisition_strategy_attempts",
         "0011_editorial_workspace_snapshots",
         "0017_editorial_proposal_bar_chart_operation",
         "0018_editorial_enrichment_element_operations",
+        "0030_editorial_text_style_operation",
     }
     assert len(revision_ids) == len(set(revision_ids)), "duplicate Alembic revision IDs"
     assert set(revision_ids) == set(EXPECTED_CHAIN)
@@ -233,13 +278,14 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
         "0027_instruction_delivery": "0026_workspace_note_annotations",
         "0028_task_context_consultations": "0027_instruction_delivery",
         "0029_note_anchor_identity": "0028_task_context_consultations",
+        "0030_editorial_text_style_operation": "0029_note_anchor_identity",
     }
 
 
-def test_expected_chain_ends_with_0029() -> None:
-    """F4-D B4 schema oracle: the single head is the note anchor identity revision."""
+def test_expected_chain_ends_with_0030() -> None:
+    """F33 schema oracle: the single head extends the proposal operation check."""
     config = Config(BACKEND_ROOT / "alembic.ini")
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_current_head() == "0029_note_anchor_identity"
-    assert scripts.get_heads() == ["0029_note_anchor_identity"]
+    assert scripts.get_current_head() == "0030_editorial_text_style_operation"
+    assert scripts.get_heads() == ["0030_editorial_text_style_operation"]

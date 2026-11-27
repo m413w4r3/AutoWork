@@ -99,6 +99,7 @@ from cti_app.domain.editorial_proposal import (
     EditorialProposal,
     EditorialProposalOrigin,
     HumanOverrideAudit,
+    ManualSetTextStylePatch,
 )
 from cti_app.domain.editorial_workspace import (
     BlockRegistryEntry,
@@ -119,6 +120,7 @@ from cti_app.domain.production import (
 )
 from cti_app.domain.production_editorial_enrichment import (
     EDITORIAL_ENRICHMENT_V9_POLICY_VERSION,
+    EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
     ChartKind,
     ChartSpecV1,
     EditorialEnrichmentElementKind,
@@ -150,6 +152,13 @@ from cti_app.domain.production_synthesis import (
     production_synthesis_to_json,
 )
 from cti_app.domain.publication_kind import PublicationKind
+from cti_app.domain.semantic_annotation import (
+    SemanticRole,
+    TextStyleOverrideV1,
+    lead_paragraph_anchor,
+    section_paragraph_anchor,
+    term_occurrence_spans,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -886,7 +895,14 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             self._require_allowed(access_policy)
             operation = TargetedEditorialRevisionOperation(proposal.operation)
             target = _enrichment_target(patch.get("target"))
-            if target.kind not in {
+            is_text_style = operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+            if is_text_style:
+                if target.kind not in {
+                    TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
+                    TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH,
+                }:
+                    raise EditorialProposalAdoptionError("proposal_target_mismatch")
+            elif target.kind not in {
                 TargetedEditorialRevisionTargetKind.ENRICHMENT_ELEMENT,
                 TargetedEditorialRevisionTargetKind.ENRICHMENT_ORDER,
             }:
@@ -894,6 +910,28 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             if _target_id(target) != proposal.target_id:
                 raise EditorialProposalAdoptionError("proposal_target_mismatch")
             base_enrichment = editorial_enrichment_from_json(base_payload)
+            if is_text_style:
+                return self._manual_text_style_inputs(
+                    proposal=proposal,
+                    patch=patch,
+                    resolution=resolution,
+                    extraction=extraction,
+                    synthesis=synthesis,
+                    access_policy=access_policy,
+                    fence=fence,
+                    run=run,
+                    snapshot=snapshot,
+                    base_artifact=base_artifact,
+                    extraction_artifact=extraction_artifact,
+                    projection_artifact=projection_artifact,
+                    current_synthesis_artifact=current_synthesis_artifact,
+                    base_payload=base_payload,
+                    base_enrichment=base_enrichment,
+                    target=target,
+                    input_hash=fence.input_hash,
+                    accepted_base_input_hash=fence.accepted_base_input_hash,
+                    projection=projection,
+                )
             if operation in IMPLEMENTED_VISUAL_REVISION_OPERATIONS:
                 return_inputs = await self._visual_revision_inputs(
                     proposal=proposal,
@@ -1215,6 +1253,206 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             synthesis=synthesis,
         )
         return return_inputs
+
+    def _manual_text_style_inputs(
+        self,
+        *,
+        proposal: EditorialProposal,
+        patch: Mapping[str, Any],
+        resolution: WorkspaceOccurrenceResolution,
+        extraction: ProductionExtractionV1,
+        synthesis: ProductionSynthesisV1,
+        access_policy: SynthesisAccessPolicyV1,
+        fence: Any,
+        run: ProductionRun,
+        snapshot: ProductionInputSnapshot,
+        base_artifact: ProductionArtifact,
+        extraction_artifact: ProductionArtifact,
+        projection_artifact: ProductionArtifact | None,
+        current_synthesis_artifact: ProductionArtifact,
+        base_payload: dict[str, Any],
+        base_enrichment: EditorialEnrichmentV1,
+        target: TargetedEditorialRevisionTarget,
+        input_hash: str,
+        accepted_base_input_hash: str | None,
+        projection: Any,
+    ) -> EnrichmentCandidateInputs:
+        operation = TargetedEditorialRevisionOperation.SET_TEXT_STYLE
+        entry = resolution.entry
+        if (
+            entry is None
+            or entry.source_stage is not EditorialSourceStage.SYNTHESIS
+            or entry.kind not in {EditorialBlockKind.PARAGRAPH, EditorialBlockKind.LEAD_PARAGRAPH}
+            or entry.block_id != proposal.occurrence_id
+            or resolution.binding_state != "valid"
+        ):
+            raise EditorialProposalAdoptionError("editorial_anchor_stale")
+        raw_style = patch.get("text_style_patch")
+        if not isinstance(raw_style, Mapping) or set(raw_style) != {
+            "term",
+            "occurrence_index",
+            "role",
+        }:
+            raise EditorialProposalAdoptionError("proposal_patch_invalid")
+        raw_term = raw_style.get("term")
+        raw_occurrence_index = raw_style.get("occurrence_index")
+        if not isinstance(raw_term, str):
+            raise EditorialProposalAdoptionError("editorial_text_style_term_missing")
+        if type(raw_occurrence_index) is not int:
+            raise EditorialProposalAdoptionError("editorial_text_style_occurrence_invalid")
+        raw_role = raw_style.get("role")
+        if raw_role is None:
+            role = None
+        elif isinstance(raw_role, str):
+            try:
+                role = SemanticRole(raw_role)
+            except ValueError:
+                raise EditorialProposalAdoptionError(
+                    "editorial_text_style_role_forbidden"
+                ) from None
+        else:
+            raise EditorialProposalAdoptionError("editorial_text_style_role_forbidden")
+        try:
+            style_patch = ManualSetTextStylePatch(
+                term=raw_term,
+                occurrence_index=raw_occurrence_index,
+                role=role,
+            )
+        except ValueError as error:
+            code = getattr(error, "code", "proposal_patch_invalid")
+            raise EditorialProposalAdoptionError(str(code)) from None
+        if dict(raw_style) != style_patch.to_json():
+            raise EditorialProposalAdoptionError("proposal_patch_invalid")
+
+        synthesis_payload = production_synthesis_to_json(synthesis)
+        try:
+            resolved = resolve_workspace_target(
+                entry=entry,
+                canonical_content=synthesis_payload,
+                operation=operation.value,
+            )
+        except Exception:
+            raise EditorialProposalAdoptionError("editorial_anchor_stale") from None
+        if (
+            target != resolved.target
+            or patch.get("target") != target.to_json()
+            or _target_id(target) != proposal.target_id
+            or patch.get("before_hash") != proposal.before_hash
+            or resolved.before_hash != proposal.before_hash
+        ):
+            raise EditorialProposalAdoptionError("proposal_base_stale", reason="fence:target")
+        current_value = read_pointer(synthesis_payload, entry.structural_pointer)
+        current_text = (
+            current_value
+            if isinstance(current_value, str)
+            else current_value.get("text")
+            if isinstance(current_value, Mapping)
+            else None
+        )
+        if not isinstance(current_text, str):
+            raise EditorialProposalAdoptionError("editorial_text_style_occurrence_invalid")
+        spans = term_occurrence_spans(current_text, style_patch.term)
+        if not spans:
+            raise EditorialProposalAdoptionError("editorial_text_style_term_missing")
+        if style_patch.occurrence_index >= len(spans):
+            raise EditorialProposalAdoptionError("editorial_text_style_occurrence_invalid")
+        anchor = _text_style_anchor(entry)
+        if anchor is None:
+            raise EditorialProposalAdoptionError("editorial_text_style_occurrence_invalid")
+        override = TextStyleOverrideV1(
+            paragraph_anchor=anchor,
+            term=style_patch.term,
+            occurrence_index=style_patch.occurrence_index,
+            role=style_patch.role,
+        )
+        override_key = (override.paragraph_anchor, override.term, override.occurrence_index)
+        overrides = tuple(
+            sorted(
+                [
+                    *(
+                        item
+                        for item in base_enrichment.text_style_overrides
+                        if (item.paragraph_anchor, item.term, item.occurrence_index) != override_key
+                    ),
+                    override,
+                ],
+                key=lambda item: (item.paragraph_anchor, item.term, item.occurrence_index),
+            )
+        )
+        if overrides:
+            revised_enrichment = replace(
+                base_enrichment,
+                schema_version=12,
+                enrichment_policy_version=EDITORIAL_ENRICHMENT_V12_POLICY_VERSION,
+                text_style_overrides=overrides,
+            )
+        else:
+            revised_enrichment = replace(base_enrichment, text_style_overrides=())
+        try:
+            validate_editorial_enrichment(
+                revised_enrichment,
+                extraction=extraction,
+                synthesis=synthesis,
+            )
+        except Exception as error:
+            code = getattr(error, "reason_code", None) or getattr(error, "code", None)
+            raise EditorialProposalAdoptionError(str(code or "proposal_patch_invalid")) from None
+        request = TargetedEditorialRevisionRequest(
+            subject_id=proposal.subject_id,
+            base_artifact_id=base_artifact.id,
+            base_version=base_artifact.version,
+            base_input_hash=base_artifact.input_hash,
+            base_canonical_sha256=proposal.base_canonical_sha256,
+            target=target,
+            operation=operation,
+            instruction="Accepted editorial text style correction",
+            mode=TargetedEditorialRevisionMode.EXISTING_EVIDENCE_ONLY,
+            requester=str(proposal.actor_id),
+            before_hash=proposal.before_hash,
+        )
+        try:
+            validate_targeted_request(request)
+        except ValueError:
+            raise EditorialProposalAdoptionError("proposal_target_mismatch") from None
+        revised_payload = editorial_enrichment_to_json(revised_enrichment)
+        self._prepared[proposal.id] = _PreparedInputs(
+            run=run,
+            snapshot=snapshot,
+            extraction=extraction,
+            base_artifact=base_artifact,
+            extraction_artifact=extraction_artifact,
+            projection_artifact=projection_artifact,
+            synthesis_artifact=current_synthesis_artifact,
+            evidence_pack=fence.evidence_pack,
+            stage=ProductionArtifactStage.EDITORIAL_ENRICHMENT,
+            base_enrichment=base_enrichment,
+            synthesis=synthesis,
+        )
+        return EnrichmentCandidateInputs(
+            base_payload=base_payload,
+            base_enrichment=base_enrichment,
+            extraction=extraction,
+            synthesis=synthesis,
+            evidence_pack=fence.evidence_pack,
+            targeted_request=request,
+            element_kind=None,
+            element_key=None,
+            input_hash=input_hash,
+            artifact_id=uuid4(),
+            accepted_base_input_hash=accepted_base_input_hash,
+            figure_catalog=fence.figure_catalog,
+            revised_enrichment=revised_enrichment,
+            registry_lineage=self._enrichment_lineage(resolution, base_payload, revised_payload),
+            is_create=False,
+            is_delete=False,
+            evidence_pack_hash=fence.evidence_pack_hash,
+            access_policy_hash=synthesis_access_policy_hash(access_policy),
+            model_policy_version=EDITORIAL_ENRICHMENT_MODEL_POLICY_VERSION,
+            routing_policy_version=str(base_artifact.metadata.get("routing_policy_version", "")),
+            projection_hash=projection.projection_hash if projection is not None else None,
+            source_figure_inventory_hash=fence.inventory_hash,
+            resource_search_enabled=self._resource_search_enabled,
+        )
 
     async def _visual_revision_inputs(
         self,
@@ -1789,8 +2027,8 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
             raise EditorialProposalAdoptionError(
                 "proposal_base_stale", reason="routing:decision_hash"
             )
-        # Insertion after a paragraph and reorder both address the synthesis
-        # anchor occurrence while basing the write on the enrichment artifact.
+        # Paragraph-anchored enrichment operations resolve their occurrence
+        # against synthesis while basing the write on the enrichment artifact.
         synthesis_occurrence = False
         if stage is ProductionArtifactStage.EDITORIAL_ENRICHMENT:
             operation = TargetedEditorialRevisionOperation(proposal.operation)
@@ -1798,6 +2036,7 @@ class ProductionEditorialProposalAdoptionInputs(EditorialProposalAdoptionInputs)
                 (
                     operation.paragraph_enrichment_element_kind is not None
                     or operation is TargetedEditorialRevisionOperation.REORDER_ENRICHMENT_ELEMENTS
+                    or operation is TargetedEditorialRevisionOperation.SET_TEXT_STYLE
                 )
                 and resolution.entry is not None
                 and resolution.entry.source_stage is EditorialSourceStage.SYNTHESIS
@@ -2160,14 +2399,55 @@ def _enrichment_target(raw: object) -> TargetedEditorialRevisionTarget:
                     else None
                 ),
             )
+        stable_ids_raw = raw.get("stable_ids", [])
+        if not isinstance(stable_ids_raw, list) or any(
+            not isinstance(value, str) for value in stable_ids_raw
+        ):
+            raise ValueError("stable_ids_invalid")
+        occurrence_ordinal = raw.get("occurrence_ordinal")
+        if occurrence_ordinal is not None and type(occurrence_ordinal) is not int:
+            raise ValueError("occurrence_ordinal_invalid")
+        parent_id = raw.get("parent_id")
+        anchor_id = raw.get("anchor_id")
+        insert_after = raw.get("insert_after", False)
+        if parent_id is not None and not isinstance(parent_id, str):
+            raise ValueError("parent_id_invalid")
+        if anchor_id is not None and not isinstance(anchor_id, str):
+            raise ValueError("anchor_id_invalid")
         return TargetedEditorialRevisionTarget(
             kind=kind,
+            stable_ids=tuple(stable_ids_raw),
+            parent_id=parent_id,
+            anchor_id=anchor_id,
+            insert_after=insert_after,
             element_kind=element_kind,
             element_key=(str(raw["element_key"]) if raw.get("element_key") is not None else None),
             placement=placement,
+            occurrence_ordinal=occurrence_ordinal,
         )
     except (KeyError, TypeError, ValueError):
         raise EditorialProposalAdoptionError("proposal_target_mismatch") from None
+
+
+def _text_style_anchor(entry: BlockRegistryEntry) -> str | None:
+    parts = entry.structural_pointer.strip("/").split("/")
+    if (
+        entry.kind is EditorialBlockKind.LEAD_PARAGRAPH
+        and len(parts) == 2
+        and parts[0] == "lead"
+        and parts[1].isdigit()
+    ):
+        return lead_paragraph_anchor(int(parts[1]) + 1)
+    if (
+        entry.kind is EditorialBlockKind.PARAGRAPH
+        and len(parts) == 4
+        and parts[0] == "sections"
+        and parts[1].isdigit()
+        and parts[2] == "paragraphs"
+        and parts[3].isdigit()
+    ):
+        return section_paragraph_anchor(int(parts[1]), int(parts[3]) + 1)
+    return None
 
 
 def _evidence_ref_keys(evidence_pack: Any) -> frozenset[tuple[str, str, str]]:

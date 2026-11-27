@@ -1588,6 +1588,36 @@ async def test_exact_origin_accepts_a_move_on_an_existing_enrichment_element() -
 
 
 @pytest.mark.asyncio
+async def test_exact_origin_accepts_text_style_with_dual_pins() -> None:
+    setup = _setup()
+    paragraph_entry, _table_entry, enrichment_artifact_id, enrichment_sha256 = (
+        _install_dual_stage_registry(setup)
+    )
+    synthesis_content = {
+        "title": "Titre synthétique",
+        "lead": [{"text": "Chapeau synthétique"}],
+        "sections": [],
+    }
+    resolved = resolve_workspace_target(
+        entry=paragraph_entry,
+        canonical_content=synthesis_content,
+        operation=TargetedEditorialRevisionOperation.SET_TEXT_STYLE.value,
+    )
+    preparation = _manual_enrichment_preparation(
+        setup,
+        occurrence_id=paragraph_entry.block_id,
+        target=resolved.target,
+        operation=TargetedEditorialRevisionOperation.SET_TEXT_STYLE,
+        before_hash=resolved.before_hash,
+        enrichment_artifact_id=enrichment_artifact_id,
+        enrichment_sha256=enrichment_sha256,
+    )
+
+    async with setup.service._uow_factory() as uow:
+        await setup.service._assert_exact_origin(uow, preparation)
+
+
+@pytest.mark.asyncio
 async def test_exact_origin_accepts_reorder_on_its_synthesis_anchor() -> None:
     from cti_app.application.editorial_proposals import EditorialProposalApplicationError
 

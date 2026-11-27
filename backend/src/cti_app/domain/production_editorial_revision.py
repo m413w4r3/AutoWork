@@ -42,6 +42,7 @@ class TargetedEditorialRevisionOperation(StrEnum):
     UPDATE_VISUAL_CAPTION = "update_visual_caption"
     MOVE_ENRICHMENT_ELEMENT = "move_enrichment_element"
     REORDER_ENRICHMENT_ELEMENTS = "reorder_enrichment_elements"
+    SET_TEXT_STYLE = "set_text_style"
 
     @classmethod
     def paragraph_enrichment_insertion_values(cls) -> frozenset[str]:

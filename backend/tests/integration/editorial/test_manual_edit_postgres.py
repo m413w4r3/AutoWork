@@ -30,6 +30,9 @@ from cti_app.domain.production import (
 )
 from cti_app.domain.production_extraction import production_extraction_to_json
 from cti_app.domain.production_synthesis import production_synthesis_to_json
+from tests.integration.editorial.test_editorial_writer_cutover_postgres import (
+    _persist_enrichment_history,
+)
 from tests.integration.editorial.test_proposal_adoption_postgres import _seed
 from tests.test_publication_kind_resolution import _brief_v8_payload
 
@@ -182,6 +185,10 @@ def _manual_path(subject_id: UUID, occurrence_id: UUID) -> str:
 
 def _manual_insert_path(subject_id: UUID, occurrence_id: UUID) -> str:
     return f"/api/subjects/{subject_id}/editor/blocks/{occurrence_id}/insert-paragraph"
+
+
+def _text_style_path(subject_id: UUID, occurrence_id: UUID) -> str:
+    return f"/api/subjects/{subject_id}/editor/blocks/{occurrence_id}/text-style"
 
 
 @pytest.mark.asyncio
@@ -484,6 +491,223 @@ async def test_manual_insert_paragraph_route_adopts_history_and_advances_registr
     assert [revised_paragraphs[index] for index in (0, 1, 3)] == original_paragraphs
     assert revised_payload["lead"] == before_payload["lead"]
     assert revised_payload["title"] == before_payload["title"]
+    assert model_gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_manual_text_style_route_versions_enrichment_and_preserves_synthesis(
+    uow_factory: UnitOfWorkFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        api_main,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            app_env="development",
+            api_bind_host="127.0.0.1",
+        ),
+    )
+    seeded, app, model_gateway = await _ready_for_production_route(uow_factory, article_base=True)
+    _, base_enrichment, _, _ = await _persist_enrichment_history(seeded, uow_factory)
+    monkeypatch.setattr(
+        editorial_workspace_api,
+        "get_settings",
+        lambda: Settings(_env_file=None, editorial_proposal_accept_enabled=True),
+    )
+    monkeypatch.setattr(editorial_workspace_api, "_proposal_impact_consumer_wired", lambda: True)
+    synthesis_before = production_synthesis_to_json(seeded.synthesis)
+    initial_snapshot = None
+    accepted_ids: list[str] = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://editorial.test"
+    ) as client:
+        initial_snapshot = await _snapshot(client, seeded.subject.id)
+        target = next(
+            block
+            for block in initial_snapshot["blocks"]
+            if block["kind"] == "paragraph" and "set_text_style" in block["allowed_operations"]
+        )
+        term = str(target["text"]).split()[0]
+        occurrence_id = UUID(target["block_id"])
+        style_url = _text_style_path(seeded.subject.id, occurrence_id)
+        client_key = f"manual-style-{uuid4().hex}"
+        request_body = {
+            "snapshot_id": initial_snapshot["snapshot_id"],
+            "term": term,
+            "role": "actor",
+        }
+        first = await client.post(
+            style_url,
+            headers={"Idempotency-Key": client_key},
+            json=request_body,
+        )
+        assert first.status_code == 200, first.text
+        first_result = first.json()
+        accepted_ids.append(first_result["id"])
+        assert first_result["artifact_version"] == base_enrichment.version + 1
+
+        # Replaying the same request/key returns the accepted result without a
+        # second enrichment version.
+        replay = await client.post(
+            style_url,
+            headers={"Idempotency-Key": client_key},
+            json=request_body,
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["id"] == first_result["id"]
+        assert replay.json()["artifact_version"] == first_result["artifact_version"]
+
+        stale = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-stale-{uuid4().hex}"},
+            json=request_body,
+        )
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "editorial_text_style_snapshot_stale"
+
+        invalid_term = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-term-{uuid4().hex}"},
+            json={
+                "snapshot_id": first_result["snapshot_id"],
+                "term": "absent-literal",
+                "role": "actor",
+            },
+        )
+        assert invalid_term.status_code == 422
+        assert invalid_term.json()["detail"]["code"] == "editorial_text_style_term_missing"
+        invalid_occurrence = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-index-{uuid4().hex}"},
+            json={
+                "snapshot_id": first_result["snapshot_id"],
+                "term": term,
+                "occurrence_index": 99,
+                "role": "actor",
+            },
+        )
+        assert invalid_occurrence.status_code == 422
+        assert (
+            invalid_occurrence.json()["detail"]["code"] == "editorial_text_style_occurrence_invalid"
+        )
+        invalid_role = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-role-{uuid4().hex}"},
+            json={"snapshot_id": first_result["snapshot_id"], "term": term, "role": "ioc"},
+        )
+        assert invalid_role.status_code == 422
+        assert invalid_role.json()["detail"]["code"] == "editorial_text_style_role_forbidden"
+
+        second_snapshot = await _snapshot(client, seeded.subject.id)
+        second = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-change-{uuid4().hex}"},
+            json={
+                "snapshot_id": second_snapshot["snapshot_id"],
+                "term": term,
+                "role": "malware",
+            },
+        )
+        assert second.status_code == 200, second.text
+        second_result = second.json()
+        accepted_ids.append(second_result["id"])
+        assert second_result["artifact_version"] == first_result["artifact_version"] + 1
+
+        third_snapshot = await _snapshot(client, seeded.subject.id)
+        third = await client.post(
+            style_url,
+            headers={"Idempotency-Key": f"manual-style-remove-{uuid4().hex}"},
+            json={
+                "snapshot_id": third_snapshot["snapshot_id"],
+                "term": term,
+                "role": None,
+            },
+        )
+        assert third.status_code == 200, third.text
+        third_result = third.json()
+        accepted_ids.append(third_result["id"])
+        assert third_result["artifact_version"] == second_result["artifact_version"] + 1
+
+        history = await client.get(
+            f"/api/subjects/{seeded.subject.id}/editor/history",
+            params={"block_id": str(occurrence_id)},
+        )
+        assert history.status_code == 200, history.text
+        style_history = [
+            item for item in history.json()["items"] if item["proposal_id"] in accepted_ids
+        ]
+        assert len(style_history) == 3
+        assert all(item["operation"] == "set_text_style" for item in style_history)
+        assert all(
+            item["operation_label"] == "Correction de mise en forme" for item in style_history
+        )
+
+        final_snapshot = await _snapshot(client, seeded.subject.id)
+
+    async with uow_factory() as uow:
+        artifacts = list(await uow.production_artifacts.list_for_run(seeded.run.id))
+        current_enrichment = await uow.production_artifacts.get_current_for_revision(
+            seeded.run.id, ProductionArtifactStage.EDITORIAL_ENRICHMENT.value
+        )
+        current_synthesis = await uow.production_artifacts.get_current_for_revision(
+            seeded.run.id, ProductionArtifactStage.SYNTHESIS.value
+        )
+        current_publication = await uow.production_artifacts.get_current_for_revision(
+            seeded.run.id, ProductionArtifactStage.PUBLICATION.value
+        )
+        proposals = [
+            await uow.editorial_proposals.get_for_occurrence(
+                seeded.subject.id, occurrence_id, UUID(proposal_id)
+            )
+            for proposal_id in accepted_ids
+        ]
+    enrichment_versions = sorted(
+        artifact.version
+        for artifact in artifacts
+        if artifact.stage is ProductionArtifactStage.EDITORIAL_ENRICHMENT
+    )
+    assert enrichment_versions == [1, 2, 3, 4, 5]
+    assert (
+        current_enrichment is not None and current_enrichment.version == base_enrichment.version + 3
+    )
+    assert current_enrichment.canonical_blob_id is not None
+    final_enrichment = await app.state.production_artifact_store.read_json(
+        current_enrichment.canonical_blob_id
+    )
+    assert final_enrichment["schema_version"] == 12
+    assert (
+        final_enrichment["enrichment_policy_version"]
+        == "editorial-enrichment-v16-text-style-overrides"
+    )
+    assert len(final_enrichment["text_style_overrides"]) == 1
+    assert final_enrichment["text_style_overrides"][0] == {
+        "paragraph_anchor": "section:0:paragraph:0001",
+        "term": term,
+        "occurrence_index": 0,
+        "role": None,
+    }
+    assert all(proposal is not None for proposal in proposals)
+    assert all(proposal.operation == "set_text_style" for proposal in proposals if proposal)
+    assert current_enrichment.metadata["editorial_adoption"]["actor_id"] == str(
+        proposals[-1].actor_id
+    )
+    assert current_synthesis is not None
+    assert current_synthesis.id == seeded.base_artifact.id
+    assert current_synthesis.version == seeded.base_artifact.version
+    assert current_synthesis.canonical_blob_id is not None
+    synthesis_after = await app.state.production_artifact_store.read_json(
+        current_synthesis.canonical_blob_id
+    )
+    assert synthesis_after == synthesis_before
+    assert initial_snapshot is not None
+    assert final_snapshot["blocks"] == initial_snapshot["blocks"]
+    assert final_snapshot["synthesis_artifact_id"] == initial_snapshot["synthesis_artifact_id"]
+    assert final_snapshot["synthesis_version"] == initial_snapshot["synthesis_version"]
+    assert final_snapshot["enrichment_artifact_id"] != initial_snapshot["enrichment_artifact_id"]
+    assert current_publication is not None
+    assert current_publication.status is ProductionArtifactStatus.STALE
     assert model_gateway.calls == []
 
 
