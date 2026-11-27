@@ -133,6 +133,16 @@ const DIAGNOSTIC_COPY = {
     correction:
       "Utilise uniquement des valeurs quantitatives présentes dans les preuves admises, ou propose un tableau descriptif.",
   },
+  bar_chart_no_points: {
+    text: "Le graphique ne contient aucun point.",
+    correction:
+      "Régénère le graphique en donnant une valeur chiffrée et l’unité pour chaque point, chacune appuyée par un identifiant de preuve admis, sinon propose plutôt un tableau.",
+  },
+  bar_chart_dropped_by_validation: {
+    text: "Le graphique a été retiré par la validation.",
+    correction:
+      "Régénère le graphique en donnant une valeur chiffrée et l’unité pour chaque point, chacune appuyée par un identifiant de preuve admis, sinon propose plutôt un tableau.",
+  },
   bar_chart_value_not_evidenced: {
     text: "Une valeur du graphique n’est pas étayée par un enregistrement de preuve admis.",
     correction:
@@ -468,6 +478,18 @@ const DIAGNOSTIC_CODE_FIELDS = [
   "diagnostic_code",
 ] as const;
 
+const BAR_CHART_REFUSAL_REASONS = new Set([
+  "bar_chart_no_points",
+  "bar_chart_value_missing",
+  "bar_chart_value_not_finite",
+  "bar_chart_value_not_evidenced",
+  "bar_chart_unit_missing",
+  "bar_chart_dropped_by_validation",
+]);
+
+const BAR_CHART_REGENERATION_CORRECTION =
+  "Régénère le graphique en donnant une valeur chiffrée et l’unité pour chaque point, chacune appuyée par un identifiant de preuve admis, sinon propose plutôt un tableau.";
+
 function codeStrings(value: unknown): string[] {
   if (typeof value === "string" && value.trim()) return [value.trim()];
   if (Array.isArray(value)) {
@@ -517,6 +539,125 @@ function shortDiagnosticValue(value: unknown): string | null {
   return normalized || null;
 }
 
+function diagnosticStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (item): item is string =>
+        typeof item === "string" && item.trim().length > 0,
+    )
+    .map((item) => item.trim());
+}
+
+function barChartPointIndexes(diagnostics: Record<string, unknown>): number[] {
+  return Array.isArray(diagnostics.point_indexes)
+    ? [
+        ...new Set(
+          diagnostics.point_indexes.filter(
+            (index): index is number =>
+              typeof index === "number" &&
+              Number.isSafeInteger(index) &&
+              index >= 0,
+          ),
+        ),
+      ]
+    : [];
+}
+
+function formatBarChartPointIndexes(indexes: number[]): string {
+  const displayed = indexes.slice(0, 3).map((index) => String(index + 1));
+  if (displayed.length === 1) return displayed[0] ?? "";
+  if (displayed.length === 2) {
+    return `${displayed[0]} et ${displayed[1]}`;
+  }
+  if (displayed.length === 3) {
+    if (indexes.length <= 3) {
+      return `${displayed[0]}, ${displayed[1]} et ${displayed[2]}`;
+    }
+    const remaining = indexes.length - 3;
+    return `${displayed.join(", ")} et ${remaining} autre${remaining > 1 ? "s" : ""}`;
+  }
+  return "";
+}
+
+function sentenceClause(sentence: string): string {
+  return sentence
+    .replace(/[.!?]$/, "")
+    .replace(/^./, (character) => character.toLowerCase());
+}
+
+function barChartDiagnosticText(
+  code: string,
+  diagnostics: Record<string, unknown>,
+): string | null {
+  const indexes = barChartPointIndexes(diagnostics);
+  const pointList = formatBarChartPointIndexes(indexes);
+  const missing = diagnosticStrings(diagnostics.missing);
+
+  switch (code) {
+    case "bar_chart_no_points":
+      return "Le graphique ne contient aucun point.";
+    case "bar_chart_value_missing":
+      if (!pointList) return null;
+      return indexes.length === 1
+        ? `Le point ${pointList} du graphique n’a pas de valeur.`
+        : `Les points ${pointList} du graphique n’ont pas de valeur.`;
+    case "bar_chart_value_not_evidenced":
+      if (!pointList) return null;
+      return indexes.length === 1
+        ? `La valeur du point ${pointList} n’est pas étayée par une preuve admise.`
+        : `Les valeurs des points ${pointList} ne sont pas étayées par une preuve admise.`;
+    case "bar_chart_value_not_finite":
+      if (!pointList) return null;
+      return indexes.length === 1
+        ? `La valeur du point ${pointList} n’est pas un nombre fini exploitable.`
+        : `Les valeurs des points ${pointList} ne sont pas des nombres finis exploitables.`;
+    case "bar_chart_unit_missing":
+      return missing.includes("unit")
+        ? "Aucune unité n’est indiquée pour le graphique."
+        : null;
+    case "bar_chart_dropped_by_validation": {
+      const details = diagnosticStrings(diagnostics.rejections)
+        .filter(
+          (rejection) =>
+            rejection !== "bar_chart_dropped_by_validation" &&
+            rejection !== "bar_chart_insufficient_data",
+        )
+        .map((rejection) => {
+          const text =
+            barChartDiagnosticText(rejection, diagnostics) ??
+            DIAGNOSTIC_COPY[rejection as keyof typeof DIAGNOSTIC_COPY]?.text;
+          return text
+            ? sentenceClause(text)
+            : "un motif de validation non reconnu";
+        });
+
+      for (const missingField of missing) {
+        const missingCode =
+          missingField === "value"
+            ? "bar_chart_value_missing"
+            : missingField === "unit"
+              ? "bar_chart_unit_missing"
+              : missingField === "evidence"
+                ? "bar_chart_value_not_evidenced"
+                : null;
+        if (!missingCode) continue;
+        const text =
+          barChartDiagnosticText(missingCode, diagnostics) ??
+          DIAGNOSTIC_COPY[missingCode].text;
+        details.push(sentenceClause(text));
+      }
+
+      const uniqueDetails = [...new Set(details)];
+      return uniqueDetails.length > 0
+        ? `Le graphique a été retiré par la validation (${uniqueDetails.join(" ; ")}).`
+        : "Le graphique a été retiré par la validation.";
+    }
+    default:
+      return null;
+  }
+}
+
 /**
  * Turns the persisted diagnostic code fields into operator-facing French.
  * Unknown and malformed codes stay visible through proposalDiagnosticCodes,
@@ -527,25 +668,53 @@ export function explainProposalDiagnostics(
 ): EditorialProposalDiagnosticExplanation {
   const codes = proposalDiagnosticCodes(diagnostics);
   const uniqueCodes = [...new Set(codes)];
-  const specificCodes = uniqueCodes.filter(
+  const reason =
+    shortDiagnosticValue(diagnostics.reason) ??
+    shortDiagnosticValue(diagnostics.reason_code);
+  const hasStructuredBarChartRefusal =
+    diagnostics.code === "bar_chart_insufficient_data" &&
+    ["reason", "point_indexes", "missing"].some((field) =>
+      Object.prototype.hasOwnProperty.call(diagnostics, field),
+    ) &&
+    reason !== null &&
+    BAR_CHART_REFUSAL_REASONS.has(reason);
+  const isDroppedBarChartRefusal =
+    hasStructuredBarChartRefusal &&
+    reason === "bar_chart_dropped_by_validation";
+  const rejectedCodes = diagnosticStrings(diagnostics.rejections);
+  const problemCodes = uniqueCodes.filter(
+    (code) =>
+      !(
+        hasStructuredBarChartRefusal && code === "bar_chart_insufficient_data"
+      ) &&
+      !(
+        isDroppedBarChartRefusal &&
+        code !== reason &&
+        rejectedCodes.includes(code)
+      ),
+  );
+  const specificCodes = problemCodes.filter(
     (code) =>
       code !== "revision_not_applicable" &&
       Object.prototype.hasOwnProperty.call(DIAGNOSTIC_COPY, code),
   );
   const consideredCodes =
     specificCodes.length > 0
-      ? uniqueCodes.filter((code) => code !== "revision_not_applicable")
-      : uniqueCodes;
+      ? problemCodes.filter((code) => code !== "revision_not_applicable")
+      : problemCodes;
   const context = diagnosticContext(diagnostics);
   const problems: EditorialProposalDiagnosticProblem[] = [];
 
   for (const code of consideredCodes) {
     const copy = DIAGNOSTIC_COPY[code as keyof typeof DIAGNOSTIC_COPY];
     if (!copy) continue;
+    const chartText = barChartDiagnosticText(code, diagnostics);
     problems.push({
       code,
-      text: `${copy.text}${context}`,
-      correction: copy.correction,
+      text: chartText ?? `${copy.text}${context}`,
+      correction: hasStructuredBarChartRefusal
+        ? BAR_CHART_REGENERATION_CORRECTION
+        : copy.correction,
     });
   }
 

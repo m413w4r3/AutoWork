@@ -80,6 +80,91 @@ describe("explainProposalDiagnostics", () => {
     );
   });
 
+  it.each([
+    {
+      reason: "bar_chart_no_points",
+      point_indexes: [],
+      missing: [],
+      rejections: [],
+      expected: "Le graphique ne contient aucun point.",
+    },
+    {
+      reason: "bar_chart_value_missing",
+      point_indexes: [1],
+      missing: ["value"],
+      rejections: [],
+      expected: "Le point 2 du graphique n’a pas de valeur.",
+    },
+    {
+      reason: "bar_chart_value_not_evidenced",
+      point_indexes: [2],
+      missing: ["evidence"],
+      rejections: [],
+      expected: "La valeur du point 3 n’est pas étayée par une preuve admise.",
+    },
+    {
+      reason: "bar_chart_value_not_finite",
+      point_indexes: [0, 1, 2, 3, 4],
+      missing: ["value"],
+      rejections: [],
+      expected:
+        "Les valeurs des points 1, 2, 3 et 2 autres ne sont pas des nombres finis exploitables.",
+    },
+    {
+      reason: "bar_chart_unit_missing",
+      point_indexes: [],
+      missing: ["unit"],
+      rejections: [],
+      expected: "Aucune unité n’est indiquée pour le graphique.",
+    },
+    {
+      reason: "bar_chart_dropped_by_validation",
+      point_indexes: [2],
+      missing: ["value", "evidence"],
+      rejections: ["bar_chart_value_missing", "bar_chart_value_not_evidenced"],
+      expected:
+        "Le graphique a été retiré par la validation (le point 3 du graphique n’a pas de valeur ; la valeur du point 3 n’est pas étayée par une preuve admise).",
+    },
+  ])(
+    "explains structured chart refusal: $reason",
+    ({ reason, point_indexes, missing, rejections, expected }) => {
+      const correction =
+        "Régénère le graphique en donnant une valeur chiffrée et l’unité pour chaque point, chacune appuyée par un identifiant de preuve admis, sinon propose plutôt un tableau.";
+      const explanation = explainProposalDiagnostics({
+        code: "bar_chart_insufficient_data",
+        reason,
+        point_indexes,
+        missing,
+        rejections,
+      });
+
+      expect(explanation.problems).toHaveLength(1);
+      expect(explanation.problems[0]?.code).toBe(reason);
+      expect(explanation.problems[0]?.text).toBe(expected);
+      expect(explanation.problems[0]?.correction).toBe(correction);
+      expect(explanation.regenerationMessage).toContain(expected);
+      expect(explanation.regenerationMessage).toContain(correction);
+    },
+  );
+
+  it("keeps the legacy chart copy when structured refusal fields are absent", () => {
+    const explanation = explainProposalDiagnostics({
+      code: "bar_chart_insufficient_data",
+      reason_code: "bar_chart_value_missing",
+    });
+
+    expect(explanation.problems.map(({ code }) => code)).toEqual([
+      "bar_chart_insufficient_data",
+      "bar_chart_value_missing",
+    ]);
+    expect(explanation.problems[0]?.text).toBe(
+      "Les preuves admises ne contiennent pas assez de données quantitatives pour construire ce graphique.",
+    );
+    expect(explanation.problems[1]?.text).toBe(
+      "Au moins un point du graphique ne contient pas de valeur.",
+    );
+  });
+
   it("maps every code from the closed refusal inventory", () => {
     const codes = [
       "revision_not_applicable",
@@ -106,6 +191,8 @@ describe("explainProposalDiagnostics", () => {
       "proposal_patch_too_large",
       "manual_edit_new_fact_unadmitted",
       "bar_chart_insufficient_data",
+      "bar_chart_no_points",
+      "bar_chart_dropped_by_validation",
       "bar_chart_value_not_evidenced",
       "bar_chart_value_missing",
       "bar_chart_unit_missing",
