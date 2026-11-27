@@ -7,6 +7,7 @@
   --editorial-warning: #7a3c25;
   --editorial-danger: #7a1f1a;
   --editorial-technical: #405249;
+  --editorial-malware: #62377a;
   --editorial-attention-indicator: #b65d37;
   --editorial-page: #eef2ed;
   --editorial-panel: #f8faf7;
@@ -658,6 +659,27 @@ main:has(> .editorial-route-state) > .app-header {
   padding: clamp(2rem, 5vh, 3.5rem) clamp(1.5rem, 4vw, 3rem) 5rem;
 }
 
+.editorial-document__format-toggle {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 0 1rem;
+}
+
+.editorial-document__format-toggle label {
+  display: inline-flex;
+  min-height: 2.5rem;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--editorial-muted);
+  font-size: 0.85rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.editorial-document__format-toggle input {
+  accent-color: var(--editorial-brand);
+}
+
 .editorial-document__block {
   position: relative;
   min-width: 0;
@@ -691,6 +713,44 @@ main:has(> .editorial-route-state) > .app-header {
   font-size: 1rem;
   line-height: 1.65;
   user-select: text;
+}
+
+.semantic-malware {
+  color: var(--editorial-malware);
+  font-weight: 700;
+}
+
+.semantic-tool {
+  color: var(--editorial-brand);
+  font-weight: 700;
+}
+
+.semantic-product {
+  color: var(--editorial-ink);
+  font-weight: 700;
+}
+
+.semantic-actor,
+.semantic-campaign,
+.semantic-proper-name,
+.semantic-english-term {
+  font-style: italic;
+}
+
+.semantic-technical,
+.semantic-technical-literal,
+.semantic-ioc,
+.semantic-path,
+.semantic-command,
+.semantic-protocol-field {
+  border-radius: 0.2em;
+  padding: 0 0.14em;
+  color: var(--editorial-technical);
+  background: var(--editorial-disabled-surface);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  text-decoration: none;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .editorial-document h2.editorial-document__text {
@@ -783,6 +843,42 @@ main:has(> .editorial-route-state) > .app-header {
   font-size: 0.95rem;
   line-height: 1.55;
   user-select: text;
+}
+
+.semantic-inspector {
+  margin: 0 0 1rem;
+  padding: 0.7rem 0.75rem;
+  border: 1px solid var(--editorial-divider);
+  border-radius: 0.5rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-panel);
+  font-size: 0.82rem;
+}
+
+.semantic-inspector h3 {
+  margin: 0 0 0.45rem;
+  font-size: 0.86rem;
+}
+
+.semantic-inspector__terms {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 0.55rem;
+  padding: 0;
+  list-style: none;
+}
+
+.semantic-inspector__terms li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.55rem;
+  align-items: baseline;
+}
+
+.semantic-inspector__note {
+  margin: 0;
+  color: var(--editorial-muted);
+  line-height: 1.45;
 }
 
 .editorial-local-draft {

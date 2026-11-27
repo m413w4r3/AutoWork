@@ -15,6 +15,12 @@ export type EditorialBlockKind =
   | "diagram"
   | "chart"
   | "figure";
+
+export interface EditorialSemanticSpan {
+  role: string;
+  text: string;
+}
+
 export type EditorialRevisionStatus =
   "ready" | "proposal_pending" | "stale" | "needs_review";
 export type EditorialImpactStatus =
@@ -194,6 +200,7 @@ export interface EditorialWorkspaceBlock {
   parent_block_id: string | null;
   position: number;
   text: string | null;
+  semantic_spans?: EditorialSemanticSpan[] | null;
   evidence_refs: EditorialEvidenceReference[];
   table?: EditorialWorkspaceTable | null;
   chart: EditorialWorkspaceBarChart | null;
@@ -1176,7 +1183,46 @@ export function getEditorialWorkspaceSnapshot(
 ): Promise<EditorialWorkspaceSnapshot> {
   return request<EditorialWorkspaceSnapshot>(
     `/api/subjects/${encodeURIComponent(subjectId)}/editor/snapshot`,
+  ).then((snapshot) => ({
+    ...snapshot,
+    blocks: snapshot.blocks.map(adaptEditorialSemanticSpans),
+    enrichments: snapshot.enrichments.map(adaptEditorialSemanticSpans),
+  }));
+}
+
+export function normalizeEditorialSemanticSpans(
+  blockText: string | null,
+  candidate: unknown,
+): EditorialSemanticSpan[] | null | undefined {
+  if (candidate === undefined) return undefined;
+  if (candidate === null) return null;
+  if (!Array.isArray(candidate) || typeof blockText !== "string") return null;
+
+  const spans: EditorialSemanticSpan[] = [];
+  for (const item of candidate) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return null;
+    }
+    const span = item as Record<string, unknown>;
+    if (typeof span.role !== "string" || typeof span.text !== "string") {
+      return null;
+    }
+    spans.push({ role: span.role, text: span.text });
+  }
+
+  return spans.map((span) => span.text).join("") === blockText ? spans : null;
+}
+
+function adaptEditorialSemanticSpans(
+  block: EditorialWorkspaceBlock,
+): EditorialWorkspaceBlock {
+  const semanticSpans = normalizeEditorialSemanticSpans(
+    block.text,
+    block.semantic_spans,
   );
+  return semanticSpans === undefined
+    ? block
+    : { ...block, semantic_spans: semanticSpans };
 }
 
 export function getEditorialPdfStatus(
