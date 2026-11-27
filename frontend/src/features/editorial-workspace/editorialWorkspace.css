@@ -1139,9 +1139,29 @@ main:has(> .editorial-route-state) > .app-header {
   display: block;
   width: 100%;
   max-height: 20rem;
-  margin: 0.8rem 0;
+  margin: 0;
   object-fit: contain;
   background: var(--editorial-disabled-surface);
+}
+
+.editorial-figure-gallery__preview-enlarge {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.8rem 0;
+  padding: 0.4rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-white);
+  cursor: zoom-in;
+}
+
+.editorial-figure-gallery__preview-enlarge span {
+  color: var(--editorial-link);
+  font-size: 0.8rem;
+  font-weight: 650;
+  text-decoration: underline;
 }
 
 .editorial-figure-gallery__preview-placeholder {
@@ -1158,6 +1178,78 @@ main:has(> .editorial-route-state) > .app-header {
   color: var(--editorial-muted);
   font-size: 0.82rem;
   line-height: 1.45;
+}
+
+.editorial-image-viewer {
+  width: min(96vw, 1500px);
+  max-width: none;
+  max-height: 96vh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--editorial-divider);
+  border-radius: 0.8rem;
+  color: var(--editorial-ink);
+  background: var(--editorial-panel);
+  box-shadow: 0 1.5rem 4rem rgb(23 33 29 / 28%);
+}
+
+.editorial-image-viewer::backdrop {
+  background: var(--editorial-scrim-dialog);
+}
+
+.editorial-image-viewer__content {
+  display: flex;
+  max-height: 96vh;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.editorial-image-viewer__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.editorial-image-viewer__header h2 {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 1.2rem;
+  overflow-wrap: anywhere;
+}
+
+.editorial-image-viewer__controls {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.editorial-image-viewer__viewport {
+  max-width: 90vw;
+  max-height: calc(90vh - 9rem);
+  overflow: auto;
+  background: var(--editorial-disabled-surface);
+  scrollbar-gutter: stable;
+}
+
+.editorial-image-viewer__image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 90vw;
+  max-height: calc(90vh - 9rem);
+  margin: auto;
+  object-fit: contain;
+}
+
+.editorial-image-viewer__image--natural {
+  max-width: none;
+  max-height: none;
+}
+
+.editorial-image-viewer button:focus-visible {
+  outline: 3px solid var(--editorial-focus-ring);
+  outline-offset: 2px;
 }
 
 .editorial-figure-gallery__more {
