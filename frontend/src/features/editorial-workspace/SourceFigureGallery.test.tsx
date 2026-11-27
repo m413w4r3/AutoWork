@@ -219,6 +219,93 @@ describe("SourceFigureGallery", () => {
     );
   });
 
+  it("puts unavailable thumbnails after eligible figures and keeps them selectable", async () => {
+    const user = userEvent.setup();
+    const extraAvailable = {
+      ...catalog.items[0]!,
+      figure_id: "77777777-7777-4777-8777-777777777777",
+      original_name: "Autre carte réseau",
+      alt_text: "Autre carte de réseau synthétique",
+    };
+    const reorderedCatalog: EditorialFigureCatalogPage = {
+      ...catalog,
+      items: [
+        catalog.items[2]!,
+        catalog.items[1]!,
+        catalog.items[0]!,
+        extraAvailable,
+        catalog.items[3]!,
+      ],
+      total: 5,
+      available_count: 3,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              url.includes("/preview") ? preview : reorderedCatalog,
+            ),
+            { headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
+    );
+    renderGallery();
+
+    const failedThumbnail = await screen.findByRole("img", {
+      name: "Schéma de réseau synthétique",
+    });
+    fireEvent.error(failedThumbnail);
+
+    expect(
+      await screen.findByRole("img", {
+        name: "Aperçu indisponible : Schéma de réseau synthétique",
+      }),
+    ).toHaveTextContent("Aperçu indisponible");
+    expect(screen.queryByText("Erreur de miniature")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(
+      checkboxes.map((checkbox) => checkbox.getAttribute("aria-label")),
+    ).toEqual([
+      "Sélectionner Carte réseau originale",
+      "Sélectionner Autre carte réseau",
+      "Sélectionner Image trop volumineuse",
+      "Sélectionner Schéma du réseau",
+      "Sélectionner Carte déjà intégrée",
+    ]);
+    const failedFigure = screen.getByRole("checkbox", {
+      name: "Sélectionner Schéma du réseau",
+    });
+    await user.click(failedFigure);
+    expect(failedFigure).toBeChecked();
+
+    await user.click(
+      screen.getAllByRole("button", { name: "Aperçu détaillé" })[0]!,
+    );
+    const previewRegion = await screen.findByRole("complementary");
+    fireEvent.error(
+      within(previewRegion).getByRole("img", {
+        name: "Carte de réseau synthétique",
+      }),
+    );
+    expect(
+      within(previewRegion).getByRole("img", {
+        name: "Aperçu indisponible : Carte de réseau synthétique",
+      }),
+    ).toHaveTextContent("Aperçu indisponible");
+    expect(screen.queryByText("Erreur de miniature")).not.toBeInTheDocument();
+  });
+
   it("asks the workspace to close the gallery on Escape", async () => {
     vi.stubGlobal(
       "fetch",
