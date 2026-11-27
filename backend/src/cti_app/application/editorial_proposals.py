@@ -2913,6 +2913,13 @@ class EditorialProposalService:
                 evidence_refs=union_refs,
                 evidence_handles=tuple(dict.fromkeys(union_handles)),
             )
+            # Name the exact unsupported literals before the revision engine runs:
+            # its own relation checks refuse without saying which value is at fault.
+            _validate_editorial_text_grounding(
+                typed_patch.text,
+                admitted_evidence_texts=_admitted_evidence_texts(paragraph_evidence_context),
+                allow_newline_tab=True,
+            )
             after = _manual_paragraph_wire(
                 after=after,
                 target=resolved.target,
