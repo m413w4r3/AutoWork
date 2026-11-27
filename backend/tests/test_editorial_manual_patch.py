@@ -990,6 +990,10 @@ async def test_manual_paragraph_rewrite_rejects_literal_supported_only_outside_t
         )
 
     assert error.value.code == "manual_edit_new_fact_unadmitted"
+    assert error.value.unsupported_literals is not None
+    assert [(item["kind"], item["value"]) for item in error.value.unsupported_literals] == [
+        ("ipv4", "203.0.113.17")
+    ]
     assert setup.repository.records == []
     assert setup.blob_bytes == {}
 

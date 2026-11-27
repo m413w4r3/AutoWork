@@ -1791,6 +1791,37 @@ def _dropped_table_validator_code(warnings: tuple[str, ...]) -> str | None:
     return None
 
 
+def _unsupported_literals_from_diagnostics(
+    code: str,
+    diagnostics: Mapping[str, object],
+) -> tuple[UnsupportedEditorialLiteral, ...] | None:
+    """Rebuild the bounded, validated literal list persisted in validator diagnostics."""
+    if code != "manual_edit_new_fact_unadmitted":
+        return None
+    raw = diagnostics.get("unsupported_literals")
+    if not isinstance(raw, list):
+        return None
+    literals: list[UnsupportedEditorialLiteral] = []
+    for item in raw[:_MAX_UNSUPPORTED_EDITORIAL_LITERALS]:
+        if not isinstance(item, Mapping):
+            continue
+        kind, value = item.get("kind"), item.get("value")
+        start, end = item.get("start"), item.get("end")
+        if not isinstance(value, str) or not value:
+            continue
+        if kind not in _EDITORIAL_TECHNICAL_LITERAL_KINDS and kind != "technical":
+            continue
+        literals.append(
+            {
+                "kind": cast(EditorialUnsupportedLiteralKind, kind),
+                "value": value[:_MAX_UNSUPPORTED_EDITORIAL_LITERAL_VALUE_LENGTH],
+                "start": start if isinstance(start, int) else None,
+                "end": end if isinstance(end, int) else None,
+            }
+        )
+    return tuple(literals) or None
+
+
 def _manual_table_failure_from_diagnostics(
     preparation: EditorialProposalPreparation,
     code: str,
@@ -1837,6 +1868,7 @@ def _manual_table_failure_from_diagnostics(
         return EditorialProposalApplicationError(
             code,
             reason="validation:proposal_base_stale" if code == "proposal_base_stale" else None,
+            unsupported_literals=_unsupported_literals_from_diagnostics(code, diagnostics),
         )
     raw_reason = diagnostics.get("reason")
     try:
