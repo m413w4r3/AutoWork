@@ -38,6 +38,29 @@ function figureStatusLabel(item: EditorialFigureCatalogItem): string {
   return `${label} · Déjà utilisée`;
 }
 
+function UnavailableFigureThumbnail({
+  altText,
+  className,
+}: {
+  altText: string;
+  className: string;
+}) {
+  return (
+    <span
+      className={className}
+      role="img"
+      aria-label={`Aperçu indisponible : ${altText}`}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <circle cx="8.5" cy="9.5" r="1.5" />
+        <path d="m21 15-5-5L5 20" />
+      </svg>
+      <span>Aperçu indisponible</span>
+    </span>
+  );
+}
+
 export interface SourceFigureGalleryProps {
   subjectId: string;
   onClose?: () => void;
@@ -140,6 +163,18 @@ export function SourceFigureGallery({
     () => catalogQuery.data?.pages.flatMap((page) => page.items) ?? [],
     [catalogQuery.data],
   );
+  const orderedItems = useMemo(() => {
+    const available: EditorialFigureCatalogItem[] = [];
+    const unavailable: EditorialFigureCatalogItem[] = [];
+    for (const item of items) {
+      if (item.selectable && !failedThumbnails.has(item.figure_id)) {
+        available.push(item);
+      } else {
+        unavailable.push(item);
+      }
+    }
+    return [...available, ...unavailable];
+  }, [failedThumbnails, items]);
   const controlledSelection =
     selectedFigures !== undefined && onSelectionChange !== undefined;
   const currentSelection = controlledSelection
@@ -372,7 +407,7 @@ export function SourceFigureGallery({
               className="editorial-figure-gallery__grid"
               aria-label="Figures candidates"
             >
-              {items.map((item) => {
+              {orderedItems.map((item) => {
                 const isSelected = selectedIds.has(item.figure_id);
                 const disabledByLimit = limitReached && !isSelected;
                 const exclusionReason = figureExclusionReason(item);
@@ -387,7 +422,10 @@ export function SourceFigureGallery({
                     >
                       <div className="editorial-figure-card__image">
                         {failedThumbnails.has(item.figure_id) ? (
-                          <span role="status">Erreur de miniature</span>
+                          <UnavailableFigureThumbnail
+                            className="editorial-figure-thumbnail-placeholder editorial-figure-card__image-placeholder"
+                            altText={item.alt_text ?? item.original_name}
+                          />
                         ) : (
                           <img
                             src={editorialFigureThumbnailUrl(
@@ -497,7 +535,10 @@ export function SourceFigureGallery({
                 ) : (
                   <>
                     {previewImageFailed ? (
-                      <p role="status">Erreur de miniature</p>
+                      <UnavailableFigureThumbnail
+                        className="editorial-figure-thumbnail-placeholder editorial-figure-gallery__preview-placeholder"
+                        altText={preview.alt_text ?? preview.original_name}
+                      />
                     ) : (
                       <img
                         className="editorial-figure-gallery__preview-image"
