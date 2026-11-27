@@ -56,7 +56,7 @@ _EDITORIAL_PDF_ERROR_MESSAGES = {
         "média par un fichier adapté ou archivez le document à nouveau."
     ),
     "publication_render_media_integrity_mismatch": (
-        "L'integrité d'un média utilisé dans ce document ne peut pas être vérifiée. Remplacez "
+        "L'intégrité d'un média utilisé dans ce document ne peut pas être vérifiée. Remplacez "
         "ce média ou archivez le document à nouveau avant de générer le PDF."
     ),
     "publication_render_template_invalid": (
