@@ -75,7 +75,7 @@ _RELATED_CONTENT = re.compile(
     re.IGNORECASE,
 )
 _DECORATIVE_ASSET = re.compile(
-    r"(?:modal|close|share|profile|author-photo)",
+    r"(?:^|[\W_])(?:modal|close|share|profile|author-photo)(?:$|[\W_])",
     re.IGNORECASE,
 )
 _LAZY_URL_ATTRIBUTES = (
@@ -237,14 +237,26 @@ class _CandidateParser(HTMLParser):
         requested_url = _resolve_url(self.source.source_url, original_url)
         alt = _clean_text(values.get("alt") or values.get("title") or "") or None
         classes = " ".join((values.get("class") or "", values.get("id") or ""))
-        landmarks = [frame.tag for frame in self.frames]
-        landmarks.extend(
-            f"{ancestor.attrs.get('id') or ''} {ancestor.attrs.get('class') or ''}"
-            for ancestor in self.frames
+        landmark_tags = [frame.tag for frame in self.frames]
+        # Page-level containers above an <article>/<main> (theme variants such
+        # as "site-wrapper header-1") say nothing about the image inside the
+        # article: only ancestors nested within the nearest one are scoped.
+        body_index = next(
+            (
+                index
+                for index in range(len(self.frames) - 1, -1, -1)
+                if self.frames[index].tag in {"article", "main"}
+            ),
+            None,
         )
+        scoped_ancestors = self.frames if body_index is None else self.frames[body_index + 1 :]
+        scoped_landmarks = [
+            f"{ancestor.attrs.get('id') or ''} {ancestor.attrs.get('class') or ''}"
+            for ancestor in scoped_ancestors
+        ]
         label_fields = " ".join(
             (
-                original_url or "",
+                _url_filename_label(original_url),
                 alt or "",
                 classes,
                 values.get("role") or "",
@@ -252,20 +264,29 @@ class _CandidateParser(HTMLParser):
         )
         reason: SourceMediaReasonCode | None = None
         nearby_heading = self._heading[-1] if self._heading else ""
-        region = " ".join(landmarks)
-        if _DECORATIVE_ASSET.search(label_fields) or _DECORATIVE_ASSET.search(region):
+        region = " ".join(scoped_landmarks)
+        in_article_body = body_index is not None
+        # Ancestor classes such as WordPress "has-share-box" describe the
+        # article container, not the image: inside article content or a figure
+        # the image's own labels decide, not the surrounding page chrome.
+        region_checks_apply = not in_article_body and not self.figures
+        if _DECORATIVE_ASSET.search(label_fields) or (
+            region_checks_apply and _DECORATIVE_ASSET.search(region)
+        ):
             reason = SourceMediaReasonCode.DECORATIVE_ASSET
         elif self._related_content_heading.search(
             nearby_heading
         ) or self._related_content_heading.search(region):
             reason = SourceMediaReasonCode.RELATED_CONTENT_CARD
-        elif any(tag in _LANDMARK_TAGS for tag in landmarks) or any(
-            self._landmark.search(value) for value in landmarks
+        elif any(tag in _LANDMARK_TAGS for tag in landmark_tags) or any(
+            self._landmark.search(value) for value in scoped_landmarks
         ):
             reason = SourceMediaReasonCode.NAVIGATION_LANDMARK
         elif self._tracking.search(label_fields):
             reason = SourceMediaReasonCode.TRACKING_PIXEL
-        elif self._boilerplate.search(label_fields) or self._boilerplate.search(region):
+        elif self._boilerplate.search(label_fields) or (
+            region_checks_apply and self._boilerplate.search(region)
+        ):
             reason = SourceMediaReasonCode.BOILERPLATE_PATTERN
         elif original_url is None:
             reason = SourceMediaReasonCode.MISSING_SOURCE_URL
@@ -298,7 +319,7 @@ class _CandidateParser(HTMLParser):
             alt_text=alt,
             nearby_heading_text=nearby_heading or None,
             context_before=self._last_block,
-            in_article_body=any(ancestor.tag in {"article", "main"} for ancestor in self.frames),
+            in_article_body=in_article_body,
             pre_exclusion_reason=reason,
         )
         self._awaiting_after.append(len(self.candidates))
@@ -568,6 +589,24 @@ def _best_srcset(srcsets: list[str]) -> str | None:
             ranked.append((score, order, url))
             order += 1
     return max(ranked, default=(0.0, 0, ""))[2] or None
+
+
+def _url_filename_label(value: str | None) -> str:
+    """Return only the final URL path segment used for pattern matching.
+
+    Host and directory names never label an image: a source hosted on
+    ``research.example.com`` or under ``/wp-content/uploads/`` must not match
+    tokens such as "search" or "content".
+    """
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    if parts.scheme.casefold() == "data":
+        return ""
+    return parts.path.rsplit("/", 1)[-1]
 
 
 def _resolve_url(base_url: str, value: str | None) -> str | None:
