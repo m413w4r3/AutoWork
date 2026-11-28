@@ -52,6 +52,7 @@ from cti_app.domain.production_editorial_enrichment import (
 from cti_app.domain.production_extraction import (
     production_extraction_to_json,
 )
+from cti_app.domain.source_media import SourceMediaReasonCode
 from cti_app.infrastructure.blob_storage.filesystem import FilesystemBlobStore
 from cti_app.infrastructure.figure_thumbnails import (
     FigureThumbnailCache,
@@ -490,6 +491,65 @@ def test_ineligible_figure_exposes_reason_and_is_not_selectable() -> None:
     assert projected.status == "ineligible"
     assert projected.selectable is False
     assert projected.exclusion_reason == "Le fichier dépasse la taille maximale autorisée."
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        (
+            SourceMediaReasonCode.RELATED_CONTENT_CARD.value,
+            "Image écartée automatiquement : vignette d'un article lié. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+        (
+            SourceMediaReasonCode.NAVIGATION_LANDMARK.value,
+            "Image écartée automatiquement : probable élément de navigation. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+        (
+            SourceMediaReasonCode.BOILERPLATE_PATTERN.value,
+            "Image écartée automatiquement : élément répétitif du gabarit de page. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+        (
+            SourceMediaReasonCode.DECORATIVE_ASSET.value,
+            "Image écartée automatiquement : élément décoratif de la page. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+        (
+            SourceMediaReasonCode.TRACKING_PIXEL.value,
+            "Image écartée automatiquement : probable pixel de suivi. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+        (
+            SourceMediaReasonCode.MISSING_SOURCE_URL.value,
+            "Image écartée automatiquement : aucune adresse source exploitable. "
+            "Le fichier n'a pas été téléchargé.",
+        ),
+    ],
+)
+def test_pre_exclusion_reasons_report_an_explicit_message(reason: str, message: str) -> None:
+    projected = classify_source_figure(
+        _figure(SourceFigureDecision.REJECTED, reason),
+        already_used=False,
+        not_selected=False,
+    )
+
+    assert projected.status == "ineligible"
+    assert projected.selectable is False
+    assert projected.exclusion_reason == message
+
+
+def test_unknown_rejection_reason_keeps_the_generic_fallback_message() -> None:
+    projected = classify_source_figure(
+        _figure(SourceFigureDecision.REJECTED, "unmapped_rejection_reason"),
+        already_used=False,
+        not_selected=False,
+    )
+
+    assert projected.status == "ineligible"
+    assert projected.selectable is False
+    assert projected.exclusion_reason == "Les validations archivées n'autorisent pas cette figure."
 
 
 @pytest.mark.asyncio

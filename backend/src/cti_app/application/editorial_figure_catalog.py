@@ -249,6 +249,30 @@ def opaque_figure_id(subject_id: UUID, run_id: UUID, source_figure_id: UUID) -> 
 
 
 _EXCLUSION_MESSAGES = {
+    "related_content_card": (
+        "Image écartée automatiquement : vignette d'un article lié. "
+        "Le fichier n'a pas été téléchargé."
+    ),
+    "navigation_landmark": (
+        "Image écartée automatiquement : probable élément de navigation. "
+        "Le fichier n'a pas été téléchargé."
+    ),
+    "boilerplate_pattern": (
+        "Image écartée automatiquement : élément répétitif du gabarit de page. "
+        "Le fichier n'a pas été téléchargé."
+    ),
+    "decorative_asset": (
+        "Image écartée automatiquement : élément décoratif de la page. "
+        "Le fichier n'a pas été téléchargé."
+    ),
+    "tracking_pixel": (
+        "Image écartée automatiquement : probable pixel de suivi. "
+        "Le fichier n'a pas été téléchargé."
+    ),
+    "missing_source_url": (
+        "Image écartée automatiquement : aucune adresse source exploitable. "
+        "Le fichier n'a pas été téléchargé."
+    ),
     "figure_exceeds_byte_limit": "Le fichier dépasse la taille maximale autorisée.",
     "image_too_large_dimensions": "Les dimensions de cette image dépassent la limite autorisée.",
     "below_minimum_dimensions": "Les dimensions de cette image sont insuffisantes.",

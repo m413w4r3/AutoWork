@@ -33,7 +33,7 @@ from cti_app.domain.source_media import (
     SourceMediaStatus,
 )
 
-SOURCE_MEDIA_POLICY_VERSION = "source-media-collection-v4-aspect-ratio-warning"
+SOURCE_MEDIA_POLICY_VERSION = "source-media-collection-v5-bounded-boilerplate"
 SOURCE_MEDIA_MAX_BYTES = 5 * 1024 * 1024
 SOURCE_MEDIA_MAX_PIXELS = 40_000_000
 SOURCE_MEDIA_MAX_SIDE_LENGTH = 10_000
@@ -62,9 +62,9 @@ class SourceMediaPolicy:
     maximum_side_length: int = SOURCE_MEDIA_MAX_SIDE_LENGTH
     perceptual_hamming_distance: int = 4
     boilerplate_pattern: str = (
-        r"(?:logo|favicon|brand|avatar|social|share|modal|close|profile|author-photo|"
+        r"(?:^|[\W_])(?:logo|favicon|brand|avatar|social|share|modal|close|profile|author-photo|"
         r"menu|navbar|navigation|breadcrumb|search|subscribe|header|footer|banner|"
-        r"icon|pixel|beacon|tracking|spacer)"
+        r"icon|pixel|beacon|tracking|spacer)(?:$|[\W_])"
     )
     landmark_pattern: str = (
         r"(?:nav|menu|header|footer|sidebar|social|related|recent|popular|recommended)"
