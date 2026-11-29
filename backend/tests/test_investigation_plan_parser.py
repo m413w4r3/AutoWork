@@ -100,6 +100,194 @@ ambigüe et les éléments fournis ne permettent pas de choisir des vérificatio
 discriminantes. Merci de préciser l'objectif et les observations de départ.
 """
 
+# Synthetic reproduction of the live Bridge answer that produced 28 "leads":
+# narrative sections, numeric collection summaries and prose fragments were all
+# mistaken for leads because they were headings or bold lines.  Only the eleven
+# actionable leads must survive.
+BRIDGE_SECTIONED_PLAN = """[UNTRUSTED ADVISORY]
+Voici une lecture de l'enquête puis un plan priorisé.
+
+## Orientation générale de l'investigation
+
+Le dossier mêle des artefacts déjà collectés et des affirmations qui restent à
+vérifier. Cette section est purement narrative.
+
+## État réel des preuves disponibles
+
+**67 / 70**
+
+**6 / 8**
+
+**6**
+
+**0**
+
+## Une distinction essentielle entre collecte et preuve
+
+**de corrélation, pas nécessairement des relations causales.**
+
+## Plan d'investigation priorisé
+
+### analyse
+
+### Consolider le socle probatoire et résoudre les MD5
+
+**Objectif :** Établir la liste exacte des artefacts non encore rapprochés.
+**Justification CTI :** Le rapprochement conditionne toutes les conclusions.
+**Preuves de départ :** observation 9d4c2b6a-1111-2222-3333-444455556666
+**Échantillons :** 1111111111111111111111111111111111111111111111111111111111111111
+**Outils :** vt_file_report, sha256sum
+**Préconditions :** corpus monté en lecture seule
+**Intérêt :** critique
+**Critères de conclusion :** aucun MD5 orphelin dans le périmètre
+**Limites :** corpus synthétique seulement
+
+### Qualifier les six échantillons disponibles
+
+**Objectif :** Qualifier les six échantillons retenus.
+**Outils :** pe.strings, yara
+
+### Vérifier indépendamment la chaîne VBA → sysProcUpdate
+
+**Objectif :** Prouver la chaîne par les octets.
+
+### Réévaluer l'attribution Homeland Justice / MuddyWater / MOIS
+
+**Objectif :** Tester les trois hypothèses d'attribution.
+
+### Hypothèses concurrentes
+
+**Hypothèse A :** un acteur unique.
+**Hypothèse B :** plusieurs acteurs.
+
+### Niveau de confiance provisoire
+
+La confiance reste faible à ce stade.
+
+### Établir la nature de la compromission de fm.gov.om
+
+**Objectif :** Déterminer si la compromission est réelle.
+**Preuves de départ :** observation 7e5d3c2b-1111-2222-3333-444455556666
+
+### Délimiter les variantes et identifier les contaminations du corpus
+
+**Objectif :** Séparer les variantes du corpus.
+**Outils :** pe.hash, vt_file_report
+
+### Valider les capacités réelles de sysProcUpdate
+
+**Objectif :** Valider les capacités observables.
+**Limites :** aucune exécution hors profil confiné
+
+### Qualifier l'infrastructure et reconstruire sa chronologie
+
+**Objectif :** Reconstruire la chronologie de l'infrastructure.
+**Outils :** dns.resolve, whois
+
+### Produire des éléments de détection plus discriminants
+
+**Objectif :** Produire des éléments de détection.
+**Critères de conclusion :** une règle discriminante compile
+
+### Vérifier les communications réseau et l'exfiltration présumée
+
+**Objectif :** Vérifier les communications réseau.
+**Preuves de départ :** observation 12345678-1111-2222-3333-444455556666
+
+### Rechercher une continuité de campagne en 2026
+
+**Objectif :** Rechercher une continuité de campagne.
+**Outils :** vt_file_report
+
+## Informations manquantes et caractère bloquant
+
+**Blocage :** l'accès au corpus complet.
+
+## Ordonnancement réaliste des travaux
+
+Les travaux se chevauchent.
+
+## Critères d'arrêt et de réorientation
+
+Arrêter si aucune preuve nouvelle.
+
+## Contributions CTI réellement nouvelles à rechercher
+
+**Contribution :** un protocole inédit.
+
+## Conclusion analytique provisoire
+
+La conclusion reste provisoire.
+"""
+
+EXPECTED_REAL_LEADS = (
+    "Consolider le socle probatoire et résoudre les MD5",
+    "Qualifier les six échantillons disponibles",
+    "Vérifier indépendamment la chaîne VBA → sysProcUpdate",
+    "Réévaluer l'attribution Homeland Justice / MuddyWater / MOIS",
+    "Établir la nature de la compromission de fm.gov.om",
+    "Délimiter les variantes et identifier les contaminations du corpus",
+    "Valider les capacités réelles de sysProcUpdate",
+    "Qualifier l'infrastructure et reconstruire sa chronologie",
+    "Produire des éléments de détection plus discriminants",
+    "Vérifier les communications réseau et l'exfiltration présumée",
+    "Rechercher une continuité de campagne en 2026",
+)
+
+LABELED_FIELDS_PLAN = """
+## Lead 1 — Consolider le socle probatoire
+
+| Champ | Valeur |
+| --- | --- |
+| Objectif | Établir la liste des artefacts non rapprochés |
+| Justification CTI | Le rapprochement conditionne les conclusions |
+| Claims | S1P2 |
+| Preuves de départ | observation 9d4c2b6a-1111-2222-3333-444455556666 |
+| Échantillons | 1111111111111111111111111111111111111111111111111111111111111111 |
+| Outils | vt_file_report, sha256sum |
+| Préconditions | corpus monté en lecture seule |
+| Intérêt | critique |
+| Critères de conclusion | aucun orphelin dans le périmètre |
+| Limites | corpus synthétique seulement |
+
+## Lead 2 — Test the candidate rule
+
+- **Objective:** Test the candidate rule on the seed sample
+- **Why:** The bulletin publishes no detection
+- **Claim refs:** S2P1
+- **Evidence:** observation 7e5d3c2b-1111-2222-3333-444455556666
+- **Samples:** 2222222222222222222222222222222222222222222222222222222222222222
+- **Tools:** yara
+- **Preconditions:** rule candidate drafted
+- **Interest:** low
+- **Stop criteria:** the rule compiles and matches the seed
+- **Limits:** bounded goodware corpus
+- **Depends on:** Lead 1
+"""
+
+NO_LEAD_PLAN = """## Synthèse
+
+L'état des preuves reste insuffisant et aucune piste n'est proposée.
+
+## Informations manquantes
+
+**67 / 70**
+
+**6 / 8**
+
+**de corrélation, pas nécessairement des relations causales.**
+
+## Plan d'investigation priorisé
+
+### Hypothèses concurrentes
+
+**Hypothèse A :** un acteur unique.
+
+### Niveau de confiance provisoire
+
+La confiance reste faible.
+"""
+
 
 def _fields(lead_status) -> set[str]:
     return set(lead_status.present_fields)
@@ -200,3 +388,84 @@ Préconditions: **sample_quarantined**
     assert lead.objective == "analyser cache_loader_payload"
     assert lead.tools == ("vt_file_report", "file_read", "yara_compile")
     assert lead.preconditions == ("sample_quarantined",)
+
+
+def test_bridge_sections_keep_only_real_leads() -> None:
+    result = parse_investigation_plan_text(BRIDGE_SECTIONED_PLAN)
+
+    assert result.parse_status is PlanTextParseStatus.PARTIALLY_PARSED
+    assert tuple(lead.title for lead in result.leads) == EXPECTED_REAL_LEADS
+    # Narrative headings, numeric summaries and sentence fragments are not leads.
+    rejected = {
+        "Orientation générale de l'investigation",
+        "État réel des preuves disponibles",
+        "67 / 70",
+        "6 / 8",
+        "6",
+        "0",
+        "Une distinction essentielle entre collecte et preuve",
+        "de corrélation, pas nécessairement des relations causales.",
+        "Plan d'investigation priorisé",
+        "analyse",
+        "Hypothèses concurrentes",
+        "Niveau de confiance provisoire",
+        "Informations manquantes et caractère bloquant",
+        "Ordonnancement réaliste des travaux",
+        "Critères d'arrêt et de réorientation",
+        "Contributions CTI réellement nouvelles à rechercher",
+        "Conclusion analytique provisoire",
+    }
+    assert rejected.isdisjoint({lead.title for lead in result.leads})
+
+    first = result.leads[0]
+    assert first.objective.startswith("Établir la liste exacte")
+    assert first.start_evidence_refs == ("9d4c2b6a-1111-2222-3333-444455556666",)
+    assert first.tools == ("vt_file_report", "sha256sum")
+
+    plan = result.to_plan(investigation_id=INVESTIGATION_ID, version=7)
+    assert plan is not None
+    assert len(plan.leads) == len(EXPECTED_REAL_LEADS)
+
+
+def test_fields_are_extracted_from_bold_bullets_and_tables() -> None:
+    result = parse_investigation_plan_text(LABELED_FIELDS_PLAN)
+
+    assert result.parse_status is PlanTextParseStatus.PARSED
+    assert len(result.leads) == 2
+
+    first, second = result.leads
+    assert first.lead_id == "lead-1"
+    assert first.title == "Consolider le socle probatoire"
+    assert first.objective == "Établir la liste des artefacts non rapprochés"
+    assert first.cti_justification == "Le rapprochement conditionne les conclusions"
+    assert first.claim_refs == ("S1P2",)
+    assert first.start_evidence_refs == ("9d4c2b6a-1111-2222-3333-444455556666",)
+    assert first.sample_refs == ("1" * 64,)
+    assert first.tools == ("vt_file_report", "sha256sum")
+    assert first.preconditions == ("corpus monté en lecture seule",)
+    assert first.interest == "critique"
+    assert first.conclusion_criteria == "aucun orphelin dans le périmètre"
+    assert first.limits == "corpus synthétique seulement"
+
+    assert second.lead_id == "lead-2"
+    assert second.title == "Test the candidate rule"
+    assert second.objective == "Test the candidate rule on the seed sample"
+    assert second.cti_justification == "The bulletin publishes no detection"
+    assert second.claim_refs == ("S2P1",)
+    assert second.start_evidence_refs == ("7e5d3c2b-1111-2222-3333-444455556666",)
+    assert second.sample_refs == ("2" * 64,)
+    assert second.tools == ("yara",)
+    assert second.preconditions == ("rule candidate drafted",)
+    assert second.interest == "low"
+    assert second.conclusion_criteria == "the rule compiles and matches the seed"
+    assert second.limits == "bounded goodware corpus"
+    assert second.depends_on == ("lead-1",)
+    assert all(not status.missing_fields for status in result.lead_statuses)
+
+
+def test_narrative_answer_without_lead_stays_advice() -> None:
+    result = parse_investigation_plan_text(NO_LEAD_PLAN)
+
+    assert result.parse_status is PlanTextParseStatus.UNPARSED
+    assert result.leads == ()
+    assert result.to_plan(investigation_id=INVESTIGATION_ID, version=1) is None
