@@ -86,6 +86,23 @@ function parseStatusLabel(status: PlanParseStatus): string {
   }
 }
 
+/**
+ * Statuses where the invocation ended without any Bridge answer: it failed, was
+ * refused before dispatch, or was not dispatched. `advice_only` then only
+ * records the absence of a plan version; it does not mean Bridge answered with
+ * an unparsed advisory text.
+ */
+const NO_ANSWER_INVOCATION_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "needs_review",
+  "policy_denied",
+  "unavailable",
+]);
+
+function invocationProducedNoAnswer(status: string): boolean {
+  return NO_ANSWER_INVOCATION_STATUSES.has(status);
+}
+
 function leadFieldValue(
   lead: InvestigationLeadV1,
   field: (typeof LEAD_FIELDS)[number],
@@ -183,6 +200,9 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
   const plan = usePlan(investigationId, effectiveId);
   const accept = useAcceptPlan(investigationId, effectiveId);
   const lastRequest = requestMutation.data ?? null;
+  const lastRequestHadNoAnswer =
+    lastRequest !== null &&
+    invocationProducedNoAnswer(lastRequest.invocation_status);
   const acceptResult = accept.data ?? null;
   const detail = plan.data;
   const linkedTasks =
@@ -306,6 +326,10 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
           if (response.invocation_status === "unavailable") {
             setMessage(
               "Bridge est indisponible : aucune version de plan n’a été créée.",
+            );
+          } else if (invocationProducedNoAnswer(response.invocation_status)) {
+            setMessage(
+              `La demande n’a pas abouti : Bridge n’a pas été sollicité ou n’a pas répondu. Aucune version de plan créée${contextSuffix}. Vous pouvez relancer la demande.`,
             );
           } else if (response.advice_only) {
             setMessage(
@@ -486,8 +510,9 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
         <div className="m24-advisory">
           <p>
             <strong>Réponse de la demande :</strong>{" "}
-            {parseStatusLabel(lastRequest.plan_parse_status)} · Bridge :{" "}
-            {parseStatusLabel(lastRequest.advisor_parse_status)}
+            {lastRequestHadNoAnswer
+              ? "Échec avant réponse"
+              : `${parseStatusLabel(lastRequest.plan_parse_status)} · Bridge : ${parseStatusLabel(lastRequest.advisor_parse_status)}`}
             {lastRequest.idempotent_replay ? " · rejeu idempotent" : ""}
           </p>
           {lastRequest.missing_fields.length === 0 ? null : (
@@ -496,8 +521,9 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
               {lastRequest.missing_fields.join(", ")}.
             </p>
           )}
-          {lastRequest.advice_only ||
-          lastRequest.plan_parse_status === "unparsed" ? (
+          {!lastRequestHadNoAnswer &&
+          (lastRequest.advice_only ||
+            lastRequest.plan_parse_status === "unparsed") ? (
             <p className="m24-badge m24-badge--advisory">
               Avis Bridge — avis non probant. Aucune version de plan n’a été
               créée.
@@ -742,8 +768,11 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
                     )}
                   </strong>{" "}
                   · {INVOCATION_STATUS_LABELS[consultation.invocation_status]} ·{" "}
-                  {parseStatusLabel(consultation.parse_status)} ·{" "}
-                  {formatTimestamp(consultation.created_at)}
+                  {invocationProducedNoAnswer(consultation.invocation_status) &&
+                  !consultation.readable
+                    ? "Échec avant réponse"
+                    : parseStatusLabel(consultation.parse_status)}{" "}
+                  · {formatTimestamp(consultation.created_at)}
                 </p>
                 <p className="m24-muted">
                   {consultation.advisory_only
