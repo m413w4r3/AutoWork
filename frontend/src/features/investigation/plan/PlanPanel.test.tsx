@@ -89,6 +89,35 @@ function emptyPage() {
   return { items: [], total: 0 };
 }
 
+function consultationRow(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    invocation_id: INVOCATION_ID,
+    operation_key: "advisor.consult:test",
+    consultation_type: "draft_text",
+    invocation_status: "failed",
+    requester_actor_kind: "human",
+    requester_actor_id: "analyst",
+    task_id: null,
+    agent_session_id: null,
+    call_observation_id: null,
+    response_observation_id: null,
+    parse_status: "unparsed",
+    readable: false,
+    usable: false,
+    advisory_only: true,
+    editorial_target: null,
+    is_evidence: false,
+    extracted_elements: [],
+    contributions: [],
+    limitations: [],
+    reconciliation_state: "not_required",
+    created_at: "2026-11-22T10:00:00Z",
+    updated_at: "2026-11-22T10:00:00Z",
+    response_observed_at: null,
+    ...overrides,
+  };
+}
+
 function renderPanel() {
   return render(<PlanPanel investigationId={INVESTIGATION_ID} />, {
     wrapper: wrapperFor(createTestQueryClient()),
@@ -144,6 +173,9 @@ describe("PlanPanel request", () => {
     expect(
       await screen.findByText(/Aucune version de plan n’a été créée/),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Bridge a répondu par un avis non parsé/),
+    ).toBeInTheDocument();
     const request = recorder.calls.find((call) =>
       call.url.endsWith("/plans/request"),
     );
@@ -154,6 +186,131 @@ describe("PlanPanel request", () => {
       question: "Priorise le PCAP.",
     });
     expect(headersOf(request.init)["Idempotency-Key"]).toBeTruthy();
+  });
+
+  it("signale un échec d’invocation au lieu d’un avis non parsé et laisse relancer", async () => {
+    const user = userEvent.setup();
+    const recorder = installFetch(({ url, init }) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans/request") && method === "POST") {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          invocation_id: INVOCATION_ID,
+          invocation_status: "failed",
+          idempotent_replay: false,
+          advisor_parse_status: "unparsed",
+          plan_parse_status: "unparsed",
+          plan_version_id: null,
+          plan_version: null,
+          missing_fields: [],
+          advice_only: true,
+        });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [],
+        });
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+
+    await screen.findByText(/Aucun plan pour cette enquête/);
+    await user.click(
+      screen.getByRole("button", { name: "Demander un plan à Bridge" }),
+    );
+
+    expect(
+      await screen.findByText(
+        /La demande n’a pas abouti : Bridge n’a pas été sollicité ou n’a pas répondu/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Bridge a répondu par un avis non parsé/),
+    ).toBeNull();
+    expect(screen.queryByText(/avis non probant/)).toBeNull();
+
+    const requestCalls = () =>
+      recorder.calls.filter(
+        (call) =>
+          call.url.endsWith("/plans/request") && call.init?.method === "POST",
+      );
+    // The first click submits exactly once; no automatic replay.
+    expect(requestCalls()).toHaveLength(1);
+    // The button stays available for a deliberate relaunch.
+    await user.click(
+      screen.getByRole("button", { name: "Demander un plan à Bridge" }),
+    );
+    await waitFor(() => expect(requestCalls()).toHaveLength(2));
+    expect(
+      await screen.findByText(/La demande n’a pas abouti/),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("PlanPanel consultation ledger", () => {
+  it("libelle un échec avant réponse au lieu d’un avis non parsé", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow(),
+            consultationRow({
+              invocation_id: "99999999-9999-4999-8999-999999999999",
+              operation_key: "advisor.consult:answered",
+              invocation_status: "succeeded",
+              parse_status: "unparsed",
+              readable: true,
+            }),
+          ],
+        });
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(2\)/),
+    );
+
+    const failedRow = screen.getByText(/Échec avant réponse/).closest("li");
+    expect(failedRow).not.toBeNull();
+    expect(
+      within(failedRow as HTMLElement).getByText(/Échec · Échec avant réponse/),
+    ).toBeVisible();
+    expect(
+      within(failedRow as HTMLElement).queryByText(
+        /Non parsé — avis seulement/,
+      ),
+    ).toBeNull();
+
+    // A succeeded invocation with an unreadable answer keeps the old wording.
+    const answeredRow = screen
+      .getByText(/Non parsé — avis seulement/)
+      .closest("li");
+    expect(answeredRow).not.toBeNull();
+    expect(
+      within(answeredRow as HTMLElement).getByText(/Réussi · Non parsé/),
+    ).toBeVisible();
   });
 });
 
