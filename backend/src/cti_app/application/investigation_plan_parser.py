@@ -11,12 +11,22 @@ Per ADR-0011 D2, ``unparsed`` stays advisory: :meth:`to_plan` returns ``None``
 so the caller records no canonical version.  ``parsed`` means every lead has
 the eleven mandatory fields; ``partially_parsed`` means at least one field of
 at least one lead is missing.  ``depends_on`` is optional by contract.
+
+Lead detection is deliberately conservative.  A declared marker ("Piste 2 — …",
+"Lead 3 — …") is trusted, while inferred title lines (Markdown headings, bold
+lines, numbered items) must carry a plausible, non-narrative title and appear
+at the plan's own heading level or inside its declared plan section.  Narrative
+sections (orientation, evidence state, competing hypotheses, confidence,
+missing information, ordering, stop criteria, new contributions, conclusion)
+and prose fragments never become leads: they remain part of the raw observation
+and a plan built from headings alone must not materialise empty tasks.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -72,6 +82,9 @@ _FIELD_ALIASES: Mapping[str, tuple[str, ...]] = {
         "justification",
         "rationale",
         "cti rationale",
+        "valeur cti",
+        "cti value",
+        "value cti",
         "why",
         "pourquoi",
     ),
@@ -100,18 +113,25 @@ _FIELD_ALIASES: Mapping[str, tuple[str, ...]] = {
         "références de preuve de départ",
         "references de preuve de depart",
         "evidence refs",
+        "evidence references",
+        "evidence",
         "preuves initiales",
+        "preuves",
+        "preuve",
     ),
     "sample_refs": (
         "sample refs",
         "samples",
+        "sample",
         "sample hashes",
         "échantillons",
         "echantillons",
+        "échantillon",
+        "echantillon",
         "hashes",
         "hash",
     ),
-    "tools": ("tools", "outils", "tooling", "outils prévus", "outils prevus"),
+    "tools": ("tools", "tool", "outils", "outil", "tooling", "outils prévus", "outils prevus"),
     "preconditions": (
         "preconditions",
         "préconditions",
@@ -141,11 +161,19 @@ _FIELD_ALIASES: Mapping[str, tuple[str, ...]] = {
         "criteres de succes",
         "critères de réussite",
         "criteres de reussite",
+        "critères d'arrêt",
+        "criteres d'arret",
+        "critère d'arrêt",
+        "critere d'arret",
+        "stop criteria",
+        "stopping criteria",
         "done when",
     ),
     "limits": (
         "limits",
+        "limit",
         "limites",
+        "limite",
         "limitations",
         "risks",
         "risques",
@@ -204,6 +232,85 @@ _DOCUMENT_TITLES = frozenset(
 _CLAIM_RE = re.compile(r"(?i)\b(?:S\d+P\d+(?:\.\d+)?|L\d+(?:\.\d+)?|T\d+)\b")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _HASH_RE = re.compile(r"\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})\b", re.I)
+
+# Narrative sections are never leads, even when they are headings that carry
+# labelled-looking prose.  Patterns are matched against ``_label_key`` output,
+# so they are casefolded and stripped of Markdown emphasis.
+_NARRATIVE_SECTION_RE = re.compile(
+    r"(?i)^(?:"
+    r"orientation\b"
+    r"|(?:état|etat)\b[^.:;!?]{0,80}\bpreuves?\b"
+    r"|hypothèses?\b|hypotheses?\b"
+    r"|niveau de confiance\b"
+    r"|informations? manquantes?\b|missing information\b"
+    r"|ordonnancement\b|priorisation\b|roadmap\b|planification\b|scheduling\b"
+    r"|critères? d['\u2019 ]arrêt\b|criteres? d['\u2019 ]arret\b"
+    r"|stop(?:ping)? criteria\b"
+    r"|contributions?\b[^.:;!?]{0,80}\bnouvelles?\b|new contributions?\b"
+    r"|conclusion\b|synthèse\b|synthese\b|summary\b|synthesis\b"
+    r"|résumé\b|resume\b"
+    r"|plan d['\u2019 ]investigation\b|investigation plan\b"
+    r"|une?\s+distinction\b"
+    r"|introduction\b|contexte\b|context\b|notes?\b|remarks?\b"
+    r")"
+)
+_WORD_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+(?:['\u2019\-][0-9A-Za-zÀ-ÖØ-öø-ÿ]+)*")
+_TRAILING_CONNECTORS = frozenset(
+    {
+        "de",
+        "du",
+        "des",
+        "et",
+        "ou",
+        "à",
+        "au",
+        "aux",
+        "pour",
+        "par",
+        "sur",
+        "sous",
+        "avec",
+        "sans",
+        "dans",
+        "the",
+        "of",
+        "and",
+        "or",
+        "to",
+        "for",
+        "with",
+        "in",
+        "on",
+        "by",
+        "from",
+    }
+)
+# A title that opens with a lowercase function word is a prose fragment, not a
+# lead ("de corrélation, pas nécessairement …").
+_LEADING_CONNECTORS = _TRAILING_CONNECTORS | frozenset(
+    {"la", "le", "les", "un", "une", "en", "l", "a", "an", "ce", "ces", "cette", "these", "this"}
+)
+
+# A plan section bounds lead detection: within it only its own sub-elements are
+# candidates; outside it nothing starts a lead.
+_PLAN_SECTION_RE = re.compile(
+    r"(?i)^(?:"
+    r"plan d['\u2019 ]?investigation(?: prioris[ée]e?)?"
+    r"|plan d['\u2019 ]?enqu[êe]te"
+    r"|plan propos[ée]e?"
+    r"|plan prioris[ée]e?"
+    r"|proposed plan"
+    r"|proposed investigation plan"
+    r"|investigation plan"
+    r"|pistes?(?: propos[ée]es?)?"
+    r"|leads?(?: propos[ée]s?)?"
+    r"|axes?(?: d['\u2019 ]?investigation)?"
+    r"|investigation leads?"
+    r"|investigation prioris[ée]e?"
+    r"|prioritized investigation(?: plan)?"
+    r")(?:\b|$)"
+)
+_PLURAL_PLAN_WORDS = frozenset({"pistes", "leads", "axes"})
 
 # French/English plan labels use typographic separators (en dash, em dash,
 # fullwidth colon). Named escapes keep this source ASCII while the compiled
@@ -300,6 +407,35 @@ def _clean_ref_text(value: str) -> str:
     normalized = re.sub(r"^[\s\-" + _DASH_CHARS + r":•]+", "", value.strip())
     normalized = re.sub(r"^(?:\*\*|__|`)+|(?:\*\*|__|`)+$", "", normalized)
     return normalized.strip().strip("\"'")
+
+
+_TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
+def _table_field_rows(line: str) -> list[tuple[str, str]] | None:
+    """Return labelled ``(field, value)`` cells for a Markdown table row.
+
+    ``None`` means the line is not a table row; an empty list means it is table
+    syntax that carries no field (header or ``|---|`` separator).  Only the
+    first cell is interpreted as a label, which is the shape Bridge uses for
+    per-lead field tables.
+    """
+    stripped = line.strip()
+    if not stripped.startswith("|") or not stripped.endswith("|"):
+        return None
+    cells = [cell.strip() for cell in stripped[1:-1].split("|")]
+    non_empty = [cell.replace(" ", "") for cell in cells if cell]
+    if non_empty and all(_TABLE_SEPARATOR_CELL_RE.fullmatch(cell) for cell in non_empty):
+        return []
+    if not cells:
+        return []
+    field_name = _FIELD_BY_ALIAS.get(_label_key(cells[0]))
+    if field_name is None:
+        return []
+    value = " | ".join(cell for cell in cells[1:] if cell).strip()
+    if not value:
+        return []
+    return [(field_name, value)]
 
 
 def _match_field_line(line: str) -> tuple[str, str] | None:
@@ -416,58 +552,247 @@ def _lead_heading(text: str) -> tuple[str | None, str] | None:
     return None
 
 
-def _match_lead_heading(
-    line: str, *, has_current: bool, previous_blank: bool
-) -> tuple[str | None, str, bool] | None:
-    """Return ``(lead_id, title, explicit)`` for a heading-like line.
+def _is_narrative_section_title(title: str) -> bool:
+    key = _label_key(title)
+    if not key or key in _DOCUMENT_TITLES:
+        return True
+    return _NARRATIVE_SECTION_RE.match(key) is not None
 
-    ``explicit`` is true for a declared lead marker ("Lead 1 — …") or a
-    numbered heading; a plain heading is only a title candidate the caller may
-    attach to the next field block (or start immediately when a lead is open).
-    """
+
+def _is_plausible_lead_title(title: str) -> bool:
+    """Reject ratios, fragments, one-word labels and narrative section titles."""
+    cleaned = _clean_text(title)
+    if not cleaned or _is_narrative_section_title(cleaned):
+        return False
+    if re.fullmatch(r"[\d\s/:.,%()\-]+", cleaned) is not None:
+        return False
+    if ":" in cleaned or _FULLWIDTH_COLON in cleaned:
+        # "Hypothèse A : …" is a label or a sentence, not a lead title.
+        return False
+    words = _WORD_RE.findall(cleaned)
+    useful = [word for word in words if sum(char.isalpha() for char in word) >= 2]
+    if len(useful) < 3:
+        return False
+    first_word = words[0] if words else ""
+    if first_word[:1].islower() and first_word.casefold() in _LEADING_CONNECTORS:
+        return False
+    if cleaned[-1] in ".,;:":
+        return False
+    if words and words[-1].casefold() in _TRAILING_CONNECTORS:
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class _TitleLine:
+    kind: str
+    raw: str
+    title: str
+    level: int | None = None
+
+
+def _classify_title_content(
+    content: str, *, level: int | None, plain_kind: str
+) -> _TitleLine | None:
+    cleaned = _title_from_heading(content)
+    if not cleaned:
+        return None
+    matched = _lead_heading(cleaned)
+    if matched is not None:
+        if _LEAD_MARKER_RE.match(cleaned) is not None:
+            return _TitleLine("marker", cleaned, matched[1] or cleaned, level)
+        return _TitleLine("numbered", cleaned, matched[1], level)
+    return _TitleLine(plain_kind, cleaned, cleaned, level)
+
+
+def _title_line(line: str) -> _TitleLine | None:
     markdown = _MARKDOWN_HEADING_RE.match(line)
     if markdown is not None:
         content = markdown.group("content")
         if _match_field_line(content) is not None:
             return None
-        matched = _lead_heading(content)
-        if matched is not None:
-            return matched[0], matched[1], True
-        key = _label_key(content)
-        if key in _DOCUMENT_TITLES:
-            return None
-        title = _title_from_heading(content)
-        if title:
-            return None, title, has_current
-        return None
+        return _classify_title_content(
+            content, level=len(markdown.group("hashes")), plain_kind="heading"
+        )
     bold = _BOLD_LINE_RE.match(line)
     if bold is not None:
         content = bold.group("content")
         if _match_field_line(content) is not None:
             return None
-        matched = _lead_heading(content)
-        if matched is not None:
-            return matched[0], matched[1], True
-        key = _label_key(content)
-        title = _title_from_heading(content)
-        if title and key not in _DOCUMENT_TITLES and len(title) <= 160:
-            return None, title, has_current
-        return None
-    if _leads_marker_line(line):
-        matched = _lead_heading(line)
-        if matched is not None:
-            return matched[0], matched[1], True
-        return None
-    if previous_blank and _NUMBERED_HEADING_RE.match(_clean_text(line)):
-        matched = _lead_heading(_clean_text(line))
-        if matched is not None:
-            return matched[0], matched[1], True
+        cleaned = _title_from_heading(content)
+        if not cleaned or len(cleaned) > 160:
+            return None
+        return _classify_title_content(cleaned, level=None, plain_kind="bold")
     return None
 
 
-def _leads_marker_line(line: str) -> bool:
-    stripped = _BULLET_RE.sub("", line.strip(), count=1)
-    return _LEAD_MARKER_RE.match(_title_from_heading(stripped)) is not None
+def _plain_title_line(line: str, *, previous_blank: bool) -> _TitleLine | None:
+    """Classify unmarked title-like lines (declared markers, numbered items)."""
+    cleaned = _title_from_heading(line)
+    if not cleaned:
+        return None
+    if _LEAD_MARKER_RE.match(cleaned) is not None:
+        matched = _lead_heading(cleaned)
+        if matched is None:
+            return None
+        return _TitleLine("marker", cleaned, matched[1] or cleaned)
+    if previous_blank and _NUMBERED_HEADING_RE.match(cleaned) is not None:
+        matched = _lead_heading(cleaned)
+        if matched is not None:
+            return _TitleLine("numbered", cleaned, matched[1])
+    return None
+
+
+def _is_plan_section_heading(content: str) -> bool:
+    cleaned = _title_from_heading(content)
+    key = _label_key(cleaned)
+    if not key:
+        return False
+    if key == "plan":
+        return True
+    marker = _LEAD_MARKER_RE.match(cleaned)
+    if marker is not None and key.split()[0] not in _PLURAL_PLAN_WORDS:
+        # "Piste 1 — …" / "Lead 3 — …" declares a lead, not a container.
+        return False
+    return _PLAN_SECTION_RE.match(key) is not None
+
+
+def _plan_sections(lines: Sequence[str]) -> list[tuple[int, int, int]]:
+    """Return ``(start, end, level)`` for each declared plan container."""
+    sections: list[tuple[int, int, int]] = []
+    for index, line in enumerate(lines):
+        markdown = _MARKDOWN_HEADING_RE.match(line)
+        if markdown is None or not _is_plan_section_heading(markdown.group("content")):
+            continue
+        level = len(markdown.group("hashes"))
+        end = len(lines)
+        for candidate in range(index + 1, len(lines)):
+            other = _MARKDOWN_HEADING_RE.match(lines[candidate])
+            if other is not None and len(other.group("hashes")) <= level:
+                end = candidate
+                break
+        sections.append((index, end, level))
+    return sections
+
+
+def _inside_plan_section(index: int, sections: Sequence[tuple[int, int, int]]) -> bool:
+    return any(start < index < end for start, end, _level in sections)
+
+
+def _plan_section_lead_level(
+    lines: Sequence[str], sections: Sequence[tuple[int, int, int]]
+) -> int | None:
+    counts: Counter[int] = Counter()
+    for start, end, container_level in sections:
+        for index in range(start + 1, end):
+            markdown = _MARKDOWN_HEADING_RE.match(lines[index])
+            if markdown is None:
+                continue
+            level = len(markdown.group("hashes"))
+            if level <= container_level:
+                continue
+            if _match_field_line(markdown.group("content")) is not None:
+                continue
+            counts[level] += 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def _is_potential_title_line(line: str) -> bool:
+    if _MARKDOWN_HEADING_RE.match(line) is not None:
+        return True
+    if _BOLD_LINE_RE.match(line) is not None and _match_field_line(line) is None:
+        return True
+    cleaned = _title_from_heading(line)
+    if not cleaned:
+        return False
+    if _LEAD_MARKER_RE.match(cleaned) is not None:
+        return True
+    return _NUMBERED_HEADING_RE.match(cleaned) is not None and _lead_heading(cleaned) is not None
+
+
+def _block_has_labeled_field(lines: Sequence[str], index: int, limit: int) -> bool:
+    for candidate in range(index + 1, limit):
+        line = lines[candidate]
+        if not line.strip():
+            continue
+        if _match_field_line(line) is not None:
+            return True
+        if _table_field_rows(line):
+            return True
+        if _is_potential_title_line(line):
+            return False
+    return False
+
+
+def _fallback_lead_level(lines: Sequence[str]) -> int | None:
+    """Most frequent heading level whose block carries labelled fields."""
+    counts: Counter[int] = Counter()
+    for index, line in enumerate(lines):
+        markdown = _MARKDOWN_HEADING_RE.match(line)
+        if markdown is None:
+            continue
+        if _match_field_line(markdown.group("content")) is not None:
+            continue
+        level = len(markdown.group("hashes"))
+        end = len(lines)
+        for candidate in range(index + 1, len(lines)):
+            other = _MARKDOWN_HEADING_RE.match(lines[candidate])
+            if other is not None and len(other.group("hashes")) <= level:
+                end = candidate
+                break
+        if _block_has_labeled_field(lines, index, end):
+            counts[level] += 1
+    if any(level >= 2 for level in counts):
+        counts = Counter({level: count for level, count in counts.items() if level >= 2})
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def _block_limit(index: int, lines: Sequence[str], sections: Sequence[tuple[int, int, int]]) -> int:
+    for start, end, _level in sections:
+        if start < index < end:
+            return end
+    return len(lines)
+
+
+def _accept_title(
+    title_line: _TitleLine,
+    *,
+    index: int,
+    lines: Sequence[str],
+    plan_mode: bool,
+    lead_level: int | None,
+    block_limit: int,
+) -> tuple[str | None, str] | None:
+    """Return ``(lead_id, title)`` when the line may start a lead."""
+    if title_line.kind == "marker":
+        matched = _lead_heading(title_line.raw)
+        if matched is None:
+            return None
+        lead_id, title = matched
+        if _is_narrative_section_title(title):
+            return None
+        return lead_id, title or title_line.title
+    title = title_line.title
+    if title_line.level is not None and lead_level is not None and title_line.level != lead_level:
+        return None
+    if not _is_plausible_lead_title(title):
+        return None
+    if (
+        not plan_mode
+        and title_line.kind in {"bold", "numbered"}
+        and not _block_has_labeled_field(lines, index, block_limit)
+    ):
+        # Without a declared plan section, only a title block that carries at
+        # least one labelled field is coherent enough to start a lead.
+        return None
+    if title_line.kind == "numbered":
+        matched = _lead_heading(title_line.raw) or (None, title)
+        return matched[0], matched[1] or title
+    return None, title
 
 
 def _json_candidates(text: str) -> list[Any]:
@@ -583,30 +908,43 @@ def _mutables_from_json(text: str) -> list[_MutableLead]:
 
 
 def _mutables_from_text(text: str) -> list[_MutableLead]:
+    lines = text.split("\n")
+    sections = _plan_sections(lines)
+    plan_mode = bool(sections)
+    lead_level = (
+        _plan_section_lead_level(lines, sections) if plan_mode else _fallback_lead_level(lines)
+    )
     leads: list[_MutableLead] = []
     current: _MutableLead | None = None
     current_field: str | None = None
-    pending_title: str | None = None
     previous_blank = True
-    for raw_line in text.split("\n"):
+    for index, raw_line in enumerate(lines):
         line = raw_line.rstrip()
         if not line.strip():
             previous_blank = True
+            continue
+        if plan_mode and not _inside_plan_section(index, sections):
+            # Outside the declared plan, narrative prose never starts a lead.
+            current = None
+            current_field = None
+            previous_blank = False
+            continue
+        table_fields = _table_field_rows(line)
+        if table_fields is not None:
+            if current is not None:
+                for field_name, table_value in table_fields:
+                    current.add(field_name, table_value)
+            previous_blank = False
             continue
         matched_field = _match_field_line(line)
         if matched_field is not None:
             field_name, value = matched_field
             if current is None:
-                current = _MutableLead(
-                    ordinal=len(leads) + 1,
-                    lead_id=None,
-                    title=pending_title or "",
-                )
-                pending_title = None
-                leads.append(current)
+                previous_blank = False
+                continue
             active = field_name
-            for index, (inline_field, inline_value) in enumerate(_split_inline_fields(value)):
-                if index == 0 and inline_field is None:
+            for part_index, (inline_field, inline_value) in enumerate(_split_inline_fields(value)):
+                if part_index == 0 and inline_field is None:
                     current.add(active, inline_value)
                     continue
                 target = inline_field or active
@@ -615,29 +953,33 @@ def _mutables_from_text(text: str) -> list[_MutableLead]:
             current_field = active
             previous_blank = False
             continue
-        heading = _match_lead_heading(
-            line, has_current=current is not None, previous_blank=previous_blank
+        title_line = _title_line(line) or _plain_title_line(
+            line, previous_blank=previous_blank or plan_mode
         )
-        if heading is not None:
-            lead_id, title, explicit = heading
-            if explicit or current is not None:
+        if title_line is not None:
+            block_limit = _block_limit(index, lines, sections) if plan_mode else len(lines)
+            accepted = _accept_title(
+                title_line,
+                index=index,
+                lines=lines,
+                plan_mode=plan_mode,
+                lead_level=lead_level,
+                block_limit=block_limit,
+            )
+            if accepted is not None:
+                lead_id, title = accepted
                 current = _MutableLead(
                     ordinal=len(leads) + 1,
                     lead_id=_lead_id_from_text(lead_id),
                     title=title,
                 )
                 leads.append(current)
-                pending_title = None
-                current_field = None
             else:
-                pending_title = title
-                current_field = None
+                current = None
+            current_field = None
             previous_blank = False
             continue
-        if current is None:
-            previous_blank = False
-            continue
-        if current_field is not None:
+        if current is not None and current_field is not None:
             current.add(current_field, line)
         previous_blank = False
     return leads
