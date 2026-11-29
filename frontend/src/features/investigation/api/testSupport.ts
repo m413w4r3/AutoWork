@@ -57,12 +57,14 @@ export function errorResponse(
   status: number,
   code: string,
   message?: string,
+  details?: Record<string, unknown>,
 ): Response {
   return jsonResponse(
     {
       detail: {
         code,
         ...(message === undefined ? {} : { message }),
+        ...(details === undefined ? {} : { details }),
       },
     },
     status,

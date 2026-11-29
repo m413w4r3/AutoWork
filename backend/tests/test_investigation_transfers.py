@@ -138,6 +138,7 @@ from cti_app.domain.investigation import (
     InvestigationFinding,
     TLPLevel,
     ToolInvocation,
+    ToolInvocationActorKind,
     ToolInvocationStatus,
 )
 from cti_app.domain.investigation_handoff import (
@@ -608,6 +609,7 @@ class _Harness:
         lease_session_id: UUID | None = None,
         lease_id: UUID | None = None,
         paths: tuple[str, ...] = ("notes/humaines", "results"),
+        evidence_refs: tuple[str, ...] = (),
     ) -> InvestigationTaskV1:
         task = InvestigationTaskV1(
             id=task_id or uuid4(),
@@ -626,6 +628,7 @@ class _Harness:
             assigned_actor_kind=assigned_actor_kind,
             assigned_actor_id=assigned_actor_id,
             allowed_workspace_paths=paths,
+            evidence_refs=evidence_refs,
             required_capabilities=("autowork-yara-bridge-workflow",),
             lease_id=lease_id,
             lease_session_id=lease_session_id,
@@ -696,7 +699,7 @@ class _Harness:
         await self.decisions.append(decision)
         return decision
 
-    async def add_consultation(self) -> ToolInvocation:
+    async def add_consultation(self, task_id: UUID | None = None) -> ToolInvocation:
         advice = EvidenceObservation(
             investigation_id=INVESTIGATION_ID,
             kind=EvidenceKind.OTHER,
@@ -718,6 +721,9 @@ class _Harness:
             purpose="Ask Bridge how to read the loader gate",
             status=ToolInvocationStatus.SUCCEEDED,
             response_refs=(stored_advice.id,),
+            context_task_id=task_id,
+            actor_kind=(ToolInvocationActorKind.HUMAN if task_id is not None else None),
+            actor_id="analyst:test" if task_id is not None else None,
             created_at=NOW,
             updated_at=NOW,
         )
@@ -899,17 +905,47 @@ async def _scenario_harness() -> _Harness:
 # --------------------------------------------------------------------- D05
 
 
+async def test_transfer_handoff_cites_only_task_scoped_evidence() -> None:
+    """A small task never carries the whole investigation into its handoff.
+
+    Live shape of the M25-F5 defect: an investigation holds ~900 observations,
+    the transferred task declares three starting proofs.  The transfer used to
+    cite every observation of the investigation and refuse at the 512-reference
+    bound even though the task itself is tiny.
+    """
+    harness = await _scenario_harness()
+    starting = [
+        await harness.add_observation(sha256=hashlib.sha256(f"start-{index}".encode()).hexdigest())
+        for index in range(3)
+    ]
+    for index in range(897):
+        await harness.add_observation(sha256=hashlib.sha256(f"bulk-{index}".encode()).hexdigest())
+    task = await harness.seed_task(evidence_refs=tuple(str(item.id) for item in starting))
+
+    result = await harness.transfers.transfer(
+        INVESTIGATION_ID,
+        task_id=task.id,
+        actor=HUMAN,
+        idempotency_key="transfer-scoped",
+        request=harness.transfer_request(instruction="Continue from the starting proofs."),
+    )
+
+    handoff = result.handoff.handoff
+    assert {item.id for item in handoff.refs.observations} == {str(item.id) for item in starting}
+    assert len(handoff.canonical_bytes) < 16 * 1024
+
+
 async def test_transfer_to_claude_code_carries_objectives_notes_and_opens_session() -> None:
     harness = await _scenario_harness()
-    task = await harness.seed_task()
+    observation = await harness.add_observation()
+    task = await harness.seed_task(evidence_refs=(str(observation.id),))
     old_revision = harness.workspace.add_revision(path=NOTE_PATH, sha256="1" * 64, observed_at=NOW)
     latest_revision = harness.workspace.add_revision(
         path=NOTE_PATH, sha256="2" * 64, observed_at=LATER
     )
-    observation = await harness.add_observation()
     finding = await harness.add_finding(observation)
     decision = await harness.add_decision(task.id)
-    consultation = await harness.add_consultation()
+    consultation = await harness.add_consultation(task.id)
 
     result = await harness.transfers.transfer(
         INVESTIGATION_ID,
@@ -1025,6 +1061,8 @@ async def test_interrupted_codex_handoff_keeps_analyses() -> None:
         "Static string extraction completed."
     ]
     assert handoff.work.hypotheses[0].refs[0].id == str(observation.id)
+    # The carried work keeps its canonical observation in the new handoff refs.
+    assert {item.id for item in handoff.refs.observations} == {str(observation.id)}
     assert result.session is not None
     assert result.session.id != opened.id
     assert len(harness.operator.started) == before_starts + 1

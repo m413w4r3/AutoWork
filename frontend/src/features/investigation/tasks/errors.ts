@@ -5,6 +5,41 @@
 
 import type { WorkshopApiError } from "../api/client";
 
+function detailNumber(
+  details: Record<string, unknown> | null,
+  key: string,
+): number | null {
+  const value = details?.[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
+  return null;
+}
+
+const HANDOFF_REF_NOUNS: Record<string, string> = {
+  observations: "références de preuves",
+  findings: "constats",
+  decisions: "décisions",
+  consultations: "consultations",
+};
+
+/**
+ * The transfer refuses a handoff above a reference bound. The raw code alone
+ * does not say what is oversized; the bounded `details` map carries the count,
+ * the limit and the reference family, so the analyst can act on it.
+ */
+function describeHandoffTooLarge(error: WorkshopApiError): string {
+  const count = detailNumber(error.details, "count");
+  const limit = detailNumber(error.details, "limit");
+  const label = error.details?.["label"];
+  const noun =
+    typeof label === "string" && label in HANDOFF_REF_NOUNS
+      ? HANDOFF_REF_NOUNS[label]
+      : "références";
+  const measured =
+    count !== null && limit !== null ? ` (${count} sur ${limit} ${noun})` : "";
+  return `La passation est trop volumineuse${measured} : réduisez la sélection de preuves ou de fichiers de la tâche, puis réessayez.`;
+}
+
 export function describeTaskError(error: WorkshopApiError): string {
   switch (error.code) {
     case "task_transition_not_allowed":
@@ -37,6 +72,8 @@ export function describeTaskError(error: WorkshopApiError): string {
       return "Ce chemin du workspace n’accepte pas d’écriture depuis l’interface.";
     case "transfer_status_not_allowed":
       return "Cette tâche ne peut pas être transférée dans son état actuel.";
+    case "transfer_handoff_too_large":
+      return describeHandoffTooLarge(error);
     case "transfer_forbidden":
       return "Le transfert est réservé à un humain vérifié.";
     case "handoff_task_stale":
