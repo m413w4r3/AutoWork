@@ -192,6 +192,9 @@ MAX_OPINION_DRAFT_CORRECTIONS = 2
 MAX_SAMPLE_ANALYSIS_FINISH_REFUSALS = 2
 MAX_IDENTICAL_DEFINITE_TOOL_FAILURES = 2
 MAX_STATE_VERSION_CONFLICT_RETRIES = 4
+_ENVELOPE_ADMISSION_MAX_ATTEMPTS = 8
+_ENVELOPE_ADMISSION_RETRY_BASE_DELAY_SECONDS = 0.01
+_ENVELOPE_ADMISSION_RETRY_MAX_DELAY_SECONDS = 0.25
 _RECENT_ACTIONS_LIMIT = 32
 _OPERATOR_REQUEST_MARKER_PREFIX = "api:user-request:"
 _VT_COORDINATED_READ_TOOLS = frozenset(
@@ -1825,8 +1828,9 @@ class InvestigationService:
             else None
         )
         if envelope is not None and independent_local_effect:
-            # Independent local tools may retry envelope admission after a CAS
-            # race; keep their in-memory budget snapshot private until retry.
+            # Independent local tools keep their in-memory budget snapshot
+            # private until retry; the admission retry re-reads the current
+            # envelope into a private copy before re-reserving.
             budget = _copy_investigation_budget(budget)
             envelope = replace(envelope, budget=budget)
         invocation = ToolInvocation(
@@ -1933,16 +1937,27 @@ class InvestigationService:
         cost = invocation.reserved_budget
         if envelope is not None:
             saved_envelope = False
-            for attempt in range(3):
+            # A concurrent writer (for example the VT bootstrap lot updating the
+            # envelope budget every few seconds) only advances the envelope
+            # version. Nothing has been dispatched yet, so a CAS conflict is
+            # retried on the current snapshot for every effect type. The retry
+            # stops as soon as the envelope is reduced or re-approved, so
+            # admission never re-bases onto a weakened authority.
+            for attempt in range(_ENVELOPE_ADMISSION_MAX_ATTEMPTS):
                 try:
                     envelope = await self._save_envelope_version(envelope)
                     saved_envelope = True
                     break
                 except VersionConflictError:
-                    if not independent_local_effect or attempt == 2:
+                    if attempt == _ENVELOPE_ADMISSION_MAX_ATTEMPTS - 1:
                         break
                     current_envelope = await self._envelopes.get(investigation.id)
                     if current_envelope is None:
+                        break
+                    if (
+                        current_envelope.approval_decision_id != envelope.approval_decision_id
+                        or _envelope_reduced_since(envelope, current_envelope, family=tool_name)
+                    ):
                         break
                     budget = _copy_investigation_budget(current_envelope.budget)
                     envelope = replace(current_envelope, budget=budget)
@@ -1952,6 +1967,12 @@ class InvestigationService:
                         # Let the dispatcher produce the established typed
                         # pre-dispatch budget refusal against this current snapshot.
                         admission_reservation = None
+                    await asyncio.sleep(
+                        min(
+                            _ENVELOPE_ADMISSION_RETRY_MAX_DELAY_SECONDS,
+                            _ENVELOPE_ADMISSION_RETRY_BASE_DELAY_SECONDS * (2**attempt),
+                        )
+                    )
             if not saved_envelope:
                 # Admission did not reach durable storage, so the adapter is
                 # provably unreachable. Persist that pre-submission outcome rather

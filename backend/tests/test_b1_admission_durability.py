@@ -10,6 +10,7 @@ import pytest
 
 import cti_app.application.investigation_service as investigation_service_module
 from cti_app.application.investigation_governance import InvestigationEnvelopeService
+from cti_app.application.investigation_persistence import VersionConflictError
 from cti_app.application.investigation_tools import (
     InMemoryToolRegistry,
     RegistryToolDispatcher,
@@ -924,6 +925,108 @@ async def test_stale_envelope_cas_cannot_overwrite_a_revocation() -> None:
     assert latest.budget.reserved[BudgetDimension.VT_UNITS] == 0
     assert fixture.tools["vt.file_report"].calls == []
     assert fixture.bridge_transport.submission_count == 0
+
+
+def _detached_envelope(envelope):
+    budget = InvestigationBudget(limits=dict(envelope.budget.limits))
+    for reservation in envelope.budget.reservations:
+        budget.restore_reservation(reservation)
+    return replace(envelope, budget=budget)
+
+
+class _BudgetChurnBeforeAdmissionSave:
+    """Simulate the VT bootstrap lot mutating the envelope between admission saves.
+
+    Each simulated concurrent write starts from a detached snapshot captured
+    before the service ran, commits an unrelated local reservation and only
+    advances the envelope version; authority fields are untouched.
+    """
+
+    def __init__(self, base, *, approved_envelope, conflicts: int) -> None:
+        self._base = base
+        self._snapshot = _detached_envelope(approved_envelope)
+        self._conflicts = conflicts
+        self.conflicts_raised = 0
+
+    async def get(self, investigation_id):
+        return await self._base.get(investigation_id)
+
+    async def save_if_version(self, envelope, *, expected_version):
+        if self.conflicts_raised >= self._conflicts:
+            return await self._base.save_if_version(envelope, expected_version=expected_version)
+        self.conflicts_raised += 1
+        current = await self._base.get(envelope.investigation_id)
+        churned = _detached_envelope(self._snapshot)
+        churn_key = f"vt-bootstrap-lot:{self.conflicts_raised}"
+        churned.budget.reserve(churn_key, {BudgetDimension.TOOL_SECONDS: 1})
+        churned.budget.commit(churn_key)
+        await self._base.save_if_version(
+            replace(churned, version=current.version + 1),
+            expected_version=current.version,
+        )
+        raise VersionConflictError("Investigation envelope version changed")
+
+
+@pytest.mark.asyncio
+async def test_external_effect_retries_envelope_admission_cas_conflicts() -> None:
+    fixture, state, service = await _external_fixture()
+    base = fixture.envelopes
+    approved_envelope = await base.get(fixture.investigation_id)
+    churn = _BudgetChurnBeforeAdmissionSave(base, approved_envelope=approved_envelope, conflicts=3)
+    fixture.service._envelopes = churn
+
+    result = await service.invoke(
+        tool_name="vt.file_report",
+        schema_version="1",
+        arguments={"query": "external effect during a concurrent budget mutation"},
+        purpose="consult while another lot keeps mutating the envelope",
+        expected_version=state.version,
+        idempotency_key="external-admission-retry-key",
+    )
+
+    latest = await base.get(fixture.investigation_id)
+    reservation = next(
+        item
+        for item in latest.budget.reservations
+        if item.operation_key == result.invocation.operation_key
+    )
+    assert churn.conflicts_raised == 3
+    assert result.invocation.status is ToolInvocationStatus.SUCCEEDED
+    assert reservation.status is BudgetReservationStatus.COMMITTED
+    assert len(fixture.tools["vt.file_report"].calls) == 1
+    assert fixture.bridge_transport.submission_count == 0
+
+
+@pytest.mark.asyncio
+async def test_external_effect_exhausted_envelope_admission_conflicts_does_not_dispatch() -> None:
+    fixture, state, service = await _external_fixture()
+    base = fixture.envelopes
+    approved_envelope = await base.get(fixture.investigation_id)
+    churn = _BudgetChurnBeforeAdmissionSave(base, approved_envelope=approved_envelope, conflicts=20)
+    fixture.service._envelopes = churn
+
+    result = await service.invoke(
+        tool_name="vt.file_report",
+        schema_version="1",
+        arguments={"query": "external effect under permanent budget mutation"},
+        purpose="attempt while another lot mutates the envelope every time",
+        expected_version=state.version,
+        idempotency_key="external-admission-exhausted-key",
+    )
+
+    latest = await base.get(fixture.investigation_id)
+    assert churn.conflicts_raised == 8
+    assert result.invocation.status is ToolInvocationStatus.FAILED
+    assert result.invocation.consumed_budget == {}
+    assert result.error_code == "envelope_admission_conflict"
+    assert result.output["error"]["code"] == "envelope_admission_conflict"
+    assert fixture.tools["vt.file_report"].calls == []
+    assert fixture.bridge_transport.submission_count == 0
+    assert all(
+        item.status is not BudgetReservationStatus.RESERVED
+        for item in latest.budget.reservations
+        if item.operation_key == result.invocation.operation_key
+    )
 
 
 @pytest.mark.asyncio
