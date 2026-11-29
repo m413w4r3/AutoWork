@@ -10,11 +10,15 @@ parse.  An unstructured answer is never promoted: it stays advisory and
 from __future__ import annotations
 
 import hashlib
+import json
 from uuid import UUID
+
+import pytest
 
 from cti_app.application.investigation_plan_parser import (
     LEAD_FIELDS,
     PlanTextParseStatus,
+    dependency_reference_tokens,
     parse_investigation_plan_text,
 )
 
@@ -469,3 +473,194 @@ def test_narrative_answer_without_lead_stays_advice() -> None:
     assert result.parse_status is PlanTextParseStatus.UNPARSED
     assert result.leads == ()
     assert result.to_plan(investigation_id=INVESTIGATION_ID, version=1) is None
+
+
+# Exact ``depends_on`` values of the live Bridge answer that was refused with
+# HTTP 422 "plan_dependency_unresolved" although all nine leads are valid.
+LIVE_PROSE_DEPENDENCIES_PLAN = json.dumps(
+    {
+        "leads": [
+            {
+                "lead_id": "lead-1",
+                "title": "Statuer sur la priorité des travaux",
+                "depends_on": [
+                    "Aucune. Piste prioritaire. Le plan précédent n'étant pas "
+                    "reproduit dans le dossier transmis",
+                    "l'organisation des tâches est reconstruite à partir des éléments disponibles.",
+                ],
+            },
+            {
+                "lead_id": "lead-2",
+                "title": "Tracer les artefacts déjà collectés",
+                "depends_on": [
+                    "Piste 1 pour la traçabilité",
+                    "les analyses locales peuvent néanmoins commencer en parallèle.",
+                ],
+            },
+            {
+                "lead_id": "lead-3",
+                "title": "Corréler les variantes du corpus",
+                "depends_on": ["Pistes 1 et 2."],
+            },
+            {
+                "lead_id": "lead-4",
+                "title": "Cartographier l'infrastructure observée",
+                "depends_on": ["lead-2"],
+            },
+            {
+                "lead_id": "lead-5",
+                "title": "Qualifier les échantillons disponibles",
+                "depends_on": ["Pistes 2 et 4."],
+            },
+            {
+                "lead_id": "lead-6",
+                "title": "Établir la chronologie de la compromission",
+                "depends_on": ["Pistes 1 et 2."],
+            },
+            {
+                "lead_id": "lead-7",
+                "title": "Vérifier l'exfiltration présumée",
+                "depends_on": ["Pistes 2", "lead-4", "5 et 6."],
+            },
+            {
+                "lead_id": "lead-8",
+                "title": "Rechercher une continuité de campagne",
+                "depends_on": ["Pistes 2", "3 et 7."],
+            },
+            {
+                "lead_id": "lead-9",
+                "title": "Analyser le PCAP disponible",
+                "depends_on": [
+                    "Piste 6 et disponibilité effective d'un PCAP existant. "
+                    "Cette piste ne doit pas bloquer les investigations "
+                    "statiques ni le développement des règles YARA.",
+                ],
+            },
+        ]
+    }
+)
+
+EXPECTED_LIVE_DEPENDENCIES = {
+    "lead-1": (),
+    "lead-2": ("lead-1",),
+    "lead-3": ("lead-1", "lead-2"),
+    "lead-4": ("lead-2",),
+    "lead-5": ("lead-2", "lead-4"),
+    "lead-6": ("lead-1", "lead-2"),
+    "lead-7": ("lead-2", "lead-4", "lead-5", "lead-6"),
+    "lead-8": ("lead-2", "lead-3", "lead-7"),
+    "lead-9": ("lead-6",),
+}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Piste 1", ("lead-1",)),
+        ("Pistes 1 et 2", ("lead-1", "lead-2")),
+        ("Pistes 2, 3 et 7", ("lead-2", "lead-3", "lead-7")),
+        ("lead-2", ("lead-2",)),
+        ("Lead 3", ("lead-3",)),
+        ("piste n°4", ("lead-4",)),
+        ("Track/Lead 5", ("lead-5",)),
+        ("Aucune. Piste prioritaire.", ()),
+        ("None of the other leads", ()),
+        ("sans dépendance", ()),
+        ("disponibilité effective d'un PCAP existant", ()),
+        ("Piste 6 et disponibilité effective d'un PCAP existant.", ("lead-6",)),
+        ("lead-0123456789abcdef01234567", ()),
+    ],
+)
+def test_dependency_reference_tokens_extract_french_and_english_lead_refs(
+    raw: str, expected: tuple[str, ...]
+) -> None:
+    assert dependency_reference_tokens(raw) == expected
+
+
+def test_live_prose_dependencies_resolve_to_the_real_lead_graph() -> None:
+    result = parse_investigation_plan_text(LIVE_PROSE_DEPENDENCIES_PLAN)
+
+    assert result.parse_status is PlanTextParseStatus.PARTIALLY_PARSED
+    by_lead_id = {lead.lead_id: lead for lead in result.leads}
+    assert tuple(by_lead_id) == tuple(f"lead-{number}" for number in range(1, 10))
+    assert {lead_id: lead.depends_on for lead_id, lead in by_lead_id.items()} == (
+        EXPECTED_LIVE_DEPENDENCIES
+    )
+
+    # A prose dependency that names no lead is not a dependency, but it is not
+    # lost silently either: it becomes a readable precondition.
+    assert by_lead_id["lead-1"].preconditions == (
+        "Dépendance non résolue : l'organisation des tâches est reconstruite à "
+        "partir des éléments disponibles.",
+    )
+    assert by_lead_id["lead-2"].preconditions == (
+        "Dépendance non résolue : pour la traçabilité",
+        "Dépendance non résolue : les analyses locales peuvent néanmoins commencer en parallèle.",
+    )
+    assert by_lead_id["lead-9"].preconditions == (
+        "Dépendance non résolue : disponibilité effective d'un PCAP existant. "
+        "Cette piste ne doit pas bloquer les investigations statiques ni le "
+        "développement des règles YARA.",
+    )
+
+    plan = result.to_plan(investigation_id=INVESTIGATION_ID, version=1)
+    assert plan is not None
+    assert len(plan.leads) == 9
+
+
+def test_dependency_by_title_still_resolves() -> None:
+    text = """## Piste 1 — Cartographier le protocole C2
+
+Objectif: reconstruire les trames
+
+## Piste 2 — Vérifier l'exfiltration
+
+Dépend de: Cartographier le protocole C2
+"""
+    result = parse_investigation_plan_text(text)
+
+    assert result.leads[1].depends_on == ("lead-1",)
+    assert result.leads[1].preconditions == ()
+
+
+def test_comma_split_dependency_list_is_reconstituted() -> None:
+    text = (
+        "## Piste 1 — Consolider le socle probatoire\n\n"
+        "Objectif: établir la liste des artefacts\n\n"
+        "## Piste 2 — Corréler les variantes du corpus\n\n"
+        "Objectif: rapprocher les variantes\n\n"
+        "## Piste 3 — Vérifier l'exfiltration présumée\n\n"
+        "Dépend de: Pistes 1, 2 et la disponibilité d'un PCAP existant.\n"
+    )
+    result = parse_investigation_plan_text(text)
+
+    assert result.leads[2].depends_on == ("lead-1", "lead-2")
+    assert result.leads[2].preconditions == (
+        "Dépendance non résolue : la disponibilité d'un PCAP existant.",
+    )
+
+
+def test_existing_task_key_dependency_is_kept_for_the_materialiser() -> None:
+    task_key = "lead-0123456789abcdef01234567"
+    text = f"## Piste 1 — Consolider le socle probatoire\n\nDépend de: {task_key}\n"
+    result = parse_investigation_plan_text(text)
+
+    assert result.leads[0].depends_on == (task_key,)
+    assert result.leads[0].preconditions == ()
+
+
+def test_prose_only_dependency_never_fails_the_plan() -> None:
+    text = (
+        "## Piste 1 — Vérifier le chargeur\n\n"
+        "Dépend de: Analyse conditionnée à la disponibilité effective "
+        "d'un PCAP existant.\n"
+    )
+    result = parse_investigation_plan_text(text)
+
+    assert result.parse_status is PlanTextParseStatus.PARTIALLY_PARSED
+    assert result.leads[0].depends_on == ()
+    assert result.leads[0].preconditions == (
+        "Dépendance non résolue : Analyse conditionnée à la disponibilité "
+        "effective d'un PCAP existant.",
+    )
+    assert result.to_plan(investigation_id=INVESTIGATION_ID, version=1) is not None
