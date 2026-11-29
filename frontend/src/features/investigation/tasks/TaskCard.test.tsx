@@ -309,6 +309,31 @@ describe("TaskCard CAS", () => {
   });
 });
 
+describe("TaskCard transfer refusals", () => {
+  it("explains an oversized handoff instead of showing the raw code", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url, init }) => {
+      if (url.endsWith("/transfer") && (init?.method ?? "GET") === "POST") {
+        return errorResponse(409, "transfer_handoff_too_large", undefined, {
+          label: "observations",
+          count: "900",
+          limit: "512",
+        });
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "Attribuer à Codex" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      /La passation est trop volumineuse \(900 sur 512 références de preuves\)/,
+    );
+    expect(alert).not.toHaveTextContent(/transfer_handoff_too_large/);
+  });
+});
+
 describe("TaskCard session launch", () => {
   it("opens the probed session with the capability executable and no free model", async () => {
     const user = userEvent.setup();

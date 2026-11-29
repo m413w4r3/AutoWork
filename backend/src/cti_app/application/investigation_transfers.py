@@ -100,7 +100,7 @@ from cti_app.domain.agentic_operator import (
     InstructionState,
     OperatorAdapterKind,
 )
-from cti_app.domain.editorial import AnalystDecision
+from cti_app.domain.editorial import AnalystDecision, AnalystDecisionTargetType
 from cti_app.domain.investigation import (
     EvidenceObservation,
     InvestigationFinding,
@@ -1220,16 +1220,23 @@ class InvestigationTransferService:
             previous = await uow.investigation_handoffs.latest_for_task(task.id)
             revisions = await uow.workspace_file_revisions.list_for_workspace(binding.workspace_id)
             file_revision_ids = _latest_handoff_files(revisions)
+            # A handoff is the transferable state of THIS task: refs are
+            # derived from what the task itself cites and from the work it
+            # carries, never from every canonical object of the investigation.
+            # A 900-observation investigation must not make a three-proof task
+            # untransferable.
+            work = previous.handoff.work if previous is not None else HandoffWork()
+            work = _with_instruction_work(work, source)
             observations = await uow.evidence_observations.list_for_investigation(investigation_id)
-            observation_ids = _evidence_observation_ids(observations)
+            observation_ids = _task_observation_ids(task, work, observations)
             findings = await uow.investigation_findings.list_for_investigation(investigation_id)
-            finding_version_ids = _latest_finding_version_ids(findings)
+            finding_version_ids = _task_finding_version_ids(task, work, observation_ids, findings)
             decisions = await uow.analyst_decisions.list_for_investigation(investigation_id)
-            decision_ids = _decision_ids(decisions)
+            decision_ids = _task_decision_ids(task, work, decisions)
             invocations = await uow.tool_invocations.list_for_investigation(investigation_id)
-            consultation_ids = await _consultation_invocation_ids(uow, invocations)
-        work = previous.handoff.work if previous is not None else HandoffWork()
-        work = _with_instruction_work(work, source)
+            consultation_ids = await _task_consultation_invocation_ids(
+                uow, invocations, task.id, work
+            )
         next_action = instruction or DEFAULT_NEXT_ACTION
         return previous, HandoffCreateRequest(
             task_id=task.id,
@@ -1380,45 +1387,127 @@ def _latest_handoff_files(
     return tuple(latest[path].revision_id for path in sorted(latest))
 
 
-def _evidence_observation_ids(
-    observations: Sequence[EvidenceObservation],
-) -> tuple[UUID, ...]:
-    evidence = [item for item in observations if not is_advisory_observation(item)]
-    return _bounded_ids(
-        [item.id for item in evidence],
-        limit=MAX_HANDOFF_OBSERVATIONS,
-        label="observations",
+def _canonical_uuid_ref(value: object) -> UUID | None:
+    """A task reference that names a canonical UUID, not a lookalike string."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = UUID(value)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return parsed if str(parsed) == value else None
+
+
+def _result_ref_ids(task: InvestigationTaskV1, kind: HandoffRefKind) -> tuple[str, ...]:
+    """``id`` values of the task's submitted results of one typed kind."""
+    return tuple(
+        value
+        for item in task.result_refs
+        if item.get("kind") == kind.value
+        for value in (item.get("id"),)
+        if isinstance(value, str)
     )
 
 
-def _latest_finding_version_ids(
+def _work_ref_ids(work: HandoffWork, kind: HandoffRefKind) -> tuple[str, ...]:
+    return tuple(ref.id for item in _work_items(work) for ref in item.refs if ref.kind is kind)
+
+
+def _task_observation_ids(
+    task: InvestigationTaskV1,
+    work: HandoffWork,
+    observations: Sequence[EvidenceObservation],
+) -> tuple[UUID, ...]:
+    """Cite the task's own evidence, never every observation of the inquiry.
+
+    A reference may be an observation id or the SHA-256 the plan quoted; both
+    resolve against the canonical rows of this investigation.  Advisory
+    observations are consultation material, never handoff evidence.
+    """
+    by_id = {item.id: item for item in observations}
+    by_sha256 = {item.sha256.casefold(): item for item in observations}
+    selected: list[UUID] = []
+    for raw in (*task.evidence_refs, *_result_ref_ids(task, HandoffRefKind.OBSERVATION)):
+        identifier = _canonical_uuid_ref(raw)
+        if identifier is not None:
+            observation = by_id.get(identifier)
+        else:
+            observation = by_sha256.get(raw.casefold())
+        if observation is not None and not is_advisory_observation(observation):
+            selected.append(observation.id)
+    for raw in _work_ref_ids(work, HandoffRefKind.OBSERVATION):
+        identifier = _canonical_uuid_ref(raw)
+        observation = by_id.get(identifier) if identifier is not None else None
+        if observation is not None and not is_advisory_observation(observation):
+            selected.append(observation.id)
+    return _bounded_ids(selected, limit=MAX_HANDOFF_OBSERVATIONS, label="observations")
+
+
+def _task_finding_version_ids(
+    task: InvestigationTaskV1,
+    work: HandoffWork,
+    observation_ids: Sequence[UUID],
     findings: Sequence[InvestigationFinding],
 ) -> tuple[UUID, ...]:
+    """Findings the task cites, carries, or supports with its own observations."""
     by_id = {finding.id: finding for finding in findings}
-    mapping = logical_finding_id_by_version(findings)
-    latest = {mapping.get(finding_id, finding_id) for finding_id in by_id}
-    selected = [by_id[item].id for item in latest if item in by_id]
+    latest = logical_finding_id_by_version(findings)
+    selected: list[UUID] = []
+    cited_findings = (
+        *_result_ref_ids(task, HandoffRefKind.FINDING),
+        *_work_ref_ids(work, HandoffRefKind.FINDING),
+    )
+    for raw in cited_findings:
+        identifier = _canonical_uuid_ref(raw)
+        if identifier is not None and identifier in by_id:
+            selected.append(latest.get(identifier, identifier))
+    cited = set(observation_ids)
+    for finding in findings:
+        if cited.intersection(finding.observation_refs):
+            selected.append(latest.get(finding.id, finding.id))
     return _bounded_ids(selected, limit=MAX_HANDOFF_FINDINGS, label="findings")
 
 
-def _decision_ids(decisions: Sequence[AnalystDecision]) -> tuple[UUID, ...]:
-    return _bounded_ids(
-        [decision.id for decision in decisions],
-        limit=MAX_HANDOFF_DECISIONS,
-        label="decisions",
-    )
-
-
-async def _consultation_invocation_ids(
-    uow: TransferUnitOfWork, invocations: Sequence[ToolInvocation]
+def _task_decision_ids(
+    task: InvestigationTaskV1,
+    work: HandoffWork,
+    decisions: Sequence[AnalystDecision],
 ) -> tuple[UUID, ...]:
+    """Decisions that target this task or that its carried work cites."""
+    by_id = {decision.id: decision for decision in decisions}
+    selected = [
+        decision.id
+        for decision in decisions
+        if decision.target_type is AnalystDecisionTargetType.TASK and decision.target_id == task.id
+    ]
+    for raw in _work_ref_ids(work, HandoffRefKind.DECISION):
+        identifier = _canonical_uuid_ref(raw)
+        if identifier is not None and identifier in by_id:
+            selected.append(identifier)
+    return _bounded_ids(selected, limit=MAX_HANDOFF_DECISIONS, label="decisions")
+
+
+async def _task_consultation_invocation_ids(
+    uow: TransferUnitOfWork,
+    invocations: Sequence[ToolInvocation],
+    task_id: UUID,
+    work: HandoffWork,
+) -> tuple[UUID, ...]:
+    """Bridge consultations requested for this task, plus cited ones."""
+    by_id = {invocation.id: invocation for invocation in invocations}
     selected: list[UUID] = []
     for invocation in invocations:
         if invocation.tool_name != ADVISOR_TOOL_NAME:
             continue
+        if invocation.task_id != task_id and invocation.context_task_id != task_id:
+            continue
         if await _consultation_output_sha256(uow, invocation) is None:
             continue
         selected.append(invocation.id)
+    for raw in _work_ref_ids(work, HandoffRefKind.CONSULTATION):
+        identifier = _canonical_uuid_ref(raw)
+        if identifier is not None and identifier in by_id:
+            selected.append(identifier)
     return _bounded_ids(selected, limit=MAX_HANDOFF_CONSULTATIONS, label="consultations")
 
 
