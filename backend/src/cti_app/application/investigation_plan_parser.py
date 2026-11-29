@@ -10,7 +10,10 @@ Only an answer that yields at least one identifiable lead can become a plan.
 Per ADR-0011 D2, ``unparsed`` stays advisory: :meth:`to_plan` returns ``None``
 so the caller records no canonical version.  ``parsed`` means every lead has
 the eleven mandatory fields; ``partially_parsed`` means at least one field of
-at least one lead is missing.  ``depends_on`` is optional by contract.
+at least one lead is missing.  ``depends_on`` is optional by contract and may
+be French or English prose ("Pistes 1 et 2"): only recognised lead references
+become dependencies, and a prose condition that names no lead is kept as a
+readable precondition instead of refusing the whole plan.
 
 Lead detection is deliberately conservative.  A declared marker ("Piste 2 — …",
 "Lead 3 — …") is trusted, while inferred title lines (Markdown headings, bold
@@ -1002,6 +1005,138 @@ def normalize_dependency_reference(token: str) -> str:
     return cleaned
 
 
+# Bridge writes ``depends_on`` as French or English prose, not identifiers:
+# "Piste 1", "Pistes 1 et 2", "Pistes 2, 3 et 7", "lead-2", "Lead 3",
+# "piste n°4", "Track/Lead 5".  The optional number sign and separators are
+# tolerated so one dependency value may name several leads.  ``(?!\w)`` keeps
+# "Piste 123" or a ``lead-<hash>`` task key from being truncated to a lead
+# number: it stays an explicit, so unresolvable, reference.
+_DEPENDENCY_LEAD_RE = re.compile(
+    r"(?i)\b(?:piste|lead|track|axe|étape|etape|step|tâche|tache)s?"
+    r"\s*(?:n[°ºo]\s*|#\s*|num[ée]ro\s*)?[-_:#]?\s*"
+    r"(?P<list>\d{1,2}(?!\w)(?:\s*(?:,|et|and|&|ou|or|/)\s*"
+    r"(?:n[°ºo]\s*)?\d{1,2}(?!\w))*)"
+)
+_BARE_LEAD_NUMBERS_RE = re.compile(
+    r"(?i)^\s*(?P<list>\d{1,2}(?!\w)(?:\s*(?:,|et|and|&|ou|or|/)\s*"
+    r"(?:n[°ºo]\s*)?\d{1,2}(?!\w))*)\s*\.?\s*$"
+)
+# A comma-split dependency list leaves fragments such as "3 et 7." that only
+# make sense as a continuation of the previous "Pistes 2" value.
+_LEAD_NUMBER_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?P<list>\d{1,2}(?!\w)(?:\s*(?:,|et|and|&|ou|or|/)\s*"
+    r"(?:n[°ºo]\s*)?\d{1,2}(?!\w))*)"
+)
+_DEPENDENCY_NUMBER_RE = re.compile(r"\d{1,2}")
+# A later plan version may name an existing plan task by its deterministic
+# ``task_key``; the parser cannot resolve it (it has no task repository) and
+# keeps it verbatim for the materialiser.
+_TASK_KEY_REFERENCE_RE = re.compile(r"(?i)^lead-[0-9a-f]{24}$")
+_NO_DEPENDENCY_RE = re.compile(
+    r"(?i)^(?:aucune?|none|sans|"
+    r"no\s+(?:dependency|dependencies|d[ée]pendance|d[ée]pendances))\b"
+)
+_LEADING_DEPENDENCY_CONNECTOR_RE = re.compile(
+    r"(?i)^\s*(?:(?:[,;:.]\s*)|(?:(?:et|and|ou|or)\b\s*))+"
+)
+_UNRESOLVED_DEPENDENCY_PREFIX = "Dépendance non résolue : "
+
+
+def dependency_reference_tokens(value: str) -> tuple[str, ...]:
+    """Lead references named inside one ``depends_on`` value.
+
+    Returns the normalized ``lead-N`` references in declaration order, an
+    empty tuple for an explicit "no dependency" statement and an empty tuple
+    for prose that names no lead at all (an environment or availability
+    condition).  Only prose that *does* name a lead becomes a dependency, so a
+    valid Bridge plan is never refused for describing a condition.
+    """
+    cleaned = _clean_ref_text(value)
+    if not cleaned or _NO_DEPENDENCY_RE.match(cleaned):
+        return ()
+    numbers = [
+        number
+        for match in _DEPENDENCY_LEAD_RE.finditer(cleaned)
+        for number in _DEPENDENCY_NUMBER_RE.findall(match.group("list"))
+    ]
+    if not numbers:
+        bare = _BARE_LEAD_NUMBERS_RE.match(cleaned)
+        if bare is not None:
+            numbers = _DEPENDENCY_NUMBER_RE.findall(bare.group("list"))
+    return tuple(dict.fromkeys(f"lead-{number}" for number in numbers))
+
+
+def _dependency_prose_residual(value: str) -> str:
+    """The part of one dependency value no lead reference accounted for."""
+    cleaned = _clean_ref_text(value)
+    if not cleaned or _NO_DEPENDENCY_RE.match(cleaned):
+        return ""
+    residual = _DEPENDENCY_LEAD_RE.sub(" ", cleaned)
+    if residual == cleaned and _BARE_LEAD_NUMBERS_RE.match(cleaned) is not None:
+        return ""
+    residual = _LEADING_DEPENDENCY_CONNECTOR_RE.sub("", residual)
+    residual = re.sub(r"\s+", " ", residual).strip(" ,;:" + _DASH_CHARS)
+    return residual if any(char.isalnum() for char in residual) else ""
+
+
+def _leading_lead_references(value: str) -> tuple[tuple[str, ...], str]:
+    """Reconstitute a comma-split list fragment ("3 et 7." after "Pistes 2")."""
+    cleaned = _clean_ref_text(value)
+    match = _LEAD_NUMBER_PREFIX_RE.match(cleaned)
+    if match is None:
+        return (), ""
+    numbers = _DEPENDENCY_NUMBER_RE.findall(match.group("list"))
+    references = tuple(dict.fromkeys(f"lead-{number}" for number in numbers))
+    residual = _LEADING_DEPENDENCY_CONNECTOR_RE.sub("", cleaned[match.end() :])
+    residual = re.sub(r"\s+", " ", residual).strip(" ,;:" + _DASH_CHARS)
+    return references, residual if any(char.isalnum() for char in residual) else ""
+
+
+def _dependency_target(
+    token: str,
+    by_lead_id: Mapping[str, _MutableLead],
+    by_title: Mapping[str, list[_MutableLead]],
+) -> _MutableLead | None:
+    target = by_lead_id.get(token.casefold())
+    if target is not None:
+        return target
+    candidates = by_title.get(_label_key(token), [])
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _append_dependency(
+    lead: _MutableLead,
+    token: str,
+    target: _MutableLead | None,
+    tokens: list[str],
+) -> bool:
+    """Append one reference; return ``True`` when a self-reference is dropped."""
+    if target is lead:
+        fallback = lead.title if lead.title and lead.title != lead.lead_id else None
+        if fallback is not None and fallback not in tokens:
+            tokens.append(fallback)
+            return False
+        return True
+    if target is not None:
+        value = target.lead_id or target.title
+        if value and value not in tokens:
+            tokens.append(value)
+        return False
+    if token not in tokens:
+        tokens.append(token)
+    return False
+
+
+def _record_unresolved_dependency_prose(lead: _MutableLead, residual: str) -> None:
+    """Preserve a dependency that names no lead as a readable precondition."""
+    if not residual:
+        return
+    entry = f"{_UNRESOLVED_DEPENDENCY_PREFIX}{residual}"
+    preconditions = lead.values.setdefault("preconditions", [])
+    if entry not in preconditions:
+        preconditions.append(entry)
+
+
 def _resolve_dependencies(
     leads: Sequence[_MutableLead],
 ) -> tuple[list[list[str]], bool]:
@@ -1017,26 +1152,32 @@ def _resolve_dependencies(
     dropped_self_dependency = False
     for lead in leads:
         tokens: list[str] = []
+        previous_value_named_leads = False
         for raw in lead.values.get("depends_on", ()):
+            references = dependency_reference_tokens(raw)
+            residual = _dependency_prose_residual(raw) if references else ""
+            if not references and previous_value_named_leads:
+                references, residual = _leading_lead_references(raw)
+            if references:
+                for reference in references:
+                    target = _dependency_target(reference, by_lead_id, by_title)
+                    if _append_dependency(lead, reference, target, tokens):
+                        dropped_self_dependency = True
+                _record_unresolved_dependency_prose(lead, residual)
+                previous_value_named_leads = True
+                continue
             token = normalize_dependency_reference(raw)
-            target = by_lead_id.get(token.casefold())
+            target = _dependency_target(token, by_lead_id, by_title)
+            previous_value_named_leads = target is not None
             if target is None:
-                candidates = by_title.get(_label_key(token), [])
-                target = candidates[0] if len(candidates) == 1 else None
-            if target is lead:
-                fallback = lead.title if lead.title and lead.title != lead.lead_id else None
-                if fallback is not None and fallback not in tokens:
-                    tokens.append(fallback)
-                else:
-                    dropped_self_dependency = True
+                if _TASK_KEY_REFERENCE_RE.match(token):
+                    if token not in tokens:
+                        tokens.append(token)
+                    continue
+                _record_unresolved_dependency_prose(lead, _dependency_prose_residual(raw))
                 continue
-            if target is not None:
-                value = target.lead_id or target.title
-                if value and value not in tokens:
-                    tokens.append(value)
-                continue
-            if raw not in tokens:
-                tokens.append(raw)
+            if _append_dependency(lead, token, target, tokens):
+                dropped_self_dependency = True
         resolved.append(tokens)
     return resolved, dropped_self_dependency
 
@@ -1055,7 +1196,7 @@ def _finalize(
     mutables: Sequence[_MutableLead],
 ) -> tuple[tuple[InvestigationLeadV1, ...], tuple[ParsedLeadStatusV1, ...], str | None]:
     structural_issue = False
-    prepared: list[tuple[_MutableLead, dict[str, Any]]] = []
+    prepared_leads: list[tuple[_MutableLead, str, str | None]] = []
     seen_lead_ids: set[str] = set()
     for mutable in mutables:
         title = _clean_text(mutable.title)
@@ -1071,6 +1212,19 @@ def _finalize(
         if not title:
             structural_issue = True
             continue
+        prepared_leads.append((mutable, title, lead_id))
+
+    # Resolution may append an unresolved prose dependency to ``preconditions``,
+    # so it must run before the field values are materialised.
+    dependencies, dropped_self = _resolve_dependencies(
+        [mutable for mutable, _title, _lead_id in prepared_leads]
+    )
+    structural_issue = structural_issue or dropped_self
+
+    leads: list[InvestigationLeadV1] = []
+    statuses: list[ParsedLeadStatusV1] = []
+    identities: set[tuple[Any, ...]] = set()
+    for (mutable, title, lead_id), depends_on in zip(prepared_leads, dependencies, strict=True):
         values: dict[str, Any] = {"title": title, "lead_id": lead_id}
         present: set[str] = {"title"}
         for field_name in LEAD_FIELDS:
@@ -1089,19 +1243,9 @@ def _finalize(
                 values[field_name] = joined
                 if joined:
                     present.add(field_name)
-        prepared.append((mutable, {**values, "_present": frozenset(present)}))
-
-    dependencies, dropped_self = _resolve_dependencies([item[0] for item in prepared])
-    structural_issue = structural_issue or dropped_self
-    leads: list[InvestigationLeadV1] = []
-    statuses: list[ParsedLeadStatusV1] = []
-    identities: set[tuple[Any, ...]] = set()
-    for (mutable, values), depends_on in zip(prepared, dependencies, strict=True):
-        del mutable
         values["depends_on"] = tuple(depends_on)
-        present_fields = frozenset(values["_present"])
         if depends_on:
-            present_fields = present_fields | {"depends_on"}
+            present.add("depends_on")
         try:
             lead = InvestigationLeadV1(
                 title=values["title"],
@@ -1126,7 +1270,7 @@ def _finalize(
             continue
         identities.add(lead.identity_key)
         leads.append(lead)
-        statuses.append(_lead_status(lead, present_fields))
+        statuses.append(_lead_status(lead, frozenset(present)))
 
     if structural_issue:
         reason = "some leads were deduplicated or could not be built"

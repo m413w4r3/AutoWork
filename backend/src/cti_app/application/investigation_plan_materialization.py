@@ -7,8 +7,13 @@ replaying an acceptance or accepting a later plan version never rewrites,
 cancels or duplicates an existing task: only genuinely new leads are inserted.
 
 Dependency references may name another lead of the same version (``lead_id``,
-title) or an existing ``task_key`` of the investigation.  Before any insert the
-service resolves every reference, refuses unresolved ones
+title) or an existing ``task_key`` of the investigation.  A version produced by
+the tolerant parser already carries plain ``lead-N`` references, but a version
+persisted before that normalisation, or a hand-built one, may still carry
+Bridge prose (``Pistes 1 et 2``); the same reference extraction is applied
+here.  Prose that names no lead at all (an environment or availability
+condition) is advisory and never refuses the plan.  Before any insert the
+service resolves every explicit reference, refuses unresolved ones
 (``plan_dependency_unresolved``) and runs a pure DAG check over the new and
 existing task graph (``plan_dependency_cycle``).  A task is ``ready`` only when
 all its dependencies are already ``completed``; otherwise it starts
@@ -19,6 +24,7 @@ the repository already owns (M2).
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +35,7 @@ from cti_app.application.investigation_persistence import (
     VersionConflictError,
 )
 from cti_app.application.investigation_plan_parser import (
+    dependency_reference_tokens,
     normalize_dependency_reference,
     plan_lead_identity_bytes,
 )
@@ -48,6 +55,7 @@ from cti_app.domain.investigation_task import (
 )
 
 TASK_KEY_PREFIX = "lead-"
+_TASK_KEY_REFERENCE_RE = re.compile(r"(?i)^lead-[0-9a-f]{24}$")
 _PLAN_ACCEPT_NAMESPACE = UUID("b6a1c2d3-4e5f-4a70-8b91-c2d3e4f50617")
 
 
@@ -147,15 +155,33 @@ def _resolve_dependencies(
         for raw in lead.depends_on:
             token = normalize_dependency_reference(raw)
             target = aliases.get(token.casefold())
-            if target is None:
-                raise PlanDependencyUnresolvedError(
-                    f"Dependency {raw!r} of lead {lead.title!r} is neither a lead "
-                    "of this version nor an existing task key"
-                )
-            if target == key:
-                raise PlanDependencyCycleError(f"Lead {lead.title!r} depends on itself")
-            if target not in targets:
-                targets.append(target)
+            if target is not None:
+                if target == key:
+                    raise PlanDependencyCycleError(f"Lead {lead.title!r} depends on itself")
+                if target not in targets:
+                    targets.append(target)
+                continue
+            references = dependency_reference_tokens(raw)
+            if not references:
+                if _TASK_KEY_REFERENCE_RE.match(token):
+                    raise PlanDependencyUnresolvedError(
+                        f"Dependency {raw!r} of lead {lead.title!r} names no existing task key"
+                    )
+                # A prose-only dependency (environment or availability
+                # condition) names no lead: keep it advisory, never refuse the
+                # whole plan.  The parser preserved it in ``preconditions``.
+                continue
+            for reference in references:
+                reference_target = aliases.get(reference.casefold())
+                if reference_target is None:
+                    raise PlanDependencyUnresolvedError(
+                        f"Dependency {raw!r} of lead {lead.title!r} is neither a lead "
+                        "of this version nor an existing task key"
+                    )
+                if reference_target == key:
+                    raise PlanDependencyCycleError(f"Lead {lead.title!r} depends on itself")
+                if reference_target not in targets:
+                    targets.append(reference_target)
         resolved[key] = tuple(targets)
     return resolved
 

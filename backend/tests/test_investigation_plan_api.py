@@ -32,6 +32,10 @@ from cti_app.application.investigation_persistence import (
     VersionConflictError,
 )
 from cti_app.application.investigation_plan_materialization import plan_task_key
+from cti_app.application.investigation_plan_parser import (
+    PlanTextParseStatus,
+    parse_investigation_plan_text,
+)
 from cti_app.application.investigation_plans import InvestigationPlanService
 from cti_app.application.operator_tool_invocation import (
     OperatorToolInvocationError,
@@ -84,6 +88,65 @@ Intérêt: élevé
 Critères de conclusion: deux gates réseau indépendants prouvés.
 Limites: pas d'exécution hors profil confiné.
 """
+
+# The nine-lead plan and the exact prose ``depends_on`` values of the live
+# Bridge answer whose acceptance was refused with ``plan_dependency_unresolved``.
+LIVE_PROSE_PLAN_TEXT = "\n".join(
+    (
+        "## Piste 1 — Statuer sur la priorité des travaux",
+        "",
+        "Dépend de: Aucune. Piste prioritaire. Le plan précédent n'étant pas "
+        "reproduit dans le dossier transmis, l'organisation des tâches est "
+        "reconstruite à partir des éléments disponibles.",
+        "",
+        "## Piste 2 — Tracer les artefacts déjà collectés",
+        "",
+        "Dépend de: Piste 1 pour la traçabilité, les analyses locales peuvent "
+        "néanmoins commencer en parallèle.",
+        "",
+        "## Piste 3 — Corréler les variantes du corpus",
+        "",
+        "Dépend de: Pistes 1 et 2.",
+        "",
+        "## Piste 4 — Cartographier l'infrastructure observée",
+        "",
+        "Dépend de: lead-2",
+        "",
+        "## Piste 5 — Qualifier les échantillons disponibles",
+        "",
+        "Dépend de: Pistes 2 et 4.",
+        "",
+        "## Piste 6 — Établir la chronologie de la compromission",
+        "",
+        "Dépend de: Pistes 1 et 2.",
+        "",
+        "## Piste 7 — Vérifier l'exfiltration présumée",
+        "",
+        "Dépend de: Pistes 2, lead-4, 5 et 6.",
+        "",
+        "## Piste 8 — Rechercher une continuité de campagne",
+        "",
+        "Dépend de: Pistes 2, 3 et 7.",
+        "",
+        "## Piste 9 — Analyser le PCAP disponible",
+        "",
+        "Dépend de: Piste 6 et disponibilité effective d'un PCAP existant. "
+        "Cette piste ne doit pas bloquer les investigations statiques ni le "
+        "développement des règles YARA.",
+    )
+)
+
+LIVE_PROSE_DEPENDENCIES = {
+    "lead-1": (),
+    "lead-2": ("lead-1",),
+    "lead-3": ("lead-1", "lead-2"),
+    "lead-4": ("lead-2",),
+    "lead-5": ("lead-2", "lead-4"),
+    "lead-6": ("lead-1", "lead-2"),
+    "lead-7": ("lead-2", "lead-4", "lead-5", "lead-6"),
+    "lead-8": ("lead-2", "lead-3", "lead-7"),
+    "lead-9": ("lead-6",),
+}
 
 
 class _PayloadStore:
@@ -718,6 +781,160 @@ def test_plan_dependency_cycle_rejected() -> None:
     assert refused.json()["detail"]["code"] == "plan_dependency_cycle"
     assert asyncio.run(store.tasks.list_for_investigation(INVESTIGATION_ID)) == ()
     assert asyncio.run(store.decisions.list_for_investigation(INVESTIGATION_ID)) == ()
+
+
+def test_plan_accept_materializes_prose_dependencies() -> None:
+    client, store, _factory = _client()
+    parsed = parse_investigation_plan_text(LIVE_PROSE_PLAN_TEXT)
+    assert parsed.parse_status is PlanTextParseStatus.PARTIALLY_PARSED
+    assert {lead.lead_id: lead.depends_on for lead in parsed.leads} == (LIVE_PROSE_DEPENDENCIES)
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    accepted = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-prose-deps"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert len(accepted.json()["tasks"]) == 9
+
+    tasks = {
+        lead.lead_id: asyncio.run(
+            store.tasks.get_by_task_key(INVESTIGATION_ID, plan_task_key(INVESTIGATION_ID, lead))
+        )
+        for lead in parsed.leads
+    }
+    assert all(task is not None for task in tasks.values())
+    for lead_id, dependency_ids in LIVE_PROSE_DEPENDENCIES.items():
+        task = tasks[lead_id]
+        assert task is not None
+        assert set(asyncio.run(store.tasks.list_dependencies(task.id))) == {
+            tasks[dependency_id].id for dependency_id in dependency_ids
+        }
+    assert tasks["lead-1"] is not None and tasks["lead-1"].status is TaskStatus.READY
+    assert all(
+        tasks[f"lead-{number}"] is not None
+        and tasks[f"lead-{number}"].status is TaskStatus.PROPOSED
+        for number in range(2, 10)
+    )
+
+
+def test_plan_accept_refuses_an_explicitly_unknown_lead_reference() -> None:
+    client, store, _factory = _client()
+    text = """## Piste 1 — Consolider le socle probatoire
+
+Dépend de: Aucune.
+
+## Piste 2 — Corréler les variantes du corpus
+
+Dépend de: Pistes 1 et 12.
+"""
+    parsed = parse_investigation_plan_text(text)
+    assert parsed.leads[1].depends_on == ("lead-1", "lead-12")
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    refused = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-unknown-ref"},
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"]["code"] == "plan_dependency_unresolved"
+    assert asyncio.run(store.tasks.list_for_investigation(INVESTIGATION_ID)) == ()
+    assert asyncio.run(store.decisions.list_for_investigation(INVESTIGATION_ID)) == ()
+
+
+def test_plan_accept_refuses_an_unknown_task_key_reference() -> None:
+    client, store, _factory = _client()
+    task_key = "lead-0123456789abcdef01234567"
+    text = f"## Piste 1 — Consolider le socle probatoire\n\nDépend de: {task_key}\n"
+    parsed = parse_investigation_plan_text(text)
+    assert parsed.leads[0].depends_on == (task_key,)
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    refused = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-unknown-task-key"},
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"]["code"] == "plan_dependency_unresolved"
+    assert asyncio.run(store.tasks.list_for_investigation(INVESTIGATION_ID)) == ()
+
+
+def test_plan_accept_refuses_a_prose_self_dependency() -> None:
+    client, store, _factory = _client()
+    text = "## Piste 1 — Consolider le socle probatoire\n\nDépend de: Pistes 1.\n"
+    parsed = parse_investigation_plan_text(text)
+    assert parsed.leads[0].depends_on == ("Consolider le socle probatoire",)
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    refused = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-prose-self-cycle"},
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"]["code"] == "plan_dependency_cycle"
+    assert asyncio.run(store.tasks.list_for_investigation(INVESTIGATION_ID)) == ()
+
+
+def test_plan_accept_refuses_a_prose_dependency_cycle() -> None:
+    client, store, _factory = _client()
+    text = """## Piste 1 — Consolider le socle probatoire
+
+Dépend de: Pistes 2.
+
+## Piste 2 — Corréler les variantes du corpus
+
+Dépend de: Piste 1.
+"""
+    parsed = parse_investigation_plan_text(text)
+    assert parsed.leads[0].depends_on == ("lead-2",)
+    assert parsed.leads[1].depends_on == ("lead-1",)
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    refused = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-prose-cycle"},
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"]["code"] == "plan_dependency_cycle"
+    assert asyncio.run(store.tasks.list_for_investigation(INVESTIGATION_ID)) == ()
+    assert asyncio.run(store.decisions.list_for_investigation(INVESTIGATION_ID)) == ()
+
+
+def test_plan_accept_accepts_a_prose_only_environment_condition() -> None:
+    client, store, _factory = _client()
+    text = (
+        "## Piste 1 — Consolider le socle probatoire\n\n"
+        "Dépend de: Analyse conditionnée à la disponibilité effective "
+        "d'un PCAP existant.\n"
+    )
+    parsed = parse_investigation_plan_text(text)
+    assert parsed.leads[0].depends_on == ()
+    assert any(
+        "disponibilité effective d'un PCAP" in precondition
+        for precondition in parsed.leads[0].preconditions
+    )
+    version_id = asyncio.run(_create_plan(store, version=1, leads=parsed.leads))
+
+    accepted = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/plans/{version_id}/accept",
+        json={"reason": "Plan accepté"},
+        headers={"Idempotency-Key": "accept-prose-condition"},
+    )
+
+    assert accepted.status_code == 200, accepted.text
+    task_key = plan_task_key(INVESTIGATION_ID, parsed.leads[0])
+    task = asyncio.run(store.tasks.get_by_task_key(INVESTIGATION_ID, task_key))
+    assert task is not None and task.status is TaskStatus.READY
+    assert asyncio.run(store.tasks.list_dependencies(task.id)) == ()
 
 
 def test_later_plan_version_never_rewrites_tasks() -> None:
