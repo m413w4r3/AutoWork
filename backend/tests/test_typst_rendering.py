@@ -2749,8 +2749,8 @@ def test_typst_note_render_projects_citations_and_suppresses_redundant_heading()
         object_type="binary",
         object_id="f" * 64,
     )
-    original_text = "Observation de l'analyste\nRapport analysé [E715]."
-    projected_text = "Observation de l'analyste\nRapport analysé [1]."
+    original_text = "[E715]\nNote de l'analyste\nRapport analysé [E715]."
+    projected_text = "[E715]\nNote de l'analyste\nRapport analysé [1]."
     citation_projection = NoteCitationProjectionV1(
         (
             NoteCitationAliasV1(
@@ -2819,9 +2819,10 @@ def test_typst_note_render_projects_citations_and_suppresses_redundant_heading()
         {
             "number": 1,
             "description": (
-                "analyse statique d'un échantillon · objet SHA-256 ffffffffffff "
-                "· 2026-11-22"
+                "analyse statique d'un échantillon · binary — "
+                "2026-11-22"
             ),
+            "sha256": "f" * 64,
             "reference_kind": "observation",
             "reference_id": str(evidence.id),
             "reference_id_short": str(evidence.id)[:8],

@@ -394,9 +394,25 @@ _REDUNDANT_ANALYST_NOTE_HEADINGS = frozenset(
 )
 
 
-def _strip_redundant_analyst_note_heading(text: str, displayed_heading: str) -> str:
+def _strip_redundant_analyst_note_heading(
+    text: str,
+    displayed_heading: str,
+    citation_aliases: Sequence[str] = (),
+) -> str:
     lines = text.splitlines()
+    if lines and citation_aliases:
+        alias_pattern = "|".join(
+            re.escape(alias)
+            for alias in sorted(citation_aliases, key=len, reverse=True)
+        )
+        lines[0] = re.sub(rf"^\s*\[(?:{alias_pattern})\]\s*", "", lines[0])
     first_line = _normalize_analyst_note_heading(lines[0]) if lines else ""
+    if not first_line and len(lines) > 1:
+        first_line = _normalize_analyst_note_heading(lines[1])
+        if first_line in _REDUNDANT_ANALYST_NOTE_HEADINGS or first_line == (
+            _normalize_analyst_note_heading(displayed_heading)
+        ):
+            return "\n".join(lines[2:]).lstrip("\r\n")
     if lines and (
         first_line in _REDUNDANT_ANALYST_NOTE_HEADINGS
         or first_line == _normalize_analyst_note_heading(displayed_heading)
@@ -439,10 +455,15 @@ def _note_citation_render_references(
                 if re.fullmatch(r"[0-9a-f]{64}", observation.object_id, re.IGNORECASE)
                 else observation.sha256
             )
+            object_details = [
+                value
+                for value in (observation.object_type,)
+                if value.strip()
+            ]
             description = (
-                f"{_opinion_observation_reader_label(observation)} · "
-                f"objet SHA-256 {object_hash[:12]} · "
-                f"{observation.observed_at.date().isoformat()}"
+                f"{_opinion_observation_reader_label(observation)}"
+                + (f" · {' — '.join(object_details)}" if object_details else "")
+                + f" · {observation.observed_at.date().isoformat()}"
             )
             reference_kind = "observation"
         else:
@@ -461,6 +482,11 @@ def _note_citation_render_references(
             {
                 "number": mapping.citation_number,
                 "description": description,
+                "sha256": (
+                    object_hash
+                    if mapping.reference_kind is NoteCitationReferenceKind.OBSERVATION
+                    else None
+                ),
                 "reference_kind": reference_kind,
                 "reference_id": str(mapping.reference_id),
                 "reference_id_short": str(mapping.reference_id)[:8],
@@ -3458,6 +3484,12 @@ def project_publication_to_typst_model(
             render_text = _strip_redundant_analyst_note_heading(
                 observation.text,
                 heading,
+                tuple(
+                    mapping.alias
+                    for mapping in observation.citation_projection.mappings
+                )
+                if observation.citation_projection is not None
+                else (),
             )
             opinion_cited_finding_ids.update(observation.finding_refs)
             note: dict[str, Any] = {
