@@ -472,8 +472,48 @@ export function ObservationReferencePicker({
       entries={entries}
       legend={"Observations disponibles (" + totalCount + ")"}
       itemName="observation"
-      selection={{ mode: "multiple", selectedIds, onChange }}
+      selection={{
+        mode: "multiple",
+        selectedIds: [...new Set(selectedIds)],
+        onChange: (next) => onChange([...new Set(next)]),
+      }}
       businessObservationLabels
     />
+  );
+}
+
+/**
+ * Render beside the Bridge submit action so the analyst can review and clear
+ * the exact observation selection before sending the request.
+ */
+export function ObservationSelectionSummary({
+  selectedIds,
+  onClear,
+}: {
+  selectedIds: string[];
+  onClear: (next: string[]) => void;
+}) {
+  const selectedCount = new Set(selectedIds).size;
+  const plural = selectedCount !== 1;
+
+  return (
+    <div
+      className="opinion-reference-picker__selection-summary"
+      role="group"
+      aria-label="Observations sélectionnées"
+    >
+      <p role="status">
+        {selectedCount} observation{plural ? "s" : ""} sélectionnée
+        {plural ? "s" : ""}
+      </p>
+      <button
+        type="button"
+        className="button button--secondary"
+        disabled={selectedCount === 0}
+        onClick={() => onClear([])}
+      >
+        Tout retirer
+      </button>
+    </div>
   );
 }

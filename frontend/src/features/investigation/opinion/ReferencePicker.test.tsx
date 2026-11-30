@@ -8,6 +8,7 @@ import type {
 } from "../../../api/investigation";
 import {
   FindingReferencePicker,
+  ObservationSelectionSummary,
   ObservationReferencePicker,
 } from "./ReferencePicker";
 
@@ -60,6 +61,60 @@ afterEach(() => {
 });
 
 describe("reference pickers", () => {
+  it("affiche une fois chaque observation cochée et expose un récapitulatif près de l’action Bridge", () => {
+    const onClear = vi.fn();
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <div>
+        <ObservationReferencePicker
+          observations={[makeObservation()]}
+          selectedIds={[FIRST_OBSERVATION_ID, FIRST_OBSERVATION_ID]}
+          onChange={onChange}
+        />
+        <div aria-label="Action Bridge">
+          <ObservationSelectionSummary
+            selectedIds={[FIRST_OBSERVATION_ID, FIRST_OBSERVATION_ID]}
+            onClear={onClear}
+          />
+          <button type="button">Demander à Bridge</button>
+        </div>
+      </div>,
+    );
+
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.getByRole("checkbox")).toBeChecked();
+    expect(
+      screen.getByText("1 observation sélectionnée"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Demander à Bridge" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(onChange).toHaveBeenCalledWith([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Tout retirer" }));
+    expect(onClear).toHaveBeenCalledWith([]);
+
+    rerender(
+      <div>
+        <ObservationReferencePicker
+          observations={[makeObservation()]}
+          selectedIds={[]}
+          onChange={vi.fn()}
+        />
+        <div aria-label="Action Bridge">
+          <ObservationSelectionSummary selectedIds={[]} onClear={onClear} />
+          <button type="button">Demander à Bridge</button>
+        </div>
+      </div>,
+    );
+    expect(screen.getByText("0 observations sélectionnées")).toBeVisible();
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Tout retirer" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Tout retirer" })).toBeDisabled();
+  });
+
   it("regroupe les observations par objet et affiche leur nature et leur provenance", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
