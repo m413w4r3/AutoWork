@@ -1,9 +1,13 @@
-"""M25-F7a oracles: the host supervisor renews the task lease while the CLI lives.
+"""M25-F7a/F17 oracles: the host supervisor renews the task lease while the CLI lives.
 
 The keepalive reuses the model's ``task.heartbeat`` path: the supervisor signs
 the same task command with the session secret and sends it through the existing
 broker relay. These oracles drive the loop with a simulated clock so no test
 sleeps for a real lease interval.
+
+F17 distinguishes a typed refusal (final) from a transport failure or unknown
+outcome (retried until the lease is presumed expired): a transient relay stall
+under a working operator must not end the renewals while the lease is alive.
 
 Normative source: ADR-0011 D3 (conditional heartbeat, 409 on expiry) and D7
 (session signature). Every test is offline and rootless.
@@ -19,8 +23,11 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from sidecars.workspace_agent.sessions import catalog, shim
-from sidecars.workspace_agent.sessions.keepalive import run_lease_keepalive
+from sidecars.workspace_agent.sessions import catalog, keepalive, relay, shim, supervisor
+from sidecars.workspace_agent.sessions.keepalive import (
+    HeartbeatOutcome,
+    run_lease_keepalive,
+)
 
 from tests.workspace_agent.sessions_support import (
     INVESTIGATION_ID,
@@ -51,14 +58,15 @@ def test_keepalive_renews_n_times_on_a_simulated_clock() -> None:
     stop = threading.Event()
     beats: list[int] = []
 
-    def heartbeat() -> bool:
+    def heartbeat() -> HeartbeatOutcome:
         beats.append(len(beats) + 1)
         if len(beats) == 3:
             stop.set()
-        return True
+        return HeartbeatOutcome.RENEWED
 
     reason = run_lease_keepalive(
         interval_seconds=60.0,
+        lease_seconds=180.0,
         heartbeat=heartbeat,
         stop=stop,
         wait=lambda _seconds: False,
@@ -72,12 +80,13 @@ def test_keepalive_does_not_send_when_the_renewal_is_refused() -> None:
     stop = threading.Event()
     beats: list[int] = []
 
-    def heartbeat() -> bool:
+    def heartbeat() -> HeartbeatOutcome:
         beats.append(len(beats) + 1)
-        return False
+        return HeartbeatOutcome.REFUSED
 
     reason = run_lease_keepalive(
         interval_seconds=60.0,
+        lease_seconds=180.0,
         heartbeat=heartbeat,
         stop=stop,
         wait=lambda _seconds: False,
@@ -87,19 +96,19 @@ def test_keepalive_does_not_send_when_the_renewal_is_refused() -> None:
     assert beats == [1], "a refused renewal must never loop or force a retry"
 
 
-def _record_beat(beats: list[int]) -> bool:
-    beats.append(len(beats) + 1)
-    return True
-
-
 def test_keepalive_never_beats_when_it_starts_stopped() -> None:
     stop = threading.Event()
     stop.set()
     beats: list[int] = []
 
+    def heartbeat() -> HeartbeatOutcome:
+        beats.append(len(beats) + 1)
+        return HeartbeatOutcome.RENEWED
+
     reason = run_lease_keepalive(
         interval_seconds=60.0,
-        heartbeat=lambda: _record_beat(beats),
+        lease_seconds=180.0,
+        heartbeat=heartbeat,
         stop=stop,
         wait=lambda _seconds: False,
     )
@@ -112,12 +121,17 @@ def test_keepalive_wait_controls_the_stop_point() -> None:
     stop = threading.Event()
     beats: list[int] = []
 
+    def heartbeat() -> HeartbeatOutcome:
+        beats.append(len(beats) + 1)
+        return HeartbeatOutcome.RENEWED
+
     def wait(_seconds: float) -> bool:
         return True
 
     reason = run_lease_keepalive(
         interval_seconds=1.0,
-        heartbeat=lambda: _record_beat(beats),
+        lease_seconds=180.0,
+        heartbeat=heartbeat,
         stop=stop,
         wait=wait,
     )
@@ -126,14 +140,258 @@ def test_keepalive_wait_controls_the_stop_point() -> None:
     assert beats == [1]
 
 
+# ---------------------------------------------------------------------------
+# F17: transport failures are retried inside the presumed lease window
+# ---------------------------------------------------------------------------
+
+
+def test_a_transient_transport_failure_is_retried_then_the_lease_renews() -> None:
+    stop = threading.Event()
+    clock = [100.0]
+    waits: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        clock[0] += seconds
+        return False
+
+    outcomes = [
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.RENEWED,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.RENEWED,
+    ]
+    seen: list[HeartbeatOutcome] = []
+
+    def heartbeat() -> HeartbeatOutcome:
+        outcome = outcomes.pop(0)
+        seen.append(outcome)
+        if not outcomes:
+            stop.set()
+        return outcome
+
+    reason = run_lease_keepalive(
+        interval_seconds=60.0,
+        lease_seconds=180.0,
+        heartbeat=heartbeat,
+        stop=stop,
+        retry_seconds=5.0,
+        wait=wait,
+        clock=lambda: clock[0],
+    )
+
+    assert reason == "stopped"
+    assert seen == [
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.RENEWED,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.RENEWED,
+    ], "transport failures must not end the loop while the lease is alive"
+    assert waits[:4] == [5.0, 5.0, 60.0, 5.0], "a failure retries after the short interval"
+
+
+def test_persistent_transport_failures_stop_once_the_lease_is_presumed_expired() -> None:
+    stop = threading.Event()
+    clock = [0.0]
+    beats_at: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        clock[0] += seconds
+        return False
+
+    def heartbeat() -> HeartbeatOutcome:
+        beats_at.append(clock[0])
+        return HeartbeatOutcome.TRANSIENT
+
+    reason = run_lease_keepalive(
+        interval_seconds=60.0,
+        lease_seconds=12.0,
+        heartbeat=heartbeat,
+        stop=stop,
+        retry_seconds=5.0,
+        wait=wait,
+        clock=lambda: clock[0],
+    )
+
+    assert reason == "refused"
+    assert beats_at == [0.0, 5.0, 10.0], (
+        "the loop must retry while the lease may be alive but never past its presumed expiry"
+    )
+
+
+def test_a_renewal_resets_the_presumed_expiry_window() -> None:
+    stop = threading.Event()
+    clock = [0.0]
+    outcomes = [
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.RENEWED,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+        HeartbeatOutcome.TRANSIENT,
+    ]
+    seen: list[HeartbeatOutcome] = []
+
+    def wait(seconds: float) -> bool:
+        clock[0] += seconds
+        return clock[0] >= 40.0
+
+    def heartbeat() -> HeartbeatOutcome:
+        outcome = outcomes.pop(0)
+        seen.append(outcome)
+        return outcome
+
+    reason = run_lease_keepalive(
+        interval_seconds=10.0,
+        lease_seconds=30.0,
+        heartbeat=heartbeat,
+        stop=stop,
+        retry_seconds=5.0,
+        wait=wait,
+        clock=lambda: clock[0],
+    )
+
+    # The renewal at t=10 restarts the 30 s window, so failures at t=15..30 are
+    # still retried; without the reset the loop would have refused at t=30.
+    assert reason == "stopped"
+    assert len(seen) == 7
+    assert seen[2] is HeartbeatOutcome.RENEWED
+
+
+def test_a_typed_refusal_after_transient_failures_ends_the_loop_immediately() -> None:
+    stop = threading.Event()
+    clock = [0.0]
+    seen: list[HeartbeatOutcome] = []
+    outcomes = [HeartbeatOutcome.TRANSIENT, HeartbeatOutcome.REFUSED]
+
+    def wait(seconds: float) -> bool:
+        clock[0] += seconds
+        return False
+
+    def heartbeat() -> HeartbeatOutcome:
+        outcome = outcomes.pop(0)
+        seen.append(outcome)
+        return outcome
+
+    reason = run_lease_keepalive(
+        interval_seconds=60.0,
+        lease_seconds=180.0,
+        heartbeat=heartbeat,
+        stop=stop,
+        retry_seconds=5.0,
+        wait=wait,
+        clock=lambda: clock[0],
+    )
+
+    assert reason == "refused"
+    assert seen == [HeartbeatOutcome.TRANSIENT, HeartbeatOutcome.REFUSED]
+    assert outcomes == [], "a typed refusal must never be retried"
+
+
+def test_a_stop_during_the_retry_pause_ends_the_loop_promptly() -> None:
+    stop = threading.Event()
+    clock = [0.0]
+    beats: list[HeartbeatOutcome] = []
+
+    def wait(seconds: float) -> bool:
+        clock[0] += seconds
+        return True
+
+    def heartbeat() -> HeartbeatOutcome:
+        beats.append(HeartbeatOutcome.TRANSIENT)
+        return HeartbeatOutcome.TRANSIENT
+
+    reason = run_lease_keepalive(
+        interval_seconds=60.0,
+        lease_seconds=180.0,
+        heartbeat=heartbeat,
+        stop=stop,
+        retry_seconds=5.0,
+        wait=wait,
+        clock=lambda: clock[0],
+    )
+
+    assert reason == "stopped"
+    assert beats == [HeartbeatOutcome.TRANSIENT], "a close must wake the retry pause"
+
+
 @pytest.mark.parametrize("interval", [0.0, -1.0])
 def test_keepalive_refuses_a_non_positive_interval(interval: float) -> None:
     with pytest.raises(ValueError):
         run_lease_keepalive(
             interval_seconds=interval,
-            heartbeat=lambda: True,
+            lease_seconds=180.0,
+            heartbeat=lambda: HeartbeatOutcome.RENEWED,
             stop=threading.Event(),
         )
+
+
+@pytest.mark.parametrize(
+    ("lease_seconds", "retry_seconds"),
+    [(0.0, None), (-1.0, None), (180.0, 0.0), (180.0, -1.0)],
+)
+def test_keepalive_refuses_non_positive_durations(
+    lease_seconds: float, retry_seconds: float | None
+) -> None:
+    with pytest.raises(ValueError):
+        run_lease_keepalive(
+            interval_seconds=60.0,
+            lease_seconds=lease_seconds,
+            heartbeat=lambda: HeartbeatOutcome.RENEWED,
+            stop=threading.Event(),
+            retry_seconds=retry_seconds,
+        )
+
+
+# ---------------------------------------------------------------------------
+# F17: refusal classification (relay transport envelope vs typed refusal)
+# ---------------------------------------------------------------------------
+
+
+def _relay_envelope(code: str) -> bytes:
+    return json.dumps(
+        {
+            "schema": relay.RELAY_ERROR_SCHEMA,
+            "error": code,
+            "message": "refused",
+            "retryable": False,
+            "details": {},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (504, _relay_envelope("relay_timeout")),
+        (503, _relay_envelope("relay_backend_unreachable")),
+        (504, _relay_envelope("relay_backend_outcome_unknown")),
+        (500, b"internal error"),
+        (502, b""),
+    ],
+)
+def test_transport_style_refusals_are_retried(status: int, body: bytes) -> None:
+    assert supervisor._heartbeat_refusal_is_transient(status, body) is True
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (409, _relay_envelope("relay_session_inactive")),
+        (403, _relay_envelope("relay_binding_mismatch")),
+        (403, _relay_envelope("relay_operation_not_allowed")),
+        (502, _relay_envelope("relay_response_too_large")),
+        (409, json.dumps({"detail": {"code": "lease_expired"}}).encode("utf-8")),
+        (409, json.dumps({"detail": {"code": "stale_lease_fence"}}).encode("utf-8")),
+        (422, b"{}"),
+    ],
+)
+def test_typed_refusals_are_final(status: int, body: bytes) -> None:
+    assert supervisor._heartbeat_refusal_is_transient(status, body) is False
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +414,11 @@ class _LeaseBackendHandler(BaseHTTPRequestHandler):
                     "body": body,
                 }
             )
+            # F17: a scripted delay makes the client (shim/keepalive) time out
+            # and observe an unknown outcome while the backend is slow.
+            delay = backend.next_delays.pop(0) if backend.next_delays else 0.0
+        if delay > 0:
+            time.sleep(delay)
         with backend.lock:
             status = backend.status
             response = backend.body
@@ -176,6 +439,7 @@ class _LeaseBackend(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _LeaseBackendHandler)
         self.requests: list[dict[str, object]] = []
+        self.next_delays: list[float] = []
         self.status = 200
         self.body = json.dumps(
             {
@@ -333,6 +597,44 @@ def test_keepalive_stops_after_the_backend_refuses_the_renewal(
             f"/v1/sessions/{SESSION_ID}/interrupt",
             {"reason": "test cleanup"},
             "m25-f7a-interrupt-0001",
+        )
+        assert stopped.status_code == 200, stopped.text
+        wait_for_state(client, running, "stopped", "lost", "failed")
+
+
+def test_a_transient_relay_timeout_does_not_end_the_renewals(
+    session_base: Path, lease_backend: _LeaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F17 regression (Codex session f09b8c3a).
+
+    The single-threaded relay was serving a minute-long ``sample.analyze`` call,
+    the heartbeat exceeded its 15 s timeout (``RelayOutcomeUnknown``) and the
+    old loop stopped renewing for good under a live operator.  A transport
+    timeout must be retried: an unknown outcome proves nothing about the lease.
+    """
+    monkeypatch.setenv("AUTOWORK_SESSIONS_LEASE_KEEPALIVE_SECONDS", "0.2")
+    monkeypatch.setattr(supervisor, "LEASE_KEEPALIVE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(keepalive, "KEEPALIVE_RETRY_SECONDS", 0.2)
+    lease_backend.next_delays = [0.6]  # the first heartbeat outlives the client timeout
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        assert _prepare(client, running, workspace_id).status_code == 200
+        write_fake_script(running, hang_script())
+        assert _start(client, running).status_code == 200
+        assert _bind(client, running).status_code == 200
+
+        # The timed-out heartbeat was retried and later renewals continue: the
+        # delayed answer alone would leave the count at one.
+        wait_until(lambda: lease_backend.count() >= 3, timeout=10.0)
+        session = get_session(client, running, f"/v1/sessions/{SESSION_ID}").json()
+        assert session["state"] == "running", "a transport failure must not kill the run"
+
+        stopped = post_session(
+            client,
+            running,
+            f"/v1/sessions/{SESSION_ID}/interrupt",
+            {"reason": "test cleanup"},
+            "m25-f17-interrupt-0001",
         )
         assert stopped.status_code == 200, stopped.text
         wait_for_state(client, running, "stopped", "lost", "failed")

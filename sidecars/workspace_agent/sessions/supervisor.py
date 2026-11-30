@@ -923,6 +923,9 @@ class LeaseBinding:
     lease_fence: int
     task_status_version: int
     interval_seconds: float
+    # Bounds the transport-failure retries of the renewal loop: past this, the
+    # lease is presumed expired and a renewal refusal is definitive.
+    lease_seconds: float
 
 
 @dataclass(frozen=True)
@@ -2104,6 +2107,7 @@ class SessionSupervisor:
                 lease_fence=request.lease_fence,
                 task_status_version=request.task_status_version,
                 interval_seconds=self._keepalive_interval(request.lease_seconds),
+                lease_seconds=float(request.lease_seconds),
             )
             handle.lease = binding
             record.lease_fence = request.lease_fence
@@ -2159,6 +2163,7 @@ class SessionSupervisor:
             return
         reason = keepalive.run_lease_keepalive(
             interval_seconds=binding.interval_seconds,
+            lease_seconds=binding.lease_seconds,
             heartbeat=lambda: self._send_lease_heartbeat(handle),
             stop=stop,
             log=LOGGER,
@@ -2169,13 +2174,22 @@ class SessionSupervisor:
             reason,
         )
 
-    def _send_lease_heartbeat(self, handle: _Session) -> bool:
+    def _send_lease_heartbeat(self, handle: _Session) -> keepalive.HeartbeatOutcome:
         """Send one signed ``task.heartbeat`` through the existing relay.
 
         The request is byte-for-byte the shim's shape: same task-command path,
         same D7 signature, same body fields.  Only a provable 2xx answer with
-        the current task facts counts as a renewal; every other outcome stops
-        the loop (a late heartbeat cannot resurrect an expired lease).
+        the current task facts counts as a renewal; a typed refusal ends the
+        loop.  A transport failure or unknown outcome (a relay timeout, a
+        connection loss, an unreadable answer) proves nothing and is reported
+        as transient so the loop retries it within the lease window: the retry
+        is a fresh conditional heartbeat, which the backend refuses once the
+        database clock says the lease expired.
+
+        The beat is not deferred while another relay call is in flight:
+        coupling renewal to observed relay activity could starve it behind one
+        stuck connection, while a long upstream call already surfaces as this
+        transient timeout, which the loop now retries.
         """
         with handle.lock:
             record = handle.record
@@ -2193,7 +2207,7 @@ class SessionSupervisor:
                 # renew a lease for a process that is already gone.
                 or not process.process_alive(managed.pid, managed.start_ticks)
             ):
-                return False
+                return keepalive.HeartbeatOutcome.REFUSED
             body = catalog.canonical_json_bytes(
                 {
                     "command": "heartbeat",
@@ -2234,13 +2248,13 @@ class SessionSupervisor:
                 body=body,
                 timeout=LEASE_KEEPALIVE_TIMEOUT_SECONDS,
             )
-        except Exception as exc:  # boundary: the relay is local; never retry
+        except Exception as exc:  # boundary: a transport failure proves nothing
             LOGGER.warning(
                 "session lease keepalive transport failed session_id=%s error=%s",
                 session_id,
                 type(exc).__name__,
             )
-            return False
+            return keepalive.HeartbeatOutcome.TRANSIENT
         if not 200 <= response.status < 300:
             LOGGER.info(
                 "session lease keepalive refused session_id=%s status=%d code=%s",
@@ -2248,11 +2262,15 @@ class SessionSupervisor:
                 response.status,
                 _response_error_code(response.body),
             )
-            return False
+            if _heartbeat_refusal_is_transient(response.status, response.body):
+                return keepalive.HeartbeatOutcome.TRANSIENT
+            return keepalive.HeartbeatOutcome.REFUSED
         task = _heartbeat_task(response.body)
         if task is None:
+            # The backend answered 2xx but the outcome cannot be read: treat it
+            # like an unknown transport result, not a proven renewal.
             LOGGER.warning("session lease keepalive response unreadable session_id=%s", session_id)
-            return False
+            return keepalive.HeartbeatOutcome.TRANSIENT
         status, status_version, lease_fence = task
         with handle.lock:
             current = handle.lease
@@ -2264,8 +2282,11 @@ class SessionSupervisor:
                     lease_fence=lease_fence,
                     task_status_version=status_version,
                     interval_seconds=current.interval_seconds,
+                    lease_seconds=current.lease_seconds,
                 )
-        return status in LEASE_RENEWABLE_TASK_STATUSES
+        if status in LEASE_RENEWABLE_TASK_STATUSES:
+            return keepalive.HeartbeatOutcome.RENEWED
+        return keepalive.HeartbeatOutcome.REFUSED
 
     # -- restart reconciliation (§5 exact) ---------------------------------
 
@@ -4525,6 +4546,45 @@ def _lease_keepalive_key(session_id: str, binding: LeaseBinding) -> str:
         f"{binding.task_status_version}\0{time.time_ns()}"
     ).encode()
     return "m25h-" + hashlib.sha256(material).hexdigest()[:48]
+
+
+# A relay envelope with one of these codes means the request may or may not
+# have reached the backend: a transport-style failure the keepalive may retry
+# (a fresh conditional heartbeat is safe; it never resurrects an expired
+# lease).  Every other relay rejection is a local, definitive refusal.
+_HEARTBEAT_TRANSIENT_RELAY_CODES = frozenset(
+    {
+        relay.RelayErrorCode.BACKEND_UNREACHABLE,
+        relay.RelayErrorCode.BACKEND_OUTCOME_UNKNOWN,
+        relay.RelayErrorCode.TIMEOUT,
+    }
+)
+
+
+def _heartbeat_refusal_is_transient(status: int, body: bytes) -> bool:
+    """Whether a non-2xx heartbeat answer is a retryable transport condition.
+
+    Only the relay's own transport envelopes (``relay_backend_unreachable``,
+    ``relay_backend_outcome_unknown``, ``relay_timeout``) and a bare non-relay
+    5xx answer are transient.  A typed backend refusal (409 expired
+    lease/fence/status version, closed session) and every other relay rejection
+    (inactive session, forbidden operation, binding mismatch, oversized request
+    or response) are final: retrying cannot change them.
+    """
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return status >= 500
+    if not isinstance(payload, dict) or payload.get("schema") != relay.RELAY_ERROR_SCHEMA:
+        return status >= 500
+    error = payload.get("error")
+    if not isinstance(error, str):
+        return status >= 500
+    try:
+        code = relay.RelayErrorCode(error)
+    except ValueError:
+        return status >= 500
+    return code in _HEARTBEAT_TRANSIENT_RELAY_CODES
 
 
 def _response_error_code(body: bytes) -> str:
