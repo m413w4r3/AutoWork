@@ -1118,12 +1118,18 @@
     ]
     #if citation-references.len() > 0 [
       #v(3pt)
-      #text(size: 7pt, weight: "bold")[Références de la Note]
+      #text(size: 9pt, weight: "bold")[Références de la Note]
       #v(1pt)
-      #set par(justify: false, leading: 1.05em, spacing: 2pt)
+      #set par(justify: false, leading: 1.15em, spacing: 3pt)
       #for reference in citation-references [
-        #text(size: 7pt)[
-          #reference.number → #reference.description · #reference.reference_kind #reference.reference_id_short
+        #block(width: 100%)[
+          #text(size: 9pt)[#reference.number → #reference.description]
+          #if reference.at("sha256", default: none) != none [
+            #linebreak()
+            #text(font: code-font-families, size: 8pt, hyphenate: false)[
+              SHA-256 #reference.sha256
+            ]
+          ]
         ]
         #linebreak()
       ]
