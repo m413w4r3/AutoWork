@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   approveBootstrapEnvelope,
   bootstrapKeys,
+  getBootstrapActivity,
   getBootstrapInventory,
   getBootstrapPlan,
   getBootstrapSnapshot,
@@ -42,6 +43,11 @@ describe("bootstrap reads", () => {
     await getBootstrapSnapshot(investigationId);
     expect(lastRequest(recorder).url).toBe(
       "/api/investigations/inv-9/bootstrap/snapshot",
+    );
+
+    await getBootstrapActivity(investigationId);
+    expect(lastRequest(recorder).url).toBe(
+      "/api/investigations/inv-9/bootstrap/activity",
     );
 
     await getBootstrapSnapshotExport(investigationId);

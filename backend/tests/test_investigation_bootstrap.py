@@ -13,7 +13,7 @@ import io
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -48,6 +48,7 @@ from cti_app.application.investigation_bootstrap import (
     BootstrapSynthesisPinError,
     BootstrapVtCapabilities,
     InvestigationBootstrapService,
+    bootstrap_operation_purpose,
     bootstrap_tool_operation_key,
 )
 from cti_app.application.investigation_contracts import (
@@ -1567,6 +1568,10 @@ async def test_bootstrap_routes_refuse_operator_client_and_serve_human() -> None
             headers={"Idempotency-Key": "api-run"},
         )
         assert refused_run.status_code == 403
+        refused_activity = await client.get(
+            f"/api/investigations/{harness.investigation.id}/bootstrap/activity"
+        )
+        assert refused_activity.status_code == 403
 
     app.state.identity_provider = LocalIdentityProvider("dev-analyst")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1578,6 +1583,12 @@ async def test_bootstrap_routes_refuse_operator_client_and_serve_human() -> None
         plan = await client.get(f"/api/investigations/{harness.investigation.id}/bootstrap/plan")
         assert plan.status_code == 200
         assert plan.json()["state"] == BootstrapPlanState.AWAITING_G2.value
+        activity = await client.get(
+            f"/api/investigations/{harness.investigation.id}/bootstrap/activity"
+        )
+        assert activity.status_code == 200
+        assert activity.json()["batch_state"] == "not_started"
+        assert activity.json()["plan_state"] == BootstrapPlanState.AWAITING_G2.value
         run = await client.post(
             f"/api/investigations/{harness.investigation.id}/bootstrap/run",
             headers={"Idempotency-Key": "api-run"},
@@ -2241,3 +2252,169 @@ async def test_b22_no_prior_invocation_uses_the_base_operation_key() -> None:
     operation = _snapshot_operations(snapshot)["vt.file_report"]
     assert operation.operation_key == base_key
     assert operation.status is ToolInvocationStatus.SUCCEEDED
+
+
+# ---------------------------------------------------------------------------
+# M25-F23: activity/compte rendu of an interrupted or finished lot
+# ---------------------------------------------------------------------------
+
+
+def _journal_activity_invocation(
+    harness: _Harness,
+    planned: Any,
+    status: ToolInvocationStatus,
+    *,
+    updated_at: datetime,
+) -> ToolInvocation:
+    return ToolInvocation(
+        investigation_id=harness.investigation.id,
+        operation_key=planned.operation_key,
+        tool_name=planned.tool_name,
+        schema_version=planned.schema_version,
+        normalized_parameters=planned.arguments,
+        purpose=bootstrap_operation_purpose(planned.tool_name, planned.ioc_id),
+        status=status,
+        updated_at=updated_at,
+    )
+
+
+async def _covered_operations(harness: _Harness) -> tuple[Any, list[Any]]:
+    plan = await harness.bootstrap.plan(harness.investigation.id)
+    covered = [
+        operation
+        for operation in plan.operations
+        if operation.status is ToolInvocationStatus.PENDING
+        and operation.reason is BootstrapReason.PENDING
+    ]
+    return plan, covered
+
+
+@pytest.mark.asyncio
+async def test_f23_activity_reports_an_interrupted_lot_without_snapshot() -> None:
+    harness = _harness(
+        specs=(_IocSpec("sha256", _DEFAULT_SEED), _IocSpec("ipv4", _IP)),
+        capabilities=BootstrapVtCapabilities(file_report=True, relationships=True),
+    )
+    plan, covered = await _covered_operations(harness)
+    assert len(covered) == 10
+    sample_ops = [item for item in covered if item.tool_name != "vt.object_report"]
+    file_report = next(item for item in sample_ops if item.tool_name == "vt.file_report")
+    sample_relations = [item for item in sample_ops if item.tool_name == "vt.relationships"]
+    ip_object = next(item for item in covered if item.tool_name == "vt.object_report")
+    ip_relations = [
+        item
+        for item in covered
+        if item.tool_name == "vt.relationships" and item.ioc_id == ip_object.ioc_id
+    ]
+    rows = (
+        (file_report, ToolInvocationStatus.SUCCEEDED),
+        (sample_relations[0], ToolInvocationStatus.PARTIAL),
+        (sample_relations[1], ToolInvocationStatus.EMPTY),
+        (ip_object, ToolInvocationStatus.FAILED),
+        (ip_relations[0], ToolInvocationStatus.NEEDS_REVIEW),
+    )
+    for index, (planned, status) in enumerate(rows):
+        await harness.db.invocations.add_if_absent(
+            _journal_activity_invocation(
+                harness,
+                planned,
+                status,
+                updated_at=_FIXED_NOW + timedelta(minutes=index),
+            )
+        )
+
+    activity = await harness.bootstrap.activity(harness.investigation.id)
+
+    assert activity.plan_state is BootstrapPlanState.READY
+    assert activity.batch_state == "interrupted"
+    assert activity.operations_planned == plan.limits.operations_planned == 10
+    assert activity.operations_covered == 10
+    assert activity.operations_recorded == 5
+    assert activity.operations_remaining == 5
+    assert activity.operations.succeeded == 1
+    assert activity.operations.partial == 1
+    assert activity.operations.empty == 1
+    assert activity.operations.failed == 1
+    assert activity.operations.needs_review == 1
+    assert activity.operations.pending == 5
+    assert activity.iocs_planned == 2
+    assert activity.iocs.partial == 1
+    assert activity.iocs.needs_review == 1
+    assert activity.iocs.pending == 0
+    assert activity.last_activity_at == _FIXED_NOW + timedelta(minutes=4)
+    assert activity.latest_snapshot_at is None
+    assert activity.latest_snapshot_stopped_reason is None
+    assert [item.status for item in activity.attention] == [
+        ToolInvocationStatus.NEEDS_REVIEW,
+        ToolInvocationStatus.FAILED,
+        ToolInvocationStatus.PARTIAL,
+    ]
+    assert all(item.ioc_id for item in activity.attention)
+
+
+@pytest.mark.asyncio
+async def test_f23_activity_reports_a_completed_lot_as_completed() -> None:
+    harness = _harness()
+    snapshot = await harness.run(idempotency_key="activity-completed")
+
+    activity = await harness.bootstrap.activity(harness.investigation.id)
+
+    assert activity.batch_state == "completed"
+    assert activity.plan_state is BootstrapPlanState.READY
+    assert activity.latest_snapshot_at == snapshot.generated_at
+    assert activity.operations_covered > 0
+    assert activity.operations_recorded == activity.operations_covered
+    assert activity.operations_remaining == 0
+    assert activity.operations.pending == 0
+    assert activity.operations.attempted == activity.operations_recorded
+    assert activity.iocs_planned == 1
+    assert activity.iocs.pending == 0
+    assert activity.last_activity_at is not None
+
+
+@pytest.mark.asyncio
+async def test_f23_activity_reports_a_quota_stop_with_remaining_operations() -> None:
+    harness = _harness()
+    harness.vt.errors["file_report"] = VirusTotalQuotaExceededError("quota reached")
+    await harness.run(idempotency_key="activity-quota")
+
+    activity = await harness.bootstrap.activity(harness.investigation.id)
+
+    assert activity.batch_state == "completed"
+    assert activity.latest_snapshot_stopped_reason is BootstrapReason.QUOTA
+    assert activity.operations_recorded == 1
+    assert activity.operations_remaining == activity.operations_covered - 1
+    assert activity.operations_remaining > 0
+    assert activity.operations.pending == activity.operations_remaining
+
+
+@pytest.mark.asyncio
+async def test_f23_activity_ignores_superseded_pre_send_generations() -> None:
+    harness = _harness()
+    file_report = await _planned_file_report(harness)
+    base_key = file_report.operation_key
+    # The superseded generation carries the real bootstrap purpose; a resume
+    # retried it as a new key and the completed snapshot only records the
+    # effective generation.  The first attempt must not make the lot look
+    # interrupted.
+    await harness.db.invocations.add_if_absent(
+        ToolInvocation(
+            investigation_id=harness.investigation.id,
+            operation_key=base_key,
+            tool_name=file_report.tool_name,
+            schema_version=file_report.schema_version,
+            normalized_parameters=file_report.arguments,
+            purpose=bootstrap_operation_purpose(file_report.tool_name, file_report.ioc_id),
+            status=ToolInvocationStatus.POLICY_DENIED,
+        )
+    )
+    snapshot = await harness.run(idempotency_key="activity-superseded")
+    assert (
+        file_report.operation_key != _snapshot_operations(snapshot)["vt.file_report"].operation_key
+    )
+
+    activity = await harness.bootstrap.activity(harness.investigation.id)
+
+    assert activity.batch_state == "completed"
+    assert activity.operations_remaining == 0
+    assert activity.operations.policy_denied == 0

@@ -268,6 +268,60 @@ export interface BootstrapSnapshotV1 {
   limitations: string[];
 }
 
+export type BootstrapBatchState =
+  "not_started" | "running_or_interrupted" | "interrupted" | "completed";
+
+/** Operation or IOC counts by canonical tool-invocation status. */
+export interface BootstrapActivityCountsV1 {
+  succeeded: number;
+  partial: number;
+  failed: number;
+  empty: number;
+  needs_review: number;
+  unavailable: number;
+  policy_denied: number;
+  running: number;
+  pending: number;
+}
+
+/** One journaled operation that needs the operator's attention. */
+export interface BootstrapActivityOperationV1 {
+  operation_key: string;
+  ioc_id: string | null;
+  tool_name: string;
+  status: ToolInvocationStatus;
+  invocation_id: Uuid;
+  updated_at: IsoTimestamp;
+}
+
+/**
+ * Read-only compte rendu of the journaled bootstrap activity
+ * (`api/investigation_bootstrap.py`, `GET …/bootstrap/activity`).
+ *
+ * Derived from persisted tool invocations and the latest snapshot: an
+ * interrupted lot is reported operation by operation even when its snapshot
+ * was never written.
+ */
+export interface BootstrapActivityV1 {
+  schema_version: "vt-bootstrap-activity.v1";
+  generated_at: IsoTimestamp;
+  investigation_id: Uuid;
+  plan_state: BootstrapPlanState;
+  batch_state: BootstrapBatchState;
+  operations_planned: number;
+  operations_covered: number;
+  operations_recorded: number;
+  operations_remaining: number;
+  operations: BootstrapActivityCountsV1;
+  iocs_planned: number;
+  iocs: BootstrapActivityCountsV1;
+  last_activity_at: IsoTimestamp | null;
+  latest_snapshot_at: IsoTimestamp | null;
+  latest_snapshot_stopped_reason: BootstrapReason | null;
+  attention: BootstrapActivityOperationV1[];
+  limitations: string[];
+}
+
 export interface BootstrapExportFileV1 {
   path: string;
   size_bytes: number;
@@ -420,6 +474,8 @@ export const bootstrapKeys = {
     [...bootstrapKeys.all(investigationId), "plan"] as const,
   snapshot: (investigationId: string) =>
     [...bootstrapKeys.all(investigationId), "snapshot"] as const,
+  activity: (investigationId: string) =>
+    [...bootstrapKeys.all(investigationId), "activity"] as const,
   snapshotExport: (investigationId: string) =>
     [...bootstrapKeys.all(investigationId), "snapshot-export"] as const,
   envelopeProposal: (investigationId: string) =>
@@ -452,6 +508,16 @@ export function getBootstrapSnapshot(
 ): Promise<BootstrapSnapshotV1> {
   return getJson<BootstrapSnapshotV1>(
     investigationPath(investigationId, "/bootstrap/snapshot"),
+    signal,
+  );
+}
+
+export function getBootstrapActivity(
+  investigationId: string,
+  signal?: AbortSignal,
+): Promise<BootstrapActivityV1> {
+  return getJson<BootstrapActivityV1>(
+    investigationPath(investigationId, "/bootstrap/activity"),
     signal,
   );
 }
@@ -536,6 +602,22 @@ export function useBootstrapSnapshot(
   });
 }
 
+/**
+ * The compte rendu is a derived read. Callers may poll it during a running
+ * batch; polling stays bounded to that window and never mutates authority.
+ */
+export function useBootstrapActivity(
+  investigationId: string,
+  options: { enabled?: boolean; refetchInterval?: number | false } = {},
+) {
+  return useQuery({
+    queryKey: bootstrapKeys.activity(investigationId),
+    queryFn: ({ signal }) => getBootstrapActivity(investigationId, signal),
+    enabled: options.enabled ?? investigationId !== "",
+    refetchInterval: options.refetchInterval ?? false,
+  });
+}
+
 export function useBootstrapSnapshotExport(
   investigationId: string,
   options: { enabled?: boolean } = {},
@@ -572,6 +654,13 @@ export function useRunBootstrap(investigationId: string) {
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: bootstrapKeys.all(investigationId),
+      });
+    },
+    onError: () => {
+      // A refused or interrupted lot may still have journaled operations: the
+      // compte rendu must show them instead of the pre-lot state.
+      void queryClient.invalidateQueries({
+        queryKey: bootstrapKeys.activity(investigationId),
       });
     },
   });
