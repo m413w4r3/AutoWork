@@ -27,6 +27,7 @@ import {
 import {
   FindingReferencePicker,
   ObservationReferencePicker,
+  ObservationSelectionSummary,
 } from "./ReferencePicker";
 import {
   buildDraftingQuestion,
@@ -486,6 +487,10 @@ export function BridgeRequestPanel({
         </p>
       ) : null}
 
+      <ObservationSelectionSummary
+        selectedIds={observationRefs}
+        onClear={setObservationRefs}
+      />
       <button
         type="button"
         className="button button--secondary"
