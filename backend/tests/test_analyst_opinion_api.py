@@ -114,6 +114,25 @@ def test_opinion_observation_edit_preserves_reader_citation_projection() -> None
     assert note.citation_projection.mappings[0].reference_id == observation_id
 
 
+def test_opinion_observation_edit_accepts_null_but_rejects_human_edit_provenance() -> None:
+    payload = {
+        "id": "00000000-0000-4000-8000-000000000700",
+        "anchor": "lead:0001",
+        "text": "A Bridge note.",
+        "state": "unresolved",
+        "relation": "unresolved",
+        "human_edit": None,
+    }
+
+    accepted = OpinionObservationEdit.model_validate(payload)
+    assert accepted.to_domain().human_edit is None
+
+    with pytest.raises(ValidationError) as raised:
+        OpinionObservationEdit.model_validate({**payload, "human_edit": {"actor_id": "forged"}})
+
+    assert any("human_edit" in error["loc"] for error in raised.value.errors())
+
+
 # The B4/B5a/B5b note and protocol-figure codes are raised by the opinion
 # routes as well; each one must keep its typed 4xx/409 refusal.
 _OPINION_ERROR_STATUS = {

@@ -184,6 +184,7 @@ class OpinionObservationEdit(BaseModel):
     bridge_draft_ref: BridgeDraftReferencePayload | None = None
     bridge_review_ref: BridgeReviewReferencePayload | None = None
     citation_projection: dict[str, Any] | None = None
+    human_edit: None = None
     bridge_modified_by_operator: bool | None = None
     anchor_review_required: bool = False
 
