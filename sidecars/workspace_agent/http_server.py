@@ -50,7 +50,7 @@ _SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _TOOL_MANIFEST_LIMIT = protocol.JSON_BODY_LIMIT * 8
 _SESSION_ROUTES: tuple[tuple[str, str, str, int | None], ...] = (
     ("GET", rf"{_SESSIONS}/capabilities", "/v1/sessions/capabilities", None),
-    ("POST", rf"{_SESSIONS}", "/v1/sessions", protocol.JSON_BODY_LIMIT),
+    ("POST", rf"{_SESSIONS}", "/v1/sessions", protocol.SESSION_PREPARE_BODY_LIMIT),
     ("GET", rf"{_SESSIONS}/{_SESSION_ID}", "/v1/sessions/{session_id}", None),
     (
         "POST",

@@ -37,11 +37,14 @@ from tests.workspace_agent.conftest import REPOSITORY_ROOT, short_socket_base
 from tests.workspace_agent.sessions_support import (
     CLOSE_KEY,
     FAKE_CLI_PATH,
+    HANDOFF_ID,
     INTERRUPT_KEY,
+    INVESTIGATION_ID,
     PREPARE_KEY,
     SECOND_SESSION_ID,
     SESSION_ID,
     START_KEY,
+    TASK_ID,
     fake_script,
     get_session,
     hang_script,
@@ -169,6 +172,142 @@ def test_prepare_rejects_unknown_adapter_and_arbitrary_binary(session_base: Path
             assert body["details"]["field"] == field_name
 
         assert not running.session_dir().exists()
+
+
+def _handoff_documents() -> tuple[str, str, str]:
+    """A canonical-shaped handoff document, its exact text and its brief."""
+    document: dict[str, object] = {
+        "schema_version": "investigation-handoff.v1",
+        "handoff_id": HANDOFF_ID,
+        "investigation_id": INVESTIGATION_ID,
+        "task_id": TASK_ID,
+        "version": 1,
+        "task": {
+            "question": "Which network gate does the loader use?",
+            "objective": "Identify the first-stage C2 gate.",
+        },
+        "next_action": "Confirm the gate against the captured configuration.",
+    }
+    content = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sha256 = hashlib.sha256(content).hexdigest()
+    brief = (
+        "# Investigation handoff\n\n"
+        "## Task\n\nWhich network gate does the loader use?\n\n"
+        "Identify the first-stage C2 gate.\n\n"
+        f"Content SHA-256: `{sha256}`\n"
+    )
+    return content.decode("utf-8"), brief, sha256
+
+
+def test_prepare_delivers_handoff_content_into_the_session_workdir(session_base: Path) -> None:
+    """M25-F6: the operator's cwd carries the readable handoff, not only its ref.
+
+    The real run's prompt cited ``handoff_id``/``version``/``sha256`` and said no
+    content file existed, so the operator had no question, objective or evidence
+    references.  The supervisor writes the exact canonical bytes plus a rendered
+    brief into the session work directory and the session brief cites both.
+    """
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        content, brief, sha256 = _handoff_documents()
+        prepared = _prepare(
+            client,
+            running,
+            workspace_id,
+            handoff={"handoff_id": HANDOFF_ID, "version": 1, "sha256": sha256},
+            handoff_content=content,
+            handoff_brief=brief,
+        )
+        assert prepared.status_code == 200, prepared.text
+
+        work = running.session_dir() / "scratch" / "work"
+        assert (work / "handoff.json").read_bytes() == content.encode("utf-8")
+        assert (work / "handoff.md").read_text(encoding="utf-8") == brief
+        prompt = json.loads((running.session_dir() / "prompt.json").read_text(encoding="utf-8"))
+        delivered = prompt["handoff_document"]
+        assert delivered["provided"] is True
+        assert delivered["files"] == {"json": "handoff.json", "markdown": "handoff.md"}
+        assert delivered["sha256"] == sha256
+        assert delivered["directory"] == "your current working directory"
+        overview = prompt["handoff_overview"]
+        assert overview["question"] == "Which network gate does the loader use?"
+        assert overview["objective"] == "Identify the first-stage C2 gate."
+        assert overview["next_action"] == "Confirm the gate against the captured configuration."
+        assert overview["content_sha256"] == sha256
+
+
+def test_prepare_accepts_a_handoff_body_above_the_generic_json_limit(
+    session_base: Path,
+) -> None:
+    """A valid handoff can exceed the generic 64 KiB JSON route limit.
+
+    The D5 contract allows 512 KiB of canonical content; the prepare route must
+    carry it (with JSON overhead) while the supervisor still enforces the
+    content bound itself.  Without the dedicated route limit a real handoff
+    would fail with an opaque 413 before the operator ever saw it.
+    """
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        document: dict[str, object] = {
+            "schema_version": "investigation-handoff.v1",
+            "handoff_id": HANDOFF_ID,
+            "investigation_id": INVESTIGATION_ID,
+            "task_id": TASK_ID,
+            "version": 1,
+            "task": {"question": "q", "objective": "o"},
+            "next_action": "n",
+            "work": {"established_results": [{"text": "x" * 120_000, "refs": []}]},
+        }
+        content = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        assert len(content) > 64 * 1024
+        sha256 = hashlib.sha256(content).hexdigest()
+        prepared = _prepare(
+            client,
+            running,
+            workspace_id,
+            handoff={"handoff_id": HANDOFF_ID, "version": 1, "sha256": sha256},
+            handoff_content=content.decode("utf-8"),
+            handoff_brief="# Investigation handoff\n",
+        )
+        assert prepared.status_code == 200, prepared.text
+        work = running.session_dir() / "scratch" / "work"
+        assert (work / "handoff.json").read_bytes() == content
+
+
+def test_prepare_refuses_handoff_content_that_disagrees_with_the_reference(
+    session_base: Path,
+) -> None:
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        content, brief, _sha256 = _handoff_documents()
+        refused = _prepare(
+            client,
+            running,
+            workspace_id,
+            # The reference keeps the default ``b`` sha, so the exact bytes
+            # cannot be the versioned handoff: refuse, never present them.
+            handoff_content=content,
+            handoff_brief=brief,
+        )
+        assert refused.status_code == 400, refused.text
+        body = refused.json()
+        assert body["error"] == "invalid_request"
+        assert body["details"]["field"] == "handoff_content"
+        assert not running.session_dir().exists()
+
+
+def test_prepare_without_handoff_content_stays_explicit(session_base: Path) -> None:
+    """An absent content file keeps today's explicit message, never a silent one."""
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        assert _prepare(client, running, workspace_id).status_code == 200
+        prompt = json.loads((running.session_dir() / "prompt.json").read_text(encoding="utf-8"))
+        delivered = prompt["handoff_document"]
+        assert delivered["provided"] is False
+        assert "reference is authoritative" in delivered["reason"]
+        work = running.session_dir() / "scratch" / "work"
+        assert not (work / "handoff.json").exists()
+        assert not (work / "handoff.md").exists()
 
 
 def test_interrupt_kills_process_group(session_base: Path) -> None:

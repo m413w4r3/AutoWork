@@ -42,6 +42,7 @@ from cti_app.application.agentic_host_sessions import (
     HostSessionContextV1,
 )
 from cti_app.application.agentic_sessions import SessionError
+from cti_app.application.investigation_handoff_brief import render_handoff_brief
 from cti_app.application.investigation_persistence import (
     InvestigationEnvelopeRepository,
     InvestigationHandoffRepository,
@@ -180,6 +181,13 @@ class CanonicalHostSessionContextProvider:
                         version=handoff.handoff.version,
                         sha256=handoff.handoff.content_sha256,
                     ),
+                    # M25-F6: the operator receives the canonical handoff, not
+                    # only its reference.  The bytes are the persisted row's
+                    # canonical form (already validated for D5 exclusions and
+                    # bounded at 512 KiB); the brief is a bounded readable view
+                    # of the same payload.  Neither is canonical evidence.
+                    handoff_content=handoff.handoff.canonical_bytes.decode("utf-8"),
+                    handoff_brief=render_handoff_brief(handoff.handoff),
                     lease_fence=task.lease_fence,
                     allowed_workspace_paths=_allowed_paths(task.allowed_workspace_paths),
                     skill_names=_skill_names(task.required_capabilities),

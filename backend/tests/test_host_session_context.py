@@ -9,6 +9,7 @@ alias.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -43,7 +44,13 @@ from cti_app.domain.investigation import (
 from cti_app.domain.investigation_handoff import (
     HandoffActor,
     HandoffActorKind,
+    HandoffFreshnessKind,
+    HandoffFreshnessRef,
+    HandoffObservationRef,
+    HandoffRefs,
     HandoffTaskSnapshot,
+    HandoffWork,
+    HandoffWorkItem,
     InvestigationHandoffV1,
 )
 from cti_app.domain.investigation_task import (
@@ -59,6 +66,8 @@ NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
 INVESTIGATION_ID = uuid4()
 TASK_ID = uuid4()
 HANDOFF_ID = uuid4()
+OBSERVATION_ID = uuid4()
+OBSERVATION_SHA256 = "f" * 64
 WORKSPACE_ID = "ws-" + "a" * 32
 
 
@@ -165,10 +174,27 @@ class _Harness:
                 status_version=task.status_version,
                 question=task.question,
                 objective=task.objective,
+                expected_outputs=("A validated gate identifier.",),
                 assigned_actor_kind=HandoffActorKind.OPERATOR,
                 assigned_actor_id=task.assigned_actor_id,
             ),
-            next_action="Continue the analysis.",
+            work=HandoffWork(
+                hypotheses=(HandoffWorkItem(text="The loader may use the update service."),),
+                limits=(HandoffWorkItem(text="No live transport was exercised."),),
+            ),
+            refs=HandoffRefs(
+                observations=(
+                    HandoffObservationRef(id=str(OBSERVATION_ID), sha256=OBSERVATION_SHA256),
+                )
+            ),
+            next_action="Confirm the gate against the captured configuration.",
+            freshness_refs=(
+                HandoffFreshnessRef(
+                    kind=HandoffFreshnessKind.OBSERVATION,
+                    id=str(OBSERVATION_ID),
+                    sha256=OBSERVATION_SHA256,
+                ),
+            ),
         )
         record = HandoffRecord(
             handoff=handoff,
@@ -252,6 +278,41 @@ async def test_context_reads_only_canonical_records() -> None:
     assert context.model == "claude-sonnet-5-5"
     rendered = context.model_dump_json()
     assert "/home" not in rendered and "auth_secret" not in rendered
+
+
+async def test_context_delivers_canonical_handoff_content_and_a_compact_brief() -> None:
+    """M25-F6: the operator session receives the handoff, not only its reference.
+
+    The live run's brief cited ``handoff_id``/``version``/``sha256`` and then
+    admitted no content file existed, so the operator had no question, no
+    objective and no evidence references.  The canonical handoff row is the
+    authority; the context must carry its exact bytes plus a compact rendered
+    working-context brief, both bound to the same SHA-256.
+    """
+    harness, _task = await _ready_harness()
+    context = await harness.context()
+
+    stored = await harness.handoffs.get(HANDOFF_ID)
+    assert stored is not None
+    expected_content = stored.handoff.canonical_bytes.decode("utf-8")
+    assert context.handoff_content == expected_content
+    assert (
+        hashlib.sha256(context.handoff_content.encode("utf-8")).hexdigest()
+        == context.handoff.sha256
+        == stored.handoff.content_sha256
+    )
+
+    brief = context.handoff_brief
+    assert "Which network gate does the loader use?" in brief
+    assert "Identify the first-stage C2 gate." in brief
+    assert "A validated gate identifier." in brief
+    assert "Confirm the gate against the captured configuration." in brief
+    assert str(OBSERVATION_ID) in brief
+    assert OBSERVATION_SHA256 in brief
+    assert "No live transport was exercised." in brief
+    assert context.handoff.sha256 in brief
+    assert "not canonical evidence" in brief
+    assert len(brief.encode("utf-8")) <= 128 * 1024
 
 
 async def test_context_requires_an_approved_external_model_envelope() -> None:

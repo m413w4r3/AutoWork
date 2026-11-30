@@ -1443,6 +1443,22 @@ async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> 
     assert refused.value.code == "note_path_invalid"
     assert len(agent.puts) == 2
 
+    # M25-F6 live defect: an operator that repeats the documented
+    # ``notes/agents/<task_id>/`` prefix must not create a duplicated nested
+    # path (``notes/agents/<id>/notes/agents/<id>/intake.md``).
+    duplicate = await broker.invoke(
+        session=session,
+        tool_name="note.capture",
+        schema_version="1",
+        arguments={
+            "relpath": f"notes/agents/{task.id}/intake.md",
+            "text": "# Intake\n",
+        },
+        client_idempotency_key="note-4",
+    )
+    assert duplicate.output["path"] == f"notes/agents/{task.id}/intake.md"
+    assert agent.puts[2]["path"] == f"notes/agents/{task.id}/intake.md"
+
 
 @pytest.mark.asyncio
 async def test_note_capture_service_refuses_a_foreign_bound_workspace() -> None:

@@ -16,6 +16,11 @@ SESSIONS_PROTOCOL_VERSION = "workspace-agent.sessions.v1"
 HTTP_VERSION = "HTTP/1.1"
 
 JSON_BODY_LIMIT = 64 * 1024
+# M25-F6: the session prepare request carries the exact canonical handoff
+# content (D5 cap 512 KiB) plus its bounded rendered brief (128 KiB).  JSON
+# escaping can inflate the body, so the route bound is generous but fixed; the
+# supervisor still enforces the stricter content/brief bounds itself.
+SESSION_PREPARE_BODY_LIMIT = 4 * 1024 * 1024
 EDITABLE_FILE_LIMIT = 8 * 1024 * 1024
 GENERATED_FILE_LIMIT = 512 * 1024 * 1024
 SAMPLE_LIMIT = 512 * 1024 * 1024

@@ -946,9 +946,22 @@ class ClaudeProfile:
         # which is one level above the CLI cwd; --add-dir makes it writable and
         # --restricted keeps file tools confined to cwd + --add-dir.
         scratch = context.scratch_directory
+        handoff_note = ""
+        handoff_brief = context.work_directory / "handoff.md"
+        if handoff_brief.is_file() and not handoff_brief.is_symlink():
+            # M25-F6: the supervisor wrote the readable handoff (and its exact
+            # canonical JSON sibling) into cwd; it is working context, never
+            # canonical evidence.
+            handoff_note = (
+                "The task handoff is handoff.md in your working directory, with its "
+                "canonical JSON at handoff.json. They are working context, never "
+                "canonical evidence.\n"
+            )
         return (
             SYSTEM_PREAMBLE
-            + "\nOutput paths: write the final result to "
+            + "\n"
+            + handoff_note
+            + "Output paths: write the final result to "
             + f"{scratch}/result.md (or {scratch}/final.md) and working notes "
             + f"under {scratch}/notes/. Those are the only task output "
             + "directories; do not write anywhere else.\n"

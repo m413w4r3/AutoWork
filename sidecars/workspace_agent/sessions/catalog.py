@@ -521,8 +521,10 @@ def _finding_declaration() -> dict[str, Any]:
 _NOTE_CAPTURE = _broker_tool(
     "note.capture",
     (
-        "Publish one agent note (notes/agents/<task_id>/) or one generated result "
-        "(results/) through the host workspace layer. The write is never evidence."
+        "Publish one agent note (under notes/agents/<task_id>/) or one generated "
+        "result (under results/) through the host workspace layer. relpath is "
+        "relative to that target directory: do not repeat the notes/agents/<task_id>/ "
+        "prefix (it is accepted once and stripped). The write is never evidence."
     ),
     {
         "target": _string(enum=("note", "result")),

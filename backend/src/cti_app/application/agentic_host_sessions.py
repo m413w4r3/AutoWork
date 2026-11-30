@@ -28,8 +28,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from cti_app.application.investigation_handoff_brief import HANDOFF_BRIEF_MAX_BYTES
 from cti_app.application.workspace_agent import WorkspaceAgentError
 from cti_app.domain.agentic_operator import OperatorAdapterKind
+from cti_app.domain.investigation_handoff import HANDOFF_MAX_CONTENT_BYTES
 
 HOST_SESSIONS_PROTOCOL: Literal["workspace-agent.sessions.v1"] = "workspace-agent.sessions.v1"
 # The workspace agent bounds JSON bodies to 64 KiB and the tool manifest to
@@ -67,6 +69,12 @@ HOST_MAX_SKILLS = 32
 HOST_MAX_ALLOWED_PATHS = 64
 HOST_MAX_TEXT_CHARS = 8192
 HOST_SECRET_BYTES = 32
+# M25-F6: the prepare request carries the exact canonical handoff bytes plus a
+# rendered readable brief, so the operator's session working directory holds the
+# task content, not only its reference.  The content bound is the D5 handoff
+# cap; the brief is the bounded Markdown view of the same bytes.
+HOST_MAX_HANDOFF_CONTENT_BYTES = HANDOFF_MAX_CONTENT_BYTES
+HOST_MAX_HANDOFF_BRIEF_BYTES = HANDOFF_BRIEF_MAX_BYTES
 
 _ADAPTER_KIND_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
 _WORKSPACE_ID_PATTERN = r"^ws-[0-9a-f]{32}$"
@@ -230,6 +238,19 @@ def _sha256(value: str, name: str) -> str:
     return value
 
 
+def _bounded_handoff_text(value: str | None, maximum: int, name: str) -> str | None:
+    """Bound one handoff document field by UTF-8 bytes and refuse NUL bytes."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if "\x00" in value:
+        raise ValueError(f"{name} must not contain NUL")
+    if len(value.encode("utf-8")) > maximum:
+        raise ValueError(f"{name} exceeds its byte bound")
+    return value
+
+
 def _relative_workspace_path(value: str, name: str) -> str:
     if not value or len(value) > 1024 or "\x00" in value:
         raise ValueError(f"{name} must be a bounded non-empty relative path")
@@ -334,6 +355,13 @@ class HostPrepareSessionRequestV1(_HostWireModel):
     investigation_id: UUID
     task_id: UUID
     handoff: HostHandoffRefV1
+    # M25-F6: exact canonical handoff bytes (working context) and its rendered
+    # readable brief.  Optional only for compatibility with a host/backend pair
+    # that predates content delivery; the session service always sends both and
+    # the supervisor refuses bytes that do not match ``handoff.sha256``.
+    # ``repr=False``: the content is CTI working context and never log material.
+    handoff_content: str | None = Field(default=None, repr=False)
+    handoff_brief: str | None = Field(default=None, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -366,6 +394,22 @@ class HostPrepareSessionRequestV1(_HostWireModel):
         if len(decoded) != HOST_SECRET_BYTES:
             raise ValueError("auth_secret must decode to exactly 32 bytes")
         return value
+
+    @field_validator("handoff_content")
+    @classmethod
+    def _validate_handoff_content(cls, value: str | None) -> str | None:
+        return _bounded_handoff_text(value, HOST_MAX_HANDOFF_CONTENT_BYTES, "handoff_content")
+
+    @field_validator("handoff_brief")
+    @classmethod
+    def _validate_handoff_brief(cls, value: str | None) -> str | None:
+        return _bounded_handoff_text(value, HOST_MAX_HANDOFF_BRIEF_BYTES, "handoff_brief")
+
+    @model_validator(mode="after")
+    def _validate_handoff_document_pair(self) -> HostPrepareSessionRequestV1:
+        if (self.handoff_content is None) != (self.handoff_brief is None):
+            raise ValueError("handoff_content and handoff_brief must be sent together")
+        return self
 
 
 class HostPreparedSessionV1(_HostResponseModel):
@@ -648,6 +692,11 @@ class HostSessionPreparationV1(_HostWireModel):
     investigation_id: UUID
     task_id: UUID
     handoff: HostHandoffRefV1
+    # M25-F6: the canonical bytes and readable brief the host writes into the
+    # session working directory; required here so a session never prepares
+    # without them.  ``repr=False`` keeps CTI working context out of logs.
+    handoff_content: str = Field(min_length=1, repr=False)
+    handoff_brief: str = Field(min_length=1, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -674,6 +723,20 @@ class HostSessionPreparationV1(_HostWireModel):
     def _validate_sha256(cls, value: str) -> str:
         return _sha256(value, "expected_probe_sha256")
 
+    @field_validator("handoff_content")
+    @classmethod
+    def _validate_handoff_content(cls, value: str) -> str:
+        bounded = _bounded_handoff_text(value, HOST_MAX_HANDOFF_CONTENT_BYTES, "handoff_content")
+        assert bounded is not None
+        return bounded
+
+    @field_validator("handoff_brief")
+    @classmethod
+    def _validate_handoff_brief(cls, value: str) -> str:
+        bounded = _bounded_handoff_text(value, HOST_MAX_HANDOFF_BRIEF_BYTES, "handoff_brief")
+        assert bounded is not None
+        return bounded
+
     def host_request(self, auth_secret_b64: str) -> HostPrepareSessionRequestV1:
         return HostPrepareSessionRequestV1(
             session_id=self.session_id,
@@ -682,6 +745,8 @@ class HostSessionPreparationV1(_HostWireModel):
             investigation_id=self.investigation_id,
             task_id=self.task_id,
             handoff=self.handoff,
+            handoff_content=self.handoff_content,
+            handoff_brief=self.handoff_brief,
             lease_fence=self.lease_fence,
             allowed_workspace_paths=self.allowed_workspace_paths,
             skill_names=self.skill_names,
@@ -703,6 +768,11 @@ class HostSessionContextV1(_HostWireModel):
 
     workspace_id: str = Field(pattern=_WORKSPACE_ID_PATTERN)
     handoff: HostHandoffRefV1
+    # M25-F6: the operator session receives the canonical handoff bytes and a
+    # rendered readable brief in its working directory, never only a reference.
+    # ``repr=False`` keeps CTI working context out of logs.
+    handoff_content: str = Field(min_length=1, repr=False)
+    handoff_brief: str = Field(min_length=1, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -823,6 +893,8 @@ __all__ = [
     "HOST_INSTRUCTION_BLOCK_HEADER_BYTES",
     "HOST_JSON_BODY_LIMIT",
     "HOST_MAX_ALLOWED_PATHS",
+    "HOST_MAX_HANDOFF_BRIEF_BYTES",
+    "HOST_MAX_HANDOFF_CONTENT_BYTES",
     "HOST_MAX_INSTRUCTION_BLOCK_BYTES",
     "HOST_MAX_INSTRUCTION_BYTES",
     "HOST_MAX_MANIFEST_TOOLS",

@@ -77,6 +77,19 @@ BROKER_SOCKET_FILE_NAME = "broker.sock"
 EGRESS_LOG_FILE_NAME = "egress.log"
 PROMPT_FILE_NAME = "prompt.json"
 INSTRUCTION_BLOCK_FILE_NAME = "instruction-block.txt"
+# M25-F6: the handoff content file(s) live in the CLI's working directory, the
+# only place both provider profiles can read (Claude's --restricted keeps file
+# tools inside cwd; Codex resolves a relative name from cwd).  ``handoff.json``
+# is the exact canonical bytes, hash-verified; ``handoff.md`` is a bounded
+# readable view rendered by the backend from the same payload.  Both are
+# working context, never evidence.
+HANDOFF_JSON_FILE_NAME = "handoff.json"
+HANDOFF_BRIEF_FILE_NAME = "handoff.md"
+HANDOFF_SCHEMA_VERSION = "investigation-handoff.v1"
+HANDOFF_CONTENT_MAX_BYTES = 512 * 1024
+HANDOFF_BRIEF_MAX_BYTES = 128 * 1024
+HANDOFF_OVERVIEW_MAX_BYTES = 2048
+HANDOFF_OVERVIEW_MAX_ITEMS = 8
 FAKE_SCRIPT_FILE_NAME = "fake-script.json"
 FAKE_OUTPUT_FILE_NAME = "fake-output.json"
 SCRATCH_DIRECTORY = "scratch"
@@ -236,6 +249,101 @@ class CapabilityProbe:
 def _probe_digest(payload: Mapping[str, object]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _handoff_documents(
+    handoff: HandoffRef, content: object, brief: object
+) -> tuple[str | None, str | None]:
+    """Validate the optional handoff content pair against its reference.
+
+    The backend renders both documents from the persisted canonical handoff and
+    sends the SHA-256 of the exact bytes in ``handoff.sha256``.  The host never
+    trusts the pair: it re-hashes the content, parses it as the versioned JSON
+    document and checks its identity against the reference.  A mismatch refuses
+    the prepare; a missing pair keeps the explicit reference-only behaviour.
+    """
+    if content is None and brief is None:
+        return None, None
+    if content is None or brief is None:
+        raise SessionRequestError("handoff_content", "content_and_brief_required")
+    content_text = session_state.require_str(
+        content, "handoff_content", maximum=HANDOFF_CONTENT_MAX_BYTES
+    )
+    encoded = content_text.encode("utf-8")
+    if len(encoded) > HANDOFF_CONTENT_MAX_BYTES:
+        raise SessionRequestError("handoff_content", "too_large")
+    if hashlib.sha256(encoded).hexdigest() != handoff.sha256:
+        raise SessionRequestError("handoff_content", "sha256_mismatch")
+    try:
+        document = json.loads(content_text)
+    except json.JSONDecodeError as exc:
+        raise SessionRequestError("handoff_content", "invalid_json") from exc
+    if not isinstance(document, dict):
+        raise SessionRequestError("handoff_content", "document_not_an_object")
+    if document.get("schema_version") != HANDOFF_SCHEMA_VERSION:
+        raise SessionRequestError("handoff_content", "schema_version")
+    if (
+        document.get("handoff_id") != handoff.handoff_id
+        or document.get("version") != handoff.version
+    ):
+        raise SessionRequestError("handoff_content", "identity_mismatch")
+    brief_text = session_state.require_str(brief, "handoff_brief", maximum=HANDOFF_BRIEF_MAX_BYTES)
+    if len(brief_text.encode("utf-8")) > HANDOFF_BRIEF_MAX_BYTES:
+        raise SessionRequestError("handoff_brief", "too_large")
+    return content_text, brief_text
+
+
+def _handoff_overview(request: PrepareSessionRequest) -> dict[str, object]:
+    """The bounded orientation the session brief may carry inline.
+
+    Only the fields an operator needs before opening ``handoff.md`` are copied;
+    every reference list and every work item stays in the files.  Long text is
+    cut with an explicit pointer, never silently.
+    """
+    assert request.handoff_content is not None  # caller checked
+    document = json.loads(request.handoff_content)
+    task = document.get("task")
+    if not isinstance(task, dict):
+        task = {}
+    refs = document.get("refs")
+    if not isinstance(refs, dict):
+        refs = {}
+    files = document.get("files")
+    file_count = len(files) if isinstance(files, list) else 0
+    outputs = task.get("expected_outputs")
+    expected_outputs = (
+        [
+            _overview_text(item)
+            for item in outputs[:HANDOFF_OVERVIEW_MAX_ITEMS]
+            if isinstance(item, str)
+        ]
+        if isinstance(outputs, list)
+        else []
+    )
+    reference_counts: dict[str, int] = {}
+    for name in ("observations", "findings", "decisions", "consultations"):
+        items = refs.get(name)
+        reference_counts[name] = len(items) if isinstance(items, list) else 0
+    return {
+        "question": _overview_text(task.get("question")),
+        "objective": _overview_text(task.get("objective")),
+        "expected_outputs": expected_outputs,
+        "next_action": _overview_text(document.get("next_action")),
+        "content_sha256": request.handoff.sha256,
+        "reference_counts": reference_counts,
+        "workspace_file_count": file_count,
+    }
+
+
+def _overview_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    encoded = text.encode("utf-8")
+    if len(encoded) > HANDOFF_OVERVIEW_MAX_BYTES:
+        head = encoded[:HANDOFF_OVERVIEW_MAX_BYTES].decode("utf-8", errors="ignore").rstrip()
+        return head + " [truncated; read handoff.md]"
+    return text
 
 
 @dataclass(frozen=True)
@@ -482,6 +590,13 @@ class PrepareSessionRequest:
     model: str | None
     auth_secret: bytes = field(repr=False)
     network_mode: str = process.NETWORK_MODE_ISOLATED_EGRESS
+    # M25-F6: the exact canonical handoff bytes and the rendered readable
+    # brief.  ``None`` means an older backend sent only the reference; the
+    # prompt then states that explicitly, as it always did.  Both are excluded
+    # from the dataclass repr: handoff content is evidence-bearing working
+    # context, not log material.
+    handoff_content: str | None = field(default=None, repr=False)
+    handoff_brief: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> PrepareSessionRequest:
@@ -500,7 +615,7 @@ class PrepareSessionRequest:
                 "budgets",
                 "auth_secret",
             ),
-            ("model", "network_mode"),
+            ("model", "network_mode", "handoff_content", "handoff_brief"),
         )
         session_id = session_state.require_uuid(payload["session_id"], "session_id")
         adapter_kind = session_state.require_str(
@@ -553,6 +668,9 @@ class PrepareSessionRequest:
             if MODEL_PATTERN.fullmatch(model) is None:
                 raise SessionRequestError("model", "invalid")
         secret = session_state.decode_session_secret(payload["auth_secret"])
+        handoff_content, handoff_brief = _handoff_documents(
+            handoff, payload.get("handoff_content"), payload.get("handoff_brief")
+        )
         network_mode = payload.get("network_mode")
         if network_mode is None:
             network_mode = process.NETWORK_MODE_ISOLATED_EGRESS
@@ -572,6 +690,8 @@ class PrepareSessionRequest:
             model=model,
             network_mode=str(network_mode),
             auth_secret=secret,
+            handoff_content=handoff_content,
+            handoff_brief=handoff_brief,
         )
 
 
@@ -2001,6 +2121,21 @@ class SessionSupervisor:
             handle: _Session | None = None
             try:
                 self._write_bytes(session_directory / PROMPT_FILE_NAME, prompt_bytes)
+                if request.handoff_content is not None:
+                    # The CLI's cwd is ``scratch/work`` for both profiles; these
+                    # are the only handoff files it may read.  The exact
+                    # canonical bytes and the rendered brief stay 0600 and are
+                    # destroyed with the disposable session runtime.
+                    work_directory = session_directory / SCRATCH_DIRECTORY / WORK_DIRECTORY
+                    assert request.handoff_brief is not None  # validated pair
+                    self._write_bytes(
+                        work_directory / HANDOFF_JSON_FILE_NAME,
+                        request.handoff_content.encode("utf-8"),
+                    )
+                    self._write_bytes(
+                        work_directory / HANDOFF_BRIEF_FILE_NAME,
+                        request.handoff_brief.encode("utf-8"),
+                    )
                 record = SessionRecord(
                     session_id=request.session_id,
                     adapter_kind=request.adapter_kind,
@@ -2119,6 +2254,23 @@ class SessionSupervisor:
                 "an instruction is rejected."
             ),
         }
+        if request.handoff_content is None:
+            brief["handoff_document"] = {
+                "provided": False,
+                "reason": (
+                    "no handoff content file was supplied by the backend; the versioned "
+                    "handoff reference is authoritative"
+                ),
+            }
+        else:
+            brief["handoff_document"] = {
+                "provided": True,
+                "files": {"json": HANDOFF_JSON_FILE_NAME, "markdown": HANDOFF_BRIEF_FILE_NAME},
+                "directory": "your current working directory",
+                "sha256": request.handoff.sha256,
+                "authority": "working context, never canonical evidence",
+            }
+            brief["handoff_overview"] = _handoff_overview(request)
         if request.model is not None:
             brief["model"] = request.model
         return json.dumps(brief, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
