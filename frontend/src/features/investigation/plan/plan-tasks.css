@@ -261,6 +261,21 @@
   margin-right: 0.6rem;
 }
 
+.m24-declared-result {
+  margin: 0.75rem 0;
+  padding: 0.75rem;
+  border: 1px solid #e3e9e4;
+  border-radius: 0.7rem;
+  background: #fbfcfb;
+}
+
+.m24-declared-result__text {
+  max-height: 32rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .m24-global-activity > summary {
   cursor: pointer;
   font-weight: 650;

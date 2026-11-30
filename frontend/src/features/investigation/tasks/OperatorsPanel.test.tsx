@@ -76,6 +76,20 @@ const sessionStateCases: readonly [AgentSessionState, string][] = [
 ];
 
 describe("OperatorsPanel", () => {
+  it("labels a submitted result separately from a lost session", async () => {
+    const task = makeTask({
+      status: "awaiting_review",
+      result_refs: [{ kind: "file", id: "rev-0123456789abcdef0123456789abcdef" }],
+    });
+    const session = makeSession({ state: "lost", close_reason: "submitted" });
+    renderSelectedSession(makeSummary(), session, task);
+
+    expect(
+      await screen.findByText("Session terminée — résultat soumis"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Session perdue/)).not.toBeInTheDocument();
+  });
+
   it("scopes agent messages to the selected task and confirms session interruption separately", async () => {
     const user = userEvent.setup();
     const task = makeTask({

@@ -947,6 +947,130 @@ describe("TaskCard detail subviews and agent messages", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows a bounded submitted workspace result with its revision provenance", async () => {
+    const user = userEvent.setup();
+    const revisionId = "rev-0123456789abcdef0123456789abcdef";
+    const sha256 = "c".repeat(64);
+    const submittedText = `IOCs : <img src=x onerror=alert(1)>${"x".repeat(20_000)}`;
+    const task = makeTask({
+      status: "awaiting_review",
+      result_verification_status: "pending_review",
+      result_refs: [{ kind: "file", id: revisionId }],
+    });
+    installFetch(({ url }) => {
+      if (url.includes("/workspace/files/content"))
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          path: "results/result.md",
+          revision_id: revisionId,
+          sha256,
+          size: submittedText.length,
+          metadata_only: false,
+          text: submittedText,
+          content_base64: null,
+        });
+      if (url.includes("/workspace/files"))
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          workspace_available: true,
+          files: [
+            {
+              path: "results/result.md",
+              revision_id: revisionId,
+              sha256,
+              size: submittedText.length,
+              mode: "100644",
+              policy_class: "agent_owned",
+              origin: "agent",
+              import_status: "applied",
+              task_id: task.id,
+              observed_at: "2026-11-22T11:00:00Z",
+              conflict: false,
+              history: [],
+            },
+          ],
+          next_page_token: null,
+        });
+      if (url.includes("/timeline"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.includes("/events"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.endsWith("/summary")) return jsonResponse(makeSummary());
+      return errorResponse(500, "unexpected_request");
+    });
+    const { container } = renderCard(task);
+
+    await user.click(screen.getByRole("tab", { name: "Résultats et preuves" }));
+
+    expect(
+      await screen.findByText(/IOCs : <img src=x onerror=alert\(1\)>/),
+    ).toBeInTheDocument();
+    expect(container.querySelector("img")).toBeNull();
+    expect(
+      screen.getByText(/seuls les 20 000 premiers caractères sont affichés/),
+    ).toBeInTheDocument();
+    const fileRegion = within(
+      screen.getByRole("region", { name: "Fichier de résultat déclaré" }),
+    );
+    expect(fileRegion.getByText("results/result.md")).toBeInTheDocument();
+    expect(fileRegion.getByText(revisionId)).toBeInTheDocument();
+    expect(fileRegion.getByText(sha256)).toBeInTheDocument();
+  });
+
+  it("shows a French message without an API code when result content is unavailable", async () => {
+    const user = userEvent.setup();
+    const revisionId = "rev-0123456789abcdef0123456789abcdef";
+    const task = makeTask({
+      status: "awaiting_review",
+      result_refs: [{ kind: "file", id: revisionId }],
+    });
+    installFetch(({ url }) => {
+      if (url.includes("/workspace/files/content"))
+        return errorResponse(503, "workspace_local_unavailable");
+      if (url.includes("/workspace/files"))
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          workspace_available: true,
+          files: [
+            {
+              path: "results/result.md",
+              revision_id: revisionId,
+              sha256: "c".repeat(64),
+              size: 20,
+              mode: "100644",
+              policy_class: "agent_owned",
+              origin: "agent",
+              import_status: "applied",
+              task_id: task.id,
+              observed_at: "2026-11-22T11:00:00Z",
+              conflict: false,
+              history: [],
+            },
+          ],
+          next_page_token: null,
+        });
+      if (url.includes("/timeline"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.includes("/events"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.endsWith("/summary")) return jsonResponse(makeSummary());
+      return errorResponse(500, "unexpected_request");
+    });
+    renderCard(task);
+
+    await user.click(screen.getByRole("tab", { name: "Résultats et preuves" }));
+
+    expect(
+      await screen.findByText(
+        "Le contenu du résultat déclaré est indisponible pour le moment.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("workspace_local_unavailable")).toBeNull();
+  });
+
   it("sends an instruction from the selected task’s Agent et messages detail", async () => {
     const user = userEvent.setup();
     const task = makeTask({
