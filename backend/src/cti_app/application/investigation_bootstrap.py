@@ -97,6 +97,11 @@ INVENTORY_SCHEMA_VERSION: Literal["vt-bootstrap-inventory.v1"] = "vt-bootstrap-i
 PLAN_SCHEMA_VERSION: Literal["vt-bootstrap-plan.v1"] = "vt-bootstrap-plan.v1"
 SNAPSHOT_SCHEMA_VERSION: Literal["vt-bootstrap-snapshot.v1"] = "vt-bootstrap-snapshot.v1"
 EXPORT_SCHEMA_VERSION: Literal["vt-bootstrap-export.v1"] = "vt-bootstrap-export.v1"
+ACTIVITY_SCHEMA_VERSION: Literal["vt-bootstrap-activity.v1"] = "vt-bootstrap-activity.v1"
+
+# Stable purpose prefix for every bootstrap tool invocation.  The progress
+# projection matches persisted invocations on this prefix, never on memory.
+BOOTSTRAP_PURPOSE_PREFIX = "Bootstrap initial VT:"
 
 BOOTSTRAP_SOURCE = "investigation.bootstrap"
 BOOTSTRAP_SOURCE_VERSION = SNAPSHOT_SCHEMA_VERSION
@@ -108,6 +113,7 @@ MAX_SOURCES_PER_IOC = 16
 MAX_CLAIMS_PER_IOC = 32
 MAX_OPERATIONS = 2_048
 MAX_OPERATIONS_PER_IOC = 24
+MAX_ACTIVITY_ATTENTION = 20
 MAX_LIMITATION_CHARS = 500
 MAX_EXCERPT_CHARS = 512
 MAX_EXPORT_FILES = MAX_INVENTORY_IOCS * 4 + 4
@@ -122,6 +128,23 @@ _EXPORT_FORBIDDEN = re.compile(
 )
 _SAFE_COMPONENT = re.compile(r"[^a-z0-9._-]+")
 _BOOTSTRAP_NAMESPACE = UUID("6c1f9f3e-5c86-4f8d-9a5f-1b7c2f4a8d10")
+# Every bootstrap purpose carries the canonical IOC id (``_ioc_id`` shape);
+# the activity projection recovers it to attribute journal rows to an IOC.
+_BOOTSTRAP_IOC_ID = re.compile(r"\bioc-[0-9a-f]{24}\b")
+
+# Statuses that keep an operation visible in the "à revoir" list; ``running``
+# needs human reconciliation if its process died, so it is shown, never
+# redispatched automatically.
+_ATTENTION_STATUSES = frozenset(
+    {
+        ToolInvocationStatus.RUNNING,
+        ToolInvocationStatus.NEEDS_REVIEW,
+        ToolInvocationStatus.FAILED,
+        ToolInvocationStatus.PARTIAL,
+        ToolInvocationStatus.UNAVAILABLE,
+        ToolInvocationStatus.POLICY_DENIED,
+    }
+)
 
 # Planning reservation identities for the default proxy route (one v3 step,
 # three pages).  The dispatcher re-reserves from the registered definition and
@@ -548,6 +571,80 @@ class BootstrapExportFileV1(_StrictModel):
     content: str
 
 
+class BootstrapActivityCountsV1(_StrictModel):
+    """Operation or IOC counts by canonical tool-invocation status."""
+
+    succeeded: int = Field(default=0, ge=0)
+    partial: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    empty: int = Field(default=0, ge=0)
+    needs_review: int = Field(default=0, ge=0)
+    unavailable: int = Field(default=0, ge=0)
+    policy_denied: int = Field(default=0, ge=0)
+    running: int = Field(default=0, ge=0)
+    pending: int = Field(default=0, ge=0)
+
+    def add(self, status: ToolInvocationStatus) -> BootstrapActivityCountsV1:
+        field_name = status.value
+        if field_name not in type(self).model_fields:
+            raise ValueError(f"No activity bucket for status {status.value}")
+        return self.model_copy(update={field_name: getattr(self, field_name) + 1})
+
+    @property
+    def attempted(self) -> int:
+        return (
+            self.succeeded
+            + self.partial
+            + self.failed
+            + self.empty
+            + self.needs_review
+            + self.unavailable
+            + self.policy_denied
+            + self.running
+        )
+
+
+class BootstrapActivityOperationV1(_StrictModel):
+    """One journaled bootstrap operation that needs the operator's attention."""
+
+    operation_key: str
+    ioc_id: str | None = None
+    tool_name: str
+    status: ToolInvocationStatus
+    invocation_id: UUID
+    updated_at: datetime
+
+
+class BootstrapActivityV1(_StrictModel):
+    """Read-only projection of the journaled bootstrap activity for one article.
+
+    Derived exclusively from persisted ``tool_invocations`` and the latest
+    persisted snapshot: an interrupted batch that never wrote its snapshot is
+    still reported operation by operation, and the response never implies the
+    batch did nothing.
+    """
+
+    schema_version: Literal["vt-bootstrap-activity.v1"] = ACTIVITY_SCHEMA_VERSION
+    generated_at: datetime
+    investigation_id: UUID
+    plan_state: BootstrapPlanState
+    batch_state: Literal["not_started", "running_or_interrupted", "interrupted", "completed"]
+    operations_planned: int = Field(ge=0)
+    operations_covered: int = Field(ge=0)
+    operations_recorded: int = Field(ge=0)
+    operations_remaining: int = Field(ge=0)
+    operations: BootstrapActivityCountsV1 = Field(default_factory=BootstrapActivityCountsV1)
+    iocs_planned: int = Field(ge=0)
+    iocs: BootstrapActivityCountsV1 = Field(default_factory=BootstrapActivityCountsV1)
+    last_activity_at: datetime | None = None
+    latest_snapshot_at: datetime | None = None
+    latest_snapshot_stopped_reason: BootstrapReason | None = None
+    attention: tuple[BootstrapActivityOperationV1, ...] = Field(
+        default=(), max_length=MAX_ACTIVITY_ATTENTION
+    )
+    limitations: tuple[str, ...] = Field(default=(), max_length=16)
+
+
 class BootstrapSnapshotExportV1(_StrictModel):
     schema_version: Literal["vt-bootstrap-export.v1"] = EXPORT_SCHEMA_VERSION
     snapshot_id: UUID
@@ -682,6 +779,30 @@ class _ResolvedToolAttempt:
 
 def _attempt_purpose(base_purpose: str, attempt: int) -> str:
     return base_purpose if attempt <= 1 else f"{base_purpose} [tentative {attempt}]"
+
+
+def bootstrap_operation_purpose(tool_name: str, ioc_id: str) -> str:
+    """Return the stable purpose recorded for every bootstrap tool call.
+
+    The activity projection attributes persisted invocations to their IOC from
+    this purpose; keep the canonical IOC id inside it.
+    """
+    return f"{BOOTSTRAP_PURPOSE_PREFIX} {tool_name} pour {ioc_id}."
+
+
+def _bootstrap_ioc_id(purpose: str) -> str | None:
+    match = _BOOTSTRAP_IOC_ID.search(purpose)
+    return match.group(0) if match is not None else None
+
+
+def _latest_invocation(
+    candidates: Sequence[ToolInvocation],
+) -> ToolInvocation | None:
+    return max(
+        candidates,
+        key=lambda item: (item.updated_at, str(item.id)),
+        default=None,
+    )
 
 
 async def _resolve_tool_attempt(
@@ -843,7 +964,33 @@ class InvestigationBootstrapService:
         async with self._uow_factory() as uow:
             if await uow.analyst_investigations.get(investigation_id) is None:
                 raise BootstrapInvestigationNotFoundError("Investigation does not exist")
-            observations = await uow.evidence_observations.list_for_investigation(investigation_id)
+            return await self._latest_snapshot_in_uow(uow, investigation_id)
+
+    async def activity(self, investigation_id: UUID) -> BootstrapActivityV1:
+        """Project the journaled bootstrap activity for an interrupted or finished lot.
+
+        Read-only: derives every count from persisted ``tool_invocations`` and
+        the latest persisted snapshot.  It never dispatches a tool, reserves a
+        budget or contacts a provider.
+        """
+        async with self._uow_factory() as uow:
+            context = await self._load_context(uow, investigation_id)
+            envelope = await uow.investigation_envelopes.get(investigation_id)
+            plan = self._build_plan(context, envelope)
+            invocations = await uow.tool_invocations.list_for_investigation(investigation_id)
+            snapshot = await self._latest_snapshot_in_uow(uow, investigation_id)
+        return self._build_activity(
+            context,
+            plan,
+            invocations,
+            snapshot,
+            generated_at=self._now(),
+        )
+
+    async def _latest_snapshot_in_uow(
+        self, uow: BootstrapUnitOfWork, investigation_id: UUID
+    ) -> BootstrapSnapshotV1 | None:
+        observations = await uow.evidence_observations.list_for_investigation(investigation_id)
         candidates = sorted(
             (
                 item
@@ -862,6 +1009,215 @@ class InvestigationBootstrapService:
                 raise BootstrapSnapshotError("Snapshot blob does not match its evidence SHA-256")
             return BootstrapSnapshotV1.model_validate_json(encoded)
         return None
+
+    # -------------------------------------------------------------- activity
+
+    def _build_activity(
+        self,
+        context: _BootstrapContext,
+        plan: BootstrapPlanV1,
+        invocations: Sequence[ToolInvocation],
+        snapshot: BootstrapSnapshotV1 | None,
+        *,
+        generated_at: datetime,
+    ) -> BootstrapActivityV1:
+        bootstrap_invocations = tuple(
+            item
+            for item in invocations
+            if item.investigation_id == context.investigation.id
+            and item.purpose.startswith(BOOTSTRAP_PURPOSE_PREFIX)
+        )
+        by_key = {item.operation_key: item for item in bootstrap_invocations}
+        inventory_ioc_ids = tuple(ioc.ioc_id for ioc in context.inventory.seeds)
+        inventory_ioc_id_set = frozenset(inventory_ioc_ids)
+
+        operation_counts = BootstrapActivityCountsV1()
+        operation_ioc: dict[str, str] = {}
+        ioc_statuses: dict[str, list[ToolInvocationStatus]] = {}
+        matched_keys: set[str] = set()
+        covered_keys: set[str] = set()
+        effective: list[ToolInvocation] = []
+        recorded = 0
+        remaining = 0
+        for planned in plan.operations:
+            candidates = self._planned_operation_invocations(
+                context.investigation.id,
+                planned,
+                bootstrap_invocations,
+                by_key,
+            )
+            chosen = _latest_invocation(candidates)
+            # Every generation a resume could replay belongs to this operation;
+            # an older pre-send refusal is superseded, not unmatched activity.
+            matched_keys.update(item.operation_key for item in candidates)
+            covered = (
+                planned.status is ToolInvocationStatus.PENDING
+                and planned.reason is BootstrapReason.PENDING
+            )
+            if covered:
+                covered_keys.add(planned.operation_key)
+            if chosen is None:
+                if covered:
+                    remaining += 1
+                continue
+            operation_ioc[chosen.operation_key] = planned.ioc_id
+            effective.append(chosen)
+            if chosen.status is ToolInvocationStatus.PENDING:
+                # A durable pre-dispatch row; a resume will dispatch it.
+                if covered:
+                    remaining += 1
+                continue
+            operation_counts = operation_counts.add(chosen.status)
+            ioc_statuses.setdefault(planned.ioc_id, []).append(chosen.status)
+            if covered:
+                recorded += 1
+
+        unmatched = tuple(
+            item for item in bootstrap_invocations if item.operation_key not in matched_keys
+        )
+        for item in unmatched:
+            if item.status is ToolInvocationStatus.PENDING:
+                continue
+            effective.append(item)
+            operation_counts = operation_counts.add(item.status)
+            parsed_ioc = _bootstrap_ioc_id(item.purpose)
+            if parsed_ioc is not None and parsed_ioc in inventory_ioc_id_set:
+                ioc_statuses.setdefault(parsed_ioc, []).append(item.status)
+
+        operation_counts = operation_counts.model_copy(update={"pending": remaining})
+
+        ioc_counts = BootstrapActivityCountsV1()
+        for ioc_id in inventory_ioc_ids:
+            statuses = tuple(ioc_statuses.get(ioc_id, ()))
+            if not statuses:
+                ioc_counts = ioc_counts.add(ToolInvocationStatus.PENDING)
+                continue
+            rolled, _ = _rollup_status(
+                tuple(
+                    ToolInvocationStatus.NEEDS_REVIEW
+                    if status is ToolInvocationStatus.RUNNING
+                    else status
+                    for status in statuses
+                ),
+                tuple(None for _ in statuses),
+                awaiting_g2=False,
+            )
+            ioc_counts = ioc_counts.add(rolled)
+
+        snapshot_keys = (
+            frozenset(
+                operation.operation_key for ioc in snapshot.iocs for operation in ioc.operations
+            )
+            if snapshot is not None
+            else frozenset()
+        )
+        uncovered = tuple(item for item in effective if item.operation_key not in snapshot_keys)
+        batch_state: Literal["not_started", "running_or_interrupted", "interrupted", "completed"]
+        if snapshot is None and not bootstrap_invocations:
+            batch_state = "not_started"
+        elif snapshot is not None and not uncovered:
+            batch_state = "completed"
+        elif any(item.status is ToolInvocationStatus.RUNNING for item in uncovered):
+            batch_state = "running_or_interrupted"
+        else:
+            batch_state = "interrupted"
+
+        last_activity_at = max((item.updated_at for item in bootstrap_invocations), default=None)
+        attention = tuple(
+            BootstrapActivityOperationV1(
+                operation_key=item.operation_key,
+                ioc_id=operation_ioc.get(item.operation_key) or _bootstrap_ioc_id(item.purpose),
+                tool_name=item.tool_name,
+                status=item.status,
+                invocation_id=item.id,
+                updated_at=item.updated_at,
+            )
+            for item in sorted(
+                (item for item in effective if item.status in _ATTENTION_STATUSES),
+                key=lambda item: (item.updated_at, str(item.id)),
+                reverse=True,
+            )[:MAX_ACTIVITY_ATTENTION]
+        )
+
+        limitations: list[str] = []
+        if plan.limits.operations_truncated or plan.limits.operations_planned > len(
+            plan.operations
+        ):
+            limitations.append(
+                f"Le plan est borné à {len(plan.operations)} opération(s) ; "
+                f"{plan.limits.operations_planned} étaient planifiées."
+            )
+        if context.inventory.limits.truncated:
+            limitations.append(
+                "L'inventaire est tronqué : le compte rendu ne couvre que les IOC inclus."
+            )
+        if snapshot is not None and batch_state != "completed":
+            limitations.append(
+                "Le dernier snapshot précède des opérations journalisées depuis ; "
+                "les comptes incluent les opérations non couvertes par ce snapshot."
+            )
+        if unmatched:
+            limitations.append(
+                f"{len(unmatched)} invocation(s) d'outil non rattachée(s) au plan courant "
+                "sont comptées dans les totaux d'opérations."
+            )
+
+        return BootstrapActivityV1(
+            generated_at=generated_at,
+            investigation_id=context.investigation.id,
+            plan_state=plan.state,
+            batch_state=batch_state,
+            operations_planned=plan.limits.operations_planned,
+            operations_covered=len(covered_keys),
+            operations_recorded=recorded,
+            operations_remaining=remaining,
+            operations=operation_counts,
+            iocs_planned=len(inventory_ioc_ids),
+            iocs=ioc_counts,
+            last_activity_at=last_activity_at,
+            latest_snapshot_at=snapshot.generated_at if snapshot is not None else None,
+            latest_snapshot_stopped_reason=(
+                snapshot.limits.stopped_reason if snapshot is not None else None
+            ),
+            attention=attention,
+            limitations=tuple(limitations)[:16],
+        )
+
+    def _planned_operation_invocations(
+        self,
+        investigation_id: UUID,
+        planned: BootstrapPlannedOperationV1,
+        invocations: Sequence[ToolInvocation],
+        by_key: Mapping[str, ToolInvocation],
+    ) -> tuple[ToolInvocation, ...]:
+        """Return the durable invocations a resume would replay for one plan op."""
+        purpose = bootstrap_operation_purpose(planned.tool_name, planned.ioc_id)
+        keys = [planned.operation_key]
+        for attempt in range(2, _MAX_PRE_SEND_ATTEMPTS + 1):
+            keys.append(
+                bootstrap_tool_operation_key(
+                    investigation_id=investigation_id,
+                    tool_name=planned.tool_name,
+                    arguments=planned.arguments,
+                    purpose=purpose,
+                    attempt=attempt,
+                )
+            )
+        candidates = {
+            item.operation_key: item for key in keys if (item := by_key.get(key)) is not None
+        }
+        if planned.requires_batch_evidence:
+            # The download key folds evidence references produced by the batch
+            # itself, so a recomputed plan key cannot match it.  There is one
+            # download operation per SHA-256 IOC: tool plus canonical IOC id
+            # identifies it across generations.
+            for item in invocations:
+                if (
+                    item.tool_name == planned.tool_name
+                    and _bootstrap_ioc_id(item.purpose) == planned.ioc_id
+                ):
+                    candidates[item.operation_key] = item
+        return tuple(candidates.values())
 
     # -------------------------------------------------------------------- run
 
@@ -889,13 +1245,12 @@ class InvestigationBootstrapService:
                 return existing
             envelope = await uow.investigation_envelopes.get(investigation_id)
             plan = self._build_plan(context, envelope)
-            generated_at = self._now()
             if plan.state is not BootstrapPlanState.READY or envelope is None:
                 snapshot = self._snapshot_from_plan(
                     context,
                     plan,
                     snapshot_id=snapshot_id,
-                    generated_at=generated_at,
+                    generated_at=self._now(),
                     outcomes=tuple(
                         self._planned_outcome(operation) for operation in plan.operations
                     ),
@@ -928,7 +1283,10 @@ class InvestigationBootstrapService:
                 context,
                 plan,
                 snapshot_id=snapshot_id,
-                generated_at=generated_at,
+                # The snapshot is written once the batch returns: date it at
+                # persistence, not at batch start, so an interrupted lot never
+                # looks like a finished one dated hours earlier.
+                generated_at=self._now(),
                 outcomes=outcomes,
                 stopped_reason=stopped_reason,
             )
@@ -1578,7 +1936,7 @@ class InvestigationBootstrapService:
         route_status: BootstrapRouteStatus = BootstrapRouteStatus.CONFIGURED,
         limitations: tuple[str, ...] = (),
     ) -> BootstrapPlannedOperationV1:
-        purpose = f"Bootstrap initial VT: {tool_name} pour {ioc.ioc_id}."
+        purpose = bootstrap_operation_purpose(tool_name, ioc.ioc_id)
         key = bootstrap_tool_operation_key(
             investigation_id=investigation_id,
             tool_name=tool_name,
@@ -1830,7 +2188,7 @@ class InvestigationBootstrapService:
                 continue
             arguments = dict(planned.arguments)
             operation_key = planned.operation_key
-            purpose = f"Bootstrap initial VT: {planned.tool_name} ({planned.ioc_id})."
+            purpose = bootstrap_operation_purpose(planned.tool_name, planned.ioc_id)
             if planned.requires_batch_evidence:
                 raw_refs = tuple(batch_refs.get(planned.ioc_id, ())) or prior_evidence.get(
                     str(arguments.get("sha256", "")), ()

@@ -13,10 +13,12 @@ import type { FormEvent } from "react";
 
 import { toWorkshopApiError } from "../api/client";
 import {
+  useBootstrapActivity,
   useBootstrapInventory,
   useBootstrapPlan,
   useBootstrapSnapshot,
   useRunBootstrap,
+  type BootstrapActivityV1,
   type BootstrapIocV1,
   type BootstrapPlanV1,
   type BootstrapSnapshotIocV1,
@@ -45,9 +47,13 @@ import {
   formatCount,
   redactTechnicalIdentifiers,
 } from "./overviewPresentation";
+import { BootstrapActivityReport } from "./BootstrapActivityReport";
 
 const MAX_ROWS = 10;
 const MAX_LIMITATIONS = 10;
+// Pendant un lot, la jauge relit les opérations journalisées à intervalle
+// borné ; hors lot, aucun sondage n’est armé (rafraîchissement manuel seul).
+const ACTIVITY_POLL_MS = 5_000;
 
 export function BootstrapSection({
   investigationId,
@@ -57,6 +63,7 @@ export function BootstrapSection({
   const inventoryQuery = useBootstrapInventory(investigationId);
   const planQuery = useBootstrapPlan(investigationId);
   const snapshotQuery = useBootstrapSnapshot(investigationId);
+  const activityQuery = useBootstrapActivity(investigationId);
 
   return (
     <section
@@ -69,7 +76,10 @@ export function BootstrapSection({
         investigationId={investigationId}
         planQuery={planQuery}
       />
-      <SnapshotPanel query={snapshotQuery} />
+      <SnapshotPanel
+        query={snapshotQuery}
+        activity={activityQuery.data ?? null}
+      />
     </section>
   );
 }
@@ -82,11 +92,15 @@ function BootstrapRunPanel({
   planQuery: ReturnType<typeof useBootstrapPlan>;
 }) {
   const run = useRunBootstrap(investigationId);
+  const activityQuery = useBootstrapActivity(investigationId, {
+    refetchInterval: run.isPending ? ACTIVITY_POLL_MS : false,
+  });
   const [confirming, setConfirming] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const submittingRef = useRef(false);
 
   const plan = planQuery.data ?? null;
+  const activity = activityQuery.data ?? null;
   const planError = planQuery.isError
     ? toWorkshopApiError(planQuery.error)
     : null;
@@ -101,9 +115,20 @@ function BootstrapRunPanel({
           (operation) =>
             operation.status === "pending" && operation.reason === "pending",
         ).length;
+  // Le serveur rejoue depuis le journal les opérations déjà consignées et
+  // n’exécute que les opérations restantes : le libellé doit le dire.
+  const resumable = activity !== null && activity.batch_state !== "not_started";
+  const remaining = activity?.operations_remaining ?? 0;
+  const coveredForResume = activity?.operations_covered ?? coveredOperations;
+  const nothingToResume = resumable && remaining === 0;
   const canStart =
-    plan !== null && !planError && blockedReason === null && !run.isPending;
+    plan !== null &&
+    !planError &&
+    blockedReason === null &&
+    !nothingToResume &&
+    !run.isPending;
   const canConfirm = canStart && confirmed;
+  const showActivityReport = activity !== null && (resumable || run.isPending);
 
   const openConfirmation = () => {
     run.reset();
@@ -165,11 +190,25 @@ function BootstrapRunPanel({
               onSubmit={(event) => void submit(event)}
             >
               <p role="note">
-                Le lot effectue des lectures et téléchargements VirusTotal
-                réels, dans les limites de l’enveloppe G2 approuvée. Opérations
-                couvertes : {formatCount(coveredOperations)} sur{" "}
-                {formatCount(plan.limits.operations_planned)} planifiée(s) ·{" "}
-                {runBudgetSummary(plan)}. Aucun résultat n’est simulé.
+                {resumable ? (
+                  <>
+                    Le lot reprend {formatCount(remaining)} opération(s)
+                    restante(s) sur {formatCount(coveredForResume)} couverte(s),
+                    dans les limites de l’enveloppe G2 approuvée. Les opérations
+                    déjà consignées — réussies, vides, échouées ou à revoir —
+                    sont rejouées depuis le journal sans second appel VirusTotal
+                    ; une opération restée « en cours » passe en revue humaine
+                    et n’est pas relancée. Aucun résultat n’est simulé.
+                  </>
+                ) : (
+                  <>
+                    Le lot effectue des lectures et téléchargements VirusTotal
+                    réels, dans les limites de l’enveloppe G2 approuvée.
+                    Opérations couvertes : {formatCount(coveredOperations)} sur{" "}
+                    {formatCount(plan.limits.operations_planned)} planifiée(s) ·{" "}
+                    {runBudgetSummary(plan)}. Aucun résultat n’est simulé.
+                  </>
+                )}
               </p>
               <label className="workshop-approval-form__confirm">
                 <input
@@ -180,8 +219,9 @@ function BootstrapRunPanel({
                   }
                 />
                 <span>
-                  Je confirme lancer le lot de lectures VT dans les limites de
-                  l’enveloppe G2.
+                  {resumable
+                    ? "Je confirme reprendre le lot de lectures VT dans les limites de l’enveloppe G2."
+                    : "Je confirme lancer le lot de lectures VT dans les limites de l’enveloppe G2."}
                 </span>
               </label>
               <div>
@@ -192,7 +232,9 @@ function BootstrapRunPanel({
                 >
                   {run.isPending
                     ? "Lancement en cours…"
-                    : "Confirmer le lancement"}
+                    : resumable
+                      ? "Confirmer la reprise"
+                      : "Confirmer le lancement"}
                 </button>{" "}
                 <button
                   type="button"
@@ -208,10 +250,22 @@ function BootstrapRunPanel({
             <>
               {blockedReason !== null ? (
                 <p role="note">{blockedReason}</p>
+              ) : nothingToResume ? (
+                <p role="note">
+                  Toutes les opérations couvertes ont déjà un résultat consigné
+                  ; un relancement rejouerait ces résultats depuis le journal
+                  sans nouvel appel VirusTotal.
+                  {activity !== null && activity.operations.running > 0
+                    ? " Les opérations restées « en cours » sont à revoir et ne sont pas relancées automatiquement."
+                    : ""}
+                </p>
               ) : (
                 <p role="note">
-                  Le lot n’est exécuté que sur un plan prêt ; il consomme les
-                  budgets VT et téléchargements restants affichés.
+                  {resumable
+                    ? `Le lot reprend les ${formatCount(
+                        remaining,
+                      )} opération(s) jamais tentée(s) ; les opérations déjà consignées ne sont pas rejouées sur VirusTotal.`
+                    : "Le lot n’est exécuté que sur un plan prêt ; il consomme les budgets VT et téléchargements restants affichés."}
                 </p>
               )}
               <button
@@ -220,10 +274,27 @@ function BootstrapRunPanel({
                 disabled={!canStart}
                 onClick={openConfirmation}
               >
-                Lancer le lot de lectures VT
+                {resumable
+                  ? `Reprendre les opérations restantes (${formatCount(
+                      remaining,
+                    )})`
+                  : "Lancer le lot de lectures VT"}
               </button>
             </>
           )}
+
+          {activityQuery.isError && blockedReason === null ? (
+            <p role="note">
+              Compte rendu d’activité indisponible.{" "}
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => void activityQuery.refetch()}
+              >
+                Réessayer
+              </button>
+            </p>
+          ) : null}
 
           {runError ? (
             <WorkshopTypedErrorState
@@ -244,6 +315,16 @@ function BootstrapRunPanel({
                 snapshot ci-dessous.
               </p>
             </WorkshopStateBanner>
+          ) : null}
+
+          {showActivityReport && activity !== null ? (
+            <BootstrapActivityReport
+              activity={activity}
+              running={run.isPending}
+              coveredFallback={coveredOperations}
+              onRefresh={() => void activityQuery.refetch()}
+              refreshing={activityQuery.isFetching}
+            />
           ) : null}
         </>
       ) : null}
@@ -378,20 +459,34 @@ function InventoryIocList({
 
 function SnapshotPanel({
   query,
+  activity,
 }: {
   query: ReturnType<typeof useBootstrapSnapshot>;
+  activity: BootstrapActivityV1 | null;
 }) {
   if (query.isPending)
     return <WorkshopLoadingState label="Chargement du snapshot bootstrap…" />;
   if (query.isError) {
     const error = toWorkshopApiError(query.error);
     if (error.code === "bootstrap_snapshot_not_found") {
+      const interrupted =
+        activity !== null && activity.batch_state !== "not_started";
       return (
         <WorkshopStateBanner tone="info" title="Aucun snapshot bootstrap">
-          <p>
-            Le lot de lectures VT bornées n’a pas encore été exécuté pour cette
-            enquête. Aucun résultat n’est simulé.
-          </p>
+          {interrupted && activity !== null ? (
+            <p>
+              Le lot n’a pas été terminé :{" "}
+              {formatCount(activity.operations_recorded)} opération(s)
+              journalisée(s) sur {formatCount(activity.operations_covered)}. Le
+              compte rendu ci-dessus détaille les résultats déjà consignés ;
+              aucun résultat n’est simulé.
+            </p>
+          ) : (
+            <p>
+              Le lot de lectures VT bornées n’a pas encore été exécuté pour
+              cette enquête. Aucun résultat n’est simulé.
+            </p>
+          )}
         </WorkshopStateBanner>
       );
     }
@@ -404,7 +499,23 @@ function SnapshotPanel({
     );
   }
   if (!query.data) return null;
-  return <SnapshotDetails snapshot={query.data} />;
+  return (
+    <>
+      {activity !== null && activity.batch_state !== "completed" ? (
+        <WorkshopStateBanner
+          tone="info"
+          title="Snapshot antérieur au lot en cours"
+        >
+          <p>
+            Le snapshot ci-dessous ne couvre pas les opérations journalisées
+            depuis ; le compte rendu du lot ci-dessus fait foi pour l’état
+            courant.
+          </p>
+        </WorkshopStateBanner>
+      ) : null}
+      <SnapshotDetails snapshot={query.data} />
+    </>
+  );
 }
 
 function SnapshotDetails({ snapshot }: { snapshot: BootstrapSnapshotV1 }) {

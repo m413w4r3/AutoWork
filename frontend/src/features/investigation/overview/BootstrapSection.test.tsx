@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  BootstrapActivityV1,
   BootstrapPlanState,
   BootstrapPlanV1,
   BootstrapSnapshotV1,
@@ -24,6 +25,7 @@ const URLS = {
   inventory: `/api/investigations/${INVESTIGATION_ID}/bootstrap/inventory`,
   plan: `/api/investigations/${INVESTIGATION_ID}/bootstrap/plan`,
   snapshot: `/api/investigations/${INVESTIGATION_ID}/bootstrap/snapshot`,
+  activity: `/api/investigations/${INVESTIGATION_ID}/bootstrap/activity`,
   run: `/api/investigations/${INVESTIGATION_ID}/bootstrap/run`,
 };
 
@@ -116,13 +118,89 @@ function makeSnapshot(): BootstrapSnapshotV1 {
   };
 }
 
+function zeroCounts() {
+  return {
+    succeeded: 0,
+    partial: 0,
+    failed: 0,
+    empty: 0,
+    needs_review: 0,
+    unavailable: 0,
+    policy_denied: 0,
+    running: 0,
+    pending: 0,
+  };
+}
+
+function makeActivity(
+  overrides: Partial<BootstrapActivityV1> = {},
+): BootstrapActivityV1 {
+  return {
+    schema_version: "vt-bootstrap-activity.v1",
+    generated_at: "2026-11-27T10:05:00Z",
+    investigation_id: INVESTIGATION_ID,
+    plan_state: "ready",
+    batch_state: "not_started",
+    operations_planned: 1,
+    operations_covered: 0,
+    operations_recorded: 0,
+    operations_remaining: 0,
+    operations: zeroCounts(),
+    iocs_planned: 0,
+    iocs: zeroCounts(),
+    last_activity_at: null,
+    latest_snapshot_at: null,
+    latest_snapshot_stopped_reason: null,
+    attention: [],
+    limitations: [],
+    ...overrides,
+  };
+}
+
+function interruptedActivity(): BootstrapActivityV1 {
+  return makeActivity({
+    batch_state: "interrupted",
+    operations_planned: 10,
+    operations_covered: 10,
+    operations_recorded: 4,
+    operations_remaining: 6,
+    operations: {
+      ...zeroCounts(),
+      succeeded: 2,
+      failed: 1,
+      empty: 1,
+      pending: 6,
+    },
+    iocs_planned: 10,
+    iocs: {
+      ...zeroCounts(),
+      succeeded: 2,
+      failed: 1,
+      pending: 7,
+    },
+    last_activity_at: "2026-11-27T10:20:00Z",
+    attention: [
+      {
+        operation_key: "op-failed",
+        ioc_id: "ioc-failed",
+        tool_name: "vt.object_report",
+        status: "failed",
+        invocation_id: "77777777-7777-4777-8777-777777777777",
+        updated_at: "2026-11-27T10:19:00Z",
+      },
+    ],
+  });
+}
+
 interface HarnessOptions {
   plan?: BootstrapPlanV1 | { status: number; code: string };
   runError?: { status: number; code: string };
   deferRun?: boolean;
+  activity?: BootstrapActivityV1 | { status: number; code: string };
 }
 
 type PlanResponse = BootstrapPlanV1 | { status: number; code: string };
+type ActivityResponse = BootstrapActivityV1 | { status: number; code: string };
 
 function urlOf(input: RequestInfo | URL): string {
   if (typeof input === "string") return input;
@@ -147,6 +225,7 @@ function createHarness(options: HarnessOptions = {}) {
   let hasSnapshot = false;
   let runCount = 0;
   let pendingRun: (() => void) | null = null;
+  let activityResponse: ActivityResponse = options.activity ?? makeActivity();
 
   const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = urlOf(input);
@@ -167,6 +246,13 @@ function createHarness(options: HarnessOptions = {}) {
         return Promise.resolve(errorResponse(plan.status, plan.code));
       }
       return Promise.resolve(Response.json(plan));
+    }
+    if (url === URLS.activity && method === "GET") {
+      const activity: ActivityResponse = activityResponse;
+      if ("status" in activity) {
+        return Promise.resolve(errorResponse(activity.status, activity.code));
+      }
+      return Promise.resolve(Response.json(activity));
     }
     if (url === URLS.snapshot && method === "GET") {
       if (!hasSnapshot) {
@@ -199,6 +285,9 @@ function createHarness(options: HarnessOptions = {}) {
     requests,
     runCount: () => runCount,
     resolveRun: () => pendingRun?.(),
+    setActivity: (next: ActivityResponse) => {
+      activityResponse = next;
+    },
   };
 }
 
@@ -378,5 +467,158 @@ describe("BootstrapSection — lancement du lot de lectures VT", () => {
         name: "Lancer le lot de lectures VT",
       }),
     ).toBeNull();
+  });
+});
+
+describe("BootstrapSection — compte rendu du lot VT (M25-F23)", () => {
+  it("affiche le compte rendu d’un lot interrompu et propose la reprise", async () => {
+    const user = userEvent.setup();
+    renderSection({ plan: makePlan("ready"), activity: interruptedActivity() });
+
+    expect(
+      await screen.findByText(
+        /Lot interrompu à 4\/10 opérations consignées · 6 restante\(s\)/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Réussies : 2 · Échouées : 1 · Vides : 1 · En attente : 6/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("IOC (10)")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Réussis : 2 · Échoués : 1 · En attente : 7/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Dernière activité consignée/)).toBeInTheDocument();
+    expect(screen.getByText("Opérations à revoir")).toBeInTheDocument();
+
+    const resume = screen.getByRole("button", {
+      name: "Reprendre les opérations restantes (6)",
+    });
+    expect(resume).toBeEnabled();
+    await user.click(resume);
+
+    expect(
+      screen.getByText(
+        /Le lot reprend 6 opération\(s\) restante\(s\) sur 10 couverte\(s\)/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /rejouées depuis le journal sans second appel VirusTotal/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Confirmer la reprise" }),
+    ).toBeDisabled();
+  });
+
+  it("affiche une jauge dérivée des opérations journalisées pendant le lot", async () => {
+    const user = userEvent.setup();
+    const harness = renderSection({ plan: makePlan("ready"), deferRun: true });
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Lancer le lot de lectures VT",
+      }),
+    );
+    await user.click(
+      screen.getByLabelText(/Je confirme lancer le lot de lectures VT/),
+    );
+    const confirm = screen.getByRole("button", {
+      name: "Confirmer le lancement",
+    });
+    const form = confirm.closest("form");
+    if (!form) throw new Error("confirmation form missing");
+    fireEvent.submit(form);
+    await waitFor(() => expect(harness.runCount()).toBe(1));
+
+    expect(
+      await screen.findByText("Lot en cours : 0/1 opérations consignées"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Opérations consignées")).toBeInTheDocument();
+
+    harness.setActivity(
+      makeActivity({
+        batch_state: "running_or_interrupted",
+        operations_covered: 1,
+        operations_recorded: 1,
+        operations_remaining: 0,
+        operations: { ...zeroCounts(), succeeded: 1 },
+        iocs_planned: 1,
+        iocs: { ...zeroCounts(), succeeded: 1 },
+        last_activity_at: "2026-11-27T10:20:00Z",
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Actualiser le compte rendu" }),
+    );
+
+    expect(
+      await screen.findByText("Lot en cours : 1/1 opérations consignées"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Réussies : 1/)).toBeInTheDocument();
+
+    harness.setActivity(
+      makeActivity({
+        batch_state: "completed",
+        operations_covered: 1,
+        operations_recorded: 1,
+        operations_remaining: 0,
+        operations: { ...zeroCounts(), succeeded: 1 },
+        iocs_planned: 1,
+        iocs: { ...zeroCounts(), succeeded: 1 },
+        last_activity_at: "2026-11-27T10:20:00Z",
+        latest_snapshot_at: "2026-11-27T10:21:00Z",
+      }),
+    );
+    harness.resolveRun();
+    expect(
+      await screen.findByText("Lot de lectures VT exécuté"),
+    ).toBeInTheDocument();
+  });
+
+  it("désactive la reprise quand toutes les opérations couvertes sont consignées", async () => {
+    renderSection({
+      plan: makePlan("ready"),
+      activity: makeActivity({
+        batch_state: "completed",
+        operations_covered: 1,
+        operations_recorded: 1,
+        operations_remaining: 0,
+        operations: { ...zeroCounts(), succeeded: 1 },
+        iocs_planned: 1,
+        iocs: { ...zeroCounts(), succeeded: 1 },
+        last_activity_at: "2026-11-27T10:20:00Z",
+        latest_snapshot_at: "2026-11-27T10:21:00Z",
+      }),
+    });
+
+    const resume = await screen.findByRole("button", {
+      name: "Reprendre les opérations restantes (0)",
+    });
+    expect(resume).toBeDisabled();
+    expect(
+      screen.getByText(
+        /Toutes les opérations couvertes ont déjà un résultat consigné/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Lot terminé · 1\/1 opérations consignées/),
+    ).toBeInTheDocument();
+  });
+
+  it("ne prétend pas qu’aucun lot n’a été exécuté quand des opérations sont journalisées", async () => {
+    renderSection({
+      plan: makePlan("ready"),
+      activity: interruptedActivity(),
+    });
+
+    expect(
+      await screen.findByText(
+        /Le lot n’a pas été terminé : 4 opération\(s\) journalisée\(s\) sur 10/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/n’a pas encore été exécuté/)).toBeNull();
   });
 });

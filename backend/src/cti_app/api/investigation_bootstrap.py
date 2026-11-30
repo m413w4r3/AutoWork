@@ -22,6 +22,7 @@ from cti_app.api.investigation import (
 )
 from cti_app.application.external_effects import advisor_disclosure_policy
 from cti_app.application.investigation_bootstrap import (
+    BootstrapActivityV1,
     BootstrapError,
     BootstrapPlanV1,
     BootstrapSnapshotExportV1,
@@ -102,6 +103,23 @@ async def get_bootstrap_snapshot(investigation_id: UUID, request: Request) -> Bo
     if snapshot is None:
         raise _http_error(status.HTTP_404_NOT_FOUND, "bootstrap_snapshot_not_found")
     return snapshot
+
+
+@router.get(
+    "/{investigation_id}/bootstrap/activity",
+    response_model=BootstrapActivityV1,
+)
+async def get_bootstrap_activity(investigation_id: UUID, request: Request) -> BootstrapActivityV1:
+    """Read-only compte rendu of the journaled bootstrap activity.
+
+    Never executes a tool: an interrupted lot is reported from the durable
+    invocations and the last snapshot instead of looking like a blank slate.
+    """
+    await _require_verified_human_operator(request)
+    try:
+        return await _service(request).activity(investigation_id)
+    except BootstrapError as exc:
+        raise _bootstrap_http_error(exc) from exc
 
 
 @router.get(
