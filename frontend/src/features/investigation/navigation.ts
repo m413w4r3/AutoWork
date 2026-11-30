@@ -4,6 +4,7 @@ export const INVESTIGATION_VIEWS = [
   "overview",
   "plan",
   "samples",
+  "detections",
   "workspace",
   "opinion",
 ] as const;

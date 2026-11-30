@@ -28,14 +28,23 @@ beforeEach(() => {
   window.history.replaceState({}, "", `${PATH}?vue=plan`);
   vi.stubGlobal(
     "fetch",
-    vi.fn(() =>
-      Promise.resolve(
+    vi.fn((input: RequestInfo | URL) => {
+      if (
+        String(input).endsWith(
+          `/api/investigations/${INVESTIGATION_ID}/detections`,
+        )
+      ) {
+        return Promise.resolve(
+          Response.json({ investigation_id: INVESTIGATION_ID, versions: [] }),
+        );
+      }
+      return Promise.resolve(
         Response.json(
           { detail: { code: "workspace_error", message: "Indisponible" } },
           { status: 503 },
         ),
-      ),
-    ),
+      );
+    }),
   );
 });
 
@@ -59,7 +68,7 @@ function renderCockpit() {
 }
 
 describe("WorkshopCockpit", () => {
-  it("expose les cinq vues et suit la vue portée par l’URL", async () => {
+  it("expose les six vues et suit la vue portée par l’URL", async () => {
     renderCockpit();
 
     const tabs = screen.getAllByRole("tab");
@@ -67,6 +76,7 @@ describe("WorkshopCockpit", () => {
       "Vue d’ensemble",
       "Plan et tâches",
       "Échantillons et résultats",
+      "Détections",
       "Workspace et notes",
       "Note de l’analyste",
     ]);
@@ -78,6 +88,28 @@ describe("WorkshopCockpit", () => {
       await screen.findByRole("heading", { name: "Plan et tâches" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("tabpanel")).toBeInTheDocument();
+  });
+
+  it("ouvre le panneau de revue des règles dans l’onglet Détections", async () => {
+    const user = userEvent.setup();
+    renderCockpit();
+
+    const tab = screen.getByRole("tab", { name: "Détections" });
+    await user.click(tab);
+
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    expect(tab).toHaveAttribute("aria-controls", "workshop-view-panel");
+    expect(tab).toHaveAttribute("tabindex", "0");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      tab.id,
+    );
+    expect(
+      await screen.findByRole("heading", {
+        name: "Règles et essais facultatifs",
+      }),
+    ).toBeInTheDocument();
+    expect(window.location.search).toBe("?vue=detections");
   });
 
   it("navigue dans le tablist aux flèches, Home et End", async () => {
