@@ -689,7 +689,9 @@ def test_codex_prompt_carries_preamble_and_handoff_reference(tmp_path: Path) -> 
     assert "G2/G3" in prompt
     assert "untrusted" in prompt.lower()
 
-    handoff = context.config_directory / "handoff.json"
+    handoff = context.work_directory / "handoff.json"
+    readable = context.work_directory / "handoff.md"
+    readable.write_text("# Investigation handoff\n\nsynthetic summary\n", encoding="utf-8")
     content = b'{"objective": "synthetic"}\n'
     handoff.write_bytes(content)
     context.record.handoff = HandoffRef(
@@ -698,18 +700,20 @@ def test_codex_prompt_carries_preamble_and_handoff_reference(tmp_path: Path) -> 
     with_handoff = profile.build_launch_plan(context)
     assert with_handoff.stdin_data is not None
     received = with_handoff.stdin_data.decode("utf-8")
-    assert "config/handoff.json" in received
+    assert "handoff.json" in received
+    assert "handoff.md" in received
+    assert "working directory" in received
     assert hashlib.sha256(content).hexdigest() in received
 
-    # F10: ``config/`` is writable from the sandbox.  A file that does not
-    # match the versioned handoff sha256 is omitted and never quoted.
+    # F10: the work directory is writable from the sandbox.  A file that does
+    # not match the versioned handoff sha256 is omitted and never quoted.
     handoff.write_bytes(b'{"objective": "tampered by a previous run"}\n')
     mismatched = profile.build_launch_plan(context)
     assert mismatched.stdin_data is not None
     received = mismatched.stdin_data.decode("utf-8")
     assert "handoff content mismatch, omitted" in received
     assert "tampered by a previous run" not in received
-    assert "The versioned handoff content is provided read-only" not in received
+    assert "provided read-only" not in received
 
 
 def test_codex_fails_closed_when_bwrap_is_unavailable(tmp_path: Path) -> None:

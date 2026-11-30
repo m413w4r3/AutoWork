@@ -89,7 +89,10 @@ from cti_app.infrastructure.agentic.wiring import (
     build_agentic_operator_ports,
 )
 from tests.agentic_support import (
+    HANDOFF_BRIEF,
+    HANDOFF_CONTENT,
     HANDOFF_ID,
+    HANDOFF_SHA256,
     INVESTIGATION_ID,
     NOW,
     SECRET_BYTES,
@@ -197,7 +200,9 @@ def _prepare_wire() -> HostPrepareSessionRequestV1:
         workspace_id=WORKSPACE_ID,
         investigation_id=INVESTIGATION_ID,
         task_id=TASK_ID,
-        handoff=HostHandoffRefV1(handoff_id=HANDOFF_ID, version=1, sha256="b" * 64),
+        handoff=HostHandoffRefV1(handoff_id=HANDOFF_ID, version=1, sha256=HANDOFF_SHA256),
+        handoff_content=HANDOFF_CONTENT,
+        handoff_brief=HANDOFF_BRIEF,
         lease_fence=0,
         allowed_workspace_paths=("notes/humaines", "results"),
         skill_names=(),
@@ -470,6 +475,8 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
         "investigation_id",
         "task_id",
         "handoff",
+        "handoff_content",
+        "handoff_brief",
         "lease_fence",
         "allowed_workspace_paths",
         "skill_names",
@@ -479,6 +486,12 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
         "auth_secret",
     }
     assert prepare_body["network_mode"] == "isolated_egress"
+    assert prepare_body["handoff_content"] == HANDOFF_CONTENT
+    assert prepare_body["handoff_brief"] == HANDOFF_BRIEF
+    assert (
+        hashlib.sha256(prepare_body["handoff_content"].encode("utf-8")).hexdigest()
+        == prepare_body["handoff"]["sha256"]
+    )
 
 
 async def test_wire_rejects_unknown_fields_absolute_paths_and_oversized_bodies(
@@ -663,7 +676,18 @@ async def test_secret_delivery_is_one_shot_and_never_leaks(
     assert len(host.prepare_requests) == 1
     request = host.prepare_requests[0]
     assert request.auth_secret == _SECRET_B64
+    # M25-F6: the wire carries the canonical handoff content and its rendered
+    # brief, bound to the same SHA-256 the session records.
+    assert request.handoff_content == context().handoff_content
+    assert request.handoff_brief == context().handoff_brief
+    assert (
+        hashlib.sha256(request.handoff_content.encode("utf-8")).hexdigest()
+        == request.handoff.sha256
+    )
     assert SECRET_HEX not in repr(request)
+    # CTI working context is never log material.
+    assert HANDOFF_CONTENT not in repr(request)
+    assert HANDOFF_BRIEF not in repr(request)
     assert SECRET_HEX not in repr(delivery)
     assert SECRET_HEX not in caplog.text
 

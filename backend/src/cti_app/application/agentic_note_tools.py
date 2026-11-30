@@ -123,6 +123,27 @@ def validate_note_relpath(value: str) -> str:
     return value
 
 
+def _strip_duplicate_task_prefix(relpath: str, task_id: UUID) -> str:
+    """Accept the documented ``notes/agents/<task_id>/`` prefix exactly once.
+
+    A live operator repeated the prefix named by the tool description and the
+    note landed at ``notes/agents/<id>/notes/agents/<id>/intake.md``.  The
+    capture target is already relative to the task's own subtree, so the
+    workspace-relative spelling is accepted and stripped; naming another task
+    is refused, and the stripped path is re-validated.
+    """
+    prefix = f"{NOTE_CAPTURE_AGENTS_PREFIX}/"
+    if not relpath.startswith(prefix):
+        return relpath
+    remainder = relpath[len(prefix) :]
+    task_component, _, tail = remainder.partition("/")
+    if task_component != str(task_id):
+        raise NoteCaptureError("note_path_invalid", "the note path names another task's subtree")
+    if not tail:
+        raise NoteCaptureError("note_path_invalid", "the note path names no file")
+    return tail
+
+
 class AgenticNoteCaptureService:
     """Publish one agent note or result through the host workspace agent."""
 
@@ -156,6 +177,8 @@ class AgenticNoteCaptureService:
         if not isinstance(text, str) or not text:
             raise NoteCaptureError("note_content_invalid", "the note text must be non-empty")
         relpath = validate_note_relpath(relpath)
+        if target == "note":
+            relpath = validate_note_relpath(_strip_duplicate_task_prefix(relpath, task_id))
         if expected_sha256 != "new" and _SHA256.fullmatch(expected_sha256) is None:
             raise NoteCaptureError(
                 "note_expected_sha_invalid", "expected_sha256 must be 'new' or a SHA-256"

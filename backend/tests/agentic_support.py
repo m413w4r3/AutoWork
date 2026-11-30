@@ -8,6 +8,8 @@ mapping without a server.  The real-Supervisor contract test lives in
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
@@ -115,6 +117,8 @@ def context(
     return HostSessionContextV1(
         workspace_id=workspace_id,
         handoff=host_handoff(),
+        handoff_content=HANDOFF_CONTENT,
+        handoff_brief=HANDOFF_BRIEF,
         lease_fence=lease_fence,
         allowed_workspace_paths=("notes/humaines", "results"),
         skill_names=(),
@@ -123,8 +127,29 @@ def context(
     )
 
 
+HANDOFF_DOCUMENT: dict[str, object] = {
+    "schema_version": "investigation-handoff.v1",
+    "handoff_id": str(HANDOFF_ID),
+    "investigation_id": str(INVESTIGATION_ID),
+    "task_id": str(TASK_ID),
+    "version": 1,
+    "task": {
+        "question": "Which network gate does the loader use?",
+        "objective": "Identify the first-stage C2 gate.",
+    },
+    "next_action": "Confirm the gate.",
+}
+HANDOFF_CONTENT = json.dumps(HANDOFF_DOCUMENT, sort_keys=True, separators=(",", ":"))
+HANDOFF_SHA256 = hashlib.sha256(HANDOFF_CONTENT.encode("utf-8")).hexdigest()
+HANDOFF_BRIEF = (
+    "# Investigation handoff\n\n"
+    "Which network gate does the loader use?\n\n"
+    f"Content SHA-256: `{HANDOFF_SHA256}`\n"
+)
+
+
 def host_handoff() -> HostHandoffRefV1:
-    return HostHandoffRefV1(handoff_id=HANDOFF_ID, version=1, sha256="b" * 64)
+    return HostHandoffRefV1(handoff_id=HANDOFF_ID, version=1, sha256=HANDOFF_SHA256)
 
 
 def host_budget() -> HostBudgetV1:

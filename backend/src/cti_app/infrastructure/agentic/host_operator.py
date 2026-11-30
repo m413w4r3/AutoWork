@@ -311,6 +311,8 @@ class HostOperatorAdapter:
             investigation_id=request.investigation_id,
             task_id=request.task_id,
             handoff=context.handoff,
+            handoff_content=context.handoff_content,
+            handoff_brief=context.handoff_brief,
             lease_fence=context.lease_fence,
             allowed_workspace_paths=context.allowed_workspace_paths,
             skill_names=context.skill_names,
