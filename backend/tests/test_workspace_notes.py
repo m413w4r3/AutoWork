@@ -39,7 +39,9 @@ from cti_app.application.workspace_agent import (
     workspace_revision_id,
 )
 from cti_app.application.workspace_notes import (
+    MAX_COMPOSED_QUESTION_CHARS,
     MAX_NOTE_EXCERPT_CHARS,
+    MAX_QUESTION_CHARS,
     InMemoryNoteInstructionPort,
     NoteBridgeReviewOutcomeV1,
     NoteBridgeReviewRequestV1,
@@ -636,6 +638,66 @@ def test_ask_bridge_refuses_an_excerpt_over_the_bound_instead_of_truncating(
         assert too_long.value.code is NoteErrorCode.INVALID_REQUEST
         # Refused before any Bridge request: nothing is silently clipped.
         assert fixture.bridge.requests == []
+
+    asyncio.run(scenario())
+
+
+def test_ask_bridge_transmits_a_twelve_thousand_char_excerpt_in_full(
+    fixture: WorkspaceNoteFixture,
+) -> None:
+    """A long excerpt is sent whole: the 8 000-character question bound never clips it."""
+
+    import asyncio
+
+    async def scenario() -> None:
+        excerpt = "D" * 6_000 + "F" * 6_000  # 12 000 chars, the tail is identifiable
+        result = await fixture.service.ask_bridge_review(
+            fixture.investigation.id,
+            fixture.second.revision_id,
+            question="Cette hypothèse est-elle soutenable ?",
+            actor_id="analyst:human",
+            idempotency_key="bridge-review-long-excerpt",
+            note_excerpt=excerpt,
+            expected_working_state_version=1,
+        )
+        assert result.pending is True
+        request = fixture.bridge.requests[-1]
+        composed = request.composed_question
+        assert len(request.note_excerpt) == 12_000
+        # The whole excerpt, including its 6 000-character tail, is transmitted.
+        assert excerpt in composed
+        assert "F" * 6_000 in composed
+        assert composed.index(excerpt) < composed.index("[FIN DE L'EXTRAIT]")
+        assert composed.endswith("Ne rédige pas de prose publiable.")
+
+    asyncio.run(scenario())
+
+
+def test_ask_bridge_keeps_both_maximum_bounded_inputs_whole(
+    fixture: WorkspaceNoteFixture,
+) -> None:
+    """The composed dossier fits its documented bound without any clipping."""
+
+    import asyncio
+
+    async def scenario() -> None:
+        excerpt = "x" * MAX_NOTE_EXCERPT_CHARS
+        question = "q" * MAX_QUESTION_CHARS
+        await fixture.service.ask_bridge_review(
+            fixture.investigation.id,
+            fixture.second.revision_id,
+            question=question,
+            actor_id="analyst:human",
+            idempotency_key="bridge-review-max-bounded-inputs",
+            note_excerpt=excerpt,
+            expected_working_state_version=1,
+        )
+        composed = fixture.bridge.requests[-1].composed_question
+        assert question in composed
+        assert excerpt in composed
+        assert len(composed) <= MAX_COMPOSED_QUESTION_CHARS
+        assert composed.index(excerpt) < composed.index("[FIN DE L'EXTRAIT]")
+        assert composed.endswith("Ne rédige pas de prose publiable.")
 
     asyncio.run(scenario())
 

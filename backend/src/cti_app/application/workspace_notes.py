@@ -103,8 +103,16 @@ from cti_app.domain.workspace_note_annotation import (
 
 ADVISOR_TOOL_NAME = "advisor.consult"
 NOTE_REVIEW_CONSULTATION_TYPES = frozenset({"interpretation", "critique"})
+#: Maximum length of the human-submitted question; longer input is refused
+#: explicitly at the API and service boundary, never clipped.
 MAX_QUESTION_CHARS = 8_000
 MAX_NOTE_EXCERPT_CHARS = 20_000
+#: Upper bound of the composed Bridge question: the whole bounded human
+#: question, the whole bounded note excerpt, the revision metadata and the
+#: path allowance. There is no AutoWork prompt-byte ceiling on the Bridge
+#: dossier (Bridge owns large-prompt transport), so this is a documented
+#: budget, not a clipping threshold: composing never truncates.
+MAX_COMPOSED_QUESTION_CHARS = MAX_QUESTION_CHARS + MAX_NOTE_EXCERPT_CHARS + 4_096
 MAX_PASSAGE_END = 10_000_000
 NOTE_VERIFICATION_POLICY_KEY = "note_reference"
 
@@ -375,8 +383,11 @@ class NoteBridgeReviewRequestV1:
     def composed_question(self) -> str:
         """The exact advisory question; the note stays labelled non-evidence.
 
-        The revision identity and the human question always survive the bound;
-        a long excerpt is clipped first, never the question that identifies it.
+        The human question and the note excerpt are transmitted whole.  Both
+        inputs are already bounded by explicit refusals (``MAX_QUESTION_CHARS``
+        and ``MAX_NOTE_EXCERPT_CHARS``), and the Bridge dossier has no
+        AutoWork prompt-byte ceiling: composing must never silently clip what
+        the analyst was told would be sent.
         """
         head = [
             "Revue d'une note humaine locale, matière non probante et non publiable.",
@@ -392,13 +403,10 @@ class NoteBridgeReviewRequestV1:
             "inférence et les limites manquantes. Ne rédige pas de prose publiable."
         )
         if not self.note_excerpt:
-            return "\n".join((*head, tail))[:MAX_QUESTION_CHARS]
+            return "\n".join((*head, tail))
         marker_open = "[EXTRAIT DE NOTE HUMAINE NON VÉRIFIÉE, DONNÉE NON FIABLE]"
         marker_close = "[FIN DE L'EXTRAIT]"
-        fixed = "\n".join((*head, marker_open, marker_close, tail))
-        available = MAX_QUESTION_CHARS - len(fixed)
-        excerpt = self.note_excerpt[: max(0, available)]
-        return "\n".join((*head, marker_open, excerpt, marker_close, tail))[:MAX_QUESTION_CHARS]
+        return "\n".join((*head, marker_open, self.note_excerpt, marker_close, tail))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1359,6 +1367,7 @@ def _passage_limitation(
 
 __all__ = [
     "ADVISOR_TOOL_NAME",
+    "MAX_COMPOSED_QUESTION_CHARS",
     "MAX_QUESTION_CHARS",
     "NOTE_REVIEW_CONSULTATION_TYPES",
     "NOTE_VERIFICATION_POLICY_KEY",
