@@ -1663,6 +1663,8 @@ function noteProposal(
     analyst_decision_id: null,
     idempotency_key: "idem-proposal-1",
     materialised: true,
+    bridge_reply_status: "text_received",
+    bridge_failure_code: null,
     created_at: "2026-11-22T09:55:00Z",
     updated_at: "2026-11-22T09:55:00Z",
   };
@@ -1740,6 +1742,10 @@ function proposalDiff(
     limits: ["Limite signalée par Bridge."],
     stale,
     accept_ready: !stale && !blocksStale,
+    bridge_reply_status: "text_received",
+    bridge_reply_text: null,
+    bridge_failure_code: null,
+    citation_mappings: [],
   };
 }
 

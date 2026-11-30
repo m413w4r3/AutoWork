@@ -132,6 +132,8 @@ function makeProposal(
     analyst_decision_id: null,
     idempotency_key: "idem-1",
     materialised: true,
+    bridge_reply_status: "text_received",
+    bridge_failure_code: null,
     created_at: "2026-11-22T09:00:00Z",
     updated_at: "2026-11-22T09:00:00Z",
     ...overrides,

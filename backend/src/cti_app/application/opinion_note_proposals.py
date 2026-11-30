@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ from cti_app.domain.analyst_opinion import (
     ProtocolFigureNoteBlockV1,
     investigation_opinion_id,
     note_content_blocks_to_payload,
+    verify_citation_references,
 )
 from cti_app.domain.investigation import (
     EvidenceObservation,
@@ -87,6 +89,16 @@ _ADVISOR_CALL_SCHEMA = "operator-advisor-call.v1"
 _ADVISOR_RESPONSE_LINK_SCHEMA = "operator-advisor-response-link.v1"
 _ACCEPTED_ADVISOR_STATUSES = frozenset({"succeeded", "partial"})
 _MAX_QUESTION_CHARS = 8_000
+MAX_NOTE_REVISION_CHARS = 20_000
+_NOTE_REVISION_REFERENCE = re.compile(r"\[E([1-9][0-9]*)\]")
+_NON_NOTE_REPLY_MARKERS = re.compile(
+    r"(?:\bmerci de (?:fournir|transmettre|communiquer|préciser|specifier|indiquer|"
+    r"confirmer)\b|\bveuillez (?:fournir|transmettre|préciser|specifier|indiquer)\b|"
+    r"\b(?:pourriez|pourrais|pouvez|peux)-vous\b|\bje ne peux pas (?:répondre|"
+    r"rediger|rédiger|corriger|continuer|aider)\b|\bje ne peux pas .*? sans\b|"
+    r"\bil me manque\b|\bj['\u2019]ai besoin de\b|\bmerci de bien vouloir\b)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class CanonicalCodeSourceUnavailableError(RuntimeError):
@@ -177,6 +189,9 @@ class NoteProposalErrorCode(StrEnum):
     PROVENANCE_INVALID = "bridge_provenance_invalid"
     RESPONSE_PENDING = "bridge_response_pending"
     RESPONSE_UNUSABLE = "bridge_response_unusable"
+    REVISION_SOURCE_INVALID = "note_revision_source_invalid"
+    REVISION_TEXT_TOO_LONG = "note_revision_text_too_long"
+    REVISION_REFERENCE_UNRESOLVED = "note_revision_reference_unresolved"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     INVALID_STATUS = "invalid_note_proposal_status"
     NOTE_CONTENT_BLOCK_INVALID = "invalid_note_content_block"
@@ -714,6 +729,7 @@ class AdvisorDraftingRequestV1:
     idempotency_key: str
     purpose: str
     context_task_id: UUID | None = None
+    revision_source_proposal_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -754,10 +770,18 @@ class NoteProposalDiffV1:
     limits: tuple[str, ...]
     resolved_content_blocks: tuple[ResolvedNoteContentBlockV1, ...] = ()
     content_block_error: str | None = None
+    bridge_reply_status: str = "pending"
+    bridge_reply_text: str | None = None
+    bridge_failure_code: str | None = None
+    citation_mappings: tuple[NoteProposalCitationMappingV1, ...] = ()
 
     @property
     def content_blocks_valid(self) -> bool:
         return self.content_block_error is None
+
+    @property
+    def proposed_text(self) -> str | None:
+        return self.proposal.proposed_text
 
     @property
     def text_changed(self) -> bool:
@@ -788,7 +812,64 @@ class NoteProposalDiffV1:
             "limits": list(self.limits),
             "stale": self.stale,
             "accept_ready": self.accept_ready,
+            "bridge_reply_status": self.bridge_reply_status,
+            "bridge_reply_text": self.bridge_reply_text,
+            "bridge_failure_code": self.bridge_failure_code,
+            "citation_mappings": [item.to_payload() for item in self.citation_mappings],
         }
+
+
+@dataclass(frozen=True, slots=True)
+class NoteProposalCitationMappingV1:
+    """Read-only resolution of an inline Bridge citation against its dossier."""
+
+    alias: str
+    resolved: bool
+    reference_kind: str | None = None
+    reference_id: UUID | None = None
+    reference_type: str | None = None
+    object_id: str | None = None
+    observed_at: str | None = None
+    reference_sha256: str | None = None
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "alias": self.alias,
+            "resolved": self.resolved,
+            "reference_kind": self.reference_kind,
+            "reference_id": str(self.reference_id) if self.reference_id is not None else None,
+            "reference_type": self.reference_type,
+            "object_id": self.object_id,
+            "observed_at": self.observed_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class NoteProposalReplyInfoV1:
+    """Transient UI state derived from persisted invocation and response records."""
+
+    status: str
+    text: str | None = None
+    failure_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NoteRevisionSourceV1:
+    """Stored, untrusted Bridge prose and its canonical citation mapping."""
+
+    proposal_id: UUID
+    anchor: str
+    bridge_block_type: str
+    text: str
+    text_sha256: str
+    observation_refs: tuple[UUID, ...]
+    finding_refs: tuple[UUID, ...]
+    references: tuple[dict[str, str], ...]
+
+
+def is_manifestly_non_note_text(text: str) -> bool:
+    """Reject reply-like clarification/refusal text from the publishable-note path."""
+    return bool(_NON_NOTE_REPLY_MARKERS.search(text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -862,10 +943,11 @@ def advisor_consult_arguments(request: AdvisorDraftingRequestV1) -> dict[str, An
         "anchor": request.anchor,
         "block_type": request.bridge_block_type.value,
     }
-    if request.consultation_type is NoteProposalConsultationType.DRAFT_TEXT:
-        arguments["evidence_refs"] = [str(item) for item in request.evidence_refs]
-    else:
-        arguments["evidence_refs"] = [str(item) for item in request.evidence_refs]
+    arguments["evidence_refs"] = [str(item) for item in request.evidence_refs]
+    if request.finding_refs:
+        arguments["finding_refs"] = [str(item) for item in request.finding_refs]
+    if request.revision_source_proposal_id is not None:
+        arguments["revision_source_proposal_id"] = str(request.revision_source_proposal_id)
     return arguments
 
 
@@ -882,6 +964,68 @@ def _block_text(block: Mapping[str, Any]) -> str | None:
             return None
         texts.append(text)
     return note_draft_text_from_sentences(texts)
+
+
+def _draft_reply_text(call: Mapping[str, Any], proposal: NoteProposalV1) -> str | None:
+    output = call.get("output")
+    if not isinstance(output, Mapping):
+        return None
+    candidates: list[str] = []
+    blocks = output.get("blocks")
+    if isinstance(blocks, (tuple, list)):
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                continue
+            if (
+                block.get("block_type") == proposal.bridge_block_type.value
+                and block.get("form") == "analyst_note"
+                and block.get("anchor") == proposal.anchor
+            ):
+                text = _block_text(block)
+                if text and text.strip():
+                    candidates.append(text)
+    if not candidates:
+        raw = output.get("raw_output")
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+    if not candidates:
+        return None
+    text = "\n\n".join(dict.fromkeys(candidates))
+    if len(text) > MAX_NOTE_REVISION_CHARS:
+        return text[:MAX_NOTE_REVISION_CHARS] + "…"
+    return text
+
+
+_SAFE_FAILURE_CODES = frozenset(
+    {
+        "network_error",
+        "g2_context_budget_exhausted",
+        "external_disclosure_denied",
+        "advisor_timeout_or_ambiguous",
+        "bridge_response_unusable",
+        "bridge_provenance_invalid",
+        "operator_mode_required",
+        "investigation_not_started",
+    }
+)
+
+
+def _safe_bridge_failure_code(
+    raw_code: object,
+    *,
+    advisor_status: object,
+    failure_reason: object,
+) -> str:
+    if advisor_status in {"policy_denied", "disclosure_restricted"}:
+        return "external_disclosure_denied"
+    if advisor_status == "budget_refused" or failure_reason in {
+        "g2_bridge_budget_exhausted",
+        "approved_g2_budget_cannot_cover_measured_prompt",
+        "bridge_turn_reservation_insufficient_for_editorial_batches",
+    }:
+        return "g2_context_budget_exhausted"
+    code = raw_code.casefold() if isinstance(raw_code, str) else ""
+    return code if code in _SAFE_FAILURE_CODES else "network_error"
 
 
 class OpinionNoteProposalService:
@@ -910,6 +1054,23 @@ class OpinionNoteProposalService:
                 investigation_id, status=status
             )
 
+    async def reply_info_for_many(
+        self, proposals: Sequence[NoteProposalV1]
+    ) -> dict[UUID, NoteProposalReplyInfoV1]:
+        """Derive list labels from stored replies and invocations in one read unit."""
+        if not proposals:
+            return {}
+        async with self._uow_factory() as uow:
+            return {proposal.id: await self._reply_info(uow, proposal) for proposal in proposals}
+
+    async def load_revision_source(
+        self, investigation_id: UUID, proposal_id: UUID
+    ) -> NoteRevisionSourceV1:
+        """Read and verify a proposal only for a policy-approved revision handoff."""
+        async with self._uow_factory() as uow:
+            await self._require_investigation(uow, investigation_id)
+            return await self._load_revision_source(uow, investigation_id, proposal_id)
+
     async def get(self, investigation_id: UUID, proposal_id: UUID) -> NoteProposalDiffV1:
         async with self._uow_factory() as uow:
             investigation = await self._require_investigation(uow, investigation_id)
@@ -936,6 +1097,11 @@ class OpinionNoteProposalService:
                 )
                 if response_observation is not None:
                     limits = response_observation.limitations
+            reply_info = await self._reply_info(uow, proposal)
+            citation_mappings = await self._citation_mappings_for_review(
+                uow, investigation_id, proposal
+            )
+            unresolved_citations = any(not item.resolved for item in citation_mappings)
             return NoteProposalDiffV1(
                 proposal=proposal,
                 current_opinion_version=head.version if head is not None else None,
@@ -947,13 +1113,84 @@ class OpinionNoteProposalService:
                 accept_ready=(
                     proposal.status is NoteProposalStatus.PROPOSED
                     and proposal.materialised
+                    and not is_manifestly_non_note_text(proposal.proposed_text or "")
                     and not stale
                     and block_error is None
+                    and not unresolved_citations
                 ),
                 limits=limits,
                 resolved_content_blocks=resolved_blocks,
                 content_block_error=block_error,
+                bridge_reply_status=reply_info.status,
+                bridge_reply_text=reply_info.text,
+                bridge_failure_code=reply_info.failure_code,
+                citation_mappings=citation_mappings,
             )
+
+    async def _reply_info(
+        self, uow: UnitOfWork, proposal: NoteProposalV1
+    ) -> NoteProposalReplyInfoV1:
+        if proposal.materialised and proposal.proposed_text is not None:
+            if is_manifestly_non_note_text(proposal.proposed_text):
+                return NoteProposalReplyInfoV1("no_note_text", proposal.proposed_text)
+            return NoteProposalReplyInfoV1("text_received", proposal.proposed_text)
+        if proposal.tool_invocation_id is None:
+            return NoteProposalReplyInfoV1("failed_before_send", failure_code="network_error")
+        invocation = await uow.tool_invocations.get(proposal.tool_invocation_id)
+        if invocation is None:
+            return NoteProposalReplyInfoV1("failed_before_send", failure_code="network_error")
+        responses = await self._response_observations(uow, invocation)
+        calls: tuple[tuple[EvidenceObservation, Mapping[str, Any]], ...] = ()
+        try:
+            calls = await self._call_observations(uow, invocation)
+        except NoteProposalError:
+            return NoteProposalReplyInfoV1("failed", failure_code="bridge_provenance_invalid")
+        if responses:
+            if len(calls) != 1:
+                return NoteProposalReplyInfoV1("no_note_text")
+            _observation, payload = calls[0]
+            text = _draft_reply_text(payload, proposal)
+            if text is None:
+                return NoteProposalReplyInfoV1("no_note_text")
+            if is_manifestly_non_note_text(text):
+                return NoteProposalReplyInfoV1("no_note_text", text)
+            try:
+                self._draft_text_for_target(payload, proposal)
+            except NoteProposalError:
+                return NoteProposalReplyInfoV1("no_note_text", text)
+            return NoteProposalReplyInfoV1("text_received", text)
+        if invocation.status in {ToolInvocationStatus.PENDING, ToolInvocationStatus.RUNNING}:
+            return NoteProposalReplyInfoV1("pending")
+        payload = calls[0][1] if len(calls) == 1 else {}
+        raw_output = payload.get("output")
+        output: Mapping[str, Any] = raw_output if isinstance(raw_output, Mapping) else {}
+        advisor_status = (
+            payload.get("advisor_status")
+            or output.get("advisor_status")
+            or (
+                "policy_denied" if invocation.status is ToolInvocationStatus.POLICY_DENIED else None
+            )
+        )
+        failure_stage = payload.get("failure_stage") or output.get("failure_stage")
+        failure_reason = payload.get("failure_reason") or output.get("failure_reason")
+        error_code = _safe_bridge_failure_code(
+            payload.get("error_code")
+            or output.get("error_code")
+            or invocation.normalized_parameters.get("error_code"),
+            advisor_status=advisor_status,
+            failure_reason=failure_reason,
+        )
+        before_send = (
+            failure_stage in {"budget_admission", "g2_context_reservation"}
+            or advisor_status in {"budget_refused", "policy_denied", "disclosure_restricted"}
+            or payload.get("confirmed_non_execution") is True
+            or output.get("confirmed_non_execution") is True
+            or invocation.status is ToolInvocationStatus.POLICY_DENIED
+        )
+        return NoteProposalReplyInfoV1(
+            "failed_before_send" if before_send else "failed",
+            failure_code=error_code,
+        )
 
     async def request(
         self,
@@ -972,6 +1209,7 @@ class OpinionNoteProposalService:
         base_opinion_sha256: str | None,
         task_id: UUID | None,
         question: str | None,
+        revision_source_proposal_id: UUID | None = None,
         expected_working_state_version: int,
         expected_working_state_sha256: str | None,
         actor_id: str,
@@ -1009,13 +1247,85 @@ class OpinionNoteProposalService:
             )
         cited_findings = tuple(dict.fromkeys(finding_refs))
         cited_observations = tuple(dict.fromkeys(observation_refs))
+        note_state_for_request = note_state
+        note_relation_for_request = note_relation
+        blocks_for_request = blocks
+        draft_question = question.strip() if isinstance(question, str) else ""
+        if revision_source_proposal_id is not None:
+            if (
+                consultation_type is not NoteProposalConsultationType.DRAFT_TEXT
+                or not draft_question
+            ):
+                raise NoteProposalError(
+                    NoteProposalErrorCode.REVISION_SOURCE_INVALID,
+                    message="A correction requires a source proposal and a separate instruction",
+                )
+        elif not draft_question:
+            draft_question = (
+                default_drafting_question(
+                    anchor=anchor,
+                    bridge_block_type=bridge_block_type,
+                    finding_refs=cited_findings,
+                    observation_refs=cited_observations,
+                )
+                if consultation_type is NoteProposalConsultationType.DRAFT_TEXT
+                else default_review_question(anchor=anchor, bridge_block_type=bridge_block_type)
+            )
+        draft_question = draft_question[:_MAX_QUESTION_CHARS]
         async with self._uow_factory() as uow:
             investigation = await self._require_investigation(uow, investigation_id)
             opinion_id = investigation_opinion_id(investigation_id)
+            revision_source = (
+                await self._load_revision_source(uow, investigation_id, revision_source_proposal_id)
+                if revision_source_proposal_id is not None
+                else None
+            )
+            if revision_source is not None:
+                source = await self._require_proposal(
+                    uow, investigation_id, revision_source.proposal_id
+                )
+                if (
+                    anchor != source.anchor
+                    or target_block_type is not source.target_block_type
+                    or bridge_block_type is not source.bridge_block_type
+                ):
+                    raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+                cited_findings = revision_source.finding_refs
+                cited_observations = revision_source.observation_refs
+                note_state_for_request = source.note_state
+                note_relation_for_request = source.note_relation
+                blocks_for_request = source.content_blocks
             existing = await uow.investigation_note_proposals.get_by_idempotency(
                 investigation_id, idempotency_key
             )
             if existing is not None:
+                invocation = (
+                    await uow.tool_invocations.get(existing.tool_invocation_id)
+                    if existing.tool_invocation_id is not None
+                    else None
+                )
+                stored_parameters = (
+                    invocation.normalized_parameters if invocation is not None else {}
+                )
+                expected_revision_source = (
+                    str(revision_source_proposal_id)
+                    if revision_source_proposal_id is not None
+                    else None
+                )
+                if stored_parameters.get("revision_source_proposal_id") != expected_revision_source:
+                    raise NoteProposalError(
+                        NoteProposalErrorCode.IDEMPOTENCY_CONFLICT,
+                        status_code=409,
+                        message="The idempotency key records another revision source",
+                    )
+                if revision_source_proposal_id is not None and (
+                    stored_parameters.get("question") != draft_question
+                ):
+                    raise NoteProposalError(
+                        NoteProposalErrorCode.IDEMPOTENCY_CONFLICT,
+                        status_code=409,
+                        message="The idempotency key records another correction instruction",
+                    )
                 # A replay compares the body against the stored request identity.
                 # The pinned base pair and the reviewed note are derived at first
                 # request time, so they come from the stored row, never from the
@@ -1028,8 +1338,8 @@ class OpinionNoteProposalService:
                     bridge_block_type=bridge_block_type,
                     consultation_type=consultation_type,
                     base_note_id=existing.base_note_id,
-                    note_state=note_state,
-                    note_relation=note_relation,
+                    note_state=note_state_for_request,
+                    note_relation=note_relation_for_request,
                     cited_findings=cited_findings,
                     cited_observations=cited_observations,
                     base_opinion_version=existing.base_opinion_version,
@@ -1038,7 +1348,7 @@ class OpinionNoteProposalService:
                     base_publication_version=existing.base_publication_version,
                     base_publication_sha256=existing.base_publication_sha256,
                     anchor_before_sha256=existing.anchor_before_sha256,
-                    content_blocks=blocks,
+                    content_blocks=blocks_for_request,
                     task_id=task_id,
                     idempotency_key=idempotency_key,
                     now=timestamp,
@@ -1049,11 +1359,6 @@ class OpinionNoteProposalService:
                         status_code=409,
                         message="The idempotency key records a different proposal request",
                     )
-                invocation = (
-                    await uow.tool_invocations.get(existing.tool_invocation_id)
-                    if existing.tool_invocation_id is not None
-                    else None
-                )
                 return NoteProposalRequestResultV1(
                     proposal=existing,
                     invocation_id=(invocation.id if invocation is not None else existing.id),
@@ -1136,18 +1441,6 @@ class OpinionNoteProposalService:
                     )
                 base_note_id = base_note.id
 
-            draft_question = (
-                question.strip()
-                if isinstance(question, str) and question.strip()
-                else default_drafting_question(
-                    anchor=anchor,
-                    bridge_block_type=bridge_block_type,
-                    finding_refs=cited_findings,
-                    observation_refs=cited_observations,
-                )
-                if consultation_type is NoteProposalConsultationType.DRAFT_TEXT
-                else default_review_question(anchor=anchor, bridge_block_type=bridge_block_type)
-            )
             outcome = await advisor.request_draft(
                 uow,
                 AdvisorDraftingRequestV1(
@@ -1155,7 +1448,7 @@ class OpinionNoteProposalService:
                     consultation_type=consultation_type,
                     anchor=anchor,
                     bridge_block_type=bridge_block_type,
-                    question=draft_question[:_MAX_QUESTION_CHARS],
+                    question=draft_question,
                     evidence_refs=cited_observations,
                     finding_refs=cited_findings,
                     expected_working_state_version=expected_working_state_version,
@@ -1167,6 +1460,7 @@ class OpinionNoteProposalService:
                     # F4-D B3: the human request is linked to its task context;
                     # the proposal's own task_id stays a proposal field.
                     context_task_id=task_id,
+                    revision_source_proposal_id=revision_source_proposal_id,
                 ),
             )
             proposal = self._build_proposal(
@@ -1177,8 +1471,8 @@ class OpinionNoteProposalService:
                 bridge_block_type=bridge_block_type,
                 consultation_type=consultation_type,
                 base_note_id=base_note_id,
-                note_state=note_state,
-                note_relation=note_relation,
+                note_state=note_state_for_request,
+                note_relation=note_relation_for_request,
                 cited_findings=cited_findings,
                 cited_observations=cited_observations,
                 base_opinion_version=pinned_base_version,
@@ -1187,7 +1481,7 @@ class OpinionNoteProposalService:
                 base_publication_version=base.artifact.version,
                 base_publication_sha256=base.sha256,
                 anchor_before_sha256=anchor_before_sha256,
-                content_blocks=blocks,
+                content_blocks=blocks_for_request,
                 task_id=task_id,
                 idempotency_key=idempotency_key,
                 now=timestamp,
@@ -1480,6 +1774,372 @@ class OpinionNoteProposalService:
             result.append((observation, payload))
         return tuple(result)
 
+    async def _load_revision_source(
+        self,
+        uow: UnitOfWork,
+        investigation_id: UUID,
+        proposal_id: UUID,
+    ) -> NoteRevisionSourceV1:
+        source = await self._require_proposal(uow, investigation_id, proposal_id)
+        if (
+            source.status is not NoteProposalStatus.PROPOSED
+            or not source.materialised
+            or source.proposed_text is None
+            or source.proposed_text_sha256 is None
+            or _sha256_text(source.proposed_text) != source.proposed_text_sha256
+        ):
+            raise NoteProposalError(
+                NoteProposalErrorCode.REVISION_SOURCE_INVALID,
+                message="The source proposal has no verified stored Bridge text",
+            )
+        text = source.proposed_text
+        if len(text) > MAX_NOTE_REVISION_CHARS:
+            raise NoteProposalError(
+                NoteProposalErrorCode.REVISION_TEXT_TOO_LONG,
+                message="A correction source is limited to 20,000 characters",
+            )
+        manifest = await self._verified_source_dossier_manifest(uow, investigation_id, source)
+        citation_mappings = await self._resolve_citation_aliases(
+            uow, investigation_id, text, manifest
+        )
+        mapped: list[dict[str, str]] = []
+        finding_refs: list[UUID] = list(source.cited_finding_refs)
+        observation_refs: list[UUID] = list(source.cited_observation_refs)
+        for citation in citation_mappings:
+            if not citation.resolved or citation.reference_id is None:
+                raise NoteProposalError(
+                    NoteProposalErrorCode.REVISION_REFERENCE_UNRESOLVED,
+                    message=f"The citation {citation.alias} does not resolve in the source dossier",
+                )
+            kind = citation.reference_kind
+            if kind == "observation":
+                observation_refs.append(citation.reference_id)
+            elif kind == "finding":
+                finding_refs.append(citation.reference_id)
+            else:
+                raise NoteProposalError(
+                    NoteProposalErrorCode.REVISION_REFERENCE_UNRESOLVED,
+                    message=f"The citation {citation.alias} is not a canonical evidence reference",
+                )
+            mapped.append(
+                {
+                    "old_alias": citation.alias,
+                    "kind": kind,
+                    "id": str(citation.reference_id),
+                    "sha256": citation.reference_sha256 or "",
+                }
+            )
+        findings = tuple(dict.fromkeys(finding_refs))
+        observations = tuple(dict.fromkeys(observation_refs))
+        await self._validate_citations(uow, investigation_id, findings, observations)
+        return NoteRevisionSourceV1(
+            proposal_id=source.id,
+            anchor=source.anchor,
+            bridge_block_type=source.bridge_block_type.value,
+            text=text,
+            text_sha256=source.proposed_text_sha256,
+            observation_refs=observations,
+            finding_refs=findings,
+            references=tuple(mapped),
+        )
+
+    async def _citation_mappings_for_review(
+        self,
+        uow: UnitOfWork,
+        investigation_id: UUID,
+        proposal: NoteProposalV1,
+    ) -> tuple[NoteProposalCitationMappingV1, ...]:
+        text = proposal.proposed_text
+        if not proposal.materialised or text is None:
+            return ()
+        try:
+            manifest = await self._verified_source_dossier_manifest(uow, investigation_id, proposal)
+        except NoteProposalError:
+            manifest = None
+        return await self._resolve_citation_aliases(
+            uow,
+            investigation_id,
+            text,
+            manifest,
+            selected_finding_refs=proposal.cited_finding_refs,
+            selected_observation_refs=proposal.cited_observation_refs,
+        )
+
+    async def _verified_source_dossier_manifest(
+        self,
+        uow: UnitOfWork,
+        investigation_id: UUID,
+        source: NoteProposalV1,
+    ) -> Sequence[object]:
+        if (
+            source.proposed_text is None
+            or source.proposed_text_sha256 is None
+            or _sha256_text(source.proposed_text) != source.proposed_text_sha256
+            or source.tool_invocation_id is None
+        ):
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        invocation = await uow.tool_invocations.get(source.tool_invocation_id)
+        if (
+            invocation is None
+            or invocation.investigation_id != investigation_id
+            or invocation.tool_name != _ADVISOR_TOOL_NAME
+        ):
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        calls = await self._call_observations(uow, invocation)
+        if len(calls) != 1:
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        _call, call_payload = calls[0]
+        if (
+            call_payload.get("consultation_type") != NoteProposalConsultationType.DRAFT_TEXT.value
+            or call_payload.get("output_sha256") != source.bridge_output_sha256
+            or not self._bridge_call_has_real_provenance(call_payload)
+        ):
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        responses = await self._response_observations(uow, invocation)
+        if not responses or source.bridge_response_observation_id not in {
+            item.id for item in responses
+        }:
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        _response, response_payload = await self._verified_response_link(uow, responses[-1])
+        if response_payload.get("raw_response_sha256") != call_payload.get("output_sha256"):
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        if self._draft_text_for_target(call_payload, source) != source.proposed_text:
+            raise NoteProposalError(NoteProposalErrorCode.REVISION_SOURCE_INVALID)
+        manifest = call_payload.get("dossier_manifest")
+        if not isinstance(manifest, list):
+            raise NoteProposalError(
+                NoteProposalErrorCode.REVISION_REFERENCE_UNRESOLVED,
+                message="The source dossier has no verifiable reference mapping",
+            )
+        return manifest
+
+    async def _resolve_citation_aliases(
+        self,
+        uow: UnitOfWork,
+        investigation_id: UUID,
+        text: str,
+        manifest: Sequence[object] | None,
+        *,
+        selected_finding_refs: Sequence[UUID] | None = None,
+        selected_observation_refs: Sequence[UUID] | None = None,
+    ) -> tuple[NoteProposalCitationMappingV1, ...]:
+        aliases = tuple(
+            dict.fromkeys(f"E{number}" for number in _NOTE_REVISION_REFERENCE.findall(text))
+        )
+        if not aliases:
+            return ()
+        findings = tuple(await uow.investigation_findings.list_for_investigation(investigation_id))
+        observations = tuple(
+            await uow.evidence_observations.list_for_investigation(investigation_id)
+        )
+        finding_by_id = {item.id: item for item in findings}
+        observation_by_id = {item.id: item for item in observations}
+
+        def unresolved(
+            alias: str,
+            *,
+            kind: str | None = None,
+            reference_id: UUID | None = None,
+            reference_type: str | None = None,
+            object_id: str | None = None,
+            observed_at: str | None = None,
+            sha256: str | None = None,
+        ) -> NoteProposalCitationMappingV1:
+            return NoteProposalCitationMappingV1(
+                alias=alias,
+                resolved=False,
+                reference_kind=kind,
+                reference_id=reference_id,
+                reference_type=reference_type,
+                object_id=object_id,
+                observed_at=observed_at,
+                reference_sha256=sha256,
+            )
+
+        result: list[NoteProposalCitationMappingV1] = []
+        for alias in aliases:
+            entries: list[Mapping[str, Any]] = [
+                item
+                for item in manifest or ()
+                if isinstance(item, Mapping) and item.get("alias") == alias
+            ]
+            if len(entries) != 1:
+                result.append(unresolved(alias))
+                continue
+            entry: Mapping[str, Any] = entries[0]
+            original_kind: object = entry.get("kind")
+            kind: object = original_kind
+            identifier = entry.get("id")
+            if kind not in {"finding", "observation"}:
+                identifier = entry.get("evidence_id")
+                kind = "observation" if identifier is not None else kind
+            try:
+                canonical_id = UUID(str(identifier))
+            except (TypeError, ValueError):
+                result.append(unresolved(alias))
+                continue
+            if kind not in {"finding", "observation"}:
+                result.append(unresolved(alias))
+                continue
+            violations = verify_citation_references(
+                block_type=OpinionBlockType.KEY_FINDINGS,
+                finding_refs=(canonical_id,) if kind == "finding" else (),
+                observation_refs=(canonical_id,) if kind == "observation" else (),
+                findings=findings,
+                observations=observations,
+                analyst_observation=True,
+            )
+            if violations:
+                observation = observation_by_id.get(canonical_id)
+                finding = finding_by_id.get(canonical_id)
+                result.append(
+                    unresolved(
+                        alias,
+                        kind=kind,
+                        reference_id=canonical_id,
+                        reference_type=(
+                            observation.object_type
+                            if observation is not None
+                            else finding.kind.value
+                            if finding is not None
+                            else None
+                        ),
+                        object_id=(
+                            observation.object_id
+                            if observation is not None
+                            else finding.statement
+                            if finding is not None
+                            else None
+                        ),
+                        observed_at=(
+                            observation.observed_at.isoformat()
+                            if observation is not None
+                            else finding.created_at.isoformat()
+                            if finding is not None
+                            else None
+                        ),
+                        sha256=(
+                            observation.sha256
+                            if observation is not None
+                            else str(entry.get("sha256"))
+                            if isinstance(entry.get("sha256"), str)
+                            else None
+                        ),
+                    )
+                )
+                continue
+            if kind == "observation":
+                observation = observation_by_id.get(canonical_id)
+                expected_sha256 = (
+                    entry.get("sha256")
+                    if original_kind == "observation"
+                    else entry.get("evidence_sha256")
+                )
+                if (
+                    observation is None
+                    or observation.investigation_id != investigation_id
+                    or (isinstance(expected_sha256, str) and expected_sha256 != observation.sha256)
+                ):
+                    result.append(
+                        unresolved(
+                            alias,
+                            kind="observation",
+                            reference_id=canonical_id,
+                            reference_type=(
+                                observation.object_type if observation is not None else None
+                            ),
+                            object_id=observation.object_id if observation is not None else None,
+                            observed_at=(
+                                observation.observed_at.isoformat()
+                                if observation is not None
+                                else None
+                            ),
+                            sha256=observation.sha256 if observation is not None else None,
+                        )
+                    )
+                    continue
+                if (
+                    selected_observation_refs is not None
+                    and canonical_id not in selected_observation_refs
+                ):
+                    result.append(
+                        unresolved(
+                            alias,
+                            kind="observation",
+                            reference_id=canonical_id,
+                            reference_type=observation.object_type,
+                            object_id=observation.object_id,
+                            observed_at=observation.observed_at.isoformat(),
+                            sha256=observation.sha256,
+                        )
+                    )
+                    continue
+                result.append(
+                    NoteProposalCitationMappingV1(
+                        alias=alias,
+                        resolved=True,
+                        reference_kind="observation",
+                        reference_id=canonical_id,
+                        reference_type=observation.object_type,
+                        object_id=observation.object_id,
+                        observed_at=observation.observed_at.isoformat(),
+                        reference_sha256=observation.sha256,
+                    )
+                )
+                continue
+            finding = finding_by_id.get(canonical_id)
+            if finding is None or finding.investigation_id != investigation_id:
+                result.append(
+                    unresolved(
+                        alias,
+                        kind="finding",
+                        reference_id=canonical_id,
+                        reference_type=finding.kind.value if finding is not None else None,
+                        object_id=finding.statement if finding is not None else None,
+                        observed_at=(
+                            finding.created_at.isoformat() if finding is not None else None
+                        ),
+                        sha256=(
+                            str(entry.get("sha256"))
+                            if isinstance(entry.get("sha256"), str)
+                            else None
+                        ),
+                    )
+                )
+                continue
+            if selected_finding_refs is not None and canonical_id not in selected_finding_refs:
+                result.append(
+                    unresolved(
+                        alias,
+                        kind="finding",
+                        reference_id=canonical_id,
+                        reference_type=finding.kind.value,
+                        object_id=finding.statement,
+                        observed_at=finding.created_at.isoformat(),
+                        sha256=(
+                            str(entry.get("sha256"))
+                            if isinstance(entry.get("sha256"), str)
+                            else None
+                        ),
+                    )
+                )
+                continue
+            result.append(
+                NoteProposalCitationMappingV1(
+                    alias=alias,
+                    resolved=True,
+                    reference_kind="finding",
+                    reference_id=canonical_id,
+                    reference_type=finding.kind.value,
+                    object_id=finding.statement,
+                    observed_at=finding.created_at.isoformat(),
+                    reference_sha256=(
+                        str(entry.get("sha256")) if isinstance(entry.get("sha256"), str) else None
+                    ),
+                )
+            )
+        return tuple(result)
+
     async def _verified_response_link(
         self, uow: UnitOfWork, observation: EvidenceObservation
     ) -> tuple[EvidenceObservation, Mapping[str, Any]]:
@@ -1606,7 +2266,14 @@ class OpinionNoteProposalService:
                 status_code=422,
                 message="The Bridge answer contains ambiguous note drafts for this anchor",
             )
-        return matched.pop()
+        proposed_text = matched.pop()
+        if is_manifestly_non_note_text(proposed_text):
+            raise NoteProposalError(
+                NoteProposalErrorCode.RESPONSE_UNUSABLE,
+                status_code=422,
+                message="The Bridge reply asks for clarification or refuses drafting",
+            )
+        return proposed_text
 
     async def _reviewed_text_for_target(
         self,

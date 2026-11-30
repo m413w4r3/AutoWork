@@ -36,6 +36,7 @@ import {
 import type { AnalystNoteV1, OpinionVersionV1 } from "./types";
 
 export interface BridgeCorrectionSeed {
+  proposalId: string;
   anchor: string;
   blockType: ProseOpinionBlockType;
   contentBlocks: NoteContentBlockV1[];
@@ -177,6 +178,8 @@ export function BridgeRequestPanel({
     observationRefs.length === 0;
   const correctionInstructionMissing =
     intent === "corriger" && correctionInstruction.trim() === "";
+  const correctionSourceMissing =
+    intent === "corriger" && correctionSeed === null;
 
   const submitBlockedReason =
     targetType === null
@@ -191,7 +194,9 @@ export function BridgeRequestPanel({
               ? "Sélectionnez au moins un finding ou une observation pour une note observée ou inférée."
               : correctionInstructionMissing
                 ? "Saisissez une consigne de correction pour Bridge."
-                : null;
+                : correctionSourceMissing
+                  ? "Ouvrez une proposition Bridge à corriger avant de demander une révision."
+                  : null;
 
   function submit() {
     if (targetType === null || workingStateVersion === null) return;
@@ -205,7 +210,7 @@ export function BridgeRequestPanel({
     });
     const question =
       intent === "corriger"
-        ? `${baseQuestion}\nConsigne de correction de l’analyste à Bridge (instruction uniquement, jamais texte publiable) :\n${correctionInstruction.trim()}`
+        ? `Consigne de correction de l’analyste (instruction uniquement, jamais texte publiable) :\n${correctionInstruction.trim()}`
         : baseQuestion;
     const common = {
       anchor,
@@ -219,6 +224,9 @@ export function BridgeRequestPanel({
       ...(contentBlocks.length === 0 ? {} : { content_blocks: contentBlocks }),
       ...(taskId === "" ? {} : { task_id: taskId }),
       question,
+      ...(intent === "corriger" && correctionSeed !== null
+        ? { revision_source_proposal_id: correctionSeed.proposalId }
+        : {}),
       expected_working_state_version: workingStateVersion,
     };
     const payload: NoteProposalRequestV1 = opinion
@@ -307,7 +315,9 @@ export function BridgeRequestPanel({
         <legend>Action demandée à Bridge</legend>
         {REQUEST_MODES.map((mode) => {
           const option = getDraftingIntent(mode.id);
-          const disabled = option.requiresCurrentBridgeNote && !reviewAvailable;
+          const disabled =
+            (option.requiresCurrentBridgeNote && !reviewAvailable) ||
+            (mode.id === "corriger" && correctionSeed === null);
           return (
             <label key={mode.id}>
               <input
@@ -324,6 +334,13 @@ export function BridgeRequestPanel({
           );
         })}
       </fieldset>
+
+      {correctionSeed === null ? (
+        <p className="verification-warning" role="note">
+          Ouvrez une proposition Bridge à corriger avant de demander une
+          révision.
+        </p>
+      ) : null}
 
       {intent === "corriger" ? (
         <>

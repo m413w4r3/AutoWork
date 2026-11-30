@@ -11,7 +11,7 @@ body: ``extra="forbid"`` turns a forged ``text``/provenance field into a typed
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request
@@ -36,6 +36,7 @@ from cti_app.application.opinion_note_proposals import (
     NoteProposalError,
     OpinionNoteProposalService,
     advisor_consult_arguments,
+    is_manifestly_non_note_text,
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
@@ -237,6 +238,7 @@ class NoteProposalRequestV1(BaseModel):
     base_opinion_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     task_id: UUID | None = None
     question: str | None = Field(default=None, max_length=8_000)
+    revision_source_proposal_id: UUID | None = None
     expected_working_state_version: int = Field(ge=1)
     expected_working_state_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
 
@@ -308,12 +310,30 @@ class NoteProposalViewV1(BaseModel):
     analyst_decision_id: UUID | None
     idempotency_key: str
     materialised: bool
+    bridge_reply_status: str = "pending"
+    bridge_failure_code: str | None = None
     created_at: str
     updated_at: str
 
     @classmethod
-    def from_domain(cls, proposal: NoteProposalV1) -> NoteProposalViewV1:
-        return cls.model_validate(proposal.to_payload())
+    def from_domain(
+        cls,
+        proposal: NoteProposalV1,
+        *,
+        reply_info: Any | None = None,
+    ) -> NoteProposalViewV1:
+        payload = proposal.to_payload()
+        payload["bridge_reply_status"] = (
+            reply_info.status
+            if reply_info is not None
+            else "no_note_text"
+            if proposal.materialised and is_manifestly_non_note_text(proposal.proposed_text or "")
+            else "text_received"
+            if proposal.materialised
+            else "pending"
+        )
+        payload["bridge_failure_code"] = reply_info.failure_code if reply_info is not None else None
+        return cls.model_validate(payload)
 
 
 class NoteProposalDiffViewV1(BaseModel):
@@ -338,6 +358,22 @@ class NoteProposalDiffViewV1(BaseModel):
     limits: tuple[str, ...]
     stale: bool
     accept_ready: bool
+    bridge_reply_status: str
+    bridge_reply_text: str | None
+    bridge_failure_code: str | None
+    citation_mappings: tuple[NoteProposalCitationMappingViewV1, ...]
+
+
+class NoteProposalCitationMappingViewV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alias: str
+    resolved: bool
+    reference_kind: Literal["finding", "observation"] | None
+    reference_id: UUID | None
+    reference_type: str | None
+    object_id: str | None
+    observed_at: str | None
 
 
 class NoteProposalRequestResponseV1(BaseModel):
@@ -425,7 +461,7 @@ def _proposal_error(exc: NoteProposalError) -> Exception:
     return _http_error(exc.status_code, exc.code.value, str(exc))
 
 
-def _opinion_error(exc: OpinionError) -> Exception:
+def _opinion_error(exc: OpinionError, *, failed_citations: tuple[str, ...] = ()) -> Exception:
     status_code = 422
     if exc.code.value in {"note_proposal_not_found", "opinion_not_found"}:
         status_code = 404
@@ -439,6 +475,14 @@ def _opinion_error(exc: OpinionError) -> Exception:
         "invalid_opinion_state",
     }:
         status_code = 409
+    if exc.code.value == "citations_invalid":
+        suffix = f" : {', '.join(failed_citations)}" if failed_citations else ""
+        return _http_error(
+            status_code,
+            exc.code.value,
+            f"Les citations de la note acceptée ne sont pas vérifiables{suffix}.",
+            details={"failed_citations": list(failed_citations)},
+        )
     return _http_error(status_code, exc.code.value, str(exc))
 
 
@@ -456,9 +500,13 @@ async def list_note_proposals(
     await _require_verified_human_operator(request)
     try:
         proposals = await _proposal_service(request).list(investigation_id, status=status)
+        reply_infos = await _proposal_service(request).reply_info_for_many(proposals)
     except NoteProposalError as exc:
         raise _proposal_error(exc) from exc
-    return [NoteProposalViewV1.from_domain(item) for item in proposals]
+    return [
+        NoteProposalViewV1.from_domain(item, reply_info=reply_infos.get(item.id))
+        for item in proposals
+    ]
 
 
 @router.get(
@@ -493,6 +541,13 @@ async def get_note_proposal(
         limits=diff.limits,
         stale=diff.stale,
         accept_ready=diff.accept_ready,
+        bridge_reply_status=diff.bridge_reply_status,
+        bridge_reply_text=diff.bridge_reply_text,
+        bridge_failure_code=diff.bridge_failure_code,
+        citation_mappings=tuple(
+            NoteProposalCitationMappingViewV1.model_validate(item.to_payload())
+            for item in diff.citation_mappings
+        ),
     )
 
 
@@ -525,6 +580,7 @@ async def request_note_proposal(
             base_opinion_sha256=body.base_opinion_sha256,
             task_id=body.task_id,
             question=body.question,
+            revision_source_proposal_id=body.revision_source_proposal_id,
             expected_working_state_version=body.expected_working_state_version,
             expected_working_state_sha256=body.expected_working_state_sha256,
             actor_id=identity.actor_id,
@@ -536,8 +592,11 @@ async def request_note_proposal(
         raise _proposal_error(exc) from exc
     except OperatorToolInvocationError as exc:
         raise _http_error(exc.status_code, exc.code, details=exc.details) from exc
+    reply_infos = await _proposal_service(request).reply_info_for_many([result.proposal])
     return NoteProposalRequestResponseV1(
-        proposal=NoteProposalViewV1.from_domain(result.proposal),
+        proposal=NoteProposalViewV1.from_domain(
+            result.proposal, reply_info=reply_infos.get(result.proposal.id)
+        ),
         invocation_id=result.invocation_id,
         invocation_status=result.invocation_status,
         idempotent_replay=result.idempotent_replay,
@@ -596,7 +655,24 @@ async def accept_note_proposal(
             idempotency_key=idempotency_key,
         )
     except OpinionError as exc:
-        raise _opinion_error(exc) from exc
+        failed_citations: tuple[str, ...] = ()
+        if exc.code.value == "citations_invalid":
+            try:
+                diff = await _proposal_service(request).get(investigation_id, proposal_id)
+            except NoteProposalError:
+                pass
+            else:
+                failed_reference_ids = {
+                    item.reference_id
+                    for item in exc.citation_violations
+                    if item.reference_id is not None
+                }
+                failed_citations = tuple(
+                    f"[{item.alias}]"
+                    for item in diff.citation_mappings
+                    if not item.resolved or item.reference_id in failed_reference_ids
+                )
+        raise _opinion_error(exc, failed_citations=failed_citations) from exc
     return NoteAcceptanceViewV1(
         proposal=NoteProposalViewV1.from_domain(acceptance.proposal),
         opinion_id=acceptance.opinion.id,

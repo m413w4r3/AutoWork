@@ -879,6 +879,69 @@ class CitationViolation:
     message: str = ""
 
 
+def verify_citation_references(
+    *,
+    block_type: OpinionBlockType,
+    finding_refs: Iterable[UUID],
+    observation_refs: Iterable[UUID],
+    findings: Iterable[InvestigationFinding],
+    observations: Iterable[EvidenceObservation],
+    analyst_observation: bool = False,
+) -> tuple[CitationViolation, ...]:
+    """Apply the canonical lookup and advisory-evidence rules to references.
+
+    Proposal review uses this same check to explain inline aliases before the
+    full opinion is accepted. Strong factual-block rules remain in
+    :func:`verify_opinion_citations`.
+    """
+    finding_by_id = {finding.id: finding for finding in findings}
+    observation_by_id = {observation.id: observation for observation in observations}
+    violations: list[CitationViolation] = []
+    for finding_ref in finding_refs:
+        if finding_ref not in finding_by_id:
+            violations.append(
+                CitationViolation(
+                    CitationViolationCode.FINDING_NOT_FOUND,
+                    block_type,
+                    finding_ref,
+                    (
+                        "The cited analyst-observation finding does not exist."
+                        if analyst_observation
+                        else "The cited finding does not exist."
+                    ),
+                )
+            )
+    for evidence_ref in observation_refs:
+        observation = observation_by_id.get(evidence_ref)
+        if observation is not None and is_advisory_observation(observation):
+            violations.append(
+                CitationViolation(
+                    CitationViolationCode.ADVISORY_OBSERVATION_NOT_EVIDENCE,
+                    block_type,
+                    evidence_ref,
+                    (
+                        "Bridge advisory material cannot be cited as analyst-observation evidence."
+                        if analyst_observation
+                        else "Bridge advisory material cannot be cited as evidence."
+                    ),
+                )
+            )
+        elif observation is None:
+            violations.append(
+                CitationViolation(
+                    CitationViolationCode.OBSERVATION_NOT_FOUND,
+                    block_type,
+                    evidence_ref,
+                    (
+                        "The cited analyst-observation evidence does not exist."
+                        if analyst_observation
+                        else "The cited observation does not exist."
+                    ),
+                )
+            )
+    return tuple(violations)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AnalystOpinionV1:
     investigation_id: UUID
@@ -1654,12 +1717,12 @@ def verify_opinion_citations(
 ) -> tuple[CitationViolation, ...]:
     """Check all references and require strong factual blocks to cite supported evidence."""
     finding_by_id = {finding.id: finding for finding in findings}
+    observation_items = tuple(observations)
+    observation_by_id = {observation.id: observation for observation in observation_items}
     advisory_ids = {
-        observation.id for observation in observations if is_advisory_observation(observation)
+        observation.id for observation in observation_items if is_advisory_observation(observation)
     }
-    observation_ids = {
-        observation.id for observation in observations if observation.id not in advisory_ids
-    }
+    observation_ids = set(observation_by_id) - advisory_ids
     violations: list[CitationViolation] = []
     for block in opinion.blocks:
         if block.block_type in {
@@ -1667,39 +1730,20 @@ def verify_opinion_citations(
             OpinionBlockType.IMPLANT_MATERIALS,
         }:
             continue
-        referenced_findings: list[InvestigationFinding] = []
-        for finding_ref in block.finding_refs:
-            finding = finding_by_id.get(finding_ref)
-            if finding is None:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.FINDING_NOT_FOUND,
-                        block.block_type,
-                        finding_ref,
-                        "The cited finding does not exist.",
-                    )
-                )
-            else:
-                referenced_findings.append(finding)
-        for evidence_ref in block.evidence_refs:
-            if evidence_ref in advisory_ids:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.ADVISORY_OBSERVATION_NOT_EVIDENCE,
-                        block.block_type,
-                        evidence_ref,
-                        "Bridge advisory material cannot be cited as evidence.",
-                    )
-                )
-            elif evidence_ref not in observation_ids:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.OBSERVATION_NOT_FOUND,
-                        block.block_type,
-                        evidence_ref,
-                        "The cited observation does not exist.",
-                    )
-                )
+        violations.extend(
+            verify_citation_references(
+                block_type=block.block_type,
+                finding_refs=block.finding_refs,
+                observation_refs=block.evidence_refs,
+                findings=finding_by_id.values(),
+                observations=observation_items,
+            )
+        )
+        referenced_findings = [
+            finding_by_id[reference]
+            for reference in block.finding_refs
+            if reference in finding_by_id
+        ]
 
         supported_with_evidence = [
             finding
@@ -1731,39 +1775,21 @@ def verify_opinion_citations(
                 )
             )
     for note in opinion.observations:
-        note_referenced_findings: list[InvestigationFinding] = []
-        for finding_ref in note.finding_refs:
-            finding = finding_by_id.get(finding_ref)
-            if finding is None:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.FINDING_NOT_FOUND,
-                        OpinionBlockType.KEY_FINDINGS,
-                        finding_ref,
-                        "The cited analyst-observation finding does not exist.",
-                    )
-                )
-            else:
-                note_referenced_findings.append(finding)
-        for evidence_ref in note.evidence_refs:
-            if evidence_ref in advisory_ids:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.ADVISORY_OBSERVATION_NOT_EVIDENCE,
-                        OpinionBlockType.KEY_FINDINGS,
-                        evidence_ref,
-                        "Bridge advisory material cannot be cited as analyst-observation evidence.",
-                    )
-                )
-            elif evidence_ref not in observation_ids:
-                violations.append(
-                    CitationViolation(
-                        CitationViolationCode.OBSERVATION_NOT_FOUND,
-                        OpinionBlockType.KEY_FINDINGS,
-                        evidence_ref,
-                        "The cited analyst-observation evidence does not exist.",
-                    )
-                )
+        violations.extend(
+            verify_citation_references(
+                block_type=OpinionBlockType.KEY_FINDINGS,
+                finding_refs=note.finding_refs,
+                observation_refs=note.evidence_refs,
+                findings=finding_by_id.values(),
+                observations=observation_items,
+                analyst_observation=True,
+            )
+        )
+        note_referenced_findings = [
+            finding_by_id[reference]
+            for reference in note.finding_refs
+            if reference in finding_by_id
+        ]
         if note.state is AnalystObservationState.OBSERVED and not any(
             finding.assessment is FindingAssessment.SUPPORTED
             and finding.observation_refs
@@ -1812,5 +1838,6 @@ __all__ = [
     "note_ioc_table_title",
     "opinion_bridge_drafting_summary",
     "opinion_internal_text_markers",
+    "verify_citation_references",
     "verify_opinion_citations",
 ]

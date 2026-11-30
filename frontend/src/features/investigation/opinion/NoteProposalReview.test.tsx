@@ -15,6 +15,7 @@ import type {
 import {
   bodyOf,
   createTestQueryClient,
+  errorResponse,
   installFetch,
   jsonResponse,
   wrapperFor,
@@ -173,6 +174,8 @@ function makeProposal(): NoteProposalViewV1 {
     analyst_decision_id: null,
     idempotency_key: "idem-1",
     materialised: true,
+    bridge_reply_status: "text_received",
+    bridge_failure_code: null,
     created_at: "2026-11-22T09:00:00Z",
     updated_at: "2026-11-22T09:00:00Z",
   };
@@ -202,13 +205,18 @@ function makeDiff(
     limits: [],
     stale: false,
     accept_ready: true,
+    bridge_reply_status: "text_received",
+    bridge_reply_text: null,
+    bridge_failure_code: null,
     ...overrides,
+    citation_mappings: overrides.citation_mappings ?? [],
   };
 }
 
 function renderReview(
   diff: NoteProposalDiffViewV1,
   onRequestCorrection: (seed: {
+    proposalId: string;
     anchor: string;
     blockType: NoteProposalViewV1["bridge_block_type"];
     contentBlocks: NoteContentBlockV1[];
@@ -218,6 +226,11 @@ function renderReview(
     noteRelation: NoteProposalViewV1["note_relation"];
     taskId: string | null;
   }) => void = () => undefined,
+  acceptError?: {
+    code: string;
+    message: string;
+    details: Record<string, unknown>;
+  },
 ) {
   let reads = 0;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -256,6 +269,14 @@ function renderReview(
       request.url ===
       `/api/investigations/${INVESTIGATION_ID}/note-proposals/${PROPOSAL_ID}/accept`
     ) {
+      if (acceptError !== undefined) {
+        return errorResponse(
+          422,
+          acceptError.code,
+          acceptError.message,
+          acceptError.details,
+        );
+      }
       return jsonResponse({
         proposal: { ...diff.proposal, status: "accepted", status_version: 5 },
         opinion_id: OPINION_ID,
@@ -289,6 +310,40 @@ afterEach(() => {
 });
 
 describe("NoteProposalReview — blocs de contenu", () => {
+  it("affiche une demande de précision comme avis et retire Accepter", async () => {
+    const reply =
+      "Merci de fournir le texte intégral afin que je puisse corriger la note.";
+    const proposal = makeProposal();
+    renderReview(
+      makeDiff({
+        proposal: {
+          ...proposal,
+          proposed_text: null,
+          proposed_text_sha256: null,
+          materialised: false,
+          bridge_reply_status: "no_note_text",
+        },
+        proposed_text: null,
+        bridge_reply_status: "no_note_text",
+        bridge_reply_text: reply,
+        accept_ready: false,
+      }),
+    );
+
+    expect(await screen.findByText(reply)).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        name: `Proposition #${PROPOSAL_ID} · v4 · Réponse Bridge sans texte de Note`,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accepter" })).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: "Demander une correction à Bridge",
+      }),
+    ).toBeNull();
+  });
+
   it("affiche les blocs résolus, leur provenance et le lien vers l’atelier", async () => {
     renderReview(makeDiff());
 
@@ -351,6 +406,92 @@ describe("NoteProposalReview — blocs de contenu", () => {
     expect(body).not.toHaveProperty("content_blocks");
   });
 
+  it("affiche chaque alias et désactive Accepter si une citation n’est pas résolue", async () => {
+    const user = userEvent.setup();
+    renderReview(
+      makeDiff({
+        proposed_text: "Faits établis [E715], [E716] et [E718].",
+        accept_ready: false,
+        citation_mappings: [
+          {
+            alias: "E715",
+            resolved: true,
+            reference_kind: "observation",
+            reference_id: OBSERVATION_ID,
+            reference_type: "binary",
+            object_id: "sample-1",
+            observed_at: "2026-11-22T08:00:00Z",
+          },
+          {
+            alias: "E716",
+            resolved: false,
+            reference_kind: "observation",
+            reference_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            reference_type: "file",
+            object_id: "sample-2.bin",
+            observed_at: "2026-11-22T08:30:00Z",
+          },
+          {
+            alias: "E718",
+            resolved: false,
+            reference_kind: null,
+            reference_id: null,
+            reference_type: null,
+            object_id: null,
+            observed_at: null,
+          },
+        ],
+      }),
+    );
+
+    await screen.findByText(
+      "Correspondance des citations [E…] du texte Bridge",
+    );
+    const rows = screen
+      .getByRole("list", { name: "Correspondance des citations" })
+      .querySelectorAll("li");
+    expect(rows[0]).toHaveTextContent(
+      /\[E715\].*observation 55555555.*binary.*sample-1.*2026-11-22T08:00:00Z/,
+    );
+    expect(rows[1]).toHaveClass("error-message");
+    expect(rows[1]).toHaveTextContent(
+      /\[E716\].*observation aaaaaaaa.*file.*sample-2.bin.*2026-11-22T08:30:00Z.*non vérifiable/,
+    );
+    expect(rows[2]).toHaveClass("error-message");
+    expect(rows[2]).toHaveTextContent(
+      "[E718] → Référence non résolue dans le dossier",
+    );
+    expect(
+      screen.getByText("2 citations non vérifiables : [E716], [E718]"),
+    ).toHaveClass("error-message");
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /J’ai relu ce texte et ses références/,
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Accepter" })).toBeDisabled();
+  });
+
+  it("affiche les alias fautifs retournés par le garde citations_invalid", async () => {
+    const user = userEvent.setup();
+    renderReview(makeDiff(), undefined, {
+      code: "citations_invalid",
+      message:
+        "Les citations de la note acceptée ne sont pas vérifiables : [E715].",
+      details: { failed_citations: ["[E715]"] },
+    });
+    await user.click(
+      await screen.findByRole("checkbox", {
+        name: /J’ai relu ce texte et ses références/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Accepter" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("[E715]");
+    expect(alert).not.toHaveTextContent("citations_invalid");
+  });
+
   it("présente les sections dans l’ordre demandé, avec une provenance repliée", async () => {
     const user = userEvent.setup();
     renderReview(makeDiff());
@@ -377,7 +518,7 @@ describe("NoteProposalReview — blocs de contenu", () => {
     ).toBe(true);
     expect(
       screen.getByRole("heading", {
-        name: "Proposition Bridge — version 4",
+        name: `Proposition #${PROPOSAL_ID} · v4 · Texte reçu — prêt à examiner`,
       }),
     ).toBeInTheDocument();
     expect(screen.getByText("Emplacement").parentElement).toHaveTextContent(
@@ -395,7 +536,9 @@ describe("NoteProposalReview — blocs de contenu", () => {
     expect(screen.getByText(/Ajouté/)).toBeInTheDocument();
 
     const technical = screen
-      .getByRole("heading", { name: "Proposition Bridge — version 4" })
+      .getByRole("heading", {
+        name: `Proposition #${PROPOSAL_ID} · v4 · Texte reçu — prêt à examiner`,
+      })
       .closest("section")
       ?.querySelector(".opinion-proposal-review__technical");
     expect(technical).not.toHaveAttribute("open");
@@ -430,6 +573,7 @@ describe("NoteProposalReview — blocs de contenu", () => {
     );
 
     expect(onRequestCorrection).toHaveBeenCalledWith({
+      proposalId: PROPOSAL_ID,
       anchor: "lead:0001",
       blockType: "key_findings",
       contentBlocks: CONTENT_BLOCKS,

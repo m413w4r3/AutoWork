@@ -16,6 +16,12 @@ const MESSAGES: Record<string, string> = {
     "Bridge n’a pas encore renvoyé de réponse exploitable ; la proposition reste en attente.",
   bridge_response_unusable:
     "La réponse Bridge est inutilisable : aucune observation de réponse ne peut fonder une note.",
+  note_revision_source_invalid:
+    "La proposition source n’a pas de texte Bridge vérifié pour cette révision.",
+  note_revision_text_too_long:
+    "Le texte de la proposition dépasse la limite de 20 000 caractères pour une révision.",
+  note_revision_reference_unresolved:
+    "Une référence de la proposition source ne peut pas être résolue dans son dossier.",
   bridge_provenance_invalid:
     "La provenance Bridge de cette proposition est invalide.",
   bridge_authorship_required:
@@ -26,6 +32,8 @@ const MESSAGES: Record<string, string> = {
     "La prose Bridge modifiée ne peut pas être acceptée.",
   external_disclosure_denied:
     "La divulgation externe est refusée par l’enveloppe G2.",
+  g2_context_budget_exhausted:
+    "Le budget G2 approuvé ne couvre pas cette demande Bridge ; aucune transmission n’a été effectuée.",
   operator_mode_required:
     "L’enquête n’est pas en mode opérateur ; la consultation Bridge est impossible.",
   investigation_not_started:
@@ -97,19 +105,55 @@ function recordOf(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function failedCitationAliases(error: unknown): string[] {
+  let details: Record<string, unknown> | null = null;
+  if (error instanceof WorkshopApiError) {
+    details = error.details;
+  } else if (error instanceof InvestigationApiError) {
+    const outer = recordOf(error.details);
+    details = recordOf(outer?.["details"]);
+  }
+  const aliases = details?.["failed_citations"];
+  if (!Array.isArray(aliases)) return [];
+  return [...new Set(aliases)].filter(
+    (alias): alias is string =>
+      typeof alias === "string" && /^\[E[1-9][0-9]*\]$/.test(alias),
+  );
+}
+
+function localizedMessage(
+  code: string,
+  error: unknown,
+  fallback: string,
+): string {
+  if (code !== "citations_invalid") return fallback;
+  const aliases = failedCitationAliases(error);
+  return aliases.length === 0
+    ? (MESSAGES.citations_invalid ?? fallback)
+    : `${MESSAGES.citations_invalid} Citations fautives : ${aliases.join(", ")}.`;
+}
+
 export function describeApiError(error: unknown): DescribedApiError {
   if (error instanceof WorkshopApiError) {
     return {
       code: error.code,
       status: error.status,
-      message: MESSAGES[error.code] ?? error.message,
+      message: localizedMessage(
+        error.code,
+        error,
+        MESSAGES[error.code] ?? error.message,
+      ),
     };
   }
   if (error instanceof InvestigationApiError) {
     return {
       code: error.code,
       status: error.status,
-      message: MESSAGES[error.code] ?? error.message,
+      message: localizedMessage(
+        error.code,
+        error,
+        MESSAGES[error.code] ?? error.message,
+      ),
     };
   }
   return {

@@ -537,6 +537,16 @@ class _ScriptedAdvisor:
             "output_sha256": output_sha256,
             "input_refs": [],
             "output": output,
+            "dossier_manifest": [
+                {
+                    "alias": "E715",
+                    "kind": "observation",
+                    "id": str(reference),
+                    "sha256": observation.sha256,
+                }
+                for reference in request.evidence_refs
+                if (observation := await uow.evidence_observations.get(reference)) is not None
+            ],
         }
         if review_units is not None:
             call_payload["review_units"] = review_units
@@ -600,6 +610,12 @@ class _ScriptedAdvisor:
                 "consultation_type": request.consultation_type.value,
                 "anchor": request.anchor,
                 "block_type": block_type,
+                "question": request.question,
+                **(
+                    {"revision_source_proposal_id": str(request.revision_source_proposal_id)}
+                    if request.revision_source_proposal_id is not None
+                    else {}
+                ),
             },
             purpose=request.purpose,
             status=ToolInvocationStatus.SUCCEEDED,
@@ -1033,6 +1049,94 @@ def test_note_proposal_forged_or_unusable_answer_never_materialises() -> None:
     _run(scenario())
 
 
+def test_revision_request_is_bound_to_the_stored_proposal() -> None:
+    """A correction request identifies its immutable source proposal."""
+    fixture = _Fixture()
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Conserver cette phrase, citation [E715]."),
+                observation_refs=(fixture.harness.observation.id,),
+            ),
+        )
+        revision_source = await fixture.proposal_service.load_revision_source(
+            fixture.investigation.id, source.id
+        )
+        assert revision_source.text == source.proposed_text
+        assert revision_source.text_sha256 == source.proposed_text_sha256
+        assert revision_source.references[0]["old_alias"] == "E715"
+        assert revision_source.observation_refs == source.cited_observation_refs
+        correction = fixture.advisor(text="Version corrigée de Bridge.")
+        result = await fixture.request(
+            correction,
+            question="Supprime uniquement la seconde phrase.",
+            revision_source_proposal_id=source.id,
+        )
+
+        assert result.proposal.id != source.id
+        assert len(correction.requests) == 1
+        request = correction.requests[0]
+        assert request.revision_source_proposal_id == source.id
+        assert request.question == "Supprime uniquement la seconde phrase."
+        assert request.evidence_refs == source.cited_observation_refs
+
+    _run(scenario())
+
+
+def test_revision_request_refuses_source_text_over_twenty_thousand_characters() -> None:
+    """Revision never silently truncates the Bridge text being corrected."""
+    fixture = _Fixture()
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(fixture.advisor(text="N" * 20_001)),
+        )
+        correction = fixture.advisor(text="Version corrigée de Bridge.")
+        with pytest.raises(NoteProposalError) as refused:
+            await fixture.request(
+                correction,
+                question="Corrige la note.",
+                revision_source_proposal_id=source.id,
+            )
+        assert refused.value.code is NoteProposalErrorCode.REVISION_TEXT_TOO_LONG
+        assert correction.requests == []
+
+    _run(scenario())
+
+
+def test_clarification_reply_is_not_materialised_as_note_text() -> None:
+    """A request for missing source text stays readable advice, never a note."""
+    fixture = _Fixture()
+    reply = (
+        "La dernière version de la note n'est pas reproduite dans le fichier transmis. "
+        "Merci de fournir son texte intégral afin que je puisse supprimer uniquement "
+        "la phrase indiquée."
+    )
+
+    async def scenario() -> None:
+        result = await fixture.request(fixture.advisor(text=reply))
+        proposal = result.proposal
+        assert proposal.proposed_text is None
+        assert proposal.materialised is False
+        detail = await fixture.proposal_service.get(fixture.investigation.id, proposal.id)
+        assert detail.proposed_text is None
+        assert detail.bridge_reply_status == "no_note_text"
+        assert detail.bridge_reply_text == reply
+        with pytest.raises(NoteProposalError) as refused:
+            await fixture.proposal_service.ingest_response(
+                fixture.investigation.id,
+                proposal.id,
+                expected_status_version=proposal.status_version,
+                actor="system:test",
+            )
+        assert refused.value.code is NoteProposalErrorCode.RESPONSE_UNUSABLE
+
+    _run(scenario())
+
+
 def test_proposal_uses_verified_findings_and_keeps_exact_bridge_ref() -> None:
     """F01/F02: the request carries verified findings; acceptance keeps its ref."""
     fixture = _Fixture()
@@ -1148,6 +1252,40 @@ def test_invalid_citation_blocks_acceptance() -> None:
         with pytest.raises(OpinionError) as refused:
             await fixture.accept(stored)
         assert refused.value.code is OpinionErrorCode.CITATIONS_INVALID
+
+    _run(scenario())
+
+
+def test_review_diff_resolves_cited_aliases_and_blocks_unresolved_ones() -> None:
+    fixture = _Fixture()
+    observation_id = fixture.harness.observation.id
+
+    async def scenario() -> None:
+        result = await fixture.request(
+            fixture.advisor(text="Faits vérifiés [E715] et [E718]."),
+            observation_refs=(observation_id,),
+        )
+        diff = await fixture.proposal_service.get(fixture.investigation.id, result.proposal.id)
+
+        assert [item.alias for item in diff.citation_mappings] == ["E715", "E718"]
+        resolved, unresolved = diff.citation_mappings
+        assert resolved.resolved is True
+        assert resolved.reference_id == observation_id
+        assert resolved.reference_type == fixture.harness.observation.object_type
+        assert resolved.object_id == fixture.harness.observation.object_id
+        assert resolved.observed_at == fixture.harness.observation.observed_at.isoformat()
+        assert unresolved.resolved is False
+        assert unresolved.reference_id is None
+        assert diff.accept_ready is False
+
+        fixture.proposals._items[result.proposal.id] = replace(
+            result.proposal, cited_observation_refs=()
+        )
+        unselected = await fixture.proposal_service.get(
+            fixture.investigation.id, result.proposal.id
+        )
+        assert unselected.citation_mappings[0].resolved is False
+        assert unselected.accept_ready is False
 
     _run(scenario())
 
@@ -1406,6 +1544,59 @@ def test_api_request_ingest_diff_accept_chain() -> None:
     assert accepted["opinion_version"] == 1
     assert accepted["proposal"]["status"] == "accepted"
     assert accepted["note_id"] == str(note_proposal_note_id(UUID(proposal_id)))
+
+
+def test_api_citations_invalid_lists_failed_aliases_in_french() -> None:
+    fixture = _Fixture()
+    advisor = fixture.advisor(text="Note fondée sur [E715] et [E718].")
+    proposal = _materialised_proposal(
+        fixture,
+        _run(
+            fixture.request(
+                advisor,
+                observation_refs=(fixture.harness.observation.id,),
+            )
+        ),
+    )
+    client, _ = _api(fixture, fixture.advisor())
+    preview = client.get(
+        f"/api/investigations/{fixture.investigation.id}/note-proposals/{proposal.id}"
+    )
+    assert preview.status_code == 200, preview.text
+    mapping = preview.json()["citation_mappings"][0]
+    assert mapping["alias"] == "E715"
+    assert mapping["resolved"] is True
+    assert mapping["reference_kind"] == "observation"
+    assert mapping["reference_id"] == str(fixture.harness.observation.id)
+    assert mapping["reference_type"] == fixture.harness.observation.object_type
+    assert mapping["object_id"] == fixture.harness.observation.object_id
+    assert mapping["observed_at"] == fixture.harness.observation.observed_at.isoformat()
+    unresolved_mapping = preview.json()["citation_mappings"][1]
+    assert unresolved_mapping["alias"] == "E718"
+    assert unresolved_mapping["resolved"] is False
+    observation = fixture.observations.items[fixture.harness.observation.id]
+    fixture.observations.items[observation.id] = replace(
+        observation,
+        source="advisor.consult",
+        object_type="advisor_call",
+    )
+    response = client.post(
+        f"/api/investigations/{fixture.investigation.id}/note-proposals/{proposal.id}/accept",
+        json={
+            "expected_status_version": proposal.status_version,
+            "expected_base_version": None,
+            "expected_base_sha256": None,
+        },
+        headers={"Idempotency-Key": "api-citations-invalid-alias"},
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "citations_invalid"
+    assert detail["details"]["failed_citations"] == ["[E715]", "[E718]"]
+    assert "[E715]" in detail["message"]
+    assert "[E718]" in detail["message"]
+    assert "citations_invalid" not in detail["message"]
 
 
 def test_api_refuses_body_text_and_forged_provenance_fields() -> None:

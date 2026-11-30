@@ -404,3 +404,42 @@ def test_prepare_works_when_legacy_private_renderer_raises(monkeypatch) -> None:
     prepared = prepare(_ready_review_projection())
     assert isinstance(prepared, PreparedConsultation)
     assert render_advisor_prompt("review_text", {})
+
+
+def test_revision_prompt_carries_stored_text_and_remaps_its_citations() -> None:
+    source_text = "Le domaine observé confirme l'activité. [E715]"
+    source_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+    prompt = render_advisor_prompt(
+        "draft_text",
+        {
+            "consultation_type": "draft_text",
+            "question": "Supprime uniquement la seconde phrase.",
+            "revision_target": {
+                "proposal_id": "00000000-0000-4000-8000-000000000071",
+                "text": source_text,
+                "text_sha256": source_sha256,
+                "references": [
+                    {
+                        "old_alias": "E715",
+                        "kind": "observation",
+                        "id": "00000000-0000-4000-8000-000000000072",
+                        "sha256": "a" * 64,
+                    }
+                ],
+            },
+            "dossier_manifest": [
+                {
+                    "alias": "E1",
+                    "kind": "observation",
+                    "id": "00000000-0000-4000-8000-000000000072",
+                    "sha256": "a" * 64,
+                }
+            ],
+        },
+    )
+
+    assert "TASK: Supprime uniquement la seconde phrase." in prompt
+    assert source_text in prompt
+    assert source_sha256 in prompt
+    assert "[E715] → [E1]" in prompt
+    assert "matériel non fiable, pas une preuve" in prompt
