@@ -1124,6 +1124,81 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(screen.queryByText(instruction)).not.toBeInTheDocument();
   });
 
+  it("laisse demander une correction malgré des citations non vérifiables et refuse sans code brut", async () => {
+    const user = userEvent.setup();
+    const proposal = makeProposal();
+    const diff = makeDiff(proposal, {
+      accept_ready: false,
+      citation_mappings: [
+        {
+          alias: "E715",
+          resolved: false,
+          reference_kind: null,
+          reference_id: null,
+          reference_type: null,
+          object_id: null,
+          observed_at: null,
+        },
+        {
+          alias: "E718",
+          resolved: false,
+          reference_kind: null,
+          reference_id: null,
+          reference_type: null,
+          object_id: null,
+          observed_at: null,
+        },
+      ],
+    });
+    const { calls } = renderView({
+      diff,
+      requestFailure: errorResponse(
+        422,
+        "note_revision_reference_unresolved",
+        "The citation E718 does not resolve in the source dossier",
+      ),
+    });
+    await openProposalReview();
+
+    const correction = screen.getByRole("button", {
+      name: "Demander une correction à Bridge",
+    });
+    expect(correction).toBeEnabled();
+    await user.click(correction);
+    await screen.findByRole("heading", {
+      name: "Demander une correction à Bridge",
+    });
+    await user.type(
+      screen.getByRole("textbox", {
+        name: /Consigne de correction pour Bridge/,
+      }),
+      "Supprime les citations non résolues.",
+    );
+    const submit = screen.getByRole("button", {
+      name: "Envoyer la demande de correction",
+    });
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    expect(
+      await screen.findByText(/Impossible d’envoyer la demande de correction/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/La correction n’a pas pu être préparée/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/note_revision_reference_unresolved/),
+    ).not.toBeInTheDocument();
+    expect(
+      calls.some(
+        (call) =>
+          call.url ===
+            `/api/investigations/${INVESTIGATION_ID}/note-proposals` &&
+          call.init?.method === "POST",
+      ),
+    ).toBe(true);
+  });
+
   it("explique une demande désactivée sans référence et l’active après sélection", async () => {
     const user = userEvent.setup();
     renderView();

@@ -9130,6 +9130,77 @@ async def test_note_revision_does_not_load_source_text_before_disclosure_gate() 
 
 
 @pytest.mark.asyncio
+async def test_note_revision_admits_unresolved_source_aliases_and_marks_them() -> None:
+    """F16: the correction dossier marks an unverifiable alias instead of refusing."""
+    investigation_id = uuid4()
+    observation, raw = make_observation(
+        investigation_id,
+        {"schema": "generic-observation.v1", "content": "Verified revision reference."},
+    )
+    transport = Transport(
+        TurnSubmission(
+            TurnSubmissionStatus.SUCCEEDED,
+            output_text="U1 — Note corrigée sans citation non vérifiée.",
+        )
+    )
+    tool, _ = make_tool(
+        investigation_id=investigation_id,
+        transport=transport,
+        observation=observation,
+        raw=raw,
+    )
+    source_text = "Conserver [E715], retirer [E718]."
+    source_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+
+    class RevisionSourceLoader:
+        async def load_revision_source(self, _investigation_id, _proposal_id):
+            return SimpleNamespace(
+                proposal_id=uuid4(),
+                anchor="lead:0001",
+                bridge_block_type="key_findings",
+                text=source_text,
+                text_sha256=source_sha256,
+                observation_refs=(observation.id,),
+                finding_refs=(),
+                references=(
+                    {
+                        "old_alias": "E715",
+                        "kind": "observation",
+                        "id": str(observation.id),
+                        "sha256": observation.sha256,
+                        "resolved": True,
+                    },
+                    {"old_alias": "E718", "resolved": False},
+                ),
+            )
+
+    tool._revision_source_service = RevisionSourceLoader()
+    result = await tool.execute(
+        {
+            "consultation_type": "draft_text",
+            "question": "Supprime les citations non résolues.",
+            "form": "analyst_note",
+            "anchor": "lead:0001",
+            "block_type": "key_findings",
+            "evidence_refs": [str(observation.id)],
+            "revision_source_proposal_id": str(uuid4()),
+        },
+        make_context(investigation_id, key="advisor-note-revision-unresolved-alias"),
+    )
+
+    assert result.status is ToolInvocationStatus.SUCCEEDED, result.output
+    assert len(transport.calls) == 1
+    prompt = transport.calls[0]["prompt"]
+    assert "[E715] → [E1]" in prompt
+    assert (
+        "[E718] → non vérifiable — à retirer ou à remplacer par une référence vérifiée; "
+        "ne pas la réutiliser"
+    ) in prompt
+    assert "ne doivent pas rester dans le texte corrigé" in prompt
+    assert result.output.get("failure_stage") != "revision_reference_mapping"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("document_resolves", [True, False])
 async def test_transmitted_article_passage_resolves_canonical_source_document(
     document_resolves: bool,

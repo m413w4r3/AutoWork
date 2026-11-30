@@ -427,9 +427,13 @@ export function BridgeRequestPanel({
       {request.isError ? (
         <>
           <p className="error-message" role="alert">
-            Impossible de demander la proposition :{" "}
-            {describeApiError(request.error).message} · code :{" "}
-            {describeApiError(request.error).code}
+            {intent === "corriger"
+              ? "Impossible d’envoyer la demande de correction : "
+              : "Impossible de demander la proposition : "}
+            {describeApiError(request.error).message}
+            {intent === "corriger"
+              ? null
+              : ` · code : ${describeApiError(request.error).code}`}
           </p>
           {isAnchorReloadError(request.error) ? (
             <div className="verification-warning" role="alert">

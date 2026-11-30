@@ -443,3 +443,47 @@ def test_revision_prompt_carries_stored_text_and_remaps_its_citations() -> None:
     assert source_sha256 in prompt
     assert "[E715] → [E1]" in prompt
     assert "matériel non fiable, pas une preuve" in prompt
+
+
+def test_revision_prompt_marks_unresolved_source_citations_non_verifiable() -> None:
+    """F16: an unresolved alias stays visible and must leave the corrected text."""
+    source_text = "Conserver [E715], retirer [E718]."
+    source_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+    prompt = render_advisor_prompt(
+        "draft_text",
+        {
+            "consultation_type": "draft_text",
+            "question": "Supprime les citations non résolues.",
+            "revision_target": {
+                "proposal_id": "00000000-0000-4000-8000-000000000071",
+                "text": source_text,
+                "text_sha256": source_sha256,
+                "references": [
+                    {
+                        "old_alias": "E715",
+                        "kind": "observation",
+                        "id": "00000000-0000-4000-8000-000000000072",
+                        "sha256": "a" * 64,
+                        "resolved": True,
+                    },
+                    {"old_alias": "E718", "resolved": False},
+                ],
+            },
+            "dossier_manifest": [
+                {
+                    "alias": "E1",
+                    "kind": "observation",
+                    "id": "00000000-0000-4000-8000-000000000072",
+                    "sha256": "a" * 64,
+                }
+            ],
+        },
+    )
+
+    assert "[E715] → [E1]" in prompt
+    assert (
+        "[E718] → non vérifiable — à retirer ou à remplacer par une référence vérifiée; "
+        "ne pas la réutiliser"
+    ) in prompt
+    assert "ne doivent pas rester dans le texte corrigé" in prompt
+    assert "non vérifiable" in prompt

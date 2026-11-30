@@ -32,6 +32,7 @@ from cti_app.application.investigation_tools import (
 from cti_app.application.opinion_note_proposals import (
     NoteProposalError,
     is_manifestly_non_note_text,
+    resolve_note_citation_aliases,
     resolve_note_content_blocks,
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
@@ -83,6 +84,7 @@ from cti_app.domain.opinion_note_proposal import (
     NoteProposalAcceptanceV1,
     NoteProposalConsultationType,
     NoteProposalStatus,
+    NoteProposalV1,
     note_draft_text_from_sentences,
     note_proposal_note_id,
 )
@@ -1238,6 +1240,7 @@ class AnalystOpinionService:
             # advisor_response_received observation.  Re-derive the call
             # identity from the persisted invocation, never from the request.
             call_observation_ids: list[UUID] = []
+            source_call_payload: Mapping[str, Any] | None = None
             for observation in await uow.evidence_observations.list_for_investigation(
                 investigation_id
             ):
@@ -1267,6 +1270,7 @@ class AnalystOpinionService:
                     and call_payload.get("bridge_invocation_id") == proposal.bridge_invocation_id
                 ):
                     call_observation_ids.append(observation.id)
+                    source_call_payload = call_payload
             if (
                 proposal.consultation_type is NoteProposalConsultationType.DRAFT_TEXT
                 and len(call_observation_ids) != 1
@@ -1449,7 +1453,30 @@ class AnalystOpinionService:
             await self.require_bridge_only_provenance(
                 uow, candidate, writer_kind=OpinionWriterKind.SYSTEM_FROM_BRIDGE
             )
-            await self._validate_citations(uow, candidate)
+            inline_alias_violations = await self._unresolved_inline_citation_violations(
+                uow,
+                proposal,
+                proposed_text,
+                source_call_payload,
+            )
+            try:
+                await self._validate_citations(uow, candidate)
+            except OpinionError as exc:
+                if exc.code is OpinionErrorCode.CITATIONS_INVALID and inline_alias_violations:
+                    raise OpinionError(
+                        OpinionErrorCode.CITATIONS_INVALID,
+                        citation_violations=(
+                            *exc.citation_violations,
+                            *inline_alias_violations,
+                        ),
+                        field_path=exc.field_path,
+                    ) from exc
+                raise
+            if inline_alias_violations:
+                raise OpinionError(
+                    OpinionErrorCode.CITATIONS_INVALID,
+                    citation_violations=inline_alias_violations,
+                )
             try:
                 saved = await uow.analyst_opinions.append_version(
                     candidate, expected_version=expected_version
@@ -1746,6 +1773,46 @@ class AnalystOpinionService:
             raise OpinionError(OpinionErrorCode.DO_NOT_SUBMIT)
         if envelope.disclosure.tlp is TLPLevel.RED:
             raise OpinionError(OpinionErrorCode.TLP_FORBIDDEN)
+
+    async def _unresolved_inline_citation_violations(
+        self,
+        uow: UnitOfWork,
+        proposal: NoteProposalV1,
+        text: str,
+        call_payload: Mapping[str, Any] | None,
+    ) -> tuple[CitationViolation, ...]:
+        """Keep server acceptance closed on inline ``[E…]`` aliases.
+
+        The review screen already displays an alias absent from the persisted
+        Bridge dossier as non-verifiable and disables acceptance. The same rule
+        is enforced here so an API acceptance can never promote a note citing
+        an unverifiable alias.
+        """
+        if proposal.consultation_type is not NoteProposalConsultationType.DRAFT_TEXT:
+            return ()
+        manifest = call_payload.get("dossier_manifest") if call_payload is not None else None
+        mappings = await resolve_note_citation_aliases(
+            uow,
+            proposal.investigation_id,
+            text,
+            manifest if isinstance(manifest, list) else None,
+            selected_finding_refs=proposal.cited_finding_refs,
+            selected_observation_refs=proposal.cited_observation_refs,
+        )
+        return tuple(
+            CitationViolation(
+                (
+                    CitationViolationCode.FINDING_NOT_FOUND
+                    if item.reference_kind == "finding"
+                    else CitationViolationCode.OBSERVATION_NOT_FOUND
+                ),
+                OpinionBlockType.KEY_FINDINGS,
+                None,
+                f"The inline citation [{item.alias}] does not resolve in the source dossier.",
+            )
+            for item in mappings
+            if not item.resolved
+        )
 
     async def _validate_citations(self, uow: UnitOfWork, opinion: AnalystOpinionV1) -> None:
         findings = tuple(

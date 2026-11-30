@@ -855,7 +855,13 @@ class NoteProposalReplyInfoV1:
 
 @dataclass(frozen=True, slots=True)
 class NoteRevisionSourceV1:
-    """Stored, untrusted Bridge prose and its canonical citation mapping."""
+    """Stored, untrusted Bridge prose and its canonical citation mapping.
+
+    ``references`` keeps one row per inline alias. A resolved row carries the
+    canonical ``kind``/``id``/``sha256``; a row the source dossier cannot
+    resolve carries ``resolved: False`` and no canonical identity, so the
+    correction prompt can mark it non-verifiable without inventing evidence.
+    """
 
     proposal_id: UUID
     anchor: str
@@ -864,7 +870,7 @@ class NoteRevisionSourceV1:
     text_sha256: str
     observation_refs: tuple[UUID, ...]
     finding_refs: tuple[UUID, ...]
-    references: tuple[dict[str, str], ...]
+    references: tuple[dict[str, object], ...]
 
 
 def is_manifestly_non_note_text(text: str) -> bool:
@@ -1026,6 +1032,223 @@ def _safe_bridge_failure_code(
         return "g2_context_budget_exhausted"
     code = raw_code.casefold() if isinstance(raw_code, str) else ""
     return code if code in _SAFE_FAILURE_CODES else "network_error"
+
+
+async def resolve_note_citation_aliases(
+    uow: UnitOfWork,
+    investigation_id: UUID,
+    text: str,
+    manifest: Sequence[object] | None,
+    *,
+    selected_finding_refs: Sequence[UUID] | None = None,
+    selected_observation_refs: Sequence[UUID] | None = None,
+) -> tuple[NoteProposalCitationMappingV1, ...]:
+    aliases = tuple(
+        dict.fromkeys(f"E{number}" for number in _NOTE_REVISION_REFERENCE.findall(text))
+    )
+    if not aliases:
+        return ()
+    findings = tuple(await uow.investigation_findings.list_for_investigation(investigation_id))
+    observations = tuple(await uow.evidence_observations.list_for_investigation(investigation_id))
+    finding_by_id = {item.id: item for item in findings}
+    observation_by_id = {item.id: item for item in observations}
+
+    def unresolved(
+        alias: str,
+        *,
+        kind: str | None = None,
+        reference_id: UUID | None = None,
+        reference_type: str | None = None,
+        object_id: str | None = None,
+        observed_at: str | None = None,
+        sha256: str | None = None,
+    ) -> NoteProposalCitationMappingV1:
+        return NoteProposalCitationMappingV1(
+            alias=alias,
+            resolved=False,
+            reference_kind=kind,
+            reference_id=reference_id,
+            reference_type=reference_type,
+            object_id=object_id,
+            observed_at=observed_at,
+            reference_sha256=sha256,
+        )
+
+    result: list[NoteProposalCitationMappingV1] = []
+    for alias in aliases:
+        entries: list[Mapping[str, Any]] = [
+            item
+            for item in manifest or ()
+            if isinstance(item, Mapping) and item.get("alias") == alias
+        ]
+        if len(entries) != 1:
+            result.append(unresolved(alias))
+            continue
+        entry: Mapping[str, Any] = entries[0]
+        original_kind: object = entry.get("kind")
+        kind: object = original_kind
+        identifier = entry.get("id")
+        if kind not in {"finding", "observation"}:
+            identifier = entry.get("evidence_id")
+            kind = "observation" if identifier is not None else kind
+        try:
+            canonical_id = UUID(str(identifier))
+        except (TypeError, ValueError):
+            result.append(unresolved(alias))
+            continue
+        if kind not in {"finding", "observation"}:
+            result.append(unresolved(alias))
+            continue
+        violations = verify_citation_references(
+            block_type=OpinionBlockType.KEY_FINDINGS,
+            finding_refs=(canonical_id,) if kind == "finding" else (),
+            observation_refs=(canonical_id,) if kind == "observation" else (),
+            findings=findings,
+            observations=observations,
+            analyst_observation=True,
+        )
+        if violations:
+            observation = observation_by_id.get(canonical_id)
+            finding = finding_by_id.get(canonical_id)
+            result.append(
+                unresolved(
+                    alias,
+                    kind=kind,
+                    reference_id=canonical_id,
+                    reference_type=(
+                        observation.object_type
+                        if observation is not None
+                        else finding.kind.value
+                        if finding is not None
+                        else None
+                    ),
+                    object_id=(
+                        observation.object_id
+                        if observation is not None
+                        else finding.statement
+                        if finding is not None
+                        else None
+                    ),
+                    observed_at=(
+                        observation.observed_at.isoformat()
+                        if observation is not None
+                        else finding.created_at.isoformat()
+                        if finding is not None
+                        else None
+                    ),
+                    sha256=(
+                        observation.sha256
+                        if observation is not None
+                        else str(entry.get("sha256"))
+                        if isinstance(entry.get("sha256"), str)
+                        else None
+                    ),
+                )
+            )
+            continue
+        if kind == "observation":
+            observation = observation_by_id.get(canonical_id)
+            expected_sha256 = (
+                entry.get("sha256")
+                if original_kind == "observation"
+                else entry.get("evidence_sha256")
+            )
+            if (
+                observation is None
+                or observation.investigation_id != investigation_id
+                or (isinstance(expected_sha256, str) and expected_sha256 != observation.sha256)
+            ):
+                result.append(
+                    unresolved(
+                        alias,
+                        kind="observation",
+                        reference_id=canonical_id,
+                        reference_type=(
+                            observation.object_type if observation is not None else None
+                        ),
+                        object_id=observation.object_id if observation is not None else None,
+                        observed_at=(
+                            observation.observed_at.isoformat() if observation is not None else None
+                        ),
+                        sha256=observation.sha256 if observation is not None else None,
+                    )
+                )
+                continue
+            if (
+                selected_observation_refs is not None
+                and canonical_id not in selected_observation_refs
+            ):
+                result.append(
+                    unresolved(
+                        alias,
+                        kind="observation",
+                        reference_id=canonical_id,
+                        reference_type=observation.object_type,
+                        object_id=observation.object_id,
+                        observed_at=observation.observed_at.isoformat(),
+                        sha256=observation.sha256,
+                    )
+                )
+                continue
+            result.append(
+                NoteProposalCitationMappingV1(
+                    alias=alias,
+                    resolved=True,
+                    reference_kind="observation",
+                    reference_id=canonical_id,
+                    reference_type=observation.object_type,
+                    object_id=observation.object_id,
+                    observed_at=observation.observed_at.isoformat(),
+                    reference_sha256=observation.sha256,
+                )
+            )
+            continue
+        finding = finding_by_id.get(canonical_id)
+        if finding is None or finding.investigation_id != investigation_id:
+            result.append(
+                unresolved(
+                    alias,
+                    kind="finding",
+                    reference_id=canonical_id,
+                    reference_type=finding.kind.value if finding is not None else None,
+                    object_id=finding.statement if finding is not None else None,
+                    observed_at=(finding.created_at.isoformat() if finding is not None else None),
+                    sha256=(
+                        str(entry.get("sha256")) if isinstance(entry.get("sha256"), str) else None
+                    ),
+                )
+            )
+            continue
+        if selected_finding_refs is not None and canonical_id not in selected_finding_refs:
+            result.append(
+                unresolved(
+                    alias,
+                    kind="finding",
+                    reference_id=canonical_id,
+                    reference_type=finding.kind.value,
+                    object_id=finding.statement,
+                    observed_at=finding.created_at.isoformat(),
+                    sha256=(
+                        str(entry.get("sha256")) if isinstance(entry.get("sha256"), str) else None
+                    ),
+                )
+            )
+            continue
+        result.append(
+            NoteProposalCitationMappingV1(
+                alias=alias,
+                resolved=True,
+                reference_kind="finding",
+                reference_id=canonical_id,
+                reference_type=finding.kind.value,
+                object_id=finding.statement,
+                observed_at=finding.created_at.isoformat(),
+                reference_sha256=(
+                    str(entry.get("sha256")) if isinstance(entry.get("sha256"), str) else None
+                ),
+            )
+        )
+    return tuple(result)
 
 
 class OpinionNoteProposalService:
@@ -1799,18 +2022,20 @@ class OpinionNoteProposalService:
                 message="A correction source is limited to 20,000 characters",
             )
         manifest = await self._verified_source_dossier_manifest(uow, investigation_id, source)
-        citation_mappings = await self._resolve_citation_aliases(
+        citation_mappings = await resolve_note_citation_aliases(
             uow, investigation_id, text, manifest
         )
-        mapped: list[dict[str, str]] = []
+        mapped: list[dict[str, object]] = []
         finding_refs: list[UUID] = list(source.cited_finding_refs)
         observation_refs: list[UUID] = list(source.cited_observation_refs)
         for citation in citation_mappings:
             if not citation.resolved or citation.reference_id is None:
-                raise NoteProposalError(
-                    NoteProposalErrorCode.REVISION_REFERENCE_UNRESOLVED,
-                    message=f"The citation {citation.alias} does not resolve in the source dossier",
-                )
+                # The correction path is the only repair route for a note whose
+                # Bridge text cites an unverifiable alias. The alias stays in
+                # the correspondence table as explicitly non-verifiable; no
+                # canonical observation or finding is invented for it.
+                mapped.append({"old_alias": citation.alias, "resolved": False})
+                continue
             kind = citation.reference_kind
             if kind == "observation":
                 observation_refs.append(citation.reference_id)
@@ -1827,6 +2052,7 @@ class OpinionNoteProposalService:
                     "kind": kind,
                     "id": str(citation.reference_id),
                     "sha256": citation.reference_sha256 or "",
+                    "resolved": True,
                 }
             )
         findings = tuple(dict.fromkeys(finding_refs))
@@ -1856,7 +2082,7 @@ class OpinionNoteProposalService:
             manifest = await self._verified_source_dossier_manifest(uow, investigation_id, proposal)
         except NoteProposalError:
             manifest = None
-        return await self._resolve_citation_aliases(
+        return await resolve_note_citation_aliases(
             uow,
             investigation_id,
             text,
@@ -1912,233 +2138,6 @@ class OpinionNoteProposalService:
                 message="The source dossier has no verifiable reference mapping",
             )
         return manifest
-
-    async def _resolve_citation_aliases(
-        self,
-        uow: UnitOfWork,
-        investigation_id: UUID,
-        text: str,
-        manifest: Sequence[object] | None,
-        *,
-        selected_finding_refs: Sequence[UUID] | None = None,
-        selected_observation_refs: Sequence[UUID] | None = None,
-    ) -> tuple[NoteProposalCitationMappingV1, ...]:
-        aliases = tuple(
-            dict.fromkeys(f"E{number}" for number in _NOTE_REVISION_REFERENCE.findall(text))
-        )
-        if not aliases:
-            return ()
-        findings = tuple(await uow.investigation_findings.list_for_investigation(investigation_id))
-        observations = tuple(
-            await uow.evidence_observations.list_for_investigation(investigation_id)
-        )
-        finding_by_id = {item.id: item for item in findings}
-        observation_by_id = {item.id: item for item in observations}
-
-        def unresolved(
-            alias: str,
-            *,
-            kind: str | None = None,
-            reference_id: UUID | None = None,
-            reference_type: str | None = None,
-            object_id: str | None = None,
-            observed_at: str | None = None,
-            sha256: str | None = None,
-        ) -> NoteProposalCitationMappingV1:
-            return NoteProposalCitationMappingV1(
-                alias=alias,
-                resolved=False,
-                reference_kind=kind,
-                reference_id=reference_id,
-                reference_type=reference_type,
-                object_id=object_id,
-                observed_at=observed_at,
-                reference_sha256=sha256,
-            )
-
-        result: list[NoteProposalCitationMappingV1] = []
-        for alias in aliases:
-            entries: list[Mapping[str, Any]] = [
-                item
-                for item in manifest or ()
-                if isinstance(item, Mapping) and item.get("alias") == alias
-            ]
-            if len(entries) != 1:
-                result.append(unresolved(alias))
-                continue
-            entry: Mapping[str, Any] = entries[0]
-            original_kind: object = entry.get("kind")
-            kind: object = original_kind
-            identifier = entry.get("id")
-            if kind not in {"finding", "observation"}:
-                identifier = entry.get("evidence_id")
-                kind = "observation" if identifier is not None else kind
-            try:
-                canonical_id = UUID(str(identifier))
-            except (TypeError, ValueError):
-                result.append(unresolved(alias))
-                continue
-            if kind not in {"finding", "observation"}:
-                result.append(unresolved(alias))
-                continue
-            violations = verify_citation_references(
-                block_type=OpinionBlockType.KEY_FINDINGS,
-                finding_refs=(canonical_id,) if kind == "finding" else (),
-                observation_refs=(canonical_id,) if kind == "observation" else (),
-                findings=findings,
-                observations=observations,
-                analyst_observation=True,
-            )
-            if violations:
-                observation = observation_by_id.get(canonical_id)
-                finding = finding_by_id.get(canonical_id)
-                result.append(
-                    unresolved(
-                        alias,
-                        kind=kind,
-                        reference_id=canonical_id,
-                        reference_type=(
-                            observation.object_type
-                            if observation is not None
-                            else finding.kind.value
-                            if finding is not None
-                            else None
-                        ),
-                        object_id=(
-                            observation.object_id
-                            if observation is not None
-                            else finding.statement
-                            if finding is not None
-                            else None
-                        ),
-                        observed_at=(
-                            observation.observed_at.isoformat()
-                            if observation is not None
-                            else finding.created_at.isoformat()
-                            if finding is not None
-                            else None
-                        ),
-                        sha256=(
-                            observation.sha256
-                            if observation is not None
-                            else str(entry.get("sha256"))
-                            if isinstance(entry.get("sha256"), str)
-                            else None
-                        ),
-                    )
-                )
-                continue
-            if kind == "observation":
-                observation = observation_by_id.get(canonical_id)
-                expected_sha256 = (
-                    entry.get("sha256")
-                    if original_kind == "observation"
-                    else entry.get("evidence_sha256")
-                )
-                if (
-                    observation is None
-                    or observation.investigation_id != investigation_id
-                    or (isinstance(expected_sha256, str) and expected_sha256 != observation.sha256)
-                ):
-                    result.append(
-                        unresolved(
-                            alias,
-                            kind="observation",
-                            reference_id=canonical_id,
-                            reference_type=(
-                                observation.object_type if observation is not None else None
-                            ),
-                            object_id=observation.object_id if observation is not None else None,
-                            observed_at=(
-                                observation.observed_at.isoformat()
-                                if observation is not None
-                                else None
-                            ),
-                            sha256=observation.sha256 if observation is not None else None,
-                        )
-                    )
-                    continue
-                if (
-                    selected_observation_refs is not None
-                    and canonical_id not in selected_observation_refs
-                ):
-                    result.append(
-                        unresolved(
-                            alias,
-                            kind="observation",
-                            reference_id=canonical_id,
-                            reference_type=observation.object_type,
-                            object_id=observation.object_id,
-                            observed_at=observation.observed_at.isoformat(),
-                            sha256=observation.sha256,
-                        )
-                    )
-                    continue
-                result.append(
-                    NoteProposalCitationMappingV1(
-                        alias=alias,
-                        resolved=True,
-                        reference_kind="observation",
-                        reference_id=canonical_id,
-                        reference_type=observation.object_type,
-                        object_id=observation.object_id,
-                        observed_at=observation.observed_at.isoformat(),
-                        reference_sha256=observation.sha256,
-                    )
-                )
-                continue
-            finding = finding_by_id.get(canonical_id)
-            if finding is None or finding.investigation_id != investigation_id:
-                result.append(
-                    unresolved(
-                        alias,
-                        kind="finding",
-                        reference_id=canonical_id,
-                        reference_type=finding.kind.value if finding is not None else None,
-                        object_id=finding.statement if finding is not None else None,
-                        observed_at=(
-                            finding.created_at.isoformat() if finding is not None else None
-                        ),
-                        sha256=(
-                            str(entry.get("sha256"))
-                            if isinstance(entry.get("sha256"), str)
-                            else None
-                        ),
-                    )
-                )
-                continue
-            if selected_finding_refs is not None and canonical_id not in selected_finding_refs:
-                result.append(
-                    unresolved(
-                        alias,
-                        kind="finding",
-                        reference_id=canonical_id,
-                        reference_type=finding.kind.value,
-                        object_id=finding.statement,
-                        observed_at=finding.created_at.isoformat(),
-                        sha256=(
-                            str(entry.get("sha256"))
-                            if isinstance(entry.get("sha256"), str)
-                            else None
-                        ),
-                    )
-                )
-                continue
-            result.append(
-                NoteProposalCitationMappingV1(
-                    alias=alias,
-                    resolved=True,
-                    reference_kind="finding",
-                    reference_id=canonical_id,
-                    reference_type=finding.kind.value,
-                    object_id=finding.statement,
-                    observed_at=finding.created_at.isoformat(),
-                    reference_sha256=(
-                        str(entry.get("sha256")) if isinstance(entry.get("sha256"), str) else None
-                    ),
-                )
-            )
-        return tuple(result)
 
     async def _verified_response_link(
         self, uow: UnitOfWork, observation: EvidenceObservation
