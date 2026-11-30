@@ -650,6 +650,29 @@ class ToolInvocation:
             version=self.version + 1,
         )
 
+    def adopt_advisor_visible_recovery(
+        self,
+        *,
+        response_refs: tuple[UUID, ...],
+        consumed_budget: Mapping[BudgetDimension, int],
+        now: datetime | None = None,
+    ) -> ToolInvocation:
+        """Complete an ambiguous advisor call with one human visible recovery."""
+        if self.tool_name != "advisor.consult" or self.status not in {
+            ToolInvocationStatus.RUNNING,
+            ToolInvocationStatus.NEEDS_REVIEW,
+        }:
+            raise ValueError("invocation_not_eligible")
+        refs = tuple(dict.fromkeys((*self.response_refs, *response_refs)))
+        return replace(
+            self,
+            status=ToolInvocationStatus.SUCCEEDED,
+            response_refs=refs,
+            consumed_budget=_budget_values(consumed_budget),
+            updated_at=now or datetime.now(UTC),
+            version=self.version + 1,
+        )
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EvidenceObservation:

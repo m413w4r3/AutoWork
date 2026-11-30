@@ -1415,10 +1415,14 @@ function taskConsultationRow(
   consultationType: string,
 ): TaskConsultationV1 {
   return {
+    investigation_id: ids.investigation,
     invocation_id: invocationId,
     operation_key: `operator:e2e:${invocationId}`,
     consultation_type: consultationType,
     invocation_status: "succeeded",
+    invocation_version: 1,
+    visible_recovery_eligible: false,
+    visible_recovery_disabled_reason: null,
     requester_actor_kind: "human",
     requester_actor_id: "human:dev-analyst",
     task_id: null,

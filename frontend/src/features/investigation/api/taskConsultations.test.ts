@@ -23,10 +23,14 @@ function consultation(
   overrides: Partial<TaskConsultationV1> = {},
 ): TaskConsultationV1 {
   return {
+    investigation_id: "33333333-3333-4333-8333-333333333333",
     invocation_id: "11111111-1111-4111-8111-111111111111",
     operation_key: "operator:digest:payload",
     consultation_type: "critique",
     invocation_status: "succeeded",
+    invocation_version: 2,
+    visible_recovery_eligible: false,
+    visible_recovery_disabled_reason: "Invocation already completed.",
     requester_actor_kind: "human",
     requester_actor_id: "human:analyst",
     task_id: null,

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -29,6 +29,10 @@ from cti_app.api.investigation import (
 )
 from cti_app.application.identity import IdentityScope
 from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
+from cti_app.application.advisor_visible_recovery import (
+    AdvisorVisibleRecoveryError,
+    AdvisorVisibleRecoveryService,
+)
 from cti_app.application.investigation_bootstrap import BOOTSTRAP_SNAPSHOT_OBJECT_TYPE
 from cti_app.application.investigation_consultations import (
     ConsultationResponseError,
@@ -52,6 +56,8 @@ from cti_app.application.investigation_plan_parser import (
     PlanTextParseStatus,
     parse_investigation_plan_text,
 )
+from cti_app.application.investigation_governance import g2_envelope_authorization_state
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_plans import (
     PLAN_CONSULTATION_TYPE,
     InvestigationPlanService,
@@ -79,6 +85,8 @@ from cti_app.domain.investigation import (
 )
 from cti_app.domain.investigation_plan import InvestigationPlanVersion, PlanParseStatus
 from cti_app.domain.investigation_task import InvestigationTaskV1
+from cti_app.domain.model_conversations import make_investigation_conversation_id
+from cti_app.domain.model_runs import ModelRunStatus, ModelSubmissionState
 
 router = APIRouter(prefix="/api/investigations", tags=["investigation-plans"])
 
@@ -204,6 +212,32 @@ class ConsultationLedgerV1(BaseModel):
 
     investigation_id: UUID
     consultations: tuple[InvestigationConsultationV1, ...]
+
+
+class VisibleAdvisorRecoveryRequestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=4_000)
+
+
+class VisibleAdvisorRecoveryResponseV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    invocation_id: UUID
+    status: ToolInvocationStatus
+    version: int
+    text: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    response_observation_id: UUID
+    provenance: Literal["visible_recovery"] = "visible_recovery"
+    actor_id: str
+    reason: str
+    idempotent_replay: bool
+    non_probative: Literal[True] = True
+    is_evidence: Literal[False] = False
+    canonical_promotion: Literal[False] = False
 
 
 async def _require_plan_reader(request: Request) -> Any:
@@ -402,10 +436,225 @@ async def list_consultations(
         consultations = await ledger.list_for_investigation(
             investigation_id, context_task_id=task_id
         )
+        coordinator = getattr(request.app.state, "external_effect_coordinator", None)
+        claim_lookup = getattr(coordinator, "advisor_claims_for_invocation", None)
+        projected_consultations = []
+        for consultation in consultations:
+            recovery_state = await _visible_recovery_eligibility(
+                uow,
+                consultation,
+                claim_lookup=claim_lookup if callable(claim_lookup) else None,
+            )
+            projected_consultations.append(consultation.model_copy(update=recovery_state))
+        consultations = tuple(projected_consultations)
         return ConsultationLedgerV1(
             investigation_id=investigation_id,
             consultations=consultations,
         )
+
+
+async def _visible_recovery_eligibility(
+    uow: Any,
+    consultation: InvestigationConsultationV1,
+    *,
+    claim_lookup: Any | None,
+) -> dict[str, Any]:
+    status = getattr(consultation.invocation_status, "value", consultation.invocation_status)
+    if status not in {
+        ToolInvocationStatus.RUNNING.value,
+        ToolInvocationStatus.NEEDS_REVIEW.value,
+    }:
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": (
+                "L'invocation n'est pas en cours ni en révision après un transport ambigu."
+            ),
+        }
+    if claim_lookup is None:
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": (
+                "L'identité de la tentative Bridge n'est pas disponible."
+            ),
+        }
+    try:
+        claims = tuple(
+            await claim_lookup(consultation.investigation_id, consultation.invocation_id)
+        )
+    except Exception:
+        claims = ()
+    candidates = [
+        claim
+        for claim in claims
+        if getattr(claim, "investigation_id", None) == consultation.investigation_id
+        and getattr(claim, "invocation_id", None) == consultation.invocation_id
+        and getattr(getattr(claim, "family", None), "value", getattr(claim, "family", None))
+        == "advisor.consult"
+        and getattr(getattr(claim, "provider", None), "value", getattr(claim, "provider", None))
+        == "bridge"
+        and getattr(claim, "model_run_id", None) is not None
+        and getattr(claim, "bridge_turn_id", None) is not None
+    ]
+    unique_claims = {(claim.model_run_id, claim.bridge_turn_id) for claim in candidates}
+    if len(unique_claims) != 1:
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": (
+                "Aucun ModelRun Bridge unique n'est associé à cette invocation."
+            ),
+        }
+    model_run_id, bridge_turn_id = next(iter(unique_claims))
+    run = await uow.model_runs.get(model_run_id)
+    turn = await uow.model_conversation_turns.get(bridge_turn_id)
+    if (
+        run is None
+        or turn is None
+        or turn.model_run_id != run.id
+        or turn.conversation_id
+        != make_investigation_conversation_id(consultation.investigation_id)
+    ):
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": (
+                "Le tour Bridge associé à l'invocation n'est pas résoluble."
+            ),
+        }
+    state = getattr(
+        getattr(run, "submission_state", None),
+        "value",
+        getattr(run, "submission_state", None),
+    )
+    run_status = getattr(
+        getattr(run, "status", None), "value", getattr(run, "status", None)
+    )
+    error_code = str(getattr(run, "error_code", "") or "").casefold()
+    is_ambiguous = state in {
+        ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value,
+        ModelSubmissionState.SUBMISSION_IN_PROGRESS.value,
+    }
+    is_timeout = error_code in {
+        "transport_outcome_unknown",
+        "timeout",
+        "bridge_timeout",
+    } or "timeout" in error_code
+    backend = getattr(getattr(run, "backend", None), "value", getattr(run, "backend", None))
+    if backend != "chatgpt_bridge":
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": "Le ModelRun associé n'utilise pas Bridge.",
+        }
+    if run_status not in {ModelRunStatus.RUNNING.value, ModelRunStatus.NEEDS_REVIEW.value}:
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": "Le ModelRun n'est pas dans un état récupérable.",
+        }
+    if not is_ambiguous:
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": "La soumission Bridge n'est pas ambiguë.",
+        }
+    if status == ToolInvocationStatus.NEEDS_REVIEW.value and not (
+        state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value or is_timeout
+    ):
+        return {
+            "visible_recovery_eligible": False,
+            "visible_recovery_disabled_reason": (
+                "Aucun timeout ni résultat de transport inconnu n'est enregistré."
+            ),
+        }
+    if (
+        status == ToolInvocationStatus.RUNNING.value
+        or state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value
+        or is_timeout
+    ):
+        return {"visible_recovery_eligible": True, "visible_recovery_disabled_reason": None}
+    return {
+        "visible_recovery_eligible": False,
+        "visible_recovery_disabled_reason": (
+            "Aucun timeout ni résultat de transport inconnu n'est enregistré."
+        ),
+    }
+
+
+@router.post(
+    "/{investigation_id}/operator/invocations/{invocation_id}/recovery/visible",
+    response_model=VisibleAdvisorRecoveryResponseV1,
+)
+async def recover_visible_advisor_response(
+    investigation_id: UUID,
+    invocation_id: UUID,
+    payload: VisibleAdvisorRecoveryRequestV1,
+    request: Request,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
+    ],
+) -> VisibleAdvisorRecoveryResponseV1:
+    identity = await _require_verified_human_operator(request)
+    factory = _composition_factory(request)
+
+    async def authorize_recovery(target_investigation_id: UUID) -> None:
+        async with _uow_factory(request)() as uow:
+            investigation = await uow.analyst_investigations.get(target_investigation_id)
+            if investigation is None:
+                raise _http_error(404, "investigation_not_found")
+            envelope = await uow.investigation_envelopes.get(target_investigation_id)
+            decisions = tuple(
+                await uow.analyst_decisions.list_for_investigation(target_investigation_id)
+            )
+            authorization = g2_envelope_authorization_state(envelope, decisions)
+            if envelope is None or authorization.revoked:
+                raise _http_error(403, "external_disclosure_denied")
+            try:
+                snapshot = await factory.article_snapshots.resolve(
+                    investigation.synthesis_artifact_id
+                )
+            except (KeyError, ValueError) as exc:
+                raise _http_error(503, "external_disclosure_authority_unavailable") from exc
+            if not InvestigationService.bridge_disclosure_allowed(snapshot, envelope):
+                raise _http_error(403, "external_disclosure_denied")
+
+    model_gateway = getattr(request.app.state, "model_gateway", None)
+    if model_gateway is None:
+        raise _http_error(503, "recovery_unavailable")
+    coordinator = getattr(request.app.state, "external_effect_coordinator", None)
+    claim_lookup = getattr(coordinator, "advisor_claims_for_invocation", None)
+
+    async def no_claims(
+        _investigation_id: UUID, _invocation_id: UUID
+    ) -> tuple[Any, ...]:
+        return ()
+
+    service = AdvisorVisibleRecoveryService(
+        uow_factory=_uow_factory(request),
+        model_gateway=model_gateway,
+        bridge=getattr(request.app.state, "bridge_capabilities_provider", None),
+        artifact_store=factory.artifact_store,
+        claim_lookup=claim_lookup if callable(claim_lookup) else no_claims,
+        authorization_check=authorize_recovery,
+    )
+    try:
+        result = await service.recover(
+            investigation_id=investigation_id,
+            invocation_id=invocation_id,
+            expected_version=payload.expected_version,
+            idempotency_key=idempotency_key,
+            reason=payload.reason,
+            actor_id=identity.actor_id,
+        )
+    except AdvisorVisibleRecoveryError as exc:
+        raise _http_error(exc.status_code, exc.code, str(exc)) from exc
+    return VisibleAdvisorRecoveryResponseV1(
+        investigation_id=investigation_id,
+        invocation_id=invocation_id,
+        status=result.invocation.status,
+        version=result.invocation.version,
+        text=result.text,
+        sha256=result.sha256,
+        response_observation_id=result.response_observation_id,
+        actor_id=result.actor_id,
+        reason=result.reason,
+        idempotent_replay=result.idempotent_replay,
+    )
 
 
 @router.get(

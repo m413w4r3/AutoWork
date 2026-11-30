@@ -33,6 +33,7 @@ import {
 } from "../api/plans";
 import { useTasks } from "../api/tasks";
 import { BridgeResponseDetails } from "../consultations/BridgeResponseDetails";
+import { VisibleAdvisorRecoveryAction } from "../consultations/VisibleAdvisorRecoveryAction";
 import { CONSULTATION_LABELS } from "../opinion/labels";
 import { WorkshopLongOperationState } from "../shell/WorkshopStates";
 import { INVOCATION_STATUS_LABELS, labelOf } from "../samples/samplesLabels";
@@ -787,12 +788,16 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
                     consultation.reconciliation_state,
                   )}
                 </p>
-                {consultation.readable && consultation.usable ? (
+                {consultation.readable ? (
                   <BridgeResponseDetails
                     investigationId={investigationId}
                     invocationId={consultation.invocation_id}
                   />
                 ) : null}
+                <VisibleAdvisorRecoveryAction
+                  investigationId={investigationId}
+                  consultation={consultation}
+                />
               </li>
             ))}
           </ul>

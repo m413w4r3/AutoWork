@@ -91,10 +91,14 @@ function emptyPage() {
 
 function consultationRow(overrides: Partial<Record<string, unknown>> = {}) {
   return {
+    investigation_id: INVESTIGATION_ID,
     invocation_id: INVOCATION_ID,
     operation_key: "advisor.consult:test",
     consultation_type: "draft_text",
     invocation_status: "failed",
+    invocation_version: 1,
+    visible_recovery_eligible: false,
+    visible_recovery_disabled_reason: "L'invocation n'est pas récupérable.",
     requester_actor_kind: "human",
     requester_actor_id: "analyst",
     task_id: null,
@@ -311,6 +315,111 @@ describe("PlanPanel consultation ledger", () => {
     expect(
       within(answeredRow as HTMLElement).getByText(/Réussi · Non parsé/),
     ).toBeVisible();
+  });
+
+  it("demande un motif et une confirmation avant de récupérer un texte non probant", async () => {
+    const user = userEvent.setup();
+    const recoverySha = "a".repeat(64);
+    const recorder = installFetch(({ url, init }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow({
+              invocation_status: "running",
+              invocation_version: 4,
+              visible_recovery_eligible: true,
+              visible_recovery_disabled_reason: null,
+            }),
+            consultationRow({
+              invocation_id: "99999999-9999-4999-8999-999999999999",
+            }),
+          ],
+        });
+      }
+      if (
+        url.endsWith(
+          `/operator/invocations/${INVOCATION_ID}/recovery/visible`,
+        ) &&
+        init?.method === "POST"
+      ) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          invocation_id: INVOCATION_ID,
+          status: "succeeded",
+          version: 5,
+          text: "Réponse capturée dans Bridge.",
+          sha256: recoverySha,
+          response_observation_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+          provenance: "visible_recovery",
+          actor_id: "human:analyst",
+          reason: "Le texte restait visible dans Bridge",
+          idempotent_replay: false,
+          non_probative: true,
+          is_evidence: false,
+          canonical_promotion: false,
+        });
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(2\)/),
+    );
+
+    const button = screen.getAllByRole("button", {
+      name: "Récupérer la réponse visible",
+    });
+    const recoveryButton = button[0];
+    const ineligibleButton = button[1];
+    if (recoveryButton === undefined || ineligibleButton === undefined) {
+      throw new Error("both consultation recovery controls should be rendered");
+    }
+    expect(recoveryButton).toBeDisabled();
+    expect(ineligibleButton).toBeDisabled();
+    expect(
+      screen.getByText(
+        /Récupération désactivée : L'invocation n'est pas récupérable/,
+      ),
+    ).toBeVisible();
+
+    const form = recoveryButton.closest("form");
+    if (!(form instanceof HTMLFormElement)) {
+      throw new Error("the recovery button should belong to a form");
+    }
+    await user.type(
+      within(form).getByLabelText("Motif de récupération"),
+      "Le texte restait visible dans Bridge",
+    );
+    expect(recoveryButton).toBeDisabled();
+    await user.click(within(form).getByRole("checkbox"));
+    expect(recoveryButton).toBeEnabled();
+    await user.click(recoveryButton);
+
+    expect(
+      await screen.findByText("Avis Bridge récupéré — non probant"),
+    ).toBeVisible();
+    expect(screen.getByText(recoverySha)).toBeVisible();
+    expect(screen.getByText("Réponse capturée dans Bridge.")).toBeVisible();
+    const request = recorder.calls.find((item) =>
+      item.url.endsWith(
+        `/operator/invocations/${INVOCATION_ID}/recovery/visible`,
+      ),
+    );
+    expect(request).toBeDefined();
+    expect(bodyOf(request?.init)).toEqual({
+      expected_version: 4,
+      reason: "Le texte restait visible dans Bridge",
+    });
+    expect(headersOf(request?.init)["Idempotency-Key"]).toBeTruthy();
   });
 });
 
