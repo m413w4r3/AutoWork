@@ -48,9 +48,15 @@ def _observation(investigation_id) -> EvidenceObservation:
     )
 
 
-def _opinion(blocks, *, status=AnalystOpinionStatus.DRAFT, reviewer_id=None):
+def _opinion(
+    blocks,
+    *,
+    status=AnalystOpinionStatus.DRAFT,
+    reviewer_id=None,
+    investigation_id=None,
+):
     return AnalystOpinionV1(
-        investigation_id=uuid4(),
+        investigation_id=investigation_id or uuid4(),
         synthesis_artifact_id=uuid4(),
         synthesis_sha256="1" * 64,
         base_publication_artifact_id=uuid4(),
@@ -268,7 +274,7 @@ def test_analyst_observation_projection_is_versioned_and_requires_citations() ->
         ),
         (note,),
     )
-    opinion = _opinion(blocks)
+    opinion = _opinion(blocks, investigation_id=investigation_id)
 
     assert opinion.observations == (note,)
     assert len(opinion.renderable_blocks) == 1

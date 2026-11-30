@@ -124,6 +124,8 @@ def test_schema_uses_a_frozen_baseline_and_additive_c2_revision() -> None:
         "0028_task_context_consultations.py",
         "0029_note_anchor_identity.py",
         "0030_editorial_text_style_operation.py",
+        "0031_agent_session_termination_summary.py",
+        "0032_context_budget_commit_constraint.py",
     ]
 
 
