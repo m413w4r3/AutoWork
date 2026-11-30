@@ -84,6 +84,7 @@ from cti_app.application.investigation_tools import (
     validate_json_schema,
 )
 from cti_app.application.operator_tool_invocation import _require_safe_operator_payload
+from cti_app.application.opinion_note_proposals import NoteProposalError
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.publication_secret_guard import (
     JsonPathKey,
@@ -182,7 +183,7 @@ _OPTIONAL_FIELD_CONSULTATIONS: Mapping[str, frozenset[str]] = {
     "anchor": frozenset({"draft_text", "review_text"}),
     "block_type": frozenset({"draft_text", "review_text"}),
     "assertions": frozenset({"draft_text"}),
-    "finding_refs": frozenset({"figure_plan", "interpretation", "critique"}),
+    "finding_refs": frozenset({"draft_text", "figure_plan", "interpretation", "critique"}),
 }
 
 
@@ -1038,6 +1039,7 @@ class InvestigationAdvisorTool:
         article_snapshots: ArticleSnapshotPort,
         artifact_store: ProductionArtifactStore,
         registry: ToolRegistry,
+        revision_source_service: Any | None = None,
     ) -> None:
         self._transport = transport
         self._settings = settings
@@ -1057,6 +1059,7 @@ class InvestigationAdvisorTool:
         self._article_snapshots = article_snapshots
         self._artifact_store = artifact_store
         self._registry = registry
+        self._revision_source_service = revision_source_service
         self._results: dict[str, ToolResult] = {}
         self._response_archive_failures: dict[str, ToolResult] = {}
         self._ignored_advisor_inputs: dict[str, tuple[dict[str, Any], ...]] = {}
@@ -1380,6 +1383,16 @@ class InvestigationAdvisorTool:
             if consultation_type not in ACCEPTED_CONSULTATION_TYPES:
                 raise _AdvisorInputValidationError("consultation_type_unsupported")
             arguments = dict(arguments)
+            revision_source_proposal_id: UUID | None = None
+            raw_revision_source_id = arguments.get("revision_source_proposal_id")
+            if raw_revision_source_id is not None:
+                try:
+                    revision_source_proposal_id = UUID(str(raw_revision_source_id))
+                except (TypeError, ValueError) as exc:
+                    raise _AdvisorInputValidationError("note_revision_source_invalid") from exc
+                if consultation_type != "draft_text":
+                    raise _AdvisorInputValidationError("note_revision_source_invalid")
+                arguments["revision_source_proposal_id"] = str(revision_source_proposal_id)
             ignored_inputs: list[dict[str, Any]] = []
             known_fields = {
                 "consultation_type",
@@ -1395,6 +1408,7 @@ class InvestigationAdvisorTool:
                 "assertions",
                 "units",
                 "finding_refs",
+                "revision_source_proposal_id",
                 "task_context",
                 TASK_CONTEXT_WARNINGS_ARGUMENT,
             }
@@ -1739,6 +1753,21 @@ class InvestigationAdvisorTool:
                 )
             )
             available_finding_ids = {item.id for item in current_findings}
+            draft_finding_refs: tuple[UUID, ...] = ()
+            if consultation_type == "draft_text" and "finding_refs" in arguments:
+                raw_finding_refs = arguments.get("finding_refs", ())
+                if not isinstance(raw_finding_refs, (tuple, list)):
+                    raise _AdvisorInputValidationError("finding_refs_invalid")
+                parsed_draft_finding_refs: list[UUID] = []
+                for raw_finding_ref in raw_finding_refs:
+                    try:
+                        parsed_draft_finding_refs.append(UUID(str(raw_finding_ref)))
+                    except (TypeError, ValueError) as exc:
+                        raise _AdvisorInputValidationError("finding_refs_invalid") from exc
+                draft_finding_refs = tuple(dict.fromkeys(parsed_draft_finding_refs))
+                if set(draft_finding_refs) - available_finding_ids:
+                    raise _AdvisorInputValidationError("finding_refs_invalid")
+                arguments["finding_refs"] = [str(item) for item in draft_finding_refs]
             for requested_ref in requested_refs:
                 available = (
                     requested_ref in listed_observation_ids
@@ -1818,8 +1847,10 @@ class InvestigationAdvisorTool:
                     else:
                         remaining.append(item)
                 evidence = tuple((*prioritized, *remaining))
-            requested_finding_ids: tuple[UUID, ...] = ()
-            finding_rows: tuple[Any, ...] = ()
+            requested_finding_ids: tuple[UUID, ...] = draft_finding_refs
+            finding_rows: tuple[Any, ...] = (
+                current_findings if consultation_type == "draft_text" else ()
+            )
             listed_findings: tuple[Any, ...] | None = consultation_context.findings
             if consultation_type in {"plan_investigation", "pivot_strategy", "figure_plan"}:
                 if consultation_type == "figure_plan":
@@ -2062,6 +2093,50 @@ class InvestigationAdvisorTool:
                         )
                     ),
                 )
+            revision_target: dict[str, Any] | None = None
+            if revision_source_proposal_id is not None:
+                if self._revision_source_service is None:
+                    return await self._input_failure(context, "note_revision_source_invalid")
+                try:
+                    source = await self._revision_source_service.load_revision_source(
+                        context.investigation_id, revision_source_proposal_id
+                    )
+                except (NoteProposalError, AttributeError, TypeError, ValueError):
+                    return await self._input_failure(context, "note_revision_source_invalid")
+                units = arguments.get("units", ())
+                matching_target = (
+                    any(
+                        isinstance(unit, Mapping)
+                        and unit.get("anchor") == source.anchor
+                        and unit.get("form") == "analyst_note"
+                        and unit.get("block_type") == source.bridge_block_type
+                        for unit in units
+                    )
+                    if isinstance(units, (tuple, list))
+                    else False
+                )
+                supplied_observations = {
+                    str(item)
+                    for item in arguments.get("evidence_refs", ())
+                    if isinstance(item, str)
+                }
+                supplied_findings = {
+                    str(item) for item in arguments.get("finding_refs", ()) if isinstance(item, str)
+                }
+                if (
+                    not matching_target
+                    or not {str(item) for item in source.observation_refs}.issubset(
+                        supplied_observations
+                    )
+                    or not {str(item) for item in source.finding_refs}.issubset(supplied_findings)
+                ):
+                    return await self._input_failure(context, "note_revision_reference_unresolved")
+                revision_target = {
+                    "proposal_id": str(source.proposal_id),
+                    "text": source.text,
+                    "text_sha256": source.text_sha256,
+                    "references": [dict(item) for item in source.references],
+                }
             unassociated_hash_evidence: tuple[EvidenceObservation, ...] = ()
             if consultation_type not in _EDITORIAL_CONSULTATION_TYPES:
                 (
@@ -2135,6 +2210,8 @@ class InvestigationAdvisorTool:
                     context=context,
                     question=question,
                 )
+            if revision_target is not None:
+                prompt_data["revision_target"] = revision_target
             if vt_report_omissions:
                 prompt_data["_advisor_omissions"] = [
                     *prompt_data.get("_advisor_omissions", ()),
@@ -2353,6 +2430,19 @@ class InvestigationAdvisorTool:
                 settings=self._settings,
             )
             redacted_secret_count = len(secret_findings)
+            sanitized_revision = prompt_data.get("revision_target")
+            if revision_target is not None and (
+                not isinstance(sanitized_revision, Mapping)
+                or sanitized_revision.get("text") != revision_target.get("text")
+            ):
+                return await self._persist_preflight_refusal(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    reason="autowork_credential_or_signed_url_detected",
+                    redacted_secret_count=max(1, redacted_secret_count),
+                    secret_findings=secret_findings,
+                )
             if _marked_secret_field_survives(prompt_data, settings=self._settings):
                 remaining_findings = _contains_encoded_operational_secrets(
                     prompt_data, settings=self._settings
@@ -2521,6 +2611,23 @@ class InvestigationAdvisorTool:
                 for item in prompt_data["transmitted_refs"]
                 if item["kind"] == "observation"
             ]
+            missing_revision_aliases = _missing_revision_aliases(prompt_data, dossier)
+            if missing_revision_aliases:
+                return await self._persist_preflight_failure(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    output={
+                        "advisor_status": "needs_review",
+                        "failure_stage": "revision_reference_mapping",
+                        "failure_reason": "source_alias_missing_current_dossier",
+                        "unresolved_revision_aliases": missing_revision_aliases,
+                        "confirmed_non_execution": True,
+                        "bridge_turns_consumed": 0,
+                        "usable": False,
+                    },
+                    error_code="note_revision_reference_unresolved",
+                )
             prompt = _fit_advisor_prompt(consultation_type, prompt_data, dossier=dossier)
             initial_preflight = evaluate_advisor_evidence_preflight(prompt_data, dossier, prompt)
             preflight_context_gaps = advisor_preflight_context_gaps(initial_preflight)
@@ -2552,6 +2659,23 @@ class InvestigationAdvisorTool:
                 prompt_data["dossier_text"] = dossier.text
                 prompt_data["dossier_sha256"] = dossier.sha256
                 prompt_data["dossier_bytes"] = dossier.byte_size
+                missing_revision_aliases = _missing_revision_aliases(prompt_data, dossier)
+                if missing_revision_aliases:
+                    return await self._persist_preflight_failure(
+                        context,
+                        consultation_type=consultation_type,
+                        evidence_refs=tuple(item.id for item in evidence),
+                        output={
+                            "advisor_status": "needs_review",
+                            "failure_stage": "revision_reference_mapping",
+                            "failure_reason": "source_alias_missing_current_dossier",
+                            "unresolved_revision_aliases": missing_revision_aliases,
+                            "confirmed_non_execution": True,
+                            "bridge_turns_consumed": 0,
+                            "usable": False,
+                        },
+                        error_code="note_revision_reference_unresolved",
+                    )
                 prompt = _fit_advisor_prompt(consultation_type, prompt_data, dossier=dossier)
             else:
                 next_action_hint = None
@@ -9004,6 +9128,14 @@ def register_investigation_advisor_tool(
                         "additionalProperties": True,
                         "items": {"additionalProperties": True},
                     },
+                    "revision_source_proposal_id": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": (
+                            "Stored Bridge note proposal whose exact text is to be revised; "
+                            "the analyst question remains a separate instruction."
+                        ),
+                    },
                     "task_context": {
                         "description": (
                             "Optional non-evidence context of the human request's own task: "
@@ -9771,6 +9903,30 @@ def _compact_advisor_data(data: dict[str, Any], consultation_type: str) -> dict[
     compact = dict(data)
     compact["truncation"] = dict(compact.get("truncation", {}))
     return compact
+
+
+def _missing_revision_aliases(prompt_data: Mapping[str, Any], dossier: AdvisorDossier) -> list[str]:
+    revision = prompt_data.get("revision_target")
+    if not isinstance(revision, Mapping):
+        return []
+    refs = revision.get("references", ())
+    if not isinstance(refs, (list, tuple)):
+        return []
+    missing: list[str] = []
+    for reference in refs:
+        if not isinstance(reference, Mapping):
+            continue
+        old_alias = reference.get("old_alias")
+        canonical_kind = reference.get("kind")
+        canonical_id = reference.get("id")
+        if not isinstance(old_alias, str):
+            continue
+        if not any(
+            item.get("kind") == canonical_kind and item.get("id") == canonical_id
+            for item in dossier.manifest
+        ):
+            missing.append(old_alias)
+    return list(dict.fromkeys(missing))
 
 
 def _fit_advisor_prompt(

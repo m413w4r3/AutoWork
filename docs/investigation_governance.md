@@ -77,6 +77,12 @@ Le champ **do_not_submit** reste stocké, mais ne bloque ni les opérations VT n
 une consultation Bridge/advisor autorisée par le G2, le TLP et
 **external_llm_allowed**.
 
+Une correction de note Bridge n’assouplit pas cette porte : le texte source est
+une sortie Bridge stockée, non une preuve, et n’entre dans le prompt qu’après
+l’autorisation de divulgation existante. Ses références canoniques passent par
+les mêmes contrôles G2/TLP/`external_llm_allowed`; le texte n’élargit pas les
+sélecteurs ni la pertinence du dossier.
+
 **LocalSampleAnalysisService** ne lit qu'un échantillon quarantiné dont le blob
 correspond au SHA-256 de l'association. Il compose les services existants
 Static Analysis, SMDA (**CodeFeatureService**), capa (**CapabilitiesService**) et

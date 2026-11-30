@@ -27,6 +27,12 @@ export type NoteProposalStatus =
   "proposed" | "accepted" | "rejected" | "stale" | "cancelled";
 export type NoteTargetBlockType = "lead" | "section";
 export type NoteProposalConsultationType = "draft_text" | "review_text";
+export type NoteProposalReplyStatus =
+  | "pending"
+  | "text_received"
+  | "no_note_text"
+  | "failed_before_send"
+  | "failed";
 export type AnalystObservationState = "observed" | "inferred" | "unresolved";
 export type AnalystObservationRelation =
   "confirms" | "refutes" | "qualifies" | "unresolved";
@@ -139,6 +145,9 @@ export type NoteProposalErrorCode =
   | "bridge_provenance_invalid"
   | "bridge_response_pending"
   | "bridge_response_unusable"
+  | "note_revision_source_invalid"
+  | "note_revision_text_too_long"
+  | "note_revision_reference_unresolved"
   | "invalid_note_proposal_status"
   | "opinion_not_found"
   | "stale_version"
@@ -194,6 +203,8 @@ export interface NoteProposalViewV1 {
   analyst_decision_id: Uuid | null;
   idempotency_key: string;
   materialised: boolean;
+  bridge_reply_status: NoteProposalReplyStatus;
+  bridge_failure_code: string | null;
   created_at: IsoTimestamp;
   updated_at: IsoTimestamp;
 }
@@ -218,6 +229,9 @@ export interface NoteProposalDiffViewV1 {
   limits: string[];
   stale: boolean;
   accept_ready: boolean;
+  bridge_reply_status: NoteProposalReplyStatus;
+  bridge_reply_text: string | null;
+  bridge_failure_code: string | null;
 }
 
 interface NoteProposalRequestBase {
@@ -234,6 +248,7 @@ interface NoteProposalRequestBase {
   question?: string;
   expected_working_state_version: number;
   expected_working_state_sha256?: string;
+  revision_source_proposal_id?: Uuid;
 }
 
 /** The validator requires the base opinion version and hash as a pair. */

@@ -430,6 +430,8 @@ function makeProposal(
     analyst_decision_id: null,
     idempotency_key: "idem-proposal-1",
     materialised: true,
+    bridge_reply_status: "text_received",
+    bridge_failure_code: null,
     created_at: "2026-11-22T09:10:00Z",
     updated_at: "2026-11-22T09:10:00Z",
     ...overrides,
@@ -460,6 +462,9 @@ function makeDiff(
     limits: ["Limite signalée par Bridge."],
     stale: false,
     accept_ready: true,
+    bridge_reply_status: proposal.bridge_reply_status,
+    bridge_reply_text: null,
+    bridge_failure_code: proposal.bridge_failure_code,
     ...overrides,
   };
 }
@@ -671,6 +676,38 @@ async function openProposalReview() {
 }
 
 describe("OpinionNotesView — navigation des onglets", () => {
+  it("identifie chaque proposition et traduit les échecs avant envoi", async () => {
+    const failed = makeProposal({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      status_version: 2,
+      materialised: false,
+      proposed_text: null,
+      proposed_text_sha256: null,
+      bridge_reply_status: "failed_before_send",
+      bridge_failure_code: "g2_context_budget_exhausted",
+    });
+    const user = userEvent.setup();
+    renderView({ proposals: [makeProposal(), failed] });
+
+    await user.click(
+      await screen.findByRole("tab", { name: "Propositions 2" }),
+    );
+    expect(
+      screen.getByText(
+        new RegExp(`Proposition #${PROPOSAL_ID} · v4 · Texte reçu`),
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        new RegExp(
+          `Proposition #${failed.id} · v2 · Échec avant envoi — Le budget G2 approuvé ne couvre pas cette demande Bridge`,
+        ),
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/g2_context_budget_exhausted/)).toBeNull();
+    expect(screen.queryByText(/Statut v\d/)).toBeNull();
+  });
+
   it("déplace le focus et la sélection avec les flèches, Home et End", async () => {
     const user = userEvent.setup();
     renderView();
@@ -976,44 +1013,19 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     );
   });
 
-  it("reste entièrement opérationnel au clavier", async () => {
-    const user = userEvent.setup();
-    const { calls } = renderView();
+  it("exige une proposition source avant d’activer le mode correction", async () => {
+    renderView();
     await screen.findByRole("heading", {
       name: "Demander une proposition à Bridge",
     });
-
-    const revise = screen.getByRole("radio", {
-      name: "Réviser / corriger",
-    });
-    revise.focus();
-    await user.keyboard(" ");
-    expect(revise).toBeChecked();
-    await user.type(
-      screen.getByRole("textbox", {
-        name: /Consigne de correction pour Bridge/,
-      }),
-      "Précise le niveau de confiance.",
-    );
-
-    const submit = screen.getByRole("button", {
-      name: "Envoyer la demande de correction",
-    });
-    await waitFor(() => expect(submit).toBeEnabled());
-    submit.focus();
-    await user.keyboard("{Enter}");
-
-    await waitFor(() => {
-      const request = calls.find(
-        (call) =>
-          call.url ===
-            `/api/investigations/${INVESTIGATION_ID}/note-proposals` &&
-          call.init?.method === "POST",
-      );
-      expect(request).toBeDefined();
-      const body = bodyOf(request?.init) as { question: string };
-      expect(body.question).toContain("Précise le niveau de confiance.");
-    });
+    expect(
+      screen.getByRole("radio", { name: /Réviser \/ corriger/ }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(
+        "Ouvrez une proposition Bridge à corriger avant de demander une révision.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("demande une correction Bridge versionnée sans modifier le texte stocké", async () => {
@@ -1066,12 +1078,16 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(body).toMatchObject({
       anchor: "lead:0001",
       consultation_type: "draft_text",
+      revision_source_proposal_id: PROPOSAL_ID,
       finding_refs: [FINDING_ID],
       observation_refs: [OBSERVATION_ID],
     });
     expect(body.question).toEqual(expect.stringContaining(instruction));
-    expect(body.question).toEqual(
-      expect.stringContaining("instruction uniquement, jamais texte publiable"),
+    expect(body.question).toContain(
+      "instruction uniquement, jamais texte publiable",
+    );
+    expect(body.question).not.toContain(
+      "Le chapô observe un service de commande.",
     );
     expect(body).not.toHaveProperty("text");
     expect(body).not.toHaveProperty("proposed_text");
@@ -1083,7 +1099,7 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
 
     expect(
       await screen.findByRole("heading", {
-        name: "Proposition Bridge — version 1",
+        name: `Proposition #${CORRECTION_PROPOSAL_ID} · v1 · Texte reçu — prêt à examiner`,
       }),
     ).toBeInTheDocument();
     expect(
@@ -1094,7 +1110,9 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
       screen.getAllByText("Note actuelle du chapô.").length,
     ).toBeGreaterThan(0);
     const technical = screen
-      .getByRole("heading", { name: "Proposition Bridge — version 1" })
+      .getByRole("heading", {
+        name: `Proposition #${CORRECTION_PROPOSAL_ID} · v1 · Texte reçu — prêt à examiner`,
+      })
       .closest("section")
       ?.querySelector(".opinion-proposal-review__technical");
     expect(technical).toHaveTextContent(NOTE_LEAD_ID);

@@ -537,6 +537,16 @@ class _ScriptedAdvisor:
             "output_sha256": output_sha256,
             "input_refs": [],
             "output": output,
+            "dossier_manifest": [
+                {
+                    "alias": "E715",
+                    "kind": "observation",
+                    "id": str(reference),
+                    "sha256": observation.sha256,
+                }
+                for reference in request.evidence_refs
+                if (observation := await uow.evidence_observations.get(reference)) is not None
+            ],
         }
         if review_units is not None:
             call_payload["review_units"] = review_units
@@ -600,6 +610,12 @@ class _ScriptedAdvisor:
                 "consultation_type": request.consultation_type.value,
                 "anchor": request.anchor,
                 "block_type": block_type,
+                "question": request.question,
+                **(
+                    {"revision_source_proposal_id": str(request.revision_source_proposal_id)}
+                    if request.revision_source_proposal_id is not None
+                    else {}
+                ),
             },
             purpose=request.purpose,
             status=ToolInvocationStatus.SUCCEEDED,
@@ -1029,6 +1045,94 @@ def test_note_proposal_forged_or_unusable_answer_never_materialises() -> None:
 
         forged = await fixture.request(fixture.advisor(real_provenance=False))
         assert forged.proposal.materialised is False
+
+    _run(scenario())
+
+
+def test_revision_request_is_bound_to_the_stored_proposal() -> None:
+    """A correction request identifies its immutable source proposal."""
+    fixture = _Fixture()
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Conserver cette phrase, citation [E715]."),
+                observation_refs=(fixture.harness.observation.id,),
+            ),
+        )
+        revision_source = await fixture.proposal_service.load_revision_source(
+            fixture.investigation.id, source.id
+        )
+        assert revision_source.text == source.proposed_text
+        assert revision_source.text_sha256 == source.proposed_text_sha256
+        assert revision_source.references[0]["old_alias"] == "E715"
+        assert revision_source.observation_refs == source.cited_observation_refs
+        correction = fixture.advisor(text="Version corrigée de Bridge.")
+        result = await fixture.request(
+            correction,
+            question="Supprime uniquement la seconde phrase.",
+            revision_source_proposal_id=source.id,
+        )
+
+        assert result.proposal.id != source.id
+        assert len(correction.requests) == 1
+        request = correction.requests[0]
+        assert request.revision_source_proposal_id == source.id
+        assert request.question == "Supprime uniquement la seconde phrase."
+        assert request.evidence_refs == source.cited_observation_refs
+
+    _run(scenario())
+
+
+def test_revision_request_refuses_source_text_over_twenty_thousand_characters() -> None:
+    """Revision never silently truncates the Bridge text being corrected."""
+    fixture = _Fixture()
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(fixture.advisor(text="N" * 20_001)),
+        )
+        correction = fixture.advisor(text="Version corrigée de Bridge.")
+        with pytest.raises(NoteProposalError) as refused:
+            await fixture.request(
+                correction,
+                question="Corrige la note.",
+                revision_source_proposal_id=source.id,
+            )
+        assert refused.value.code is NoteProposalErrorCode.REVISION_TEXT_TOO_LONG
+        assert correction.requests == []
+
+    _run(scenario())
+
+
+def test_clarification_reply_is_not_materialised_as_note_text() -> None:
+    """A request for missing source text stays readable advice, never a note."""
+    fixture = _Fixture()
+    reply = (
+        "La dernière version de la note n'est pas reproduite dans le fichier transmis. "
+        "Merci de fournir son texte intégral afin que je puisse supprimer uniquement "
+        "la phrase indiquée."
+    )
+
+    async def scenario() -> None:
+        result = await fixture.request(fixture.advisor(text=reply))
+        proposal = result.proposal
+        assert proposal.proposed_text is None
+        assert proposal.materialised is False
+        detail = await fixture.proposal_service.get(fixture.investigation.id, proposal.id)
+        assert detail.proposed_text is None
+        assert detail.bridge_reply_status == "no_note_text"
+        assert detail.bridge_reply_text == reply
+        with pytest.raises(NoteProposalError) as refused:
+            await fixture.proposal_service.ingest_response(
+                fixture.investigation.id,
+                proposal.id,
+                expected_status_version=proposal.status_version,
+                actor="system:test",
+            )
+        assert refused.value.code is NoteProposalErrorCode.RESPONSE_UNUSABLE
 
     _run(scenario())
 

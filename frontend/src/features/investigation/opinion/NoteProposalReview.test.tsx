@@ -173,6 +173,8 @@ function makeProposal(): NoteProposalViewV1 {
     analyst_decision_id: null,
     idempotency_key: "idem-1",
     materialised: true,
+    bridge_reply_status: "text_received",
+    bridge_failure_code: null,
     created_at: "2026-11-22T09:00:00Z",
     updated_at: "2026-11-22T09:00:00Z",
   };
@@ -202,6 +204,9 @@ function makeDiff(
     limits: [],
     stale: false,
     accept_ready: true,
+    bridge_reply_status: "text_received",
+    bridge_reply_text: null,
+    bridge_failure_code: null,
     ...overrides,
   };
 }
@@ -209,6 +214,7 @@ function makeDiff(
 function renderReview(
   diff: NoteProposalDiffViewV1,
   onRequestCorrection: (seed: {
+    proposalId: string;
     anchor: string;
     blockType: NoteProposalViewV1["bridge_block_type"];
     contentBlocks: NoteContentBlockV1[];
@@ -289,6 +295,40 @@ afterEach(() => {
 });
 
 describe("NoteProposalReview — blocs de contenu", () => {
+  it("affiche une demande de précision comme avis et retire Accepter", async () => {
+    const reply =
+      "Merci de fournir le texte intégral afin que je puisse corriger la note.";
+    const proposal = makeProposal();
+    renderReview(
+      makeDiff({
+        proposal: {
+          ...proposal,
+          proposed_text: null,
+          proposed_text_sha256: null,
+          materialised: false,
+          bridge_reply_status: "no_note_text",
+        },
+        proposed_text: null,
+        bridge_reply_status: "no_note_text",
+        bridge_reply_text: reply,
+        accept_ready: false,
+      }),
+    );
+
+    expect(await screen.findByText(reply)).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        name: `Proposition #${PROPOSAL_ID} · v4 · Réponse Bridge sans texte de Note`,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accepter" })).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: "Demander une correction à Bridge",
+      }),
+    ).toBeNull();
+  });
+
   it("affiche les blocs résolus, leur provenance et le lien vers l’atelier", async () => {
     renderReview(makeDiff());
 
@@ -377,7 +417,7 @@ describe("NoteProposalReview — blocs de contenu", () => {
     ).toBe(true);
     expect(
       screen.getByRole("heading", {
-        name: "Proposition Bridge — version 4",
+        name: `Proposition #${PROPOSAL_ID} · v4 · Texte reçu — prêt à examiner`,
       }),
     ).toBeInTheDocument();
     expect(screen.getByText("Emplacement").parentElement).toHaveTextContent(
@@ -395,7 +435,9 @@ describe("NoteProposalReview — blocs de contenu", () => {
     expect(screen.getByText(/Ajouté/)).toBeInTheDocument();
 
     const technical = screen
-      .getByRole("heading", { name: "Proposition Bridge — version 4" })
+      .getByRole("heading", {
+        name: `Proposition #${PROPOSAL_ID} · v4 · Texte reçu — prêt à examiner`,
+      })
       .closest("section")
       ?.querySelector(".opinion-proposal-review__technical");
     expect(technical).not.toHaveAttribute("open");
@@ -430,6 +472,7 @@ describe("NoteProposalReview — blocs de contenu", () => {
     );
 
     expect(onRequestCorrection).toHaveBeenCalledWith({
+      proposalId: PROPOSAL_ID,
       anchor: "lead:0001",
       blockType: "key_findings",
       contentBlocks: CONTENT_BLOCKS,

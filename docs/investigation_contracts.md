@@ -46,6 +46,34 @@ fait doit citer un finding `supported` dont toutes les observations existent.
 Les inférences et hypothèses restent explicitement qualifiées et peuvent porter
 leurs réserves sans être promues au rang de fait.
 
+### Révision d’une proposition de note Bridge
+
+Une demande de correction identifie la proposition source par son UUID. Le
+serveur relit son texte Bridge matérialisé, vérifie son SHA-256 et sa provenance
+persistée, puis refuse une source de plus de 20 000 caractères. Le texte est
+transmis comme cible séparée de la consigne de l’analyste et balisée comme
+matériel non fiable ; il reste une sortie Bridge, jamais une preuve.
+
+Les alias `[E…]` dépendent de chaque dossier. La révision relit le manifeste
+persisté du dossier source et résout chaque alias cité vers son identité
+canonique (kind, ID et SHA-256). Ces références sont sélectionnées explicitement
+dans le nouveau dossier après la porte de divulgation existante. Bridge reçoit
+la correspondance entre l’ancien alias — par exemple `[E715]` — et l’alias du
+dossier courant ; les citations non résolues ou absentes du nouveau dossier
+font échouer la demande avant transport. Le texte source ne participe pas au
+classement de pertinence du dossier.
+
+Une réponse sans bloc `analyst_note` ancré exploitable, ou dont le texte contient
+un marqueur déterministe de demande d’information/refus (« merci de fournir »,
+« veuillez préciser », « pourriez-vous », « je ne peux pas répondre sans »,
+entre autres variantes codées), est refusée avec `bridge_response_unusable`.
+Son texte est affiché comme avis lisible et ne remplit jamais `proposed_text`.
+Le CHECK du statut SQL reste fermé : l’API dérive `bridge_reply_status` à partir
+des observations de réponse et d’invocation, avec `no_note_text` pour cet avis,
+`pending` pour une réponse absente, et des états d’échec distincts. Une
+proposition non exploitable ne peut pas être acceptée, y compris si elle a été
+matérialisée par une ancienne version du code.
+
 ## Bridge et outils
 
 `InvestigationContextV1` sépare les vues `full` et `delta`. Le delta ne contient

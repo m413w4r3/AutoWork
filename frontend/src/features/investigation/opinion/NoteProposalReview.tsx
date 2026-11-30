@@ -31,6 +31,7 @@ import { NoteContentBlocks } from "./NoteContentBlocks";
 import { CopyableTechnicalValue } from "./CopyableTechnicalValue";
 import { opinionNotesKeys } from "./queries";
 import {
+  describeErrorCode,
   describeApiError,
   isStaleProposalError,
   pendingIngestCode,
@@ -188,6 +189,7 @@ export function NoteProposalReview({
   const proposal = diff.proposal;
   const acceptReady =
     diff.accept_ready &&
+    diff.bridge_reply_status !== "no_note_text" &&
     diff.content_blocks_valid &&
     !diff.stale &&
     proposal.materialised &&
@@ -203,11 +205,19 @@ export function NoteProposalReview({
   const statusLabel =
     diff.stale || proposal.status === "stale"
       ? "Périmée"
-      : proposal.status === "proposed"
-        ? proposal.materialised
-          ? "Prête à examiner"
-          : "Réponse Bridge en attente"
-        : PROPOSAL_STATUS_LABELS[proposal.status];
+      : proposal.status !== "proposed"
+        ? PROPOSAL_STATUS_LABELS[proposal.status]
+        : diff.bridge_reply_status === "no_note_text"
+          ? "Réponse Bridge sans texte de Note"
+          : diff.bridge_reply_status === "failed_before_send"
+            ? `Échec avant envoi — ${describeErrorCode(diff.bridge_failure_code ?? "network_error")}`
+            : diff.bridge_reply_status === "failed"
+              ? `Échec de l’appel Bridge — ${describeErrorCode(diff.bridge_failure_code ?? "network_error")}`
+              : diff.bridge_reply_status === "pending"
+                ? "En attente de réponse Bridge"
+                : proposal.materialised
+                  ? "Texte reçu — prêt à examiner"
+                  : "Texte reçu";
   const location =
     proposalLocationLabel(
       diff.anchor,
@@ -218,6 +228,7 @@ export function NoteProposalReview({
   function requestCorrection() {
     if (diff === undefined) return;
     onRequestCorrection({
+      proposalId: proposal.id,
       anchor: diff.anchor,
       blockType: proposal.bridge_block_type,
       contentBlocks: diff.content_blocks,
@@ -236,7 +247,8 @@ export function NoteProposalReview({
     >
       <header className="opinion-proposal-review__header">
         <h3 id="opinion-proposal-review">
-          Proposition Bridge — version {proposal.status_version}
+          Proposition #{proposal.id} · v{proposal.status_version} ·{" "}
+          {statusLabel}
         </h3>
         <button type="button" onClick={onClose}>
           Fermer l’examen
@@ -479,16 +491,34 @@ export function NoteProposalReview({
       </header>
 
       <section aria-labelledby="opinion-proposed-text">
-        <h4 id="opinion-proposed-text">Texte proposé</h4>
-        {diff.proposed_text === null ? (
+        <h4 id="opinion-proposed-text">
+          {diff.bridge_reply_status === "no_note_text"
+            ? "Réponse Bridge (avis non publiable)"
+            : "Texte proposé"}
+        </h4>
+        {diff.bridge_reply_status === "no_note_text" ? (
+          <>
+            <p role="note">
+              Cette réponse demande une précision ou ne contient pas de texte de
+              Note exploitable. Elle ne peut pas être acceptée comme Note.
+            </p>
+            {diff.bridge_reply_text === null ? (
+              <p>Aucun texte de réponse conservé.</p>
+            ) : (
+              <blockquote aria-label="Réponse Bridge non publiable">
+                <p>{diff.bridge_reply_text}</p>
+              </blockquote>
+            )}
+          </>
+        ) : diff.proposed_text === null ? (
           <>
             <p>Aucun texte Bridge stocké pour l’instant.</p>
             {!proposal.materialised ? (
               <div className="verification-warning" role="status">
-                <p>
-                  La réponse Bridge n’a pas encore produit d’observation
-                  exploitable.
-                </p>
+                <p>{statusLabel}.</p>
+                {diff.bridge_failure_code === null ? null : (
+                  <p>{describeErrorCode(diff.bridge_failure_code)}</p>
+                )}
                 <button
                   type="button"
                   className="button button--secondary"
@@ -524,7 +554,11 @@ export function NoteProposalReview({
         <section aria-labelledby="opinion-proposal-diff">
           <h4 id="opinion-proposal-diff">Diff avec la Note actuelle</h4>
           {diff.proposed_text === null ? (
-            <p>Le diff sera disponible quand le texte Bridge sera stocké.</p>
+            <p>
+              {diff.bridge_reply_status === "no_note_text"
+                ? "Aucun diff publiable : la réponse Bridge ne contient pas de texte de Note."
+                : "Le diff sera disponible quand le texte Bridge sera stocké."}
+            </p>
           ) : (
             <EditorialDiffView
               baseText={diff.current_note_text}
@@ -633,40 +667,46 @@ export function NoteProposalReview({
               onChange={(event) => setReason(event.currentTarget.value)}
             />
           </details>
-          <label className="opinion-proposal-review__attestation">
-            <input
-              type="checkbox"
-              checked={previewAcknowledged}
-              onChange={(event) =>
-                setPreviewAcknowledged(event.currentTarget.checked)
-              }
-            />{" "}
-            J’ai relu ce texte et ses références ; je confirme qu’il peut être
-            publié à cet emplacement.
-          </label>
+          {diff.bridge_reply_status === "no_note_text" ? null : (
+            <label className="opinion-proposal-review__attestation">
+              <input
+                type="checkbox"
+                checked={previewAcknowledged}
+                onChange={(event) =>
+                  setPreviewAcknowledged(event.currentTarget.checked)
+                }
+              />{" "}
+              J’ai relu ce texte et ses références ; je confirme qu’il peut être
+              publié à cet emplacement.
+            </label>
+          )}
           <div
             className="opinion-proposal-review__actions"
             aria-label="Actions de décision"
           >
-            <button
-              type="button"
-              className="button button--secondary"
-              disabled={
-                !acceptReady || !previewAcknowledged || accept.isPending
-              }
-              aria-busy={accept.isPending}
-              onClick={acceptProposal}
-            >
-              {accept.isPending ? "Acceptation…" : "Accepter"}
-            </button>
-            <button
-              type="button"
-              className="button button--secondary"
-              disabled={!canDecide}
-              onClick={requestCorrection}
-            >
-              Demander une correction à Bridge
-            </button>
+            {diff.bridge_reply_status === "no_note_text" ? null : (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={
+                  !acceptReady || !previewAcknowledged || accept.isPending
+                }
+                aria-busy={accept.isPending}
+                onClick={acceptProposal}
+              >
+                {accept.isPending ? "Acceptation…" : "Accepter"}
+              </button>
+            )}
+            {diff.bridge_reply_status === "no_note_text" ? null : (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={!canDecide}
+                onClick={requestCorrection}
+              >
+                Demander une correction à Bridge
+              </button>
+            )}
             <button
               type="button"
               className="button button--secondary"

@@ -31,6 +31,7 @@ from cti_app.application.investigation_tools import (
 )
 from cti_app.application.opinion_note_proposals import (
     NoteProposalError,
+    is_manifestly_non_note_text,
     resolve_note_content_blocks,
 )
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
@@ -182,6 +183,7 @@ class OpinionErrorCode(StrEnum):
     STALE_NOTE_PROPOSAL = "stale_note_proposal"
     NOTE_ANCHOR_TEXT_CHANGED = "note_anchor_text_changed"
     BRIDGE_PROVENANCE_INVALID = "bridge_provenance_invalid"
+    BRIDGE_RESPONSE_UNUSABLE = "bridge_response_unusable"
     NOTE_CONTENT_BLOCK_INVALID = "invalid_note_content_block"
     NOTE_BLOCK_REF_STALE = "note_block_ref_stale"
     NOTE_CHART_WITHOUT_EVIDENCE = "note_chart_without_evidence"
@@ -1136,6 +1138,11 @@ class AnalystOpinionService:
                 or bridge_response_observation_id is None
             ):
                 raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+            if is_manifestly_non_note_text(proposed_text):
+                raise OpinionError(
+                    OpinionErrorCode.BRIDGE_RESPONSE_UNUSABLE,
+                    message="A clarification or refusal cannot be accepted as note text.",
+                )
 
             head = await uow.analyst_opinions.get(proposal.opinion_id)
             base_matches = (

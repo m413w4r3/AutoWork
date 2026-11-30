@@ -152,6 +152,7 @@ from cti_app.application.network_workbench import (
     QuarantinedCaptureSource,
 )
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationService
+from cti_app.application.opinion_note_proposals import OpinionNoteProposalService
 from cti_app.application.osint_open_policy import OsintOpenPolicyService
 from cti_app.application.persistence import UnitOfWork, UnitOfWorkFactory
 from cti_app.application.production_artifact_store import ProductionArtifactStore
@@ -1690,6 +1691,11 @@ def build_investigation_composition(
                 article_snapshots=dependencies.article_snapshots,
                 artifact_store=artifact_store,
                 registry=registry,
+                revision_source_service=OpinionNoteProposalService(
+                    uow_factory=uow_factory,
+                    artifact_store=artifact_store,
+                    article_snapshots=dependencies.article_snapshots,
+                ),
             )
             register_investigation_advisor_tool(registry, adapter=advisor_tool)
 

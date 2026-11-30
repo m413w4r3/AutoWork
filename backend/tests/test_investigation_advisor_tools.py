@@ -9077,6 +9077,53 @@ async def test_bridge_disclosure_profile_controls_restriction_labels(policy, pro
 
 
 @pytest.mark.asyncio
+async def test_note_revision_does_not_load_source_text_before_disclosure_gate() -> None:
+    investigation_id = uuid4()
+    observation, raw = make_observation(
+        investigation_id,
+        {"schema": "generic-observation.v1", "content": "Restricted revision reference."},
+    )
+    transport = Transport(
+        TurnSubmission(TurnSubmissionStatus.SUCCEEDED, output_text="should not run")
+    )
+    tool, _ = make_tool(
+        investigation_id=investigation_id,
+        transport=transport,
+        observation=observation,
+        raw=raw,
+    )
+    snapshot = await tool._article_snapshots.resolve(uuid4())
+    snapshot.external_llm_allowed = False
+
+    class RevisionSourceLoader:
+        calls = 0
+
+        async def load_revision_source(self, _investigation_id, _proposal_id):
+            self.calls += 1
+            raise AssertionError("revision text loaded before disclosure approval")
+
+    loader = RevisionSourceLoader()
+    tool._revision_source_service = loader
+    result = await tool.execute(
+        {
+            "consultation_type": "draft_text",
+            "question": "Supprime la seconde phrase.",
+            "form": "analyst_note",
+            "anchor": "lead:0001",
+            "block_type": "key_findings",
+            "evidence_refs": [str(observation.id)],
+            "revision_source_proposal_id": str(uuid4()),
+        },
+        make_context(investigation_id, key="advisor-note-revision-disclosure-gate"),
+    )
+
+    assert result.status is ToolInvocationStatus.POLICY_DENIED
+    assert result.output["advisor_status"] == "policy_denied"
+    assert transport.calls == []
+    assert loader.calls == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("document_resolves", [True, False])
 async def test_transmitted_article_passage_resolves_canonical_source_document(
     document_resolves: bool,
