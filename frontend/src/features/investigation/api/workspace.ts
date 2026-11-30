@@ -505,11 +505,10 @@ export function useSyncWorkspace(investigationId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => syncWorkspace(investigationId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
+    onSuccess: () =>
+      queryClient.invalidateQueries({
         queryKey: workspaceKeys.all(investigationId),
-      });
-    },
+      }),
   });
 }
 

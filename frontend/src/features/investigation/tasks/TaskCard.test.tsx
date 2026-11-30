@@ -1019,6 +1019,172 @@ describe("TaskCard detail subviews and agent messages", () => {
     expect(fileRegion.getByText(sha256)).toBeInTheDocument();
   });
 
+  it("synchronizes the workspace when a declared result revision is initially missing", async () => {
+    const user = userEvent.setup();
+    const revisionId = "rev-1123456789abcdef0123456789abcdef";
+    const sha256 = "d".repeat(64);
+    const task = makeTask({
+      status: "awaiting_review",
+      result_refs: [{ kind: "file", id: revisionId }],
+    });
+    let fileReads = 0;
+    const recorder = installFetch(({ url, init }) => {
+      if (url.endsWith("/workspace/sync")) {
+        expect(init?.method).toBe("POST");
+        return jsonResponse({});
+      }
+      if (url.includes("/workspace/files/content"))
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          path: "results/result.md",
+          revision_id: revisionId,
+          sha256,
+          size: 25,
+          metadata_only: false,
+          text: "Résultat après synchronisation",
+          content_base64: null,
+        });
+      if (url.includes("/workspace/files")) {
+        fileReads += 1;
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          workspace_available: true,
+          files:
+            fileReads === 1
+              ? []
+              : [
+                  {
+                    path: "results/result.md",
+                    revision_id: revisionId,
+                    sha256,
+                    size: 25,
+                    mode: "100644",
+                    policy_class: "agent_owned",
+                    origin: "agent",
+                    import_status: "applied",
+                    task_id: task.id,
+                    observed_at: "2026-11-22T11:00:00Z",
+                    conflict: false,
+                    history: [],
+                  },
+                ],
+          next_page_token: null,
+        });
+      }
+      if (url.includes("/timeline"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.includes("/events"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.endsWith("/summary")) return jsonResponse(makeSummary());
+      return errorResponse(500, "unexpected_request");
+    });
+    renderCard(task);
+
+    await user.click(screen.getByRole("tab", { name: "Résultats et preuves" }));
+
+    expect(
+      await screen.findByText("Résultat après synchronisation"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Non probant avant vérification"),
+    ).toBeInTheDocument();
+    expect(
+      recorder.calls.filter((call) => call.url.endsWith("/workspace/sync")),
+    ).toHaveLength(1);
+    expect(fileReads).toBeGreaterThanOrEqual(2);
+    expect(
+      screen.queryByText(
+        "Impossible de retrouver le fichier déclaré dans l’espace de travail.",
+      ),
+    ).toBeNull();
+  });
+
+  it("offers manual refresh when sync still cannot find the declared revision", async () => {
+    const user = userEvent.setup();
+    const revisionId = "rev-2123456789abcdef0123456789abcdef";
+    const sha256 = "e".repeat(64);
+    const task = makeTask({
+      status: "awaiting_review",
+      result_refs: [{ kind: "file", id: revisionId }],
+    });
+    let fileReads = 0;
+    let syncCalls = 0;
+    installFetch(({ url }) => {
+      if (url.endsWith("/workspace/sync")) {
+        syncCalls += 1;
+        return jsonResponse({});
+      }
+      if (url.includes("/workspace/files/content"))
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          path: "results/result.md",
+          revision_id: revisionId,
+          sha256,
+          size: 17,
+          metadata_only: false,
+          text: "Résultat resynchronisé",
+          content_base64: null,
+        });
+      if (url.includes("/workspace/files")) {
+        fileReads += 1;
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          workspace_id: "workspace-1",
+          workspace_available: true,
+          files:
+            fileReads >= 3
+              ? [
+                  {
+                    path: "results/result.md",
+                    revision_id: revisionId,
+                    sha256,
+                    size: 17,
+                    mode: "100644",
+                    policy_class: "agent_owned",
+                    origin: "agent",
+                    import_status: "applied",
+                    task_id: task.id,
+                    observed_at: "2026-11-22T11:00:00Z",
+                    conflict: false,
+                    history: [],
+                  },
+                ]
+              : [],
+          next_page_token: null,
+        });
+      }
+      if (url.includes("/timeline"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.includes("/events"))
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      if (url.endsWith("/summary")) return jsonResponse(makeSummary());
+      return errorResponse(500, "unexpected_request");
+    });
+    renderCard(task);
+
+    await user.click(screen.getByRole("tab", { name: "Résultats et preuves" }));
+
+    expect(
+      await screen.findByText("Résultat soumis mais pas encore synchronisé."),
+    ).toBeInTheDocument();
+    expect(syncCalls).toBe(1);
+    await user.click(screen.getByRole("button", { name: "Actualiser" }));
+
+    expect(
+      await screen.findByText("Résultat resynchronisé"),
+    ).toBeInTheDocument();
+    expect(syncCalls).toBe(2);
+    expect(fileReads).toBeGreaterThanOrEqual(3);
+    expect(
+      screen.queryByText(
+        "Impossible de retrouver le fichier déclaré dans l’espace de travail.",
+      ),
+    ).toBeNull();
+  });
+
   it("shows a French message without an API code when result content is unavailable", async () => {
     const user = userEvent.setup();
     const revisionId = "rev-0123456789abcdef0123456789abcdef";

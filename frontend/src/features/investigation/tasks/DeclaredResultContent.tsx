@@ -1,4 +1,7 @@
+import { useEffect, useRef } from "react";
+
 import {
+  useSyncWorkspace,
   useWorkspaceFileContent,
   useWorkspaceFiles,
   type WorkspaceFileVersionV1,
@@ -125,6 +128,29 @@ export function DeclaredResultContent({
     { limit: 500 },
     { enabled: fileRevisionIds.length > 0 },
   );
+  const { mutate: syncWorkspace, isPending: isSyncPending } =
+    useSyncWorkspace(investigationId);
+  const autoSyncAttemptedFor = useRef<string | null>(null);
+  const fileRevisionKey = JSON.stringify([investigationId, fileRevisionIds]);
+  const hasMissingRevision =
+    files.data !== undefined &&
+    fileRevisionIds.some(
+      (revisionId) => resolveRevision(files.data.files, revisionId) === null,
+    );
+  const isAutoSyncPending =
+    hasMissingRevision && autoSyncAttemptedFor.current !== fileRevisionKey;
+
+  useEffect(() => {
+    if (
+      !files.isSuccess ||
+      !hasMissingRevision ||
+      autoSyncAttemptedFor.current === fileRevisionKey
+    ) {
+      return;
+    }
+    autoSyncAttemptedFor.current = fileRevisionKey;
+    syncWorkspace();
+  }, [files.isSuccess, fileRevisionKey, hasMissingRevision, syncWorkspace]);
 
   if (fileRevisionIds.length === 0) return null;
   if (files.isPending) {
@@ -144,7 +170,16 @@ export function DeclaredResultContent({
         const revision = resolveRevision(files.data.files, revisionId);
         return revision === null ? (
           <p key={`${revisionId}-${index}`} role="status">
-            Impossible de retrouver le fichier déclaré dans l’espace de travail.
+            {isSyncPending || isAutoSyncPending ? (
+              "Synchronisation du résultat déclaré…"
+            ) : (
+              <>
+                Résultat soumis mais pas encore synchronisé.{" "}
+                <button type="button" onClick={() => syncWorkspace()}>
+                  Actualiser
+                </button>
+              </>
+            )}
           </p>
         ) : (
           <DeclaredFileResult
