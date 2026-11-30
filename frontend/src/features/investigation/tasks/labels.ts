@@ -75,6 +75,15 @@ export const SESSION_STATE_LABELS: Record<AgentSessionState, string> = {
   failed: "Échouée",
 };
 
+export function sessionStateLabel(
+  state: AgentSessionState,
+  closeReason: string | null,
+): string {
+  return closeReason === "submitted"
+    ? "Session terminée — résultat soumis"
+    : SESSION_STATE_LABELS[state];
+}
+
 /** Full instruction vocabulary of the session summary (B6). */
 export const INSTRUCTION_JOURNAL_STATE_LABELS: Record<
   InstructionState,

@@ -46,6 +46,7 @@ import {
   type TaskActionId,
 } from "./taskActions";
 import { TaskBridgePanel } from "./TaskBridgePanel";
+import { DeclaredResultContent } from "./DeclaredResultContent";
 import { OperatorsPanel } from "./OperatorsPanel";
 import { TimelinePanel } from "./TimelinePanel";
 import { timelineSummaryLabel } from "./timelinePresentation";
@@ -976,6 +977,10 @@ export function TaskCard({
                       ))}
                     </ul>
                   )}
+                  <DeclaredResultContent
+                    investigationId={investigationId}
+                    resultRefs={task.result_refs}
+                  />
                   <h5>Analyses, observations et contributions liées</h5>
                   {timeline.isPending ? (
                     <p role="status">Chargement des résultats liés…</p>

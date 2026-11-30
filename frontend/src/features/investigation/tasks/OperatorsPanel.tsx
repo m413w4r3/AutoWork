@@ -48,7 +48,7 @@ import {
   HANDOFF_FRESHNESS_LABELS,
   INSTRUCTION_JOURNAL_STATE_LABELS,
   INSTRUCTION_SUBMISSION_PENDING_LABEL,
-  SESSION_STATE_LABELS,
+  sessionStateLabel,
   shortSha,
   TASK_ACTOR_LABELS,
   TASK_EVENT_LABELS,
@@ -618,7 +618,8 @@ function SessionRow({
   const active = ACTIVE_SESSION_STATES.has(session.state);
   const interruptible =
     session.state === "running" || session.state === "awaiting_instruction";
-  const resumable = RESUMABLE_SESSION_STATES.has(session.state);
+  const submitted = session.close_reason === "submitted";
+  const resumable = !submitted && RESUMABLE_SESSION_STATES.has(session.state);
   const taskTerminal =
     task !== undefined && TERMINAL_TASK_STATUSES.has(task.status);
   const durationEnd =
@@ -626,7 +627,9 @@ function SessionRow({
   const blocker =
     task?.blocked_reason != null
       ? BLOCKED_REASON_LABELS[task.blocked_reason]
-      : (session.close_reason ?? "Aucun");
+      : submitted
+        ? "Résultat soumis"
+        : (session.close_reason ?? "Aucun");
   const lastResult =
     task === undefined
       ? "Tâche inconnue"
@@ -698,8 +701,12 @@ function SessionRow({
       <header className="m24-operator__header">
         <h5>
           {ADAPTER_LABELS[session.adapter_kind]} —{" "}
-          <span className={sessionBadgeClass(session.state)}>
-            {SESSION_STATE_LABELS[session.state]}
+          <span
+            className={sessionBadgeClass(
+              session.close_reason === "submitted" ? "closed" : session.state,
+            )}
+          >
+            {sessionStateLabel(session.state, session.close_reason)}
           </span>
         </h5>
       </header>
@@ -730,7 +737,7 @@ function SessionRow({
         blocker={blocker}
       />
 
-      {session.state === "lost" ? (
+      {session.state === "lost" && session.close_reason !== "submitted" ? (
         <p className="m24-warning" role="status">
           Session perdue : la réconciliation hôte précède toute reprise. Si
           l’adaptateur ne peut pas reprendre, une nouvelle session doit être
@@ -945,11 +952,18 @@ export function OperatorsPanel({
     taskId === undefined
       ? allItems
       : allItems.filter((session) => session.task_id === taskId);
-  const active = items.filter((session) =>
-    ACTIVE_SESSION_STATES.has(session.state),
+  const submitted = items.filter(
+    (session) => session.close_reason === "submitted",
   );
-  const resumable = items.filter((session) =>
-    RESUMABLE_SESSION_STATES.has(session.state),
+  const active = items.filter(
+    (session) =>
+      session.close_reason !== "submitted" &&
+      ACTIVE_SESSION_STATES.has(session.state),
+  );
+  const resumable = items.filter(
+    (session) =>
+      session.close_reason !== "submitted" &&
+      RESUMABLE_SESSION_STATES.has(session.state),
   );
   // Assigned operator tasks whose handoff exists but which have no active
   // session: the explicit session opening belongs here as well as on the task
@@ -1074,6 +1088,24 @@ export function OperatorsPanel({
           </h4>
           <ul className="m24-operator-list">
             {resumable.map((session) => (
+              <SessionRow
+                key={session.id}
+                investigationId={investigationId}
+                session={session}
+                task={taskById.get(session.task_id)}
+                onViewResults={onViewResults}
+                onTransfer={onTransfer}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {submitted.length === 0 ? null : (
+        <section aria-label="Sessions terminées avec un résultat soumis">
+          <h4>Sessions terminées ({submitted.length})</h4>
+          <ul className="m24-operator-list">
+            {submitted.map((session) => (
               <SessionRow
                 key={session.id}
                 investigationId={investigationId}
