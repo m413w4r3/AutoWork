@@ -423,6 +423,30 @@ const bridgeReviewFixture = {
   is_evidence: false,
 } as const;
 
+const bridgeResponseFixture = {
+  investigation_id: "inv-1",
+  invocation_id: "invocation-1",
+  consultation_type: "interpretation",
+  invocation_status: "succeeded",
+  parse_status: "parsed",
+  readable: true,
+  usable: true,
+  advisory_only: true,
+  is_evidence: false,
+  output_sha256: SHA_A,
+  response_observed_at: "2026-11-20T12:10:00Z",
+  created_at: "2026-11-20T12:10:00Z",
+  summary: "L’hypothèse reste plausible mais fragile.",
+  advisory_sections: [],
+  critique_sections: [],
+  action_items: [],
+  limitations: [],
+  contributions: [],
+  text: "L’hypothèse reste plausible mais fragile.",
+  text_truncated: false,
+  elements_truncated: false,
+} as const;
+
 const agentContinuation = {
   investigation_id: "inv-1",
   note_revision_id: noteFile.revision_id,
@@ -735,6 +759,58 @@ describe("WorkspaceNotesView", () => {
       /^[A-Za-z0-9._:-]{8,128}$/,
     );
     expect(await screen.findByText(/Relecture Bridge demandée/)).toBeVisible();
+  });
+
+  it("affiche la réponse Bridge stockée après la relecture", async () => {
+    const baseHandler = makeHandler();
+    const recorder = renderView((request) => {
+      if (
+        request.url.includes("/consultations/") &&
+        request.url.endsWith("/response")
+      ) {
+        return jsonResponse(bridgeResponseFixture);
+      }
+      if (request.url.includes("/ask-bridge")) {
+        return jsonResponse({
+          ...bridgeReviewFixture,
+          invocation_status: "succeeded",
+          pending: false,
+        });
+      }
+      return baseHandler(request);
+    });
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Demander à Bridge" }));
+    await user.type(
+      await screen.findByLabelText("Question à Bridge sur cette note"),
+      "Que vaut cette hypothèse ?",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Demander à Bridge de relire" }),
+    );
+
+    await user.click(await screen.findByText("Lire la réponse de Bridge"));
+
+    const responseBodies = await screen.findAllByText(
+      "L’hypothèse reste plausible mais fragile.",
+    );
+    expect(responseBodies.length).toBeGreaterThan(0);
+    expect(responseBodies[0]).toBeVisible();
+    expect(
+      screen.getByText(
+        "Avis Bridge — non probant ; le texte n’est pas une preuve",
+      ),
+    ).toBeVisible();
+    expect(
+      recorder.calls.some((call) =>
+        call.url.endsWith("/consultations/invocation-1/response"),
+      ),
+    ).toBe(true);
   });
 
   it("conditionne l’instruction agent à une session active", async () => {

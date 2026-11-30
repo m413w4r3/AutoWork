@@ -18,6 +18,7 @@ import {
   type TaskView,
   type WorkspaceFileViewV1,
 } from "../api";
+import { BridgeResponseDetails } from "../consultations/BridgeResponseDetails";
 import { useInvestigationWorkingState } from "../opinion/queries";
 import { SAMPLE_QUALIFICATION_LABELS } from "../samples/samplesLabels";
 import { TASK_STATUS_LABELS } from "../tasks/labels";
@@ -752,6 +753,13 @@ export function NoteDetailPanel({
                 : "nature consultative à vérifier"}
               .
             </p>
+          )}
+          {askBridge.data === undefined || askBridge.data.pending ? null : (
+            <BridgeResponseDetails
+              investigationId={investigationId}
+              invocationId={askBridge.data.invocation_id}
+              label="Lire la réponse de Bridge"
+            />
           )}
         </section>
       ) : null}

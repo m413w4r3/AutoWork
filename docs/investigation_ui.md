@@ -26,6 +26,10 @@ composition.
   la version exacte lançable.
 - `GET|POST /api/subjects/{subject_id}/investigations` pour lister et lancer.
 - `GET /api/investigations/{investigation_id}` pour lire et suivre l’enquête.
+- `GET /api/investigations/{investigation_id}/consultations` et
+  `GET …/consultations/{invocation_id}/response` pour lire le registre Bridge et
+  déplier une réponse consultative (« Lire la réponse »), étiquetée non
+  probante, avec le SHA-256 et la date de la sortie.
 - `POST /api/investigations/{investigation_id}/resume` et `/interrupt` pour
   reprendre ou interrompre sous CAS et clé d’idempotence.
 - `GET /api/investigations/{investigation_id}/opinion` et

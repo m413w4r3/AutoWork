@@ -15,6 +15,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { tasksKeys } from "./tasks";
 import {
   createIdempotencyKey,
+  encodeSegment,
   getJson,
   investigationPath,
   postJson,
@@ -57,7 +58,10 @@ export type PlanErrorCode =
   | "invocation_attribution_invalid"
   | "idempotency_key_invalid"
   | "idempotency_scope_invalid"
-  | "investigation_not_started";
+  | "investigation_not_started"
+  | "consultation_not_found"
+  | "consultation_response_unavailable"
+  | "consultation_response_unreadable";
 
 export interface InvestigationLeadV1 {
   title: string;
@@ -193,6 +197,40 @@ export interface ConsultationLedgerV1 {
   consultations: InvestigationConsultationV1[];
 }
 
+export interface ConsultationResponseSectionV1 {
+  heading: string;
+  text: string;
+}
+
+/**
+ * The stored Bridge answer (GET `…/consultations/{invocation_id}/response`).
+ * `text` is normalized plain text bounded to 64 KiB; the flags make every
+ * truncation explicit and the SHA-256 still references the complete response.
+ */
+export interface ConsultationResponseV1 {
+  investigation_id: Uuid;
+  invocation_id: Uuid;
+  consultation_type: string;
+  invocation_status: ToolInvocationStatus;
+  parse_status: ConsultationParseStatus;
+  readable: boolean;
+  usable: boolean;
+  advisory_only: boolean;
+  is_evidence: false;
+  output_sha256: string | null;
+  response_observed_at: IsoTimestamp | null;
+  created_at: IsoTimestamp;
+  summary: string | null;
+  advisory_sections: ConsultationResponseSectionV1[];
+  critique_sections: ConsultationResponseSectionV1[];
+  action_items: string[];
+  limitations: string[];
+  contributions: string[];
+  text: string;
+  text_truncated: boolean;
+  elements_truncated: boolean;
+}
+
 export const plansKeys = {
   all: (investigationId: string) =>
     ["investigation", investigationId, "plans"] as const,
@@ -202,6 +240,13 @@ export const plansKeys = {
     [...plansKeys.all(investigationId), planVersionId] as const,
   consultations: (investigationId: string) =>
     [...plansKeys.all(investigationId), "consultations"] as const,
+  consultationResponse: (investigationId: string, invocationId: string) =>
+    [
+      ...plansKeys.all(investigationId),
+      "consultations",
+      invocationId,
+      "response",
+    ] as const,
 };
 
 export function listPlans(
@@ -234,6 +279,20 @@ export function listConsultations(
 ): Promise<ConsultationLedgerV1> {
   return getJson<ConsultationLedgerV1>(
     investigationPath(investigationId, "/consultations"),
+    signal,
+  );
+}
+
+export function getConsultationResponse(
+  investigationId: string,
+  invocationId: string,
+  signal?: AbortSignal,
+): Promise<ConsultationResponseV1> {
+  return getJson<ConsultationResponseV1>(
+    investigationPath(
+      investigationId,
+      `/consultations/${encodeSegment(invocationId)}/response`,
+    ),
     signal,
   );
 }
@@ -315,6 +374,19 @@ export function useConsultationLedger(
     queryKey: plansKeys.consultations(investigationId),
     queryFn: ({ signal }) => listConsultations(investigationId, signal),
     enabled: options.enabled ?? investigationId !== "",
+  });
+}
+
+export function useConsultationResponse(
+  investigationId: string,
+  invocationId: string,
+  options: { enabled?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: plansKeys.consultationResponse(investigationId, invocationId),
+    queryFn: ({ signal }) =>
+      getConsultationResponse(investigationId, invocationId, signal),
+    enabled: options.enabled ?? (investigationId !== "" && invocationId !== ""),
   });
 }
 
