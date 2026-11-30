@@ -1,6 +1,9 @@
 import { useId, useRef, useState, type FormEvent } from "react";
 
-import { useInvestigationSamples } from "../../../api/investigationGovernance";
+import {
+  useInvestigationSamples,
+  type InvestigationSampleDetail,
+} from "../../../api/investigationGovernance";
 import {
   createIdempotencyKey,
   isWorkshopApiError,
@@ -24,7 +27,10 @@ import {
 } from "../api";
 import { BridgeResponseDetails } from "../consultations/BridgeResponseDetails";
 import { useInvestigationWorkingState } from "../opinion/queries";
-import { SAMPLE_QUALIFICATION_LABELS } from "../samples/samplesLabels";
+import {
+  SAMPLE_ORIGIN_LABELS,
+  SAMPLE_QUALIFICATION_LABELS,
+} from "../samples/samplesLabels";
 import { TASK_STATUS_LABELS } from "../tasks/labels";
 import { ACTIVE_SESSION_STATES, sessionForTask } from "../tasks/taskActions";
 import {
@@ -64,6 +70,17 @@ const MAX_NOTE_EXCERPT_CHARS = 20_000;
 /** Code points, like Python's `len`, so the client never exceeds the server cap. */
 function characterCount(value: string): number {
   return Array.from(value).length;
+}
+
+/**
+ * Samples of one investigation often share the same G3 qualification, so the
+ * truncated SHA-256 and the origin keep every selector option distinguishable.
+ * File name, type and size are not exposed by the sample association API yet.
+ */
+function sampleLabelOf(sample: InvestigationSampleDetail): string {
+  return `Échantillon · ${sample.sample_sha256.slice(0, 12)}… · ${
+    SAMPLE_QUALIFICATION_LABELS[sample.qualification]
+  } · ${SAMPLE_ORIGIN_LABELS[sample.origin]}`;
 }
 
 interface FrozenBridgeSubmission {
@@ -231,9 +248,7 @@ export function NoteDetailPanel({
 
   function sampleLabel(id: string): string {
     const sample = samples.find((item) => item.id === id);
-    return sample === undefined
-      ? "Échantillon lié"
-      : `Échantillon · ${SAMPLE_QUALIFICATION_LABELS[sample.qualification]}`;
+    return sample === undefined ? "Échantillon lié" : sampleLabelOf(sample);
   }
 
   function submitTask(event: FormEvent<HTMLFormElement>) {
@@ -631,9 +646,12 @@ export function NoteDetailPanel({
                       : "Sélectionner un échantillon"}
                 </option>
                 {samples.map((sample) => (
-                  <option key={sample.id} value={sample.id}>
-                    Échantillon ·{" "}
-                    {SAMPLE_QUALIFICATION_LABELS[sample.qualification]}
+                  <option
+                    key={sample.id}
+                    value={sample.id}
+                    aria-label={sampleLabelOf(sample)}
+                  >
+                    {sampleLabelOf(sample)}
                   </option>
                 ))}
               </select>

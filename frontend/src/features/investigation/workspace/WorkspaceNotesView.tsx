@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import {
   isWorkshopApiError,
@@ -40,6 +40,55 @@ import { WorkshopErrorNotice } from "../shell/WorkshopErrorNotice";
 import "./workspace.css";
 
 const DEFAULT_NOTE_PATH = "notes/humaines/";
+const HUMAN_NOTE_PREFIX = "notes/humaines/";
+
+/**
+ * A human note is always written under `notes/humaines/`. A bare file name
+ * gets the folder prefix, and `.md` is appended when the writer omitted it.
+ * A path that names another folder is left untouched so validation can
+ * explain the mistake instead of silently rewriting it.
+ */
+function normalizeHumanNotePath(raw: string): string {
+  let path = raw.trim();
+  if (
+    path === "" ||
+    path.startsWith("/") ||
+    path.includes("..") ||
+    path.includes("\\") ||
+    path.endsWith("/")
+  ) {
+    return path;
+  }
+  if (!path.startsWith(HUMAN_NOTE_PREFIX) && !path.includes("/")) {
+    path = `${HUMAN_NOTE_PREFIX}${path}`;
+  }
+  if (!path.endsWith(".md")) path = `${path}.md`;
+  return path;
+}
+
+/** Specific French guidance, shown inline before any network write. */
+function humanNotePathError(path: string): string | null {
+  if (path === "") return "Saisissez un nom de fichier pour la note.";
+  if (path.startsWith("/")) return "Le chemin ne doit pas commencer par « / ».";
+  if (path.includes("..")) return "Le chemin ne doit pas contenir « .. ».";
+  if (path.includes("\\")) {
+    return "Le chemin ne doit pas contenir de barre oblique inversée.";
+  }
+  if (!path.startsWith(HUMAN_NOTE_PREFIX)) {
+    return "La note doit être créée sous notes/humaines/.";
+  }
+  const name = path.slice(HUMAN_NOTE_PREFIX.length);
+  if (name === "" || name.endsWith("/")) {
+    return "Indiquez un nom de fichier après notes/humaines/.";
+  }
+  if (name.endsWith(".md") && name.slice(0, -3).trim() === "") {
+    return "Indiquez un nom de fichier après notes/humaines/.";
+  }
+  if (!isHumanNotePath(path)) {
+    return "Le chemin doit être une note Markdown (.md) sous notes/humaines/.";
+  }
+  return null;
+}
 
 function Counts({ counts }: { counts: WorkspaceCountsV1 }) {
   const entries: Array<[string, number]> = [
@@ -371,6 +420,8 @@ export function WorkspaceNotesView({
   const [noteDraftPath, setNoteDraftPath] = useState(DEFAULT_NOTE_PATH);
   const [noteText, setNoteText] = useState("");
   const [noteValidation, setNoteValidation] = useState<string | null>(null);
+  const [notePathTouched, setNotePathTouched] = useState(false);
+  const notePathInputRef = useRef<HTMLInputElement>(null);
   const [writeSaved, setWriteSaved] = useState(false);
 
   const fileContent = useWorkspaceFileContent(
@@ -454,6 +505,7 @@ export function WorkspaceNotesView({
     setNoteDraftPath(DEFAULT_NOTE_PATH);
     setNoteText("");
     setNoteValidation(null);
+    setNotePathTouched(false);
     setWriteSaved(false);
   }
 
@@ -481,13 +533,29 @@ export function WorkspaceNotesView({
     setNoteValidation(null);
   }
 
+  function updateNotePath(value: string) {
+    setNoteDraftPath(value);
+    if (notePathTouched) {
+      setNoteValidation(humanNotePathError(normalizeHumanNotePath(value)));
+    }
+  }
+
+  function finishNotePathEdition() {
+    const path = normalizeHumanNotePath(noteDraftPath);
+    setNoteDraftPath(path);
+    setNotePathTouched(true);
+    setNoteValidation(humanNotePathError(path));
+  }
+
   function submitNote(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const path = noteDraftPath.trim();
-    if (!isHumanNotePath(path)) {
-      setNoteValidation(
-        "Le chemin doit être une note Markdown sous notes/humaines/ (extension .md, sans « .. »).",
-      );
+    const path = normalizeHumanNotePath(noteDraftPath);
+    setNoteDraftPath(path);
+    setNotePathTouched(true);
+    const pathError = humanNotePathError(path);
+    if (pathError !== null) {
+      setNoteValidation(pathError);
+      notePathInputRef.current?.focus();
       return;
     }
     setNoteValidation(null);
@@ -717,20 +785,41 @@ export function WorkspaceNotesView({
                 <label htmlFor="workspace-note-path">Chemin de la note</label>
                 <input
                   id="workspace-note-path"
+                  ref={notePathInputRef}
                   value={noteDraftPath}
-                  onChange={(event) => setNoteDraftPath(event.target.value)}
+                  aria-invalid={noteValidation === null ? undefined : true}
+                  aria-describedby={
+                    noteValidation === null
+                      ? "workspace-note-path-help"
+                      : "workspace-note-path-help workspace-note-path-error"
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => updateNotePath(event.target.value)}
+                  onBlur={finishNotePathEdition}
                 />
+                <p
+                  id="workspace-note-path-help"
+                  className="workspace-notes__hint"
+                >
+                  La note est créée dans notes/humaines/ ; l’extension .md est
+                  ajoutée automatiquement si elle manque.
+                </p>
+                {noteValidation === null ? null : (
+                  <p
+                    id="workspace-note-path-error"
+                    className="error-message"
+                    role="alert"
+                  >
+                    {noteValidation}
+                  </p>
+                )}
                 <label htmlFor="workspace-note-text">Contenu Markdown</label>
                 <textarea
                   id="workspace-note-text"
                   value={noteText}
                   onChange={(event) => setNoteText(event.target.value)}
                 />
-                {noteValidation === null ? null : (
-                  <p className="error-message" role="alert">
-                    {noteValidation}
-                  </p>
-                )}
                 <div className="workspace-notes__actions">
                   <button
                     className="button"
