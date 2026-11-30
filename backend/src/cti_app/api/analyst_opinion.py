@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from cti_app.api.investigation import _require_verified_human_operator
 from cti_app.application.analyst_opinion_inputs import ImplantMaterialEdit
 from cti_app.application.analyst_opinion_preview import AnalystOpinionPreviewService
 from cti_app.application.analyst_opinion_service import (
@@ -183,14 +184,13 @@ class OpinionObservationEdit(BaseModel):
     bridge_draft_ref: BridgeDraftReferencePayload | None = None
     bridge_review_ref: BridgeReviewReferencePayload | None = None
     citation_projection: dict[str, Any] | None = None
+    human_edit: None = None
     bridge_modified_by_operator: bool | None = None
     anchor_review_required: bool = False
 
     @field_validator("citation_projection", mode="before")
     @classmethod
-    def validate_citation_projection(
-        cls, value: object
-    ) -> dict[str, Any] | None:
+    def validate_citation_projection(cls, value: object) -> dict[str, Any] | None:
         if value is None:
             return None
         return NoteCitationProjectionV1.from_payload(value).to_payload()
@@ -263,6 +263,14 @@ class ReviseOpinionPayload(BaseModel):
     implant_materials: tuple[ImplantMaterialEdit, ...] | None = Field(default=None, max_length=100)
     protocol_model_blob_id: UUID | None = None
     protocol_views: tuple[ProtocolDiagramKind, ...] | None = Field(default=None, max_length=3)
+
+
+class HumanNoteEditPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=6000)
+    reason: str = Field(min_length=1, max_length=4000)
+    expected_version: int = Field(ge=1)
 
 
 class RebaseOpinionPayload(BaseModel):
@@ -407,6 +415,7 @@ def _raise_opinion_error(exc: OpinionError) -> None:
         ),
         OpinionErrorCode.PROTOCOL_FIGURES_UNAVAILABLE: status.HTTP_422_UNPROCESSABLE_CONTENT,
         OpinionErrorCode.NOTE_PROPOSAL_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+        OpinionErrorCode.NOTE_NOT_FOUND: status.HTTP_404_NOT_FOUND,
         OpinionErrorCode.STALE_NOTE_PROPOSAL: status.HTTP_409_CONFLICT,
         OpinionErrorCode.NOTE_ANCHOR_TEXT_CHANGED: status.HTTP_409_CONFLICT,
         OpinionErrorCode.BRIDGE_PROVENANCE_INVALID: status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -529,6 +538,11 @@ def _opinion_payload(opinion: AnalystOpinionV1 | None) -> dict[str, Any] | None:
                     else None
                 ),
                 "anchor_review_required": observation.anchor_review_required,
+                "human_edit": (
+                    observation.human_edit.to_payload()
+                    if observation.human_edit is not None
+                    else None
+                ),
                 "bridge_modified_by_operator": (
                     observation.bridge_draft_ref.operator_modified
                     and observation.citation_projection is None
@@ -706,6 +720,33 @@ async def revise_opinion(
             edits,
             actor_id,
             expected_sha256=payload.expected_sha256,
+        )
+    except ProductionReuseStorageUnavailableError as exc:
+        _raise_opinion_storage_unavailable(exc)
+    except OpinionError as exc:
+        _raise_opinion_error(exc)
+    return {"draft": _opinion_payload(opinion)}
+
+
+@router.post("/opinions/{opinion_id}/observations/{observation_id}/edit")
+async def edit_analyst_observation(
+    opinion_id: UUID,
+    observation_id: UUID,
+    request: Request,
+    payload: HumanNoteEditPayload,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    identity = await _require_verified_human_operator(request)
+    key = _require_idempotency_key(idempotency_key)
+    try:
+        opinion = await _opinion_service(request).edit_analyst_observation(
+            opinion_id,
+            observation_id,
+            expected_version=payload.expected_version,
+            text=payload.text,
+            reason=payload.reason,
+            actor=identity.actor_id,
+            idempotency_key=key,
         )
     except ProductionReuseStorageUnavailableError as exc:
         _raise_opinion_storage_unavailable(exc)

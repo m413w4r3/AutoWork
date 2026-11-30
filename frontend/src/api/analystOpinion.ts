@@ -170,6 +170,19 @@ export interface OpinionDraftMutationResponse {
   draft: AnalystOpinionVersion;
 }
 
+export interface HumanNoteEditInput {
+  expected_version: number;
+  text: string;
+  reason: string;
+}
+
+export interface HumanNoteEditResponse {
+  draft: Pick<
+    AnalystOpinionVersion,
+    "id" | "version" | "status" | "content_sha256"
+  >;
+}
+
 export interface RebaseCurrentPublicationResponse {
   draft: Pick<
     AnalystOpinionVersion,
@@ -444,6 +457,17 @@ export function reviseAnalystOpinion(
   );
 }
 
+export function editAnalystNote(
+  opinionId: string,
+  observationId: string,
+  input: HumanNoteEditInput,
+): Promise<HumanNoteEditResponse> {
+  return postJson(
+    `/api/opinions/${encodeURIComponent(opinionId)}/observations/${encodeURIComponent(observationId)}/edit`,
+    input,
+  );
+}
+
 export function rebaseAnalystOpinionToCurrentPublication(
   opinionId: string,
   input: { expected_version: number; expected_sha256: string },
@@ -527,6 +551,24 @@ export function useReviseAnalystOpinion(investigationId: string) {
         unresolved_points: input.unresolved_points,
         protocol_model_blob_id: input.protocol_model_blob_id,
         protocol_views: input.protocol_views,
+      }),
+    investigationId,
+  );
+}
+
+export function useEditAnalystNote(investigationId: string) {
+  return useOpinionMutation(
+    (input: {
+      opinionId: string;
+      observationId: string;
+      expected_version: number;
+      text: string;
+      reason: string;
+    }) =>
+      editAnalystNote(input.opinionId, input.observationId, {
+        expected_version: input.expected_version,
+        text: input.text,
+        reason: input.reason,
       }),
     investigationId,
   );
