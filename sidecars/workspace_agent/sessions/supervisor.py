@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from .. import files, paths, policies, protocol, scan, workspace
 from ..scan import Clock, SystemClock
-from . import egress, logs, process, relay, shim
+from . import catalog, egress, keepalive, logs, process, relay, shim
 from . import state as session_state
 from .state import (
     ACTIVE_STATES,
@@ -118,6 +118,15 @@ MAX_CAPTURE_TOTAL_BYTES = 4 * 1024 * 1024
 WRITE_DRAIN_TIMEOUT_SECONDS = 5.0
 IDEMPOTENCY_RETENTION_NS = 24 * 60 * 60 * 1_000_000_000
 IDEMPOTENCY_MAX_KEYS = 1000
+# M25-F7a: the supervisor renews the task lease through the same signed
+# ``task.heartbeat`` task command the model uses.  The interval is at most a
+# third of the lease and never more than a minute, so two consecutive lost
+# beats still leave a margin before the backend sweep could expire the lease.
+LEASE_KEEPALIVE_MAX_SECONDS = 60.0
+LEASE_KEEPALIVE_MIN_SECONDS = 0.05
+LEASE_KEEPALIVE_TIMEOUT_SECONDS = 15.0
+MAX_LEASE_SECONDS = 3600
+LEASE_RENEWABLE_TASK_STATUSES = frozenset({"running", "awaiting_input"})
 CAPTURE_ID_SAFE = re.compile(r"[^A-Za-z0-9._:-]+")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 ADAPTER_KIND_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -789,6 +798,48 @@ class CollectRequest:
 
 
 @dataclass(frozen=True)
+class LeaseBinding:
+    """The active backend lease identity the supervisor may renew (M25-F7a).
+
+    The backend sends it after the task transition that acquires the lease,
+    because the host is prepared before that transition and the prepare-time
+    fence/version are deliberately stale.  It is metadata only: every renewal
+    still passes the backend's D7 session/fence/lease checks.
+    """
+
+    lease_fence: int
+    task_status_version: int
+    interval_seconds: float
+
+
+@dataclass(frozen=True)
+class LeaseBindingRequest:
+    """``POST /v1/sessions/{id}/lease`` — the active lease identity."""
+
+    lease_fence: int
+    task_status_version: int
+    lease_seconds: int
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> LeaseBindingRequest:
+        session_state.require_fields(
+            payload, ("lease_fence", "task_status_version", "lease_seconds"), ()
+        )
+        return cls(
+            lease_fence=session_state.require_int(payload["lease_fence"], "lease_fence", minimum=0),
+            task_status_version=session_state.require_int(
+                payload["task_status_version"], "task_status_version", minimum=1
+            ),
+            lease_seconds=session_state.require_int(
+                payload["lease_seconds"],
+                "lease_seconds",
+                minimum=1,
+                maximum=MAX_LEASE_SECONDS,
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class ToolManifestRequest:
     manifest_sha256: str
     tools: tuple[dict[str, object], ...]
@@ -1371,6 +1422,12 @@ class _Session:
         # non-terminal session ``lost`` (INS-10), so no replay can relaunch.
         self.instructions: dict[str, dict[str, object]] = {}
         self.managed: process.ManagedProcess | None = None
+        # M25-F7a: the active backend lease identity and the renewal thread.
+        # Neither is persisted: a supervisor restart never adopts a process, so
+        # it never adopts a lease either (the session is reconciled ``lost``).
+        self.lease: LeaseBinding | None = None
+        self.keepalive_thread: threading.Thread | None = None
+        self.keepalive_stop: threading.Event | None = None
         self.threads: list[threading.Thread] = []
         self.budget_killed: str | None = None
         self.last_output_monotonic = time.monotonic()
@@ -1444,6 +1501,10 @@ class SessionSupervisorConfig:
     egress_resolver: egress.Resolver | None = None
     egress_connector: egress.Connector | None = None
     egress_local_addresses: egress.LocalAddressReader | None = None
+    # M25-F7a: test/ops override of the derived renewal interval.  The derived
+    # value is ``lease_seconds / 3`` capped at one minute; an override can only
+    # shorten it, never make it exceed ``lease_seconds / 3``.
+    lease_keepalive_seconds: float | None = None
 
     @property
     def session_root(self) -> Path:
@@ -1479,6 +1540,10 @@ class SessionSupervisorConfig:
             raise SessionConfigError("session ring limits must be positive")
         if not 1 <= self.page_limit <= logs.MAX_PAGE_LIMIT:
             raise SessionConfigError("the session page limit is out of range")
+        if self.lease_keepalive_seconds is not None and not (
+            0 < self.lease_keepalive_seconds <= LEASE_KEEPALIVE_MAX_SECONDS
+        ):
+            raise SessionConfigError("the lease keepalive interval is out of range")
 
 
 def config_from_agent(agent: WorkspaceAgent) -> SessionSupervisorConfig:
@@ -1509,6 +1574,11 @@ def config_from_agent(agent: WorkspaceAgent) -> SessionSupervisorConfig:
             or DEFAULT_BROKER_BACKEND_URL
         ),
         egress_profile_path=(Path(egress_profile_text) if egress_profile_text else None),
+        lease_keepalive_seconds=_env_float(
+            "AUTOWORK_SESSIONS_LEASE_KEEPALIVE_SECONDS",
+            None,
+            maximum=LEASE_KEEPALIVE_MAX_SECONDS,
+        ),
     )
 
 
@@ -1536,6 +1606,19 @@ def _env_int(name: str, default: int, minimum: int) -> int:
         raise SessionConfigError(f"{name} must be an integer") from exc
     if value < minimum:
         raise SessionConfigError(f"{name} is below its minimum")
+    return value
+
+
+def _env_float(name: str, default: float | None, *, maximum: float) -> float | None:
+    text = os.environ.get(name)
+    if text is None or text.strip() == "":
+        return default
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise SessionConfigError(f"{name} must be a number") from exc
+    if not 0 < value <= maximum:
+        raise SessionConfigError(f"{name} is out of range")
     return value
 
 
@@ -1681,7 +1764,12 @@ class SessionSupervisor:
             for handle in handles:
                 for thread in list(handle.threads):
                     if thread.name.startswith(
-                        ("session-stdout", "session-stderr", "session-monitor")
+                        (
+                            "session-stdout",
+                            "session-stderr",
+                            "session-monitor",
+                            "session-lease-keepalive",
+                        )
                     ):
                         thread.join(timeout=max(0.0, deadline - time.monotonic()))
         finally:
@@ -1843,6 +1931,10 @@ class SessionSupervisor:
         forms are cleared separately only while holding the workspace's
         exclusive write gate.
         """
+        # M25-F7a: no renewal may outlive the channels it signs through.  The
+        # event is set without joining: callers may hold ``handle.lock`` and a
+        # beat in flight is harmless (the backend refuses an inactive session).
+        self._stop_lease_keepalive(handle)
         server, handle.relay = handle.relay, None
         if server is not None:
             server.close()
@@ -1863,6 +1955,204 @@ class SessionSupervisor:
         self._unlink_sockets(
             (handle.socket_path, handle.broker_socket_path, handle.egress_socket_path)
         )
+
+    # -- M25-F7a: task-lease keepalive -------------------------------------
+
+    def bind_lease(
+        self,
+        session_id: str,
+        request: LeaseBindingRequest,
+        *,
+        idempotency_key: str,
+        body_sha256: str,
+    ) -> dict[str, object]:
+        """Record the active backend lease identity and start renewing it.
+
+        The backend sends this after its task transition acquired the lease:
+        the host was prepared before that transition, so the fence and status
+        version in the session record (and in the prompt) are deliberately
+        stale.  Binding is metadata only; every renewal still goes through the
+        signed ``task.heartbeat`` command and the backend's own checks.
+        """
+        handle = self._handle(session_id)
+        with handle.lock:
+            scope = f"{session_id}:lease"
+            replay = self._idempotency.replay(scope, idempotency_key, body_sha256)
+            if replay is not None:
+                return replay[1]
+            record = handle.record
+            if record.state in {
+                SessionState.LOST,
+                SessionState.CLOSED,
+                SessionState.FAILED,
+            }:
+                raise SessionStateConflictError(str(record.state), "lease")
+            binding = LeaseBinding(
+                lease_fence=request.lease_fence,
+                task_status_version=request.task_status_version,
+                interval_seconds=self._keepalive_interval(request.lease_seconds),
+            )
+            handle.lease = binding
+            record.lease_fence = request.lease_fence
+            record.updated_at = self._now()
+            self._persist(handle)
+            self._start_lease_keepalive_locked(handle)
+            body: dict[str, object] = {
+                "accepted": True,
+                "lease_fence": binding.lease_fence,
+                "task_status_version": binding.task_status_version,
+            }
+            self._idempotency.remember(scope, idempotency_key, body_sha256, 200, body)
+            return body
+
+    def _keepalive_interval(self, lease_seconds: int) -> float:
+        derived = min(lease_seconds / 3.0, LEASE_KEEPALIVE_MAX_SECONDS)
+        configured = self._config.lease_keepalive_seconds
+        if configured is not None:
+            derived = min(configured, derived)
+        return max(LEASE_KEEPALIVE_MIN_SECONDS, derived)
+
+    def _start_lease_keepalive_locked(self, handle: _Session) -> None:
+        """Start one renewal thread per live run; never while not ``running``."""
+        if handle.lease is None or handle.record.state is not SessionState.RUNNING:
+            return
+        existing = handle.keepalive_thread
+        if existing is not None and existing.is_alive():
+            # A bound identity changed (re-bind/resume): the running loop reads
+            # the current binding on every beat, so it needs no restart.
+            return
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self._lease_keepalive_loop,
+            args=(handle, stop),
+            name="session-lease-keepalive",
+            daemon=True,
+        )
+        handle.keepalive_stop = stop
+        handle.keepalive_thread = thread
+        handle.threads.append(thread)
+        thread.start()
+
+    @staticmethod
+    def _stop_lease_keepalive(handle: _Session) -> None:
+        """Signal the renewal loop to stop; callers never join under a lock."""
+        stop = handle.keepalive_stop
+        if stop is not None:
+            stop.set()
+
+    def _lease_keepalive_loop(self, handle: _Session, stop: threading.Event) -> None:
+        binding = handle.lease
+        if binding is None:
+            return
+        reason = keepalive.run_lease_keepalive(
+            interval_seconds=binding.interval_seconds,
+            heartbeat=lambda: self._send_lease_heartbeat(handle),
+            stop=stop,
+            log=LOGGER,
+        )
+        LOGGER.info(
+            "session lease keepalive ended session_id=%s reason=%s",
+            handle.record.session_id,
+            reason,
+        )
+
+    def _send_lease_heartbeat(self, handle: _Session) -> bool:
+        """Send one signed ``task.heartbeat`` through the existing relay.
+
+        The request is byte-for-byte the shim's shape: same task-command path,
+        same D7 signature, same body fields.  Only a provable 2xx answer with
+        the current task facts counts as a renewal; every other outcome stops
+        the loop (a late heartbeat cannot resurrect an expired lease).
+        """
+        with handle.lock:
+            record = handle.record
+            binding = handle.lease
+            secret = handle.secret
+            managed = handle.managed
+            if (
+                self._stopped.is_set()
+                or record.state is not SessionState.RUNNING
+                or binding is None
+                or not secret
+                or handle.relay is None
+                or managed is None
+                # A run may have exited before the monitor recorded it; never
+                # renew a lease for a process that is already gone.
+                or not process.process_alive(managed.pid, managed.start_ticks)
+            ):
+                return False
+            body = catalog.canonical_json_bytes(
+                {
+                    "command": "heartbeat",
+                    "expected_status_version": binding.task_status_version,
+                    "lease_fence": binding.lease_fence,
+                }
+            )
+            path = catalog.TASK_COMMAND_PATH.format(
+                investigation_id=record.investigation_id, task_id=record.task_id
+            )
+            idempotency_key = _lease_keepalive_key(record.session_id, binding)
+            timestamp = int(time.time())
+            signature = shim.sign_request(
+                secret,
+                method="POST",
+                path=path,
+                session_id=record.session_id,
+                body=body,
+                idempotency_key=idempotency_key,
+                timestamp=timestamp,
+            )
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "autowork-workspace-agent/1",
+                "Idempotency-Key": idempotency_key,
+                "X-AutoWork-Agent-Session": record.session_id,
+                "X-AutoWork-Agent-Timestamp": str(timestamp),
+                "X-AutoWork-Agent-Signature": signature,
+            }
+            socket_path = str(handle.broker_socket_path)
+            session_id = record.session_id
+        try:
+            response = shim.UnixHttpTransport(socket_path).send(
+                method="POST",
+                path=path,
+                headers=headers,
+                body=body,
+                timeout=LEASE_KEEPALIVE_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # boundary: the relay is local; never retry
+            LOGGER.warning(
+                "session lease keepalive transport failed session_id=%s error=%s",
+                session_id,
+                type(exc).__name__,
+            )
+            return False
+        if not 200 <= response.status < 300:
+            LOGGER.info(
+                "session lease keepalive refused session_id=%s status=%d code=%s",
+                session_id,
+                response.status,
+                _response_error_code(response.body),
+            )
+            return False
+        task = _heartbeat_task(response.body)
+        if task is None:
+            LOGGER.warning("session lease keepalive response unreadable session_id=%s", session_id)
+            return False
+        status, status_version, lease_fence = task
+        with handle.lock:
+            current = handle.lease
+            if current is not None:
+                # The backend answers with the authoritative post-renewal task;
+                # fold it in so a model transition that kept the lease (for
+                # example ``request_input``) does not leave us stale.
+                handle.lease = LeaseBinding(
+                    lease_fence=lease_fence,
+                    task_status_version=status_version,
+                    interval_seconds=current.interval_seconds,
+                )
+        return status in LEASE_RENEWABLE_TASK_STATUSES
 
     # -- restart reconciliation (§5 exact) ---------------------------------
 
@@ -2595,6 +2885,10 @@ class SessionSupervisor:
                 handle,
                 {"type": "run_prompt", "text": run_prompt},
             )
+        # M25-F7a: a later run (instruction/resume) reuses the lease identity
+        # bound by the backend; the first run has none yet (the backend binds
+        # it only after its ``assigned -> running`` transition commits).
+        self._start_lease_keepalive_locked(handle)
         return {
             "session_id": record.session_id,
             "state": str(SessionState.RUNNING),
@@ -4042,6 +4336,61 @@ def _manifest_component(descriptor: workspace.WorkspaceDescriptor, field_name: s
 
 def _exit_wire(exit_record: ExitRecord) -> dict[str, object]:
     return {"code": exit_record.code, "signal": exit_record.signal}
+
+
+def _lease_keepalive_key(session_id: str, binding: LeaseBinding) -> str:
+    """A fresh wire-valid key per genuine renewal (never a replay)."""
+    material = (
+        f"host.lease-keepalive.v1\0{session_id}\0{binding.lease_fence}\0"
+        f"{binding.task_status_version}\0{time.time_ns()}"
+    ).encode()
+    return "m25h-" + hashlib.sha256(material).hexdigest()[:48]
+
+
+def _response_error_code(body: bytes) -> str:
+    """The closed error code of a refusal body, never its message or detail."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "-"
+    if not isinstance(payload, dict):
+        return "-"
+    detail = payload.get("detail")
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if isinstance(code, str) and code:
+            return code[:64]
+    error = payload.get("error")
+    if isinstance(error, str) and error:
+        return error[:64]
+    return "-"
+
+
+def _heartbeat_task(body: bytes) -> tuple[str, int, int] | None:
+    """Extract ``(status, status_version, lease_fence)`` from a command reply."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    task = payload.get("task")
+    if not isinstance(task, dict):
+        return None
+    status = task.get("status")
+    status_version = task.get("status_version")
+    lease_fence = task.get("lease_fence")
+    if (
+        not isinstance(status, str)
+        or isinstance(status_version, bool)
+        or not isinstance(status_version, int)
+        or status_version < 1
+        or isinstance(lease_fence, bool)
+        or not isinstance(lease_fence, int)
+        or lease_fence < 0
+    ):
+        return None
+    return status, status_version, lease_fence
 
 
 def _result_outcome(record: SessionRecord) -> str:

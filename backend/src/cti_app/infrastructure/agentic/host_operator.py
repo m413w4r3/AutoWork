@@ -33,6 +33,7 @@ from cti_app.application.agentic_host_sessions import (
     HostCollectRequestV1,
     HostIdempotencyConflictError,
     HostInstructionRequestV1,
+    HostLeaseBindingRequestV1,
     HostReasonRequestV1,
     HostReconcileRequestV1,
     HostResumeRequestV1,
@@ -396,6 +397,42 @@ class HostOperatorAdapter:
         if started.session_id != request.session_id:
             raise HostSessionContractError("start_session answered another session")
         return _process_status(started, request.host_session_ref, observed_at)
+
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        *,
+        host_session_ref: str,
+        lease_fence: int,
+        task_status_version: int,
+        lease_seconds: int,
+    ) -> None:
+        """Tell the host which active lease its supervisor may renew (M25-F7a).
+
+        The host is prepared before the lease is acquired, so the fence and
+        status version it recorded (and put in the prompt) are pre-transition.
+        This metadata call is idempotent by value and grants nothing: the host
+        still renews through the signed ``task.heartbeat`` command.
+        """
+        self._require_ref(session_id, host_session_ref)
+        request = HostLeaseBindingRequestV1(
+            lease_fence=lease_fence,
+            task_status_version=task_status_version,
+            lease_seconds=lease_seconds,
+        )
+        accepted = await self._host.bind_session_lease(
+            session_id,
+            request,
+            idempotency_key=host_idempotency_key(
+                "lease", session_id, f"{lease_fence}:{task_status_version}:{lease_seconds}"
+            ),
+        )
+        if (
+            not accepted.accepted
+            or accepted.lease_fence != lease_fence
+            or accepted.task_status_version != task_status_version
+        ):
+            raise HostSessionContractError("the supervisor did not bind the expected lease")
 
     async def get_session_status(self, request: SessionStatusRequest) -> SessionProcessStatusV1:
         self._require_ref(request.session_id, request.host_session_ref)

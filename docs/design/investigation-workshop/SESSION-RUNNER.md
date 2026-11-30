@@ -337,6 +337,7 @@ response or error (WORKSPACE-AGENT §4).
 | `GET /v1/sessions/capabilities?adapter_kind=` | — | `CapabilityProbeV1{adapter_kind,version,binary_sha256,help_sha256,flags{non_interactive,json_events,structured_output,resume,streaming_stdin,mcp_per_invocation,os_sandbox},confinement{profile,bwrap_ok,netns:false},probed_at,probe_sha256}` |
 | `POST /v1/sessions` | `PrepareSessionV1{session_id,adapter_kind,workspace_id,investigation_id,task_id,handoff{handoff_id,version,sha256},lease_fence,allowed_workspace_paths,skill_names,budgets{wall_seconds,max_output_bytes,max_instructions},model?,auth_secret(base64, one-time)}` | `SessionV1{session_id,state:"ready",state_version,capability_sha256,confinement,prompt_sha256}` |
 | `POST /v1/sessions/{id}/tool-manifest` | `ToolManifestV1{manifest_sha256,tools:[{mcp_name,broker_name,schema_version,input_schema,effect,cost,capability}]}` | `{accepted,manifest_sha256}` |
+| `POST /v1/sessions/{id}/lease` | `LeaseBindingV1{lease_fence,task_status_version,lease_seconds}` | `{accepted,lease_fence,task_status_version}` |
 | `POST /v1/sessions/{id}/start` | `{run_prompt?,instruction_id?}` | `SessionV1{state:"running",state_version,run,log_cursor}` |
 | `GET /v1/sessions/{id}` | — | `SessionStatusV1{state,state_version,adapter_kind,runs,budgets_used,last_activity_at,exit?,log_cursor,checkpoint_sha256}` |
 | `GET /v1/sessions/{id}/events?after=&generation=&limit=` | — | `SessionEventsPageV1{generation,events[{seq,kind,at,payload}],next_cursor,oldest_retained,resync_required}` |
@@ -353,6 +354,25 @@ Event kinds (closed): `state_changed`, `instruction_accepted`, `instruction_deli
 `process_exited`, `budget_limit_reached`, `capture_completed`, `reconcile_completed`.
 `checkpoint_sha256` at collect hashes `{state, last_event_seq, exit, captured file SHAs}` so the
 backend can cite a checkpoint in `agent_sessions.checkpoint_ref` without copying host state.
+
+**Task-lease keepalive (M25-F7a).** The host is prepared before the backend's
+`assigned -> running` transition, so the `lease_fence` in `PrepareSessionV1` (and in the
+prompt) is pre-lease and must not be used for a heartbeat. After that transition commits,
+the backend posts `LeaseBindingV1` with the authoritative `lease_fence` and
+`task_status_version`. While the supervisor records a live `running` process it renews the
+lease at `min(lease_seconds/3, 60 s)` by sending the shim's exact signed
+`POST /api/investigations/{id}/tasks/{tid}/commands` body
+(`{"command":"heartbeat","expected_status_version":…,"lease_fence":…}`) through the
+existing broker relay with the session secret. The backend therefore applies the same D7
+session/fence/lease checks as a model heartbeat; the route grants no authority and writes
+nothing but the normal `lease_renewed` event. The loop stops on process exit, close,
+interrupt, supervisor stop, any refusal (expired lease/stale fence/status version, HTTP
+error) and any transport failure; it never retries or resurrects a lease. A model
+`task.heartbeat` remains valid and is a separate renewal (distinct idempotency key), never
+deduplicated by the supervisor. `awaiting_input` would stay renewable while the CLI
+process lives, but a model `request_input` advances `status_version` without releasing the
+lease and the supervisor cannot observe that command's result: its next renewal is refused
+and the loop stops, leaving the normal sweep as the safety net.
 
 ## 7. The tool shim (MCP stdio)
 
@@ -440,9 +460,9 @@ bodies) reuse the existing client pattern (`application/workspace_agent.py:446-5
 `infrastructure/workspace_agent.py:340,468-469`). `infrastructure/agentic/codex_cli.py` and
 `claude_code.py` implement the port by delegating to `host_sessions` with `adapter_kind` and
 validating the probe's capabilities; they contain no argv, no process control, no host path and no
-CLI-specific retry. `probe_capabilities` = `GET capabilities`; `prepare/start/status/instruction/
-interrupt/resume/collect/reconcile` map 1:1 to §6. `request_handoff` is backend-side (05A) and
-becomes an instruction + new run; it is not a host operation.
+CLI-specific retry. `probe_capabilities` = `GET capabilities`; `prepare/start/lease/status/
+instruction/interrupt/resume/collect/reconcile` map 1:1 to §6. `request_handoff` is backend-side
+(05A) and becomes an instruction + new run; it is not a host operation.
 
 ## 10. Fake CLI, CI vs host-attested
 

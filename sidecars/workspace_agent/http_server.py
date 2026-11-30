@@ -60,6 +60,12 @@ _SESSION_ROUTES: tuple[tuple[str, str, str, int | None], ...] = (
     ),
     (
         "POST",
+        rf"{_SESSIONS}/{_SESSION_ID}/lease",
+        "/v1/sessions/{session_id}/lease",
+        protocol.JSON_BODY_LIMIT,
+    ),
+    (
+        "POST",
         rf"{_SESSIONS}/{_SESSION_ID}/start",
         "/v1/sessions/{session_id}/start",
         protocol.JSON_BODY_LIMIT,
@@ -520,6 +526,13 @@ class WorkspaceAgentRequestHandler(BaseHTTPRequestHandler):
                 return 200, supervisor.tool_manifest(
                     session_id,
                     sessions.ToolManifestRequest.from_payload(payload),
+                    idempotency_key=idempotency_key,
+                    body_sha256=body_sha256,
+                )
+            if template.endswith("/lease"):
+                return 200, supervisor.bind_lease(
+                    session_id,
+                    sessions.LeaseBindingRequest.from_payload(payload),
                     idempotency_key=idempotency_key,
                     body_sha256=body_sha256,
                 )

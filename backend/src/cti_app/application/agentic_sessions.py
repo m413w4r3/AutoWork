@@ -965,7 +965,7 @@ class SessionService:
             await uow.commit()
         await self._host_start(operator, session, timestamp)
         try:
-            return await self._activate_lease(investigation_id, session_id, timestamp)
+            return await self._activate_lease(operator, investigation_id, session_id, timestamp)
         except Exception:
             await self._compensate_failed_activation(operator, session, "lease_activation_failed")
             raise
@@ -2137,7 +2137,9 @@ class SessionService:
         timestamp: datetime,
     ) -> PreparedAgentSession:
         try:
-            session = await self._activate_lease(investigation_id, prepared.session.id, timestamp)
+            session = await self._activate_lease(
+                operator, investigation_id, prepared.session.id, timestamp
+            )
         except Exception:
             await self._compensate_failed_activation(
                 operator, prepared.session, "lease_activation_failed"
@@ -2146,16 +2148,64 @@ class SessionService:
         return PreparedAgentSession(session=session, secret=prepared.secret)
 
     async def _activate_lease(
-        self, investigation_id: UUID, session_id: UUID, timestamp: datetime
+        self,
+        operator: AgenticOperatorPort,
+        investigation_id: UUID,
+        session_id: UUID,
+        timestamp: datetime,
     ) -> AgentSessionV1:
-        """Short transaction: D3 lease acquisition + session RUNNING mirror."""
+        """Short transaction: D3 lease acquisition + session RUNNING mirror.
+
+        The committed lease identity is pushed to the host supervisor only
+        after the transaction ends (B2/B3): the host was prepared before this
+        transition, so its recorded fence/status version are pre-lease, and
+        the supervisor needs the active pair to renew the lease while the CLI
+        works (M25-F7a).  The host still renews through the signed
+        ``task.heartbeat`` command; this call grants no authority.
+        """
         async with self._uow_factory() as uow:
             await uow.investigation_tasks.lock_investigation(investigation_id)
             session = await self._session_for(uow, investigation_id, session_id)
             task = await self._locked_task(uow, investigation_id, session.task_id)
-            running = await self._start_engine_locked(uow, session, task, timestamp)
+            running, running_task = await self._start_engine_locked(uow, session, task, timestamp)
             await uow.commit()
-            return running
+        await self._bind_host_lease(operator, running, running_task)
+        return running
+
+    async def _bind_host_lease(
+        self,
+        operator: AgenticOperatorPort,
+        session: AgentSessionV1,
+        task: InvestigationTaskV1,
+    ) -> None:
+        """Tell the host which active lease to renew; never under a DB lock.
+
+        A port without the F7a method (older in-memory fakes) simply keeps the
+        pre-F7a behaviour.  A host failure is logged, not raised: the task
+        lease is already committed, and the backend sweep remains the safety
+        net for a run whose supervisor cannot renew.
+        """
+        binder = getattr(operator, "bind_session_lease", None)
+        if binder is None:
+            logger.warning("operator port cannot bind a session lease session_id=%s", session.id)
+            return
+        if session.host_session_ref is None:
+            logger.warning("session has no host reference to bind session_id=%s", session.id)
+            return
+        try:
+            await binder(
+                session.id,
+                host_session_ref=session.host_session_ref,
+                lease_fence=task.lease_fence,
+                task_status_version=task.status_version,
+                lease_seconds=self._task_limits.lease_seconds,
+            )
+        except Exception as exc:
+            logger.error(
+                "host lease binding failed session_id=%s error=%s",
+                session.id,
+                type(exc).__name__,
+            )
 
     async def _start_engine_locked(
         self,
@@ -2163,7 +2213,7 @@ class SessionService:
         session: AgentSessionV1,
         task: InvestigationTaskV1,
         timestamp: datetime,
-    ) -> AgentSessionV1:
+    ) -> tuple[AgentSessionV1, InvestigationTaskV1]:
         await self._require_startable_locked(uow, session, task)
         assigned_actor_id = task.assigned_actor_id
         if assigned_actor_id is None:  # pragma: no cover - checked just above
@@ -2191,10 +2241,11 @@ class SessionService:
         )
         if running.task.lease_id is None or running.task.lease_fence < 1:
             raise SessionOperatorContractError("the task engine did not record a lease")
-        return await self._persist(
+        stored = await self._persist(
             uow,
             session.with_task_lease(running.task.lease_id, running.task.lease_fence, now=timestamp),
         )
+        return stored, running.task
 
     async def _require_startable_locked(
         self,
