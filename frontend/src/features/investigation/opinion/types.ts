@@ -32,6 +32,19 @@ export interface BridgeReviewReferenceV1 {
   reviewed_text_sha256: string;
 }
 
+export interface NoteCitationAliasV1 {
+  alias: string;
+  citation_number: number;
+  reference_kind: "finding" | "observation";
+  reference_id: Uuid;
+  reference_sha256: string | null;
+}
+
+export interface NoteCitationProjectionV1 {
+  schema: "note-citations.v1";
+  mappings: NoteCitationAliasV1[];
+}
+
 /** One `AnalystObservationV1` projected beside a stable article anchor. */
 export interface AnalystNoteV1 {
   id: Uuid;
@@ -46,6 +59,7 @@ export interface AnalystNoteV1 {
   bridge_draft_ref?: BridgeDraftReferenceV1 | null;
   bridge_review_ref?: BridgeReviewReferenceV1 | null;
   bridge_modified_by_operator?: boolean;
+  citation_projection?: NoteCitationProjectionV1 | null;
 }
 
 export interface OpinionProvenanceV1 {

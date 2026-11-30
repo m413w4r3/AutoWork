@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from cti_app.api.analyst_opinion import (
     OpinionBlockEdit,
+    OpinionObservationEdit,
     _raise_opinion_error,
     _raise_opinion_storage_unavailable,
     router,
@@ -59,6 +60,51 @@ def test_opinion_api_maps_retryable_bridge_storage_failure_to_503() -> None:
         "code": "storage_unavailable",
         "message": "Bridge provenance storage is temporarily unavailable; retry the operation.",
     }
+
+
+def test_opinion_observation_edit_preserves_reader_citation_projection() -> None:
+    source_text = "Rapport [E1]."
+    projected_text = "Rapport [1]."
+    source_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
+    projected_sha256 = hashlib.sha256(projected_text.encode()).hexdigest()
+    observation_id = UUID("00000000-0000-4000-8000-000000000701")
+
+    edited = OpinionObservationEdit.model_validate(
+        {
+            "id": "00000000-0000-4000-8000-000000000700",
+            "anchor": "lead:0001",
+            "text": projected_text,
+            "state": "observed",
+            "relation": "qualifies",
+            "evidence_refs": [str(observation_id)],
+            "bridge_authored": True,
+            "bridge_block_type": "key_findings",
+            "bridge_draft_ref": {
+                "invocation_id": "bridge-note-1",
+                "text_sha256": projected_sha256,
+                "source_text_sha256": source_sha256,
+                "source_observation_id": str(observation_id),
+            },
+            "citation_projection": {
+                "schema": "note-citations.v1",
+                "mappings": [
+                    {
+                        "alias": "E1",
+                        "citation_number": 1,
+                        "reference_kind": "observation",
+                        "reference_id": str(observation_id),
+                        "reference_sha256": "a" * 64,
+                    }
+                ],
+            },
+            "bridge_modified_by_operator": False,
+        }
+    )
+
+    note = edited.to_domain()
+    assert note.text == projected_text
+    assert note.citation_projection is not None
+    assert note.citation_projection.mappings[0].reference_id == observation_id
 
 
 # The B4/B5a/B5b note and protocol-figure codes are raised by the opinion

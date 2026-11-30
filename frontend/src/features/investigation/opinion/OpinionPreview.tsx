@@ -24,6 +24,11 @@ import {
 } from "./labels";
 import { ReferenceList } from "./ReferenceList";
 import { findingLabel, observationLabel } from "./references";
+import {
+  analystNoteHeading,
+  noteCitationReferences,
+  stripRedundantNoteHeading,
+} from "./noteCitations";
 import type { OpinionVersionV1 } from "./types";
 
 const STALE_PREVIEW_CODES = new Set([
@@ -188,7 +193,33 @@ export function OpinionPreview({
               </h5>
               {group.notes.map((note) => (
                 <article key={note.id}>
-                  <p>{note.text}</p>
+                  <h6>{analystNoteHeading(note.state)}</h6>
+                  <p>
+                    {stripRedundantNoteHeading(
+                      note.text,
+                      analystNoteHeading(note.state),
+                    )}
+                  </p>
+                  {(() => {
+                    const references = noteCitationReferences(
+                      note.citation_projection?.mappings,
+                      findings,
+                      observations,
+                    );
+                    return references.length === 0 ? null : (
+                      <section aria-label="Références de la Note">
+                        <h6>Références de la Note</h6>
+                        <ol>
+                          {references.map((reference) => (
+                            <li key={reference.number}>
+                              [{reference.number}] {reference.description} ·{" "}
+                              {reference.referenceKind} {reference.referenceIdShort}
+                            </li>
+                          ))}
+                        </ol>
+                      </section>
+                    );
+                  })()}
                   <p>
                     État : {NOTE_STATE_LABELS[note.state]} · relation :{" "}
                     {NOTE_RELATION_LABELS[note.relation]} ·{" "}

@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -846,6 +846,7 @@ class NoteProposalCitationMappingV1:
     object_id: str | None = None
     observed_at: str | None = None
     reference_sha256: str | None = None
+    citation_number: int | None = None
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -856,7 +857,28 @@ class NoteProposalCitationMappingV1:
             "reference_type": self.reference_type,
             "object_id": self.object_id,
             "observed_at": self.observed_at,
+            "reference_sha256": self.reference_sha256,
+            "citation_number": self.citation_number,
         }
+
+
+def number_note_citation_mappings(
+    mappings: Sequence[NoteProposalCitationMappingV1],
+) -> tuple[NoteProposalCitationMappingV1, ...]:
+    """Assign reader numbers by first appearance, sharing numbers for repeated refs."""
+    numbers: dict[tuple[str, UUID], int] = {}
+    result: list[NoteProposalCitationMappingV1] = []
+    for mapping in mappings:
+        number: int | None = None
+        if (
+            mapping.resolved
+            and mapping.reference_kind in {"finding", "observation"}
+            and mapping.reference_id is not None
+        ):
+            key = (mapping.reference_kind, mapping.reference_id)
+            number = numbers.setdefault(key, len(numbers) + 1)
+        result.append(replace(mapping, citation_number=number))
+    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1263,7 +1285,7 @@ async def resolve_note_citation_aliases(
                 ),
             )
         )
-    return tuple(result)
+    return number_note_citation_mappings(result)
 
 
 class OpinionNoteProposalService:

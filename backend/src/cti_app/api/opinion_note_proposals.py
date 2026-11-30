@@ -384,6 +384,20 @@ class NoteProposalCitationMappingViewV1(BaseModel):
     reference_type: str | None
     object_id: str | None
     observed_at: str | None
+    reference_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    citation_number: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def resolved_citations_have_reader_numbers(self) -> NoteProposalCitationMappingViewV1:
+        if self.resolved and (
+            self.reference_kind is None
+            or self.reference_id is None
+            or self.citation_number is None
+        ):
+            raise ValueError("Resolved Note citations require a canonical reference and number")
+        if not self.resolved and self.citation_number is not None:
+            raise ValueError("Unresolved Note citations cannot have a reader number")
+        return self
 
 
 class NoteProposalRequestResponseV1(BaseModel):

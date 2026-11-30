@@ -9,6 +9,10 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type {
+  InvestigationFinding,
+  InvestigationObservation,
+} from "../../../api/investigation";
 import type { OpinionVersionV1 } from "./types";
 import { OpinionPreview } from "./OpinionPreview";
 
@@ -66,13 +70,21 @@ function response(body: string, contentType: string, status = 200): Response {
   } as Response;
 }
 
-function renderPreview(opinion = makeOpinion()) {
+function renderPreview(
+  opinion = makeOpinion(),
+  findings: InvestigationFinding[] = [],
+  observations: InvestigationObservation[] = [],
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
   const rendered = render(
     <QueryClientProvider client={queryClient}>
-      <OpinionPreview opinion={opinion} findings={[]} observations={[]} />
+      <OpinionPreview
+        opinion={opinion}
+        findings={findings}
+        observations={observations}
+      />
     </QueryClientProvider>,
   );
   return { ...rendered, queryClient };
@@ -126,6 +138,67 @@ afterEach(() => {
 });
 
 describe("OpinionPreview PDF", () => {
+  it("renders accepted Note citations from canonical observation references", () => {
+    const noteId = "55555555-5555-4555-8555-555555555555";
+    const observation: InvestigationObservation = {
+      id: noteId,
+      kind: "binary_analysis",
+      sha256: "b".repeat(64),
+      source: "analysis-worker",
+      source_version: "1",
+      observed_at: "2026-11-22T08:00:00Z",
+      object_type: "binary",
+      object_id: "a".repeat(64),
+      limitations: [],
+      invocation_ref: null,
+    };
+    const opinion = makeOpinion({
+      observations: [
+        {
+          id: "66666666-6666-4666-8666-666666666666",
+          anchor: "section:2:paragraph:0002",
+          text: "Observation de l’analyste\nAnalyse citée [1].",
+          state: "observed",
+          relation: "qualifies",
+          finding_refs: [],
+          evidence_refs: [noteId],
+          citation_projection: {
+            schema: "note-citations.v1",
+            mappings: [
+              {
+                alias: "E715",
+                citation_number: 1,
+                reference_kind: "observation",
+                reference_id: noteId,
+                reference_sha256: observation.sha256,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        response(PDF_CONTENT, "application/pdf"),
+      ),
+    );
+
+    renderPreview(opinion, [], [observation]);
+
+    expect(screen.getByText("Observation de l’analyste")).toBeVisible();
+    expect(screen.getByText("Analyse citée [1].")).toBeVisible();
+    expect(screen.queryByText(/E715/)).not.toBeInTheDocument();
+    expect(screen.getByText("Références de la Note")).toBeVisible();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Références de la Note" }),
+      ).getByRole("listitem"),
+    ).toHaveTextContent(
+      "[1] Analyse binaire · objet SHA-256 aaaaaaaaaaaa · 2026-11-22 · observation 55555555",
+    );
+  });
+
   it("announces generation, validates %PDF-, shows the PDF and revokes its URL", async () => {
     let resolvePdf: (value: Response) => void = () => undefined;
     const pendingResponse = new Promise<Response>((resolve) => {

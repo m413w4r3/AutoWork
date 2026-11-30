@@ -161,6 +161,151 @@ class AnalystObservationRelation(StrEnum):
     UNRESOLVED = "unresolved"
 
 
+class NoteCitationReferenceKind(StrEnum):
+    FINDING = "finding"
+    OBSERVATION = "observation"
+
+
+@dataclass(frozen=True, slots=True)
+class NoteCitationAliasV1:
+    """One dossier-local Bridge alias mapped to a canonical Note reference."""
+
+    alias: str
+    citation_number: int
+    reference_kind: NoteCitationReferenceKind
+    reference_id: UUID
+    reference_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.alias, str) or re.fullmatch(r"E\d{1,8}", self.alias) is None:
+            raise ValueError("Note citation alias is invalid")
+        if (
+            isinstance(self.citation_number, bool)
+            or not isinstance(self.citation_number, int)
+            or self.citation_number < 1
+        ):
+            raise ValueError("Note citation number must be positive")
+        if not isinstance(self.reference_kind, NoteCitationReferenceKind):
+            raise TypeError("Note citation reference kind must be typed")
+        if not isinstance(self.reference_id, UUID):
+            raise ValueError("Note citation reference identity must be a UUID")
+        if self.reference_sha256 is not None:
+            _validate_sha256(self.reference_sha256, "Note citation reference hash")
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "alias": self.alias,
+            "citation_number": self.citation_number,
+            "reference_kind": self.reference_kind.value,
+            "reference_id": str(self.reference_id),
+            "reference_sha256": self.reference_sha256,
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> NoteCitationAliasV1:
+        expected = {
+            "alias",
+            "citation_number",
+            "reference_kind",
+            "reference_id",
+            "reference_sha256",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise ValueError("Note citation alias payload has missing or unknown fields")
+        if (
+            not isinstance(value["alias"], str)
+            or isinstance(value["citation_number"], bool)
+            or not isinstance(value["citation_number"], int)
+            or not isinstance(value["reference_kind"], str)
+            or not isinstance(value["reference_id"], str)
+            or (
+                value["reference_sha256"] is not None
+                and not isinstance(value["reference_sha256"], str)
+            )
+        ):
+            raise ValueError("Note citation alias payload values are invalid")
+        return cls(
+            alias=value["alias"],
+            citation_number=value["citation_number"],
+            reference_kind=NoteCitationReferenceKind(value["reference_kind"]),
+            reference_id=UUID(value["reference_id"]),
+            reference_sha256=value["reference_sha256"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NoteCitationProjectionV1:
+    """Versioned alias-to-canonical-reference mapping for one accepted Note."""
+
+    mappings: tuple[NoteCitationAliasV1, ...]
+
+    SCHEMA = "note-citations.v1"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mappings", tuple(self.mappings))
+        if not self.mappings or len(self.mappings) > 100:
+            raise ValueError("A Note citation projection requires 1 to 100 aliases")
+        if any(not isinstance(item, NoteCitationAliasV1) for item in self.mappings):
+            raise TypeError("Note citation projection mappings must be typed")
+        if len({item.alias for item in self.mappings}) != len(self.mappings):
+            raise ValueError("Note citation aliases must be unique")
+
+        number_by_reference: dict[tuple[NoteCitationReferenceKind, UUID], int] = {}
+        next_number = 1
+        for item in self.mappings:
+            reference = (item.reference_kind, item.reference_id)
+            expected_number = number_by_reference.get(reference)
+            if expected_number is None:
+                expected_number = next_number
+                number_by_reference[reference] = expected_number
+                next_number += 1
+            if item.citation_number != expected_number:
+                raise ValueError("Note citation numbers must follow first-reference order")
+
+    @property
+    def citation_references(self) -> tuple[NoteCitationAliasV1, ...]:
+        first_by_number: dict[int, NoteCitationAliasV1] = {}
+        for mapping in self.mappings:
+            first_by_number.setdefault(mapping.citation_number, mapping)
+        return tuple(first_by_number[number] for number in sorted(first_by_number))
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "schema": self.SCHEMA,
+            "mappings": [item.to_payload() for item in self.mappings],
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> NoteCitationProjectionV1:
+        if (
+            not isinstance(value, Mapping)
+            or set(value) != {"schema", "mappings"}
+            or value.get("schema") != cls.SCHEMA
+            or not isinstance(value.get("mappings"), list)
+        ):
+            raise ValueError("Note citation projection payload is unsupported")
+        return cls(tuple(NoteCitationAliasV1.from_payload(item) for item in value["mappings"]))
+
+
+_NOTE_CITATION_ALIAS_PATTERN = re.compile(r"\[(E\d{1,8})\]")
+
+
+def project_note_citation_text(text: str, projection: NoteCitationProjectionV1) -> str:
+    """Replace every resolved dossier-local alias with its stable reader number."""
+    aliases_in_order = tuple(
+        dict.fromkeys(
+            match.group(1) for match in _NOTE_CITATION_ALIAS_PATTERN.finditer(text)
+        )
+    )
+    mapped_aliases = tuple(item.alias for item in projection.mappings)
+    if aliases_in_order != mapped_aliases:
+        raise ValueError("Note citation mapping must match aliases in source-text order")
+    numbers = {item.alias: item.citation_number for item in projection.mappings}
+    return _NOTE_CITATION_ALIAS_PATTERN.sub(
+        lambda match: f"[{numbers[match.group(1)]}]", text
+    )
+
+
 class AnalystOpinionStatus(StrEnum):
     DRAFT = "draft"
     APPROVED = "approved"
@@ -625,6 +770,7 @@ class AnalystObservationV1:
     bridge_draft_ref: BridgeDraftReferenceV1 | None = None
     bridge_review_ref: BridgeReviewReferenceV1 | None = None
     content_blocks: tuple[NoteContentBlockV1, ...] = ()
+    citation_projection: NoteCitationProjectionV1 | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, UUID):
@@ -653,6 +799,10 @@ class AnalystObservationV1:
             self.bridge_review_ref, BridgeReviewReferenceV1
         ):
             raise TypeError("Bridge review reference is invalid")
+        if self.citation_projection is not None and not isinstance(
+            self.citation_projection, NoteCitationProjectionV1
+        ):
+            raise TypeError("Note citation projection is invalid")
         if self.bridge_draft_ref is not None:
             expected_text_sha = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
             if self.bridge_draft_ref.text_sha256 != expected_text_sha:
@@ -684,6 +834,21 @@ class AnalystObservationV1:
             set(self.evidence_refs)
         ) != len(self.evidence_refs):
             raise ValueError("Analyst observation references must be unique")
+        if self.citation_projection is not None:
+            if self.bridge_draft_ref is None or self.bridge_draft_ref.source_text_sha256 is None:
+                raise ValueError("A citation-projected note requires its original Bridge text hash")
+            if any(
+                (
+                    item.reference_kind is NoteCitationReferenceKind.FINDING
+                    and item.reference_id not in self.finding_refs
+                )
+                or (
+                    item.reference_kind is NoteCitationReferenceKind.OBSERVATION
+                    and item.reference_id not in self.evidence_refs
+                )
+                for item in self.citation_projection.mappings
+            ):
+                raise ValueError("Note citation mappings must use the note's canonical references")
         if self.state in {
             AnalystObservationState.OBSERVED,
             AnalystObservationState.INFERRED,
@@ -715,6 +880,8 @@ class AnalystObservationV1:
             )
         if self.content_blocks:
             payload["content_blocks"] = note_content_blocks_to_payload(self.content_blocks)
+        if self.citation_projection is not None:
+            payload["citation_projection"] = self.citation_projection.to_payload()
         return payload
 
     @classmethod
@@ -739,6 +906,10 @@ class AnalystObservationV1:
             frozenset(expected),
             frozenset(legacy_expected | {"content_blocks"}),
             frozenset(expected | {"content_blocks"}),
+            frozenset(legacy_expected | {"citation_projection"}),
+            frozenset(expected | {"citation_projection"}),
+            frozenset(legacy_expected | {"content_blocks", "citation_projection"}),
+            frozenset(expected | {"content_blocks", "citation_projection"}),
         }:
             raise ValueError("Analyst observation payload has missing or unknown fields")
         if any(
@@ -774,6 +945,11 @@ class AnalystObservationV1:
             bridge_draft_ref=_draft_ref_from_payload(raw_draft_ref),
             bridge_review_ref=_review_ref_from_payload(raw_review_ref),
             content_blocks=note_content_blocks_from_payload(raw_content_blocks),
+            citation_projection=(
+                NoteCitationProjectionV1.from_payload(value["citation_projection"])
+                if value.get("citation_projection") is not None
+                else None
+            ),
         )
 
 
@@ -1192,7 +1368,12 @@ class AnalystOpinionV1:
                 {"schema", "items"},
                 {"schema", "items", "bridge_block_refs"},
             )
-            or payload["schema"] not in {"analyst-observations.v1", "analyst-observations.v2"}
+            or payload["schema"]
+            not in {
+                "analyst-observations.v1",
+                "analyst-observations.v2",
+                "analyst-observations.v3",
+            }
             or not isinstance(payload["items"], list)
         ):
             raise ValueError("Opinion analyst-observation projection is unsupported")
@@ -1201,10 +1382,19 @@ class AnalystOpinionV1:
         if schema == "analyst-observations.v1":
             if any(isinstance(item, Mapping) and "content_blocks" in item for item in raw_items):
                 raise ValueError("A v1 analyst-observation projection cannot carry content blocks")
-        elif any(
+        elif schema == "analyst-observations.v2" and any(
             not isinstance(item, Mapping) or "content_blocks" not in item for item in raw_items
         ):
             raise ValueError("A v2 analyst-observation projection requires note content blocks")
+        elif schema == "analyst-observations.v3" and any(
+            not isinstance(item, Mapping)
+            or "content_blocks" not in item
+            or "citation_projection" not in item
+            for item in raw_items
+        ):
+            raise ValueError(
+                "A v3 analyst-observation projection requires content and citation blocks"
+            )
         result = tuple(AnalystObservationV1.from_payload(item) for item in raw_items)
         if len({item.id for item in result}) != len(result):
             raise ValueError("Opinion analyst-observation identities must be unique")
@@ -1501,15 +1691,26 @@ def opinion_blocks_with_observations(
     if not notes and not bridge_refs:
         return (*ordinary_blocks, *material_blocks)
     carries_blocks = any(note.content_blocks for note in notes)
+    carries_citations = any(note.citation_projection is not None for note in notes)
     item_payloads = [item.to_payload() for item in notes]
-    if carries_blocks:
+    if carries_blocks or carries_citations:
         # Schema v2 carries ``content_blocks`` on every note, including the
-        # empty list, so a v2 reader never has to guess.  A block-less opinion
-        # keeps writing v1 so historical bytes and hashes are unchanged.
+        # empty list, so a v2 reader never has to guess. Schema v3 adds the
+        # versioned citation projection to every note. Older block-less
+        # opinions keep writing v1 so historical bytes and hashes are unchanged.
         for item_payload in item_payloads:
             item_payload.setdefault("content_blocks", [])
+    if carries_citations:
+        for item_payload in item_payloads:
+            item_payload.setdefault("citation_projection", None)
     payload = {
-        "schema": ("analyst-observations.v2" if carries_blocks else "analyst-observations.v1"),
+        "schema": (
+            "analyst-observations.v3"
+            if carries_citations
+            else "analyst-observations.v2"
+            if carries_blocks
+            else "analyst-observations.v1"
+        ),
         "items": item_payloads,
     }
     if bridge_refs:
@@ -1877,6 +2078,9 @@ __all__ = [
     "CitationViolationCode",
     "IocTableNoteBlockV1",
     "NoteArticleElementKind",
+    "NoteCitationAliasV1",
+    "NoteCitationProjectionV1",
+    "NoteCitationReferenceKind",
     "NoteContentBlockType",
     "NoteContentBlockV1",
     "OpinionBlock",
@@ -1893,6 +2097,7 @@ __all__ = [
     "note_ioc_table_title",
     "opinion_bridge_drafting_summary",
     "opinion_internal_text_markers",
+    "project_note_citation_text",
     "verify_analyst_observation_citations",
     "verify_citation_references",
     "verify_opinion_citations",

@@ -246,6 +246,8 @@ export type NoteProposalCitationMappingV1 =
       reference_type: string;
       object_id: string;
       observed_at: string;
+      reference_sha256: string | null;
+      citation_number: number;
     }
   | {
       alias: string;
@@ -255,6 +257,8 @@ export type NoteProposalCitationMappingV1 =
       reference_type: string | null;
       object_id: string | null;
       observed_at: string | null;
+      reference_sha256: string | null;
+      citation_number: null;
     };
 
 interface NoteProposalRequestBase {

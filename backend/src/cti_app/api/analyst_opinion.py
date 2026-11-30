@@ -48,6 +48,7 @@ from cti_app.domain.analyst_opinion import (
     AnalystOpinionV1,
     BridgeDraftReferenceV1,
     BridgeReviewReferenceV1,
+    NoteCitationProjectionV1,
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
@@ -181,7 +182,17 @@ class OpinionObservationEdit(BaseModel):
     bridge_block_type: OpinionBlockType | None = None
     bridge_draft_ref: BridgeDraftReferencePayload | None = None
     bridge_review_ref: BridgeReviewReferencePayload | None = None
+    citation_projection: dict[str, Any] | None = None
     bridge_modified_by_operator: bool | None = None
+
+    @field_validator("citation_projection", mode="before")
+    @classmethod
+    def validate_citation_projection(
+        cls, value: object
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return NoteCitationProjectionV1.from_payload(value).to_payload()
 
     @model_validator(mode="after")
     def validate_bridge_refs(self) -> OpinionObservationEdit:
@@ -196,6 +207,7 @@ class OpinionObservationEdit(BaseModel):
             self.bridge_draft_ref is not None
             and self.bridge_draft_ref.source_text_sha256 is not None
             and self.bridge_draft_ref.source_text_sha256 != self.bridge_draft_ref.text_sha256
+            and self.citation_projection is None
         )
         if (
             self.bridge_modified_by_operator is not None
@@ -228,6 +240,11 @@ class OpinionObservationEdit(BaseModel):
             bridge_review_ref=(
                 BridgeReviewReferenceV1(**self.bridge_review_ref.model_dump())
                 if self.bridge_review_ref is not None
+                else None
+            ),
+            citation_projection=(
+                NoteCitationProjectionV1.from_payload(self.citation_projection)
+                if self.citation_projection is not None
                 else None
             ),
         )
@@ -495,8 +512,14 @@ def _opinion_payload(opinion: AnalystOpinionV1 | None) -> dict[str, Any] | None:
                     if observation.bridge_review_ref is not None
                     else None
                 ),
+                "citation_projection": (
+                    observation.citation_projection.to_payload()
+                    if observation.citation_projection is not None
+                    else None
+                ),
                 "bridge_modified_by_operator": (
                     observation.bridge_draft_ref.operator_modified
+                    and observation.citation_projection is None
                     if observation.bridge_draft_ref is not None
                     else False
                 ),
