@@ -103,6 +103,8 @@ export function ArticleReadingPane({
       ),
     [catalog?.sections],
   );
+  const selectedItem =
+    catalog?.anchors.find((item) => item.anchor === selectedAnchor) ?? null;
   const elementsByAnchor = useMemo(() => {
     const result = new Map<string, ArticleElementViewV1[]>();
     for (const element of catalog?.elements ?? []) {
@@ -247,6 +249,17 @@ export function ArticleReadingPane({
         </p>
         <p>
           Lecture seule · sélectionnez un paragraphe pour préparer une Note.
+        </p>
+        <p aria-live="polite" aria-atomic="true">
+          {selectedItem === null
+            ? "Aucune cible de note sélectionnée."
+            : `Cible de note sélectionnée : ${targetDescription(selectedItem)}${
+                selectedItem.section_index === null
+                  ? ""
+                  : sectionsByIndex.get(selectedItem.section_index)
+                    ? ` · ${sectionsByIndex.get(selectedItem.section_index)}`
+                    : ""
+              } — ${selectedItem.text}`}
         </p>
         {catalog.truncated ? (
           <p className="verification-warning" role="note">

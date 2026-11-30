@@ -62,7 +62,7 @@ export function groupAnchors(anchors: ArticleAnchorViewV1[]): AnchorGroupV1[] {
   )) {
     groups.push({
       key: `section:${index}`,
-      label: `Section ${index}`,
+      label: `Section ${index + 1}`,
       anchors: [...items].sort(
         (left, right) =>
           (left.paragraph_index ?? 0) - (right.paragraph_index ?? 0),
@@ -112,7 +112,12 @@ function optionLabel(
     markers.push("remplace la note existante");
   }
   const suffix = markers.length === 0 ? "" : ` · ${markers.join(" · ")}`;
-  return `${item.anchor} — ${truncate(item.text, OPTION_TEXT_MAX)}${suffix}`;
+  const paragraph = (item.paragraph_index ?? 0) + 1;
+  const location =
+    item.section_index === null
+      ? `Chapô · §${paragraph}`
+      : `Section ${item.section_index + 1} · §${paragraph}`;
+  return `${location} — ${truncate(item.text, OPTION_TEXT_MAX)}${suffix}`;
 }
 
 /**

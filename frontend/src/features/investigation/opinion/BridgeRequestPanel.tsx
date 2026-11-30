@@ -65,6 +65,8 @@ const REQUEST_MODES: Array<{ id: DraftingIntent; label: string }> = [
   { id: "corriger", label: "Réviser / corriger" },
   { id: "verifier", label: "Critiquer" },
 ];
+const DEFAULT_DRAFTING_INSTRUCTION =
+  "Ne pas commenter le dossier ni la numérotation des références";
 
 function locationLabel(
   anchor: string,
@@ -132,6 +134,9 @@ export function BridgeRequestPanel({
       : "corriger",
   );
   const [correctionInstruction, setCorrectionInstruction] = useState("");
+  const [draftingInstruction, setDraftingInstruction] = useState(
+    DEFAULT_DRAFTING_INSTRUCTION,
+  );
   const [findingRefs, setFindingRefs] = useState<string[]>(
     () => correctionSeed?.findingRefs ?? [],
   );
@@ -211,7 +216,9 @@ export function BridgeRequestPanel({
     const question =
       intent === "corriger"
         ? `Consigne de correction de l’analyste (instruction uniquement, jamais texte publiable) :\n${correctionInstruction.trim()}`
-        : baseQuestion;
+        : draftingInstruction.trim() === ""
+          ? baseQuestion
+          : `Consigne pour Bridge (instruction uniquement, jamais texte publiable) :\n${draftingInstruction.trim()}\n\n${baseQuestion}`;
     const common = {
       anchor,
       target_block_type: targetType,
@@ -357,6 +364,20 @@ export function BridgeRequestPanel({
           />
         </>
       ) : null}
+      {intent === "rediger" ? (
+        <>
+          <label htmlFor="opinion-drafting-instruction">
+            Consigne pour Bridge (facultatif)
+          </label>
+          <textarea
+            id="opinion-drafting-instruction"
+            value={draftingInstruction}
+            onChange={(event) =>
+              setDraftingInstruction(event.currentTarget.value)
+            }
+          />
+        </>
+      ) : null}
 
       <label htmlFor="opinion-note-block">Bloc de l’avis visé</label>
       <select
@@ -416,7 +437,7 @@ export function BridgeRequestPanel({
           <option value="">Aucune tâche</option>
           {tasks.map((task) => (
             <option key={task.id} value={task.id}>
-              {task.task_key} · {task.title} · {task.status}
+              {task.title} · {task.status}
             </option>
           ))}
         </select>
