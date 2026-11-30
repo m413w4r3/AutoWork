@@ -31,9 +31,12 @@ from cti_app.application.identity import IdentityScope
 from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
 from cti_app.application.investigation_bootstrap import BOOTSTRAP_SNAPSHOT_OBJECT_TYPE
 from cti_app.application.investigation_consultations import (
+    ConsultationResponseError,
     InvestigationConsultationLedger,
+    InvestigationConsultationResponseV1,
     InvestigationConsultationV1,
     extract_advisor_consultation,
+    read_consultation_response,
 )
 from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
@@ -403,6 +406,36 @@ async def list_consultations(
             investigation_id=investigation_id,
             consultations=consultations,
         )
+
+
+@router.get(
+    "/{investigation_id}/consultations/{invocation_id}/response",
+    response_model=InvestigationConsultationResponseV1,
+)
+async def get_consultation_response(
+    investigation_id: UUID, invocation_id: UUID, request: Request
+) -> InvestigationConsultationResponseV1:
+    """Read the stored answer of one Bridge consultation; never a write path."""
+    await _require_plan_reader(request)
+    factory = _composition_factory(request)
+    async with _uow_factory(request)() as uow:
+        investigation = await uow.analyst_investigations.get(investigation_id)
+        if investigation is None:
+            raise _http_error(404, "investigation_not_found")
+        try:
+            return await read_consultation_response(
+                investigation_id=investigation_id,
+                invocation_id=invocation_id,
+                invocations=cast(ToolInvocationRepository, uow.tool_invocations),
+                observations=cast(EvidenceObservationRepository, uow.evidence_observations),
+                artifact_store=factory.artifact_store,
+            )
+        except ConsultationResponseError as exc:
+            raise _http_error(
+                exc.status_code,
+                exc.code,
+                str(exc) if str(exc) else None,
+            ) from exc
 
 
 def _plan_request_identity(payload: PlanRequestV1, question: str) -> dict[str, Any]:

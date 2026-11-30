@@ -22,7 +22,7 @@ from httpx import ASGITransport
 
 from cti_app.api import investigation_plans as plans_api
 from cti_app.api.investigation_plans import router as plans_router
-from cti_app.application.identity import LocalIdentityProvider
+from cti_app.application.identity import Identity, LocalIdentityProvider
 from cti_app.application.investigation_persistence import (
     InMemoryEvidenceObservationRepository,
     InMemoryInvestigationPlanRepository,
@@ -233,6 +233,11 @@ async def _seed_advisor_exchange(
     context_task_id: UUID | None = None,
     normalized_parameters: dict[str, Any] | None = None,
     operation_key: str | None = None,
+    investigation_id: UUID = INVESTIGATION_ID,
+    readable: bool = True,
+    usable: bool = True,
+    include_advisory_text: bool = True,
+    extracted_elements: dict[str, Any] | None = None,
 ) -> tuple[ToolInvocation, EvidenceObservation]:
     call_id = uuid4()
     response_id = uuid4()
@@ -244,11 +249,13 @@ async def _seed_advisor_exchange(
         "consultation_type": consultation_type,
         "output": {
             "parse_status": "partially_parsed",
-            "readable": True,
-            "usable": True,
-            "advisory_text": f"[UNTRUSTED ADVISORY]\n{text}",
+            "readable": readable,
+            "usable": usable,
+            **({"advisory_text": f"[UNTRUSTED ADVISORY]\n{text}"} if include_advisory_text else {}),
             "output_sha256": sha,
-            "extracted_elements": {"summary": "Plan"},
+            "extracted_elements": (
+                extracted_elements if extracted_elements is not None else {"summary": "Plan"}
+            ),
         },
     }
     store.artifacts.payloads[response_blob_id] = {
@@ -258,7 +265,7 @@ async def _seed_advisor_exchange(
     }
     call = EvidenceObservation(
         id=call_id,
-        investigation_id=INVESTIGATION_ID,
+        investigation_id=investigation_id,
         kind=EvidenceKind.OTHER,
         blob_id=call_blob_id,
         sha256="b" * 64,
@@ -271,7 +278,7 @@ async def _seed_advisor_exchange(
     )
     response = EvidenceObservation(
         id=response_id,
-        investigation_id=INVESTIGATION_ID,
+        investigation_id=investigation_id,
         kind=EvidenceKind.OTHER,
         blob_id=response_blob_id,
         sha256="c" * 64,
@@ -283,7 +290,7 @@ async def _seed_advisor_exchange(
         limitations=("Raw Bridge text is untrusted advisory material.",),
     )
     invocation = ToolInvocation(
-        investigation_id=INVESTIGATION_ID,
+        investigation_id=investigation_id,
         operation_key=operation_key or f"advisor-{uuid4()}",
         tool_name="advisor.consult",
         schema_version="advisor-consult.v1",
@@ -1078,6 +1085,142 @@ def test_ledger_route_lists_consultations_as_non_evidence() -> None:
     assert entry["parse_status"] == "partially_parsed"
     assert entry["is_evidence"] is False
     assert entry["usable"] is True
+
+
+class _NoHumanIdentityProvider:
+    mode = "local"
+    verified = False
+
+    async def current(self) -> Identity:
+        return Identity(actor_id="analyst:no-scope", scopes=frozenset())
+
+
+def _consultation_response_path(invocation_id: UUID) -> str:
+    return f"/api/investigations/{INVESTIGATION_ID}/consultations/{invocation_id}/response"
+
+
+def test_consultation_response_route_returns_the_stored_answer() -> None:
+    client, store, _factory = _client()
+    text = "\n".join(
+        (
+            "## Critique de l'hypothèse",
+            "",
+            "La conclusion repose sur un seul indice.",
+            "",
+            "## Actions proposées",
+            "",
+            "- Vérifier le domaine",
+            "- Relire le contrat",
+        )
+    )
+    invocation, _response_observation = asyncio.run(
+        _seed_advisor_exchange(
+            store,
+            consultation_type="critique",
+            text=text,
+            extracted_elements={
+                "summary": "Résumé de l'avis",
+                "critique_sections": [
+                    {
+                        "heading": "Critique de l'hypothèse",
+                        "text": "La conclusion repose sur un seul indice.",
+                    }
+                ],
+                "action_items": ["Vérifier le domaine", "Relire le contrat"],
+                "recommendations": ["Conserver la piste locale"],
+            },
+        )
+    )
+
+    response = client.get(_consultation_response_path(invocation.id))
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["investigation_id"] == str(INVESTIGATION_ID)
+    assert payload["invocation_id"] == str(invocation.id)
+    assert payload["consultation_type"] == "critique"
+    assert payload["readable"] is True
+    assert payload["usable"] is True
+    assert payload["advisory_only"] is True
+    assert payload["is_evidence"] is False
+    assert payload["output_sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert payload["response_observed_at"] is not None
+    assert payload["summary"] == "Résumé de l'avis"
+    assert payload["critique_sections"] == [
+        {
+            "heading": "Critique de l'hypothèse",
+            "text": "La conclusion repose sur un seul indice.",
+        }
+    ]
+    assert payload["action_items"] == ["Vérifier le domaine", "Relire le contrat"]
+    assert set(payload["contributions"]) == {
+        "La conclusion repose sur un seul indice.",
+        "Vérifier le domaine",
+        "Relire le contrat",
+        "Conserver la piste locale",
+    }
+    assert "not canonical analysis" in " ".join(payload["limitations"])
+    assert "[UNTRUSTED ADVISORY]" not in payload["text"]
+    assert "La conclusion repose sur un seul indice." in payload["text"]
+    assert payload["text_truncated"] is False
+    assert payload["elements_truncated"] is False
+
+
+def test_consultation_response_route_bounds_the_text_to_64_kib() -> None:
+    client, store, _factory = _client()
+    invocation, _response = asyncio.run(_seed_advisor_exchange(store, text="x" * (70 * 1024)))
+
+    response = client.get(_consultation_response_path(invocation.id))
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["text_truncated"] is True
+    assert len(payload["text"].encode("utf-8")) <= 64 * 1024
+
+
+def test_consultation_response_route_refuses_missing_foreign_and_unreadable() -> None:
+    client, store, _factory = _client()
+    foreign_invocation, _foreign_response = asyncio.run(
+        _seed_advisor_exchange(store, investigation_id=uuid4())
+    )
+    unreadable, _response = asyncio.run(
+        _seed_advisor_exchange(store, text="Avis présent mais illisible", readable=False)
+    )
+
+    missing = client.get(_consultation_response_path(uuid4()))
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "consultation_not_found"
+
+    foreign = client.get(_consultation_response_path(foreign_invocation.id))
+    assert foreign.status_code == 404
+    assert foreign.json()["detail"]["code"] == "consultation_not_found"
+
+    refused = client.get(_consultation_response_path(unreadable.id))
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "consultation_response_unreadable"
+
+
+def test_consultation_response_route_reports_an_unavailable_answer() -> None:
+    client, store, _factory = _client()
+    invocation, _response = asyncio.run(
+        _seed_advisor_exchange(store, include_advisory_text=False, readable=False)
+    )
+
+    response = client.get(_consultation_response_path(invocation.id))
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "consultation_response_unavailable"
+
+
+def test_consultation_response_route_requires_a_human_reader() -> None:
+    client, store, _factory = _client()
+    invocation, _response = asyncio.run(_seed_advisor_exchange(store))
+    client.app.state.identity_provider = _NoHumanIdentityProvider()
+
+    response = client.get(_consultation_response_path(invocation.id))
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "verified_human_operator_required"
 
 
 def test_plan_task_key_matches_the_e10_identity_formula() -> None:

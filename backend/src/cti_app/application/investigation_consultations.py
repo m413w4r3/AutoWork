@@ -126,6 +126,76 @@ class InvestigationConsultationV1(BaseModel):
     response_observed_at: datetime | None = None
 
 
+class ConsultationResponseSectionV1(BaseModel):
+    """One archived Markdown heading and its plain-text body."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    heading: str
+    text: str
+
+
+class InvestigationConsultationResponseV1(BaseModel):
+    """The stored Bridge answer, read-only and explicitly non-evidence.
+
+    ``text`` is the normalized advisory text (the ``[UNTRUSTED ADVISORY]``
+    transport prefix is stripped), bounded to 64 KiB.  ``text_truncated`` and
+    ``elements_truncated`` make every omission observable; the SHA-256 still
+    references the complete stored response.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    investigation_id: UUID
+    invocation_id: UUID
+    consultation_type: str
+    invocation_status: ToolInvocationStatus
+    parse_status: ConsultationParseStatus
+    readable: bool
+    usable: bool
+    advisory_only: bool
+    is_evidence: bool = False
+    output_sha256: str | None = None
+    response_observed_at: datetime | None = None
+    created_at: datetime
+    summary: str | None = None
+    advisory_sections: tuple[ConsultationResponseSectionV1, ...] = ()
+    critique_sections: tuple[ConsultationResponseSectionV1, ...] = ()
+    action_items: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
+    contributions: tuple[str, ...] = ()
+    text: str
+    text_truncated: bool = False
+    elements_truncated: bool = False
+
+
+class ConsultationResponseError(Exception):
+    """A stored Bridge answer that the read-only response route cannot return."""
+
+    code = "consultation_response_unavailable"
+    status_code = 409
+
+
+class ConsultationResponseNotFoundError(ConsultationResponseError):
+    code = "consultation_not_found"
+    status_code = 404
+
+
+class ConsultationResponseUnavailableError(ConsultationResponseError):
+    code = "consultation_response_unavailable"
+    status_code = 409
+
+
+class ConsultationResponseUnreadableError(ConsultationResponseError):
+    code = "consultation_response_unreadable"
+    status_code = 409
+
+
+MAX_CONSULTATION_RESPONSE_BYTES = 64 * 1024
+_MAX_EXTRACTED_ELEMENT_BYTES = 64 * 1024
+_MAX_EXTRACTED_ITEMS = 64
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AdvisorConsultationExtractV1:
     """Internal extraction shared by the ledger and plan materialisation."""
@@ -351,6 +421,162 @@ def _reconciliation_state(
     if invocation.status is ToolInvocationStatus.FAILED:
         return ConsultationReconciliationState.TERMINAL
     return ConsultationReconciliationState.NOT_REQUIRED
+
+
+class _TextBudget:
+    """Bound the total UTF-8 bytes of every projected extracted element."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._remaining = max_bytes
+        self.truncated = False
+
+    @property
+    def exhausted(self) -> bool:
+        return self._remaining <= 0
+
+    def take(self, value: str) -> str:
+        encoded = value.encode("utf-8")
+        if len(encoded) <= self._remaining:
+            self._remaining -= len(encoded)
+            return value
+        self.truncated = True
+        if self._remaining <= 0:
+            return ""
+        clipped = encoded[: self._remaining].decode("utf-8", "ignore")
+        self._remaining = 0
+        return clipped
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value, False
+    return encoded[:max_bytes].decode("utf-8", "ignore"), True
+
+
+def _collected_text(value: object) -> list[str]:
+    """Flatten the archived element shapes into plain strings, never markup."""
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        collected: list[str] = []
+        for item in value:
+            collected.extend(_collected_text(item))
+        return collected
+    if isinstance(value, Mapping):
+        for key in ("text", "statement", "summary", "value"):
+            if key in value:
+                return _collected_text(value[key])
+    return []
+
+
+def _text_items(value: object, budget: _TextBudget) -> tuple[str, ...]:
+    collected: list[str] = []
+    for item in _collected_text(value)[:_MAX_EXTRACTED_ITEMS]:
+        if budget.exhausted:
+            break
+        text = budget.take(item)
+        if text:
+            collected.append(text)
+    return tuple(collected)
+
+
+def _section_items(value: object, budget: _TextBudget) -> tuple[ConsultationResponseSectionV1, ...]:
+    raw_items: list[object]
+    if isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        raw_items = [value]
+    sections: list[ConsultationResponseSectionV1] = []
+    for item in raw_items[:_MAX_EXTRACTED_ITEMS]:
+        if budget.exhausted:
+            break
+        if isinstance(item, Mapping):
+            heading = _text(item.get("heading")) or ""
+            body = _text(item.get("text")) or ""
+        elif isinstance(item, str):
+            heading, body = "", item.strip()
+        else:
+            continue
+        if not body:
+            continue
+        sections.append(
+            ConsultationResponseSectionV1(
+                heading=budget.take(heading),
+                text=budget.take(body),
+            )
+        )
+    return tuple(sections)
+
+
+async def read_consultation_response(
+    *,
+    investigation_id: UUID,
+    invocation_id: UUID,
+    invocations: ToolInvocationRepository,
+    observations: EvidenceObservationRepository,
+    artifact_store: AdvisorPayloadStore,
+    max_text_bytes: int = MAX_CONSULTATION_RESPONSE_BYTES,
+) -> InvestigationConsultationResponseV1:
+    """Read one stored Bridge answer through the canonical observation path.
+
+    This is a read-only projection: it never inserts, re-parses, re-dispatches
+    or promotes advisory text into evidence.  A missing invocation, a foreign
+    investigation and a non-advisor invocation all surface as the same 404 so
+    the route does not reveal other tool invocations.  The response text is
+    bounded in UTF-8 bytes; the SHA-256 still references the complete answer.
+    """
+    invocation = await invocations.get(invocation_id)
+    if (
+        invocation is None
+        or invocation.investigation_id != investigation_id
+        or invocation.tool_name != ADVISOR_TOOL_NAME
+    ):
+        raise ConsultationResponseNotFoundError(
+            "Cette consultation Bridge n'existe pas dans cette enquête."
+        )
+    rows = await observations.list_for_investigation(investigation_id)
+    extract = await extract_advisor_consultation(invocation, rows, artifact_store)
+    if extract.advisory_text is None:
+        raise ConsultationResponseUnavailableError(
+            "Aucune réponse Bridge n'a été enregistrée pour cette consultation."
+        )
+    if not extract.readable:
+        raise ConsultationResponseUnreadableError(
+            "La réponse Bridge enregistrée n'est pas lisible."
+        )
+    text, text_truncated = _truncate_utf8(extract.advisory_text, max_text_bytes)
+    budget = _TextBudget(_MAX_EXTRACTED_ELEMENT_BYTES)
+    summary_value = _text(extract.extracted_elements.get("summary"))
+    summary = budget.take(summary_value) if summary_value is not None else None
+    return InvestigationConsultationResponseV1(
+        investigation_id=investigation_id,
+        invocation_id=invocation.id,
+        consultation_type=extract.consultation_type,
+        invocation_status=invocation.status,
+        parse_status=extract.parse_status,
+        readable=extract.readable,
+        usable=extract.usable,
+        advisory_only=_editorial_target(extract.consultation_type, extract) is None,
+        is_evidence=False,
+        output_sha256=extract.output_sha256,
+        response_observed_at=extract.response_observed_at,
+        created_at=invocation.created_at,
+        summary=summary,
+        advisory_sections=_section_items(
+            extract.extracted_elements.get("advisory_sections"), budget
+        ),
+        critique_sections=_section_items(
+            extract.extracted_elements.get("critique_sections"), budget
+        ),
+        action_items=_text_items(extract.extracted_elements.get("action_items"), budget),
+        limitations=_text_items(extract.limitations, budget),
+        contributions=_text_items(extract.contributions, budget),
+        text=text,
+        text_truncated=text_truncated,
+        elements_truncated=budget.truncated,
+    )
 
 
 class InvestigationConsultationLedger:

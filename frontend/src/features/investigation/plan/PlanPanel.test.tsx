@@ -314,6 +314,147 @@ describe("PlanPanel consultation ledger", () => {
   });
 });
 
+function consultationResponseFixture(
+  overrides: Partial<Record<string, unknown>> = {},
+) {
+  return {
+    investigation_id: INVESTIGATION_ID,
+    invocation_id: INVOCATION_ID,
+    consultation_type: "critique",
+    invocation_status: "succeeded",
+    parse_status: "parsed",
+    readable: true,
+    usable: true,
+    advisory_only: true,
+    is_evidence: false,
+    output_sha256: "a".repeat(64),
+    response_observed_at: "2026-11-30T02:01:00Z",
+    created_at: "2026-11-30T02:01:00Z",
+    summary: "Le domaine observé est un leurre.",
+    advisory_sections: [
+      { heading: "Avis", text: "La piste reste incertaine." },
+    ],
+    critique_sections: [
+      { heading: "Critique", text: "La preuve citée est faible." },
+    ],
+    action_items: ["Vérifier le domaine"],
+    limitations: ["Aucune preuve canonique."],
+    contributions: ["La piste reste incertaine."],
+    text: "Texte intégral de l’avis Bridge.",
+    text_truncated: false,
+    elements_truncated: false,
+    ...overrides,
+  };
+}
+
+describe("PlanPanel Bridge response", () => {
+  it("déplie la réponse stockée et la libelle non probante", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow({
+              consultation_type: "critique",
+              invocation_status: "succeeded",
+              parse_status: "parsed",
+              readable: true,
+              usable: true,
+            }),
+          ],
+        });
+      }
+      if (url.endsWith(`/consultations/${INVOCATION_ID}/response`)) {
+        return jsonResponse(
+          consultationResponseFixture({
+            text: "Texte <script>alert(1)</script> de l’avis Bridge.",
+          }),
+        );
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    const view = renderPanel();
+
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(1\)/),
+    );
+    await user.click(screen.getByText("Lire la réponse"));
+
+    expect(
+      await screen.findByText("Le domaine observé est un leurre."),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "Avis Bridge — non probant ; le texte n’est pas une preuve",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("La preuve citée est faible.")).toBeVisible();
+    expect(screen.getByText("Vérifier le domaine")).toBeVisible();
+    expect(screen.getByText("Aucune preuve canonique.")).toBeVisible();
+    expect(screen.getByText("a".repeat(64))).toBeVisible();
+    await user.click(screen.getByText("Texte intégral de la réponse"));
+    expect(
+      await screen.findByText(
+        "Texte <script>alert(1)</script> de l’avis Bridge.",
+      ),
+    ).toBeVisible();
+    expect(view.container.querySelector("script")).toBeNull();
+  });
+
+  it("affiche un état d’erreur explicite quand la réponse est illisible", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow({
+              invocation_status: "succeeded",
+              parse_status: "partially_parsed",
+              readable: true,
+              usable: true,
+            }),
+          ],
+        });
+      }
+      if (url.endsWith(`/consultations/${INVOCATION_ID}/response`)) {
+        return errorResponse(409, "consultation_response_unreadable");
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(1\)/),
+    );
+    await user.click(screen.getByText("Lire la réponse"));
+
+    expect(
+      await screen.findByText(
+        "Réponse illisible : Bridge n’a pas laissé de texte lisible.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/consultation_response_unreadable/)).toBeNull();
+  });
+});
+
 describe("PlanPanel task context", () => {
   it("envoie la tâche choisie comme contexte et rejoue la même clé après un échec réseau", async () => {
     const user = userEvent.setup();

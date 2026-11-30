@@ -15,6 +15,7 @@ construire le contexte d'article.
 | `GET /api/subjects/{subject_id}/investigations` | Liste les enquêtes liées aux synthèses vérifiées du sujet. |
 | `GET /api/investigations/{investigation_id}` | Vue de lecture bornée décrite ci-dessous. |
 | `GET /api/investigations/{investigation_id}/observations/{observation_id}/excerpt` | Lit une plage bornée d'une observation canonique pour composer un bloc `canonical_code`. |
+| `GET /api/investigations/{investigation_id}/consultations/{invocation_id}/response` | Lit en lecture seule la réponse Bridge persistée d'une consultation : texte normalisé borné à 64 Kio, résumé, sections d'avis et de critique, actions proposées, limites et contributions, avec le SHA-256 de la sortie et la date. Avis non probant, jamais une preuve. |
 | `POST /api/investigations/{investigation_id}/resume` | Corps : `expected_version`; en-tête requis `Idempotency-Key`. Reprend l'état par CAS et soumet la génération suivante. |
 | `POST /api/investigations/{investigation_id}/interrupt` | Corps : `expected_version`; en-tête requis `Idempotency-Key`. Conclut avec `user_interrupt` et demande l'annulation du job actif. |
 | `GET /api/investigations/{investigation_id}/envelope` | Lit l'enveloppe G2 approuvée ou une proposition locale non persistée (`approved: false`, version `0`). |
@@ -65,6 +66,26 @@ Les demandes d'analyse sont sauvegardées dans l'état de travail, ajoutées au
 delta de contexte rétrocompatible `user_requests` et consommées par le prochain
 tour Bridge. Une reprise après pause crée un nouveau job; une clé répétée ne
 crée ni seconde demande ni second job.
+
+## Lire une réponse Bridge
+
+`GET /api/investigations/{investigation_id}/consultations/{invocation_id}/response`
+projette en lecture seule la réponse stockée d'une consultation `advisor.consult`
+persistée. La route relit l'observation `advisor_call` par le magasin
+d'artefacts existant, retire le préfixe de transport `[UNTRUSTED ADVISORY]` et
+renvoie le texte normalisé (jamais du HTML), tronqué à 64 Kio ; les drapeaux
+`text_truncated` et `elements_truncated` rendent toute omission observable et
+le SHA-256 référence la réponse complète. Le contenu reste un avis consultatif
+(`advisory_only`, `is_evidence: false`) : il n'est ni une observation, ni une
+preuve, et la route n'écrit rien.
+
+Une invocation absente, étrangère à l'enquête ou non-advisor renvoie `404`
+`consultation_not_found` (le registre ne révèle pas les autres invocations). Une
+invocation sans texte stocké renvoie `409` `consultation_response_unavailable` ;
+un texte stocké mais non lisible renvoie `409` `consultation_response_unreadable`.
+L'accès suit les routes de lecture de l'atelier : un humain vérifié (ou le
+client opérateur lorsque le middleware l'autorise) ; aucun secret n'est relu ni
+créé.
 
 ## Réconcilier une invocation ambiguë
 
