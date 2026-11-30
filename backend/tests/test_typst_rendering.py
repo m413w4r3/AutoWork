@@ -2819,7 +2819,7 @@ def test_typst_note_render_projects_citations_and_suppresses_redundant_heading()
         {
             "number": 1,
             "description": (
-                "analyse statique d'un échantillon · binary — "
+                "analyse statique d'un échantillon · binary · "
                 "2026-11-22"
             ),
             "sha256": "f" * 64,
