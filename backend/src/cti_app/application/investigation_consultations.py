@@ -99,10 +99,14 @@ class InvestigationConsultationV1(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    investigation_id: UUID
     invocation_id: UUID
     operation_key: str
     consultation_type: str
     invocation_status: ToolInvocationStatus
+    invocation_version: int = 1
+    visible_recovery_eligible: bool = False
+    visible_recovery_disabled_reason: str | None = None
     requester_actor_kind: ToolInvocationActorKind | None = None
     requester_actor_id: str | None = None
     task_id: UUID | None = None
@@ -626,10 +630,12 @@ class InvestigationConsultationLedger:
             editorial_target = _editorial_target(extract.consultation_type, extract)
             entries.append(
                 InvestigationConsultationV1(
+                    investigation_id=invocation.investigation_id,
                     invocation_id=invocation.id,
                     operation_key=invocation.operation_key,
                     consultation_type=extract.consultation_type,
                     invocation_status=invocation.status,
+                    invocation_version=invocation.version,
                     requester_actor_kind=invocation.actor_kind,
                     requester_actor_id=invocation.actor_id,
                     task_id=invocation.task_id,

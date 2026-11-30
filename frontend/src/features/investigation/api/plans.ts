@@ -61,7 +61,14 @@ export type PlanErrorCode =
   | "investigation_not_started"
   | "consultation_not_found"
   | "consultation_response_unavailable"
-  | "consultation_response_unreadable";
+  | "consultation_response_unreadable"
+  | "invocation_not_eligible"
+  | "bridge_run_unresolved"
+  | "recovery_unavailable"
+  | "stale_invocation_version"
+  | "already_adopted"
+  | "visible_text_sha256_mismatch"
+  | "idempotency_conflict";
 
 export interface InvestigationLeadV1 {
   title: string;
@@ -167,10 +174,14 @@ export interface PlanAcceptResponseV1 {
 }
 
 export interface InvestigationConsultationV1 {
+  investigation_id: Uuid;
   invocation_id: Uuid;
   operation_key: string;
   consultation_type: string;
   invocation_status: ToolInvocationStatus;
+  invocation_version: number;
+  visible_recovery_eligible: boolean;
+  visible_recovery_disabled_reason: string | null;
   requester_actor_kind: ToolInvocationActorKind | null;
   requester_actor_id: string | null;
   task_id: Uuid | null;
@@ -229,6 +240,28 @@ export interface ConsultationResponseV1 {
   text: string;
   text_truncated: boolean;
   elements_truncated: boolean;
+}
+
+export interface VisibleAdvisorRecoveryInputV1 {
+  expected_version: number;
+  reason: string;
+}
+
+export interface VisibleAdvisorRecoveryResponseV1 {
+  investigation_id: Uuid;
+  invocation_id: Uuid;
+  status: ToolInvocationStatus;
+  version: number;
+  text: string;
+  sha256: string;
+  response_observation_id: Uuid;
+  provenance: "visible_recovery";
+  actor_id: string;
+  reason: string;
+  idempotent_replay: boolean;
+  non_probative: true;
+  is_evidence: false;
+  canonical_promotion: false;
 }
 
 export const plansKeys = {
@@ -293,6 +326,24 @@ export function getConsultationResponse(
       investigationId,
       `/consultations/${encodeSegment(invocationId)}/response`,
     ),
+    signal,
+  );
+}
+
+export function recoverVisibleAdvisorResponse(
+  investigationId: string,
+  invocationId: string,
+  input: VisibleAdvisorRecoveryInputV1,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<VisibleAdvisorRecoveryResponseV1> {
+  return postJson<VisibleAdvisorRecoveryResponseV1>(
+    investigationPath(
+      investigationId,
+      `/operator/invocations/${encodeSegment(invocationId)}/recovery/visible`,
+    ),
+    input,
+    idempotencyKey,
     signal,
   );
 }
@@ -387,6 +438,44 @@ export function useConsultationResponse(
     queryFn: ({ signal }) =>
       getConsultationResponse(investigationId, invocationId, signal),
     enabled: options.enabled ?? (investigationId !== "" && invocationId !== ""),
+  });
+}
+
+export interface VisibleAdvisorRecoveryMutationVariables {
+  invocationId: string;
+  input: VisibleAdvisorRecoveryInputV1;
+  /** One key is retained while an unchanged human action is retried. */
+  idempotencyKey?: string;
+}
+
+export function useRecoverVisibleAdvisorResponse(investigationId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      invocationId,
+      input,
+      idempotencyKey,
+    }: VisibleAdvisorRecoveryMutationVariables) =>
+      recoverVisibleAdvisorResponse(
+        investigationId,
+        invocationId,
+        input,
+        idempotencyKey ?? createIdempotencyKey(),
+      ),
+    onSuccess: (_result, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: plansKeys.consultations(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: plansKeys.consultationResponse(
+          investigationId,
+          variables.invocationId,
+        ),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: tasksKeys.timeline(investigationId),
+      });
+    },
   });
 }
 

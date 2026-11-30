@@ -30,10 +30,14 @@ function ledgerRow(
   overrides: Partial<TaskConsultationV1> = {},
 ): TaskConsultationV1 {
   return {
+    investigation_id: INVESTIGATION_ID,
     invocation_id: "11111111-1111-4111-8111-111111111111",
     operation_key: "operator:digest:payload",
     consultation_type: "critique",
     invocation_status: "succeeded",
+    invocation_version: 1,
+    visible_recovery_eligible: false,
+    visible_recovery_disabled_reason: null,
     requester_actor_kind: "human",
     requester_actor_id: "human:analyst",
     task_id: null,

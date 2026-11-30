@@ -433,6 +433,17 @@ class ModelRun:
                 ModelRunStatus.WAITING_BACKGROUND,
                 ModelRunStatus.FAILED,
             }
+        if (
+            provenance == "visible_recovery"
+            and self.backend is ModelBackend.CHATGPT_BRIDGE
+            and self.status is ModelRunStatus.RUNNING
+            and self.submission_state
+            in {
+                ModelSubmissionState.EXTERNAL_STATE_UNKNOWN,
+                ModelSubmissionState.SUBMISSION_IN_PROGRESS,
+            }
+        ):
+            allowed.add(ModelRunStatus.RUNNING)
         if self.status not in allowed:
             raise ValueError("Model run is not eligible for this recovery")
         if bridge_response_id and self.response_id and self.response_id != bridge_response_id:

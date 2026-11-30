@@ -832,6 +832,10 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
         source_model_run_id: UUID | None = None,
         external_turn_id: str | None = None,
         bridge_response_id: str | None = None,
+        atomic_recovery_effect: Callable[
+            [ModelRunUnitOfWork, ModelRun, str, str], Awaitable[None]
+        ]
+        | None = None,
     ) -> ModelRun:
         """Adopt an out-of-band output for an exact ModelRun.
 
@@ -881,6 +885,17 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
                         ModelRunStatus.WAITING_BACKGROUND,
                         ModelRunStatus.FAILED,
                     }
+                if (
+                    provenance == "visible_recovery"
+                    and existing.backend is ModelBackend.CHATGPT_BRIDGE
+                    and existing.status is ModelRunStatus.RUNNING
+                    and existing.submission_state
+                    in {
+                        ModelSubmissionState.EXTERNAL_STATE_UNKNOWN,
+                        ModelSubmissionState.SUBMISSION_IN_PROGRESS,
+                    }
+                ):
+                    allowed.add(ModelRunStatus.RUNNING)
                 if existing.status not in allowed:
                     raise ModelGatewayError("ModelRun is not eligible for this recovery")
         if declared_lost_before_archive:
@@ -1008,6 +1023,8 @@ class ModelGateway(ResearchModel, StructuredExtractionModel, DraftingModel, Crit
                         )
                         await save_turn(turn)
                         await save_conversation(conversation)
+            if atomic_recovery_effect is not None:
+                await atomic_recovery_effect(uow, run, reference, digest)
             await uow.commit()
             return run
 
