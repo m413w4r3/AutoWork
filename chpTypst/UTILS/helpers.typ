@@ -242,17 +242,16 @@
       top: 6pt,
       bottom: 8pt
     )[
-      #block(sticky: true)[
-        #if title != none [
+      #if title != none [
+        #block(sticky: true, below: 0.6em)[
           #text(
             size: 14pt,
             weight: "extrabold",
             fill: purple-dark,
           )[#title]
-          #v(0.6em)
         ]
-        #content
       ]
+      #content
     ]
   ]
 }
