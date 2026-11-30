@@ -305,9 +305,135 @@ def test_prepare_without_handoff_content_stays_explicit(session_base: Path) -> N
         delivered = prompt["handoff_document"]
         assert delivered["provided"] is False
         assert "reference is authoritative" in delivered["reason"]
+        assert prompt["context_pack"]["provided"] is False
         work = running.session_dir() / "scratch" / "work"
         assert not (work / "handoff.json").exists()
         assert not (work / "handoff.md").exists()
+
+
+def _context_pack_documents() -> tuple[list[dict[str, str]], str]:
+    """A contract-shaped context pack: manifest, evidence index and one note."""
+    documents = [
+        (
+            "INDEX.md",
+            "# Session context pack\n\n> Working context, never canonical evidence.\n\n"
+            "- `notes/humaines/loader.md` -> `notes/notes/humaines/loader.md`\n",
+        ),
+        (
+            "evidence/index.md",
+            "# Evidence index\n\n> Working context, never canonical evidence.\n\n"
+            "- evidence_ref: `7c9e6679-7425-40de-944b-e07fc1f90ae7`\n",
+        ),
+        (
+            "notes/notes/humaines/loader.md",
+            "<!-- autowork-session-context-note.v1\n"
+            "workspace_path: notes/humaines/loader.md\n"
+            "authority: working context, never canonical evidence\n-->\n\n"
+            "# Draft\n\nThe gate is X.\n",
+        ),
+    ]
+    files = [
+        {
+            "path": path,
+            "content": content,
+            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        }
+        for path, content in documents
+    ]
+    manifest = sorted(
+        (
+            {"path": item["path"], "sha256": item["sha256"]}
+            for item in files
+            if item["path"] != "INDEX.md"
+        ),
+        key=lambda item: item["path"],
+    )
+    pack_sha256 = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return files, pack_sha256
+
+
+def test_prepare_materializes_a_read_only_task_context_pack(session_base: Path) -> None:
+    """M25-F7b: linked notes and cited evidence land under cwd/context.
+
+    The live Codex operator could not read the workspace notes and had no
+    evidence references; the supervisor writes the verified pack under
+    ``scratch/work/context`` (files 0440, directories 0550) and the session
+    brief cites ``context/INDEX.md`` and the pack SHA-256.
+    """
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        files, pack_sha256 = _context_pack_documents()
+        prepared = _prepare(
+            client,
+            running,
+            workspace_id,
+            context_pack={"pack_sha256": pack_sha256, "files": files},
+        )
+        assert prepared.status_code == 200, prepared.text
+
+        work = running.session_dir() / "scratch" / "work"
+        for item in files:
+            target = work / "context" / item["path"]
+            assert target.read_text(encoding="utf-8") == item["content"]
+            assert (target.stat().st_mode & 0o777) == 0o440
+        for directory in (
+            work / "context",
+            work / "context" / "notes",
+            work / "context" / "notes" / "notes",
+            work / "context" / "notes" / "notes" / "humaines",
+            work / "context" / "evidence",
+        ):
+            assert (directory.stat().st_mode & 0o777) == 0o550
+
+        prompt = json.loads((running.session_dir() / "prompt.json").read_text(encoding="utf-8"))
+        delivered = prompt["context_pack"]
+        assert delivered["provided"] is True
+        assert delivered["index"] == "context/INDEX.md"
+        assert delivered["pack_sha256"] == pack_sha256
+        assert delivered["authority"] == "working context, never canonical evidence"
+        assert delivered["files"]["context/evidence/index.md"] == files[1]["sha256"]
+
+
+def test_prepare_refuses_a_tampered_or_unsafe_context_pack(session_base: Path) -> None:
+    with running_session_agent(session_base) as running, running.client() as client:
+        workspace_id = running.ensure_workspace(client)
+        files, pack_sha256 = _context_pack_documents()
+
+        tampered = [dict(item) for item in files]
+        tampered[2]["content"] += "tampered\n"
+        refused = _prepare(
+            client,
+            running,
+            workspace_id,
+            context_pack={"pack_sha256": pack_sha256, "files": tampered},
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["details"]["field"] == "context_pack"
+        assert refused.json()["details"]["reason"] == "file_sha256_mismatch"
+        assert not running.session_dir().exists()
+
+        traversal = [dict(item) for item in files]
+        traversal[2]["path"] = "../escape.md"
+        refused = _prepare(
+            client,
+            running,
+            workspace_id,
+            context_pack={"pack_sha256": pack_sha256, "files": traversal},
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["details"]["reason"] == "invalid_path"
+
+        wrong_pack = _prepare(
+            client,
+            running,
+            workspace_id,
+            context_pack={"pack_sha256": "0" * 64, "files": files},
+        )
+        assert wrong_pack.status_code == 400, wrong_pack.text
+        assert wrong_pack.json()["details"]["reason"] == "pack_sha256_mismatch"
+        assert not running.session_dir().exists()
 
 
 def test_interrupt_kills_process_group(session_base: Path) -> None:

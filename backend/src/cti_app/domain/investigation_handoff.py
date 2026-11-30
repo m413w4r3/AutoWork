@@ -548,6 +548,30 @@ def assert_handoff_content_allowed(payload: Any) -> None:
     _scan_value(payload, "content")
 
 
+def contains_credential_material(value: str) -> bool:
+    """Whether free text carries a credential literal or a signed URL.
+
+    M25-F7b copies human/agent workspace notes into an operator session as
+    working context.  Those notes are never evidence, but the D5 rule that a
+    prompt never carries an AutoWork operational credential still applies, so
+    the same narrow literals the handoff gate refuses are checked here.  A
+    match omits the whole note with an observable reason; the value is never
+    echoed into the omission record.
+    """
+    if not isinstance(value, str):
+        return False
+    if any(pattern.search(value) for pattern in _SECRET_VALUE_PATTERNS):
+        return True
+    lowered = value.casefold()
+    if "://" in value:
+        authority = value.split("://", 1)[1].split("/", 1)[0]
+        if "@" in authority:
+            return True
+        if any(marker in lowered for marker in _SIGNED_URL_MARKERS):
+            return True
+    return False
+
+
 def _scan_value(value: Any, path: str) -> None:
     if isinstance(value, BaseModel):
         _scan_value(value.model_dump(mode="json"), path)

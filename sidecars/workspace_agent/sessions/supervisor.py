@@ -90,6 +90,19 @@ HANDOFF_CONTENT_MAX_BYTES = 512 * 1024
 HANDOFF_BRIEF_MAX_BYTES = 128 * 1024
 HANDOFF_OVERVIEW_MAX_BYTES = 2048
 HANDOFF_OVERVIEW_MAX_ITEMS = 8
+# M25-F7b: the compact task context pack lives under ``<cwd>/context/``.  It is
+# read-only working context (files 0440, directories 0550) and never evidence.
+# The bounds mirror the backend wire contract; the supervisor re-verifies every
+# file digest and the pack digest before writing anything.
+CONTEXT_PACK_DIRECTORY = "context"
+CONTEXT_INDEX_FILE_NAME = "INDEX.md"
+CONTEXT_EVIDENCE_FILE_NAME = "evidence/index.md"
+CONTEXT_PACK_MAX_FILES = 24
+CONTEXT_PACK_MAX_FILE_BYTES = 128 * 1024
+CONTEXT_PACK_MAX_BYTES = 2 * 1024 * 1024
+CONTEXT_FILE_MODE = 0o440
+CONTEXT_DIRECTORY_MODE = 0o550
+_CONTEXT_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 FAKE_SCRIPT_FILE_NAME = "fake-script.json"
 FAKE_OUTPUT_FILE_NAME = "fake-output.json"
 SCRATCH_DIRECTORY = "scratch"
@@ -300,6 +313,85 @@ def _handoff_documents(
     if len(brief_text.encode("utf-8")) > HANDOFF_BRIEF_MAX_BYTES:
         raise SessionRequestError("handoff_brief", "too_large")
     return content_text, brief_text
+
+
+def _context_pack(value: object) -> ContextPack | None:
+    """Validate the M25-F7b pack: per-file digests plus the backend pack digest.
+
+    Every file is text, bounded, uniquely named and written below ``context/``
+    only; ``INDEX.md`` is mandatory and the pack digest covers every other file
+    in canonical path order, so a truncated, reordered or rewritten body is
+    refused before any write.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise SessionRequestError("context_pack", "object_required")
+    session_state.require_fields(value, ("pack_sha256", "files"), ())
+    pack_sha256 = session_state.require_sha256(value["pack_sha256"], "context_pack.pack_sha256")
+    raw_files = value["files"]
+    if (
+        not isinstance(raw_files, list)
+        or not 1 <= len(raw_files) <= CONTEXT_PACK_MAX_FILES
+    ):
+        raise SessionRequestError("context_pack", "files_required")
+    files: list[ContextFile] = []
+    paths_seen: set[str] = set()
+    total = 0
+    for item in raw_files:
+        if not isinstance(item, dict):
+            raise SessionRequestError("context_pack", "file_not_an_object")
+        session_state.require_fields(item, ("path", "sha256", "content"), ())
+        path = _context_path(item["path"])
+        sha256 = session_state.require_sha256(item["sha256"], "context_pack.file_sha256")
+        content = session_state.require_str(
+            item["content"], "context_pack.file_content", maximum=CONTEXT_PACK_MAX_FILE_BYTES
+        )
+        encoded = content.encode("utf-8")
+        if len(encoded) > CONTEXT_PACK_MAX_FILE_BYTES:
+            raise SessionRequestError("context_pack", "file_too_large")
+        if hashlib.sha256(encoded).hexdigest() != sha256:
+            raise SessionRequestError("context_pack", "file_sha256_mismatch")
+        if path in paths_seen:
+            raise SessionRequestError("context_pack", "duplicate_path")
+        paths_seen.add(path)
+        total += len(encoded)
+        files.append(ContextFile(path=path, sha256=sha256, content=content))
+    if total > CONTEXT_PACK_MAX_BYTES:
+        raise SessionRequestError("context_pack", "too_large")
+    if [item.path for item in files].count(CONTEXT_INDEX_FILE_NAME) != 1:
+        raise SessionRequestError("context_pack", "index_required")
+    if _context_pack_digest(files) != pack_sha256:
+        raise SessionRequestError("context_pack", "pack_sha256_mismatch")
+    return ContextPack(pack_sha256=pack_sha256, files=tuple(files))
+
+
+def _context_path(value: object) -> str:
+    """One safe path relative to ``context/``; no host path and no traversal."""
+    text = session_state.require_str(value, "context_pack.path", maximum=1024)
+    if text.startswith("/") or "\\" in text or _CONTEXT_CONTROL.search(text):
+        raise SessionRequestError("context_pack", "invalid_path")
+    parts = text.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SessionRequestError("context_pack", "invalid_path")
+    if text in (CONTEXT_INDEX_FILE_NAME, CONTEXT_EVIDENCE_FILE_NAME):
+        return text
+    if text.startswith("notes/") and len(parts) >= 3:
+        return text
+    raise SessionRequestError("context_pack", "invalid_path")
+
+
+def _context_pack_digest(files: Sequence[ContextFile]) -> str:
+    manifest = sorted(
+        (
+            {"path": item.path, "sha256": item.sha256}
+            for item in files
+            if item.path != CONTEXT_INDEX_FILE_NAME
+        ),
+        key=lambda entry: entry["path"],
+    )
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _handoff_overview(request: PrepareSessionRequest) -> dict[str, object]:
@@ -585,6 +677,23 @@ def default_profiles() -> ProfileRegistry:
 
 
 @dataclass(frozen=True)
+class ContextFile:
+    """One verified text file of the task context pack."""
+
+    path: str
+    sha256: str
+    content: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ContextPack:
+    """The bounded pack the backend signed, verified before any write."""
+
+    pack_sha256: str
+    files: tuple[ContextFile, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
 class PrepareSessionRequest:
     session_id: str
     adapter_kind: str
@@ -606,6 +715,8 @@ class PrepareSessionRequest:
     # context, not log material.
     handoff_content: str | None = field(default=None, repr=False)
     handoff_brief: str | None = field(default=None, repr=False)
+    # M25-F7b: linked notes + cited evidence, written under ``cwd/context/``.
+    context_pack: ContextPack | None = field(default=None, repr=False)
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> PrepareSessionRequest:
@@ -624,7 +735,7 @@ class PrepareSessionRequest:
                 "budgets",
                 "auth_secret",
             ),
-            ("model", "network_mode", "handoff_content", "handoff_brief"),
+            ("model", "network_mode", "handoff_content", "handoff_brief", "context_pack"),
         )
         session_id = session_state.require_uuid(payload["session_id"], "session_id")
         adapter_kind = session_state.require_str(
@@ -680,6 +791,7 @@ class PrepareSessionRequest:
         handoff_content, handoff_brief = _handoff_documents(
             handoff, payload.get("handoff_content"), payload.get("handoff_brief")
         )
+        context_pack = _context_pack(payload.get("context_pack"))
         network_mode = payload.get("network_mode")
         if network_mode is None:
             network_mode = process.NETWORK_MODE_ISOLATED_EGRESS
@@ -701,6 +813,7 @@ class PrepareSessionRequest:
             auth_secret=secret,
             handoff_content=handoff_content,
             handoff_brief=handoff_brief,
+            context_pack=context_pack,
         )
 
 
@@ -2426,6 +2539,9 @@ class SessionSupervisor:
                         work_directory / HANDOFF_BRIEF_FILE_NAME,
                         request.handoff_brief.encode("utf-8"),
                     )
+                if request.context_pack is not None:
+                    work_directory = session_directory / SCRATCH_DIRECTORY / WORK_DIRECTORY
+                    self._write_context_pack(work_directory, request.context_pack)
                 record = SessionRecord(
                     session_id=request.session_id,
                     adapter_kind=request.adapter_kind,
@@ -2533,8 +2649,10 @@ class SessionSupervisor:
             "skills": [dict(skill) for skill in skills],
             "budgets": request.budgets.to_payload(),
             "tool_rules": (
-                "Only the generated MCP tool catalogue is callable; there is no shell, "
-                "HTTP, URL or arbitrary path passthrough."
+                "AutoWork actions go only through the generated MCP tool catalogue; "
+                "there is no AutoWork shell, HTTP, URL or arbitrary path passthrough. "
+                "The CLI may read the working-context files in its own cwd (handoff.md, "
+                "context/) with its built-in read facilities."
             ),
             "output_conventions": (
                 "Write working notes under notes/ and the final result as result.md or final.md."
@@ -2561,6 +2679,27 @@ class SessionSupervisor:
                 "authority": "working context, never canonical evidence",
             }
             brief["handoff_overview"] = _handoff_overview(request)
+        if request.context_pack is None:
+            brief["context_pack"] = {
+                "provided": False,
+                "reason": "no task context pack was supplied by the backend",
+            }
+        else:
+            brief["context_pack"] = {
+                "provided": True,
+                "directory": CONTEXT_PACK_DIRECTORY,
+                "index": f"{CONTEXT_PACK_DIRECTORY}/{CONTEXT_INDEX_FILE_NAME}",
+                "pack_sha256": request.context_pack.pack_sha256,
+                "files": {
+                    f"{CONTEXT_PACK_DIRECTORY}/{item.path}": item.sha256
+                    for item in request.context_pack.files
+                },
+                "authority": "working context, never canonical evidence",
+                "usage": (
+                    "Read context/INDEX.md first. Pass observation ids from "
+                    "context/evidence/index.md as evidence_refs to the VT tools."
+                ),
+            }
         if request.model is not None:
             brief["model"] = request.model
         return json.dumps(brief, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
@@ -4170,6 +4309,47 @@ class SessionSupervisor:
 
     def _now(self) -> str:
         return protocol.format_rfc3339_utc(self._clock.now())
+
+    def _write_context_pack(self, work_directory: Path, pack: ContextPack) -> None:
+        """Materialize the verified pack under ``<cwd>/context/`` (0440/0550).
+
+        The files are working context, never evidence.  They are written 0600
+        then chmod'ed read-only for the operator; the CLI runs as the same uid,
+        so this is an accidental-write guard, not an OS boundary (the sandbox
+        is the boundary).  Every parent is opened without following a symlink.
+        """
+        directories: list[Path] = []
+        root = work_directory / CONTEXT_PACK_DIRECTORY
+        self._ensure_context_directory(root)
+        directories.append(root)
+        for item in pack.files:
+            current = root
+            parts = item.path.split("/")
+            for part in parts[:-1]:
+                current = current / part
+                self._ensure_context_directory(current)
+                if current not in directories:
+                    directories.append(current)
+            self._write_bytes(current / parts[-1], item.content.encode("utf-8"))
+            os.chmod(current / parts[-1], CONTEXT_FILE_MODE)
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            os.chmod(directory, CONTEXT_DIRECTORY_MODE)
+
+    @staticmethod
+    def _ensure_context_directory(path: Path) -> None:
+        try:
+            os.mkdir(path, PRIVATE_DIRECTORY_MODE)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SessionRequestError("context_pack", "directory_unavailable") from exc
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise SessionRequestError("context_pack", "directory_unavailable") from exc
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise SessionRequestError("context_pack", "invalid_directory")
+        os.chmod(path, PRIVATE_DIRECTORY_MODE)
 
     def _write_bytes(self, path: Path, data: bytes) -> None:
         parent_fd = os.open(

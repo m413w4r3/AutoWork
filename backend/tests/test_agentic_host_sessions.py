@@ -90,6 +90,7 @@ from cti_app.infrastructure.agentic.wiring import (
     build_agentic_operator_ports,
 )
 from tests.agentic_support import (
+    CONTEXT_INDEX_CONTENT,
     HANDOFF_BRIEF,
     HANDOFF_CONTENT,
     HANDOFF_ID,
@@ -104,6 +105,7 @@ from tests.agentic_support import (
     FakeHostSessionsPort,
     FixedContextProvider,
     context,
+    host_context_pack,
     probe_wire,
     status_wire,
 )
@@ -204,6 +206,7 @@ def _prepare_wire() -> HostPrepareSessionRequestV1:
         handoff=HostHandoffRefV1(handoff_id=HANDOFF_ID, version=1, sha256=HANDOFF_SHA256),
         handoff_content=HANDOFF_CONTENT,
         handoff_brief=HANDOFF_BRIEF,
+        context_pack=host_context_pack(),
         lease_fence=0,
         allowed_workspace_paths=("notes/humaines", "results"),
         skill_names=(),
@@ -492,6 +495,7 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
         "handoff",
         "handoff_content",
         "handoff_brief",
+        "context_pack",
         "lease_fence",
         "allowed_workspace_paths",
         "skill_names",
@@ -503,6 +507,7 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
     assert prepare_body["network_mode"] == "isolated_egress"
     assert prepare_body["handoff_content"] == HANDOFF_CONTENT
     assert prepare_body["handoff_brief"] == HANDOFF_BRIEF
+    assert prepare_body["context_pack"]["files"][0]["path"] == "INDEX.md"
     assert (
         hashlib.sha256(prepare_body["handoff_content"].encode("utf-8")).hexdigest()
         == prepare_body["handoff"]["sha256"]
@@ -697,6 +702,7 @@ async def test_secret_delivery_is_one_shot_and_never_leaks(
     # brief, bound to the same SHA-256 the session records.
     assert request.handoff_content == context().handoff_content
     assert request.handoff_brief == context().handoff_brief
+    assert request.context_pack == context().context_pack
     assert (
         hashlib.sha256(request.handoff_content.encode("utf-8")).hexdigest()
         == request.handoff.sha256
@@ -705,6 +711,7 @@ async def test_secret_delivery_is_one_shot_and_never_leaks(
     # CTI working context is never log material.
     assert HANDOFF_CONTENT not in repr(request)
     assert HANDOFF_BRIEF not in repr(request)
+    assert CONTEXT_INDEX_CONTENT not in repr(request)
     assert SECRET_HEX not in repr(delivery)
     assert SECRET_HEX not in caplog.text
 

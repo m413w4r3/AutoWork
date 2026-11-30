@@ -53,6 +53,7 @@ from cti_app.application.investigation_persistence import (
     InMemoryWorkspaceBindingRepository,
     InMemoryWorkspaceFileEventRepository,
     InMemoryWorkspaceFileRevisionRepository,
+    InMemoryWorkspaceNoteAnnotationRepository,
     InMemoryWorkspaceSyncCursorRepository,
     InvestigationEnvelopeRepository,
     InvestigationHandoffRepository,
@@ -483,6 +484,7 @@ class _FakeUnitOfWork:
         self.agent_sessions: AgentSessionRepository = harness.sessions
         self.workspace_bindings: WorkspaceBindingRepository = harness.bindings
         self.workspace_file_revisions: WorkspaceFileRevisionRepository = harness.revisions
+        self.workspace_note_annotations = harness.annotations
         self.workspace_file_events: WorkspaceFileEventRepository = harness.events
         self.workspace_sync_cursors: WorkspaceSyncCursorRepository = harness.cursors
         self.evidence_observations: EvidenceObservationRepository = harness.observations
@@ -510,6 +512,7 @@ class _Harness:
         self.sessions = InMemoryAgentSessionRepository()
         self.bindings = InMemoryWorkspaceBindingRepository()
         self.revisions = InMemoryWorkspaceFileRevisionRepository()
+        self.annotations = InMemoryWorkspaceNoteAnnotationRepository()
         self.events = InMemoryWorkspaceFileEventRepository()
         self.cursors = InMemoryWorkspaceSyncCursorRepository()
         self.observations = InMemoryEvidenceObservationRepository()

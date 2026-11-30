@@ -10,6 +10,13 @@ The catalogue mirrors the broker tool names registered by the backend at this
 HEAD. Per-session narrowing is the backend tool manifest's job (ADR-0011 D8 /
 SESSION-RUNNER §7); the shim never invents a tool name at runtime.
 
+There is deliberately no ``context.read`` file tool.  Both CLI profiles run
+with ``cwd = <session>/scratch/work`` and can read their own working directory
+(Codex's built-in shell runs inside the bwrap profile; Claude's ``--restricted``
+file tools are confined to cwd and ``--add-dir``), so M25-F7b delivers the
+bounded task context pack as files under ``context/`` instead of widening the
+signed AutoWork tool surface.
+
 Normative sources: ``docs/design/investigation-workshop/SESSION-RUNNER.md``
 §7 and ``docs/adr/ADR-0011-investigation-workshop-coordination.md`` D7.
 """

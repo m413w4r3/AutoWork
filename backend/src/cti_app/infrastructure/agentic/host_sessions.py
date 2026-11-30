@@ -99,6 +99,16 @@ class HttpHostSessionsClient(HostSessionsPort):
     def configured(self) -> bool:
         return self._agent.configured
 
+    @property
+    def workspace_agent(self) -> HttpWorkspaceAgentClient:
+        """The same authenticated host client, exposed for exact-byte reads.
+
+        M25-F7b reads linked note content from the workspace agent before the
+        session prepare; the read uses this client's token, UDS and bounded
+        response handling, so no second host connection is created.
+        """
+        return self._agent
+
     async def aclose(self) -> None:
         await self._agent.aclose()
 

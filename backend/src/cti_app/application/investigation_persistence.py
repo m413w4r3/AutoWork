@@ -283,6 +283,10 @@ class WorkspaceNoteAnnotationRepository(Protocol):
         self, investigation_id: UUID, file_relpath: str
     ) -> tuple[WorkspaceNoteAnnotationV1, ...]: ...
 
+    async def list_for_investigation(
+        self, investigation_id: UUID
+    ) -> tuple[WorkspaceNoteAnnotationV1, ...]: ...
+
     async def list_for_revision(
         self, workspace_id: str, revision_id: str
     ) -> tuple[WorkspaceNoteAnnotationV1, ...]: ...
@@ -1259,6 +1263,20 @@ class InMemoryWorkspaceNoteAnnotationRepository:
                     for item in self._items.values()
                     if item.investigation_id == investigation_id
                     and item.file_relpath == file_relpath
+                ),
+                key=lambda item: (item.created_at, str(item.id)),
+            )
+        )
+
+    async def list_for_investigation(
+        self, investigation_id: UUID
+    ) -> tuple[WorkspaceNoteAnnotationV1, ...]:
+        return tuple(
+            sorted(
+                (
+                    item
+                    for item in self._items.values()
+                    if item.investigation_id == investigation_id
                 ),
                 key=lambda item: (item.created_at, str(item.id)),
             )

@@ -681,6 +681,13 @@ class CodexProfile:
                 f"{HANDOFF_FILE_NAME} in your working directory does not match the "
                 "versioned handoff sha256; handoff content mismatch, omitted."
             )
+        context_index = context.work_directory / "context" / "INDEX.md"
+        if context_index.is_file() and not context_index.is_symlink():
+            lines.append(
+                "A compact task context pack is in your working directory: read "
+                "context/INDEX.md first (linked notes and cited evidence with usable "
+                "evidence_refs). It is working context, never canonical evidence."
+            )
         lines.extend(
             (
                 "",

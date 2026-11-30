@@ -23,6 +23,8 @@ from cti_app.application.agentic_host_sessions import (
     HostCloseResultV1,
     HostCollectRequestV1,
     HostConfinementV1,
+    HostContextFileV1,
+    HostContextPackV1,
     HostHandoffRefV1,
     HostInstructionRequestV1,
     HostInstructionResultV1,
@@ -121,6 +123,7 @@ def context(
         handoff=host_handoff(),
         handoff_content=HANDOFF_CONTENT,
         handoff_brief=HANDOFF_BRIEF,
+        context_pack=host_context_pack(),
         lease_fence=lease_fence,
         allowed_workspace_paths=("notes/humaines", "results"),
         skill_names=(),
@@ -148,6 +151,47 @@ HANDOFF_BRIEF = (
     "Which network gate does the loader use?\n\n"
     f"Content SHA-256: `{HANDOFF_SHA256}`\n"
 )
+
+CONTEXT_INDEX_CONTENT = (
+    "# Session context pack\n\n"
+    "> Working context, never canonical evidence.\n\n"
+    "- No workspace note is linked to this task.\n"
+)
+CONTEXT_EVIDENCE_CONTENT = (
+    "# Evidence index\n\n"
+    "> Working context, never canonical evidence.\n\n"
+    "No observation is cited by the handoff or the task.\n"
+)
+
+
+def _context_file(path: str, content: str) -> HostContextFileV1:
+    return HostContextFileV1(
+        path=path,
+        sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        content=content,
+    )
+
+
+def _context_pack_digest(files: tuple[HostContextFileV1, ...]) -> str:
+    manifest = sorted(
+        (
+            {"path": item.path, "sha256": item.sha256}
+            for item in files
+            if item.path != "INDEX.md"
+        ),
+        key=lambda item: item["path"],
+    )
+    return hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def host_context_pack() -> HostContextPackV1:
+    files = (
+        _context_file("INDEX.md", CONTEXT_INDEX_CONTENT),
+        _context_file("evidence/index.md", CONTEXT_EVIDENCE_CONTENT),
+    )
+    return HostContextPackV1(pack_sha256=_context_pack_digest(files), files=files)
 
 
 def host_handoff() -> HostHandoffRefV1:
