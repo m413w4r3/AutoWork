@@ -7,7 +7,7 @@ Vocabulaire du travail d’enquête partagé entre un humain, Bridge et des opé
 **Atelier d’enquête** : espace de travail durable d’une enquête, où plusieurs acteurs se transmettent le même contexte sans perdre plan, tâches, notes, résultats ni décisions.
 _À éviter_ : plateforme d’agents générique, session de chat, nouveau pipeline de preuve.
 
-**Humain** : acteur identifié qui fixe les priorités, accepte le plan, assigne les tâches, accepte les résultats, exerce G2/G3 et approuve ou publie. L’humain accepte ; il ne fabrique pas de provenance Bridge.
+**Humain** : acteur identifié qui fixe les priorités, accepte le plan, assigne les tâches, accepte les résultats, exerce G2/G3 et approuve ou publie. Il peut aussi éditer une Note Bridge déjà canonique avec une attribution humaine distincte ; cette édition ne fabrique ni ne remplace la provenance Bridge.
 _À éviter_ : opérateur, modèle, agent autonome.
 
 **Bridge** : conseiller externe de confiance éditoriale qui produit plans et prose publiable ; son influence passe par `advisor.consult` et des observations persistées, jamais par une route d’écriture directe.
@@ -22,11 +22,14 @@ _À éviter_ : acteur humain implicite, opérateur.
 **Mode d’exécution** (`operator_led` ou `bridge_led`) : mode de la boucle d’enquête, distinct de l’autorité de prose. Toute enquête M24 est créée `operator_led` ; `bridge_only` avec `bridge_led` est refusé.
 _À éviter_ : mode déduit d’une route, mode modifiable par requête.
 
-**Autorité de prose** (`prose_authority`) : propriété immuable d’une enquête qui détermine qui peut créer de la prose publiable. `bridge_only` exige une provenance Bridge vérifiée ; `legacy` conserve le comportement antérieur, déprécié. Elle est appliquée par une unique porte serveur, `require_bridge_only_provenance()`, à tous les écrivains et tous les chemins d’écriture.
+**Autorité de prose** (`prose_authority`) : propriété immuable d’une enquête qui détermine qui peut créer de la prose publiable. `bridge_only` exige une provenance Bridge vérifiée, sauf pour une édition humaine attribuée d’une Note déjà liée à cette provenance ; `legacy` conserve le comportement antérieur, déprécié. Elle est appliquée par une unique porte serveur, `require_bridge_only_provenance()`, à tous les écrivains et tous les chemins d’écriture.
 _À éviter_ : indicateur d’interface, droit accordé par requête, `bridge_authored` déclaratif, contrôle fondé sur la seule session.
 
 **Provenance Bridge** : preuve serveur qu’un texte provient d’une consultation `draft_text`/`review_text` persistée, avec invocation, SHA du texte et cible vérifiés, adossée à une observation exactement `advisor_response_received`. Elle ne se déclare pas, elle se relit.
 _À éviter_ : champ `bridge_authored` seul, résumé d’agent, texte recopié par un opérateur, « une preuve quelconque ».
+
+**Provenance d’édition humaine** (`human_edit`) : attribution append-only d’une nouvelle formulation d’une Note Bridge, avec humain, motif, SHA du texte et horodatage, rattachée à la version et aux SHA Bridge d’origine. Bridge reste l’auteur IA de la Note source ; la nouvelle version est un DRAFT à revoir et approuver.
+_À éviter_ : remplacer la provenance Bridge, attribuer le texte humain à Bridge, correction silencieuse.
 
 ## Planification et tâches
 
@@ -157,6 +160,9 @@ _À éviter_ : version d’avis, texte d’opérateur, brouillon de chat.
 **Acceptation de note** : décision humaine qui recopie le texte Bridge stocké dans une nouvelle version canonique de l’avis, via la même porte `require_bridge_only_provenance()` que tout écrivain ; l’humain est accepteur, pas auteur.
 _À éviter_ : édition humaine silencieuse, `bridge_authored` déclaré par le client, publication automatique.
 
+**Édition humaine de note** : modification explicite du texte d’une Note Bridge canonique ; elle conserve la version Bridge précédente et crée une nouvelle version DRAFT avec provenance humaine. Elle n’approuve ni ne publie l’avis.
+_À éviter_ : correction Bridge, réécriture de la version acceptée, approbation implicite.
+
 ## Termes à distinguer
 
 | À éviter | Employer |
@@ -172,6 +178,7 @@ _À éviter_ : édition humaine silencieuse, `bridge_authored` déclaré par le 
 | contribution, observation et finding comme synonymes | contribution de travail, observation importée ou finding selon la preuve produite |
 | passation et preuve comme synonymes | passation (contexte) ou observation/finding (preuve canonique) |
 | consultation et proposition de note comme synonymes | consultation Bridge (avis) ou proposition de note (texte éditorial en attente) |
+| édition humaine et correction Bridge comme synonymes | édition humaine (nouvelle provenance attribuée) ou correction Bridge (nouvelle prose IA) |
 | provenance déclarée et provenance vérifiée | provenance Bridge vérifiée depuis l’observation persistée |
 | `legacy` et `bridge_only` comme préférences d’affichage | autorité de prose immuable de l’enquête |
 | instruction livrée et instruction acquittée | `delivered` (reçu hôte prouvé) ou `acknowledged` (accusé signé) |

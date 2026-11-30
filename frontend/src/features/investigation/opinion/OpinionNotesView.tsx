@@ -241,10 +241,16 @@ export function OpinionNotesView({
     >
       <h2 id="opinion-notes-view-heading">Note de l’analyste</h2>
       <p>
-        Le texte publiable vient d’une réponse Bridge stockée et immuable. Une
-        acceptation humaine l’intègre à l’avis ; approbation et publication
+        Bridge reste l’auteur du texte d’origine. Une édition humaine est
+        attribuée et crée une nouvelle version ; approbation et publication
         restent des décisions distinctes.
       </p>
+      {draft?.status === "draft" && notes.some((note) => note.human_edit) ? (
+        <p className="verification-warning" role="status">
+          L’avis v{draft.version} est un nouveau brouillon après édition
+          humaine. Il doit être revu et approuvé de nouveau avant publication.
+        </p>
+      ) : null}
 
       {investigationQuery.isError ? (
         <p className="verification-warning" role="status">
@@ -343,6 +349,10 @@ export function OpinionNotesView({
                     sections={articleCatalog?.sections ?? []}
                     findings={findings}
                     observations={observations}
+                    investigationId={investigationId}
+                    opinionId={draft?.id ?? null}
+                    opinionVersion={draft?.version ?? null}
+                    opinionStatus={draft?.status ?? null}
                   />
                 </details>
 

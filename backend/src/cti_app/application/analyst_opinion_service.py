@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid5
@@ -15,6 +15,7 @@ from uuid import UUID, uuid5
 from pydantic import ValidationError
 
 from cti_app.application.analyst_opinion_inputs import ImplantMaterialEdit
+from cti_app.application.identity import is_human_actor_id
 from cti_app.application.investigation_article_anchors import (
     ArticleBaseUnavailable,
     resolve_current_publication_base,
@@ -54,6 +55,7 @@ from cti_app.domain.analyst_opinion import (
     BridgeReviewReferenceV1,
     CitationViolation,
     CitationViolationCode,
+    HumanNoteEditProvenanceV1,
     ImplantMaterialEditorialV1,
     ImplantMaterialType,
     NoteCitationAliasV1,
@@ -191,6 +193,7 @@ class OpinionErrorCode(StrEnum):
     BRIDGE_PROSE_FORBIDDEN = "bridge_prose_forbidden"
     BRIDGE_MODIFIED_PROSE_FORBIDDEN = "bridge_modified_prose_forbidden"
     NOTE_PROPOSAL_NOT_FOUND = "note_proposal_not_found"
+    NOTE_NOT_FOUND = "note_not_found"
     STALE_NOTE_PROPOSAL = "stale_note_proposal"
     NOTE_ANCHOR_TEXT_CHANGED = "note_anchor_text_changed"
     BRIDGE_PROVENANCE_INVALID = "bridge_provenance_invalid"
@@ -252,13 +255,16 @@ def _require_bridge_provenanced_text(*, draft_ref: BridgeDraftReferenceV1 | None
 
 
 def _require_complete_bridge_provenance(opinion: AnalystOpinionV1) -> None:
-    """Reject every publishable text or limit that is not Bridge-provenanced."""
+    """Require verified Bridge origin, allowing only an audited human note edit."""
     for block in opinion.blocks:
         if block.block_type in _PROJECTION_BLOCK_TYPES:
             continue
         _require_bridge_provenanced_text(draft_ref=block.bridge_draft_ref)
     for note in opinion.observations:
-        if note.citation_projection is not None:
+        if note.human_edit is not None:
+            if note.bridge_draft_ref is None or note.bridge_draft_ref.source_observation_id is None:
+                raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+        elif note.citation_projection is not None:
             if (
                 note.bridge_draft_ref is None
                 or note.bridge_draft_ref.source_text_sha256 is None
@@ -291,8 +297,9 @@ async def require_bridge_only_provenance(
 
     ``legacy`` investigations retain the deprecated behaviour and this gate does
     nothing.  In ``bridge_only`` an operator-tool or Bridge-led writer can never
-    author opinion prose, and a human or system writer must present exact
-    Bridge-provenanced text only; the persisted consultation is then re-verified
+    author opinion prose. Human and system writers must present verified Bridge
+    provenance; only a human-authored, audited edit of an existing Bridge note
+    may differ from its source text. The persisted consultation is re-verified
     by ``verify_bridge_provenance``.
     """
     authority = investigation.prose_authority
@@ -966,9 +973,7 @@ class AnalystOpinionService:
                 if source is not None:
                     self._require_expected_sha(source, expected_sha256)
                 if source is not None and latest_opinion.status is AnalystOpinionStatus.DRAFT:
-                    investigation = await uow.analyst_investigations.get(
-                        source.investigation_id
-                    )
+                    investigation = await uow.analyst_investigations.get(source.investigation_id)
                     if investigation is not None:
                         try:
                             source_base = await resolve_pinned_publication_base(
@@ -1023,9 +1028,7 @@ class AnalystOpinionService:
             }:
                 raise OpinionError(OpinionErrorCode.INVALID_STATE)
 
-            investigation = await uow.analyst_investigations.get(
-                latest_opinion.investigation_id
-            )
+            investigation = await uow.analyst_investigations.get(latest_opinion.investigation_id)
             if investigation is None:
                 raise OpinionError(OpinionErrorCode.INVESTIGATION_NOT_FOUND)
             await uow.production_runs.lock_creation_for_subject(investigation.subject_id)
@@ -1065,8 +1068,7 @@ class AnalystOpinionService:
                 or current_run.id != investigation.production_run_id
                 or current_article is None
                 or current_article.subject_id != investigation.subject_id
-                or current_base.artifact.id
-                == latest_opinion.base_publication_artifact_id
+                or current_base.artifact.id == latest_opinion.base_publication_artifact_id
             ):
                 raise OpinionError(OpinionErrorCode.REBASE_CURRENT_BASE_INVALID)
 
@@ -1647,12 +1649,8 @@ class AnalystOpinionService:
                             for item in citation_mappings
                         )
                     )
-                    accepted_text = project_note_citation_text(
-                        proposed_text, citation_projection
-                    )
-                    accepted_text_sha256 = hashlib.sha256(
-                        accepted_text.encode("utf-8")
-                    ).hexdigest()
+                    accepted_text = project_note_citation_text(proposed_text, citation_projection)
+                    accepted_text_sha256 = hashlib.sha256(accepted_text.encode("utf-8")).hexdigest()
                 target_note_id = note_proposal_note_id(proposal.id)
                 note = AnalystObservationV1(
                     id=target_note_id,
@@ -1799,6 +1797,180 @@ class AnalystOpinionService:
                 raise OpinionError(OpinionErrorCode.STALE_NOTE_PROPOSAL)
             await uow.commit()
             return NoteProposalAcceptanceV1(updated_proposal, saved, decision, False)
+
+    async def edit_analyst_observation(
+        self,
+        opinion_id: UUID,
+        observation_id: UUID,
+        *,
+        expected_version: int,
+        text: str,
+        reason: str,
+        actor: str,
+        idempotency_key: str,
+    ) -> AnalystOpinionV1:
+        """Append a human-authored draft version while preserving Bridge origin."""
+        actor_id = self._require_actor(actor)
+        if not is_human_actor_id(actor_id):
+            raise OpinionError(OpinionErrorCode.INVALID_STATE)
+        self._require_reason(reason)
+        if not isinstance(text, str) or not text.strip() or len(text) > 6000:
+            raise OpinionError(OpinionErrorCode.INVALID_SELECTION)
+        operation = idempotency_key.strip()
+        if not operation or len(operation) > 128:
+            raise OpinionError(OpinionErrorCode.IDEMPOTENCY_CONFLICT)
+        normalized_reason = reason.strip()
+        text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        request_sha256 = hashlib.sha256(
+            json.dumps(
+                {
+                    "actor_id": actor_id,
+                    "expected_version": expected_version,
+                    "observation_id": str(observation_id),
+                    "opinion_id": str(opinion_id),
+                    "reason": normalized_reason,
+                    "text_sha256": text_sha256,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        async def replay_for_key(uow: UnitOfWork, through_version: int) -> AnalystOpinionV1 | None:
+            for version in range(1, through_version + 1):
+                prior = await uow.analyst_opinions.get(opinion_id, version=version)
+                if prior is None:
+                    continue
+                for prior_note in prior.observations:
+                    provenance = prior_note.human_edit
+                    if provenance is None or provenance.idempotency_key != operation:
+                        continue
+                    if (
+                        provenance.actor_id != actor_id
+                        or provenance.reason != normalized_reason
+                        or provenance.edited_text_sha256 != text_sha256
+                        or provenance.request_sha256 != request_sha256
+                        or prior_note.id != observation_id
+                    ):
+                        raise OpinionError(OpinionErrorCode.IDEMPOTENCY_CONFLICT)
+                    return prior
+            return None
+
+        async with self._uow_factory() as uow:
+            current = await self._require_current(uow, opinion_id)
+            replay = await replay_for_key(uow, current.version)
+            if replay is not None:
+                return replay
+
+            if current.version != expected_version:
+                raise OpinionError(OpinionErrorCode.STALE_VERSION)
+            if current.status not in {
+                AnalystOpinionStatus.DRAFT,
+                AnalystOpinionStatus.APPROVED,
+            }:
+                raise OpinionError(OpinionErrorCode.INVALID_STATE)
+            source_note = next(
+                (item for item in current.observations if item.id == observation_id), None
+            )
+            if source_note is None:
+                raise OpinionError(OpinionErrorCode.NOTE_NOT_FOUND)
+            if (
+                not source_note.bridge_authored
+                or source_note.bridge_draft_ref is None
+                or source_note.bridge_block_type is None
+            ):
+                raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+
+            if source_note.human_edit is not None:
+                bridge_origin_version = source_note.human_edit.bridge_origin_opinion_version
+                bridge_note_sha256 = source_note.human_edit.bridge_note_text_sha256
+                bridge_source_sha256 = source_note.human_edit.bridge_source_text_sha256
+            else:
+                bridge_origin_version = 0
+                for version in range(1, current.version + 1):
+                    historical = await uow.analyst_opinions.get(opinion_id, version=version)
+                    if historical is None:
+                        continue
+                    historical_note = next(
+                        (item for item in historical.observations if item.id == observation_id),
+                        None,
+                    )
+                    if (
+                        historical_note is not None
+                        and historical_note.human_edit is None
+                        and historical_note.bridge_draft_ref == source_note.bridge_draft_ref
+                    ):
+                        bridge_origin_version = version
+                        break
+                if bridge_origin_version == 0:
+                    raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+                bridge_note_sha256 = source_note.bridge_draft_ref.text_sha256
+                bridge_source_sha256 = source_note.bridge_draft_ref.original_text_sha256
+
+            edited_at = datetime.now(UTC)
+            provenance = HumanNoteEditProvenanceV1(
+                actor_id=actor_id,
+                reason=normalized_reason,
+                edited_text_sha256=text_sha256,
+                edited_at=edited_at,
+                bridge_origin_opinion_version=bridge_origin_version,
+                bridge_note_text_sha256=bridge_note_sha256,
+                bridge_source_text_sha256=bridge_source_sha256,
+                idempotency_key=operation,
+                request_sha256=request_sha256,
+            )
+            edited_note = replace(
+                source_note,
+                text=text,
+                bridge_review_ref=None,
+                human_edit=provenance,
+            )
+            notes = tuple(
+                edited_note if item.id == observation_id else item for item in current.observations
+            )
+            blocks = opinion_blocks_with_implant_materials(
+                opinion_blocks_with_observations(current.blocks, notes),
+                current.implant_materials,
+                section=current.implant_materials_section,
+            )
+            candidate = AnalystOpinionV1(
+                id=current.id,
+                version=current.version + 1,
+                investigation_id=current.investigation_id,
+                synthesis_artifact_id=current.synthesis_artifact_id,
+                synthesis_sha256=current.synthesis_sha256,
+                base_publication_artifact_id=current.base_publication_artifact_id,
+                base_publication_sha256=current.base_publication_sha256,
+                blocks=blocks,
+                unresolved_points=current.unresolved_points,
+                protocol_figures=current.protocol_figures,
+                author_id=actor_id,
+                status=AnalystOpinionStatus.DRAFT,
+                created_at=edited_at,
+            )
+            await self._validate_bridge_provenance(uow, candidate)
+            await self.require_bridge_only_provenance(uow, candidate)
+            await self._validate_citations(uow, candidate)
+            try:
+                saved = await uow.analyst_opinions.append_version(
+                    candidate, expected_version=expected_version
+                )
+            except Exception as exc:
+                append_conflict = type(exc).__name__ in {
+                    "VersionConflictError",
+                    "IntegrityError",
+                } or (isinstance(exc, ValueError) and str(exc) == "Opinion version is append-only")
+                if append_conflict:
+                    await uow.rollback()
+                    latest = await self._require_current(uow, opinion_id)
+                    replay = await replay_for_key(uow, latest.version)
+                    if replay is not None:
+                        return replay
+                    raise OpinionError(OpinionErrorCode.STALE_VERSION) from exc
+                raise
+            await uow.commit()
+            return saved
 
     async def _compose_blocks(
         self,
@@ -2233,6 +2405,7 @@ class AnalystOpinionService:
                 BridgeDraftReferenceV1 | None,
                 BridgeReviewReferenceV1 | None,
                 NoteCitationProjectionV1 | None,
+                HumanNoteEditProvenanceV1 | None,
             ]
         ] = []
         for block in opinion.blocks:
@@ -2250,6 +2423,7 @@ class AnalystOpinionService:
                         block.bridge_draft_ref,
                         block.bridge_review_ref,
                         None,
+                        None,
                     )
                 )
         for note in opinion.observations:
@@ -2266,6 +2440,7 @@ class AnalystOpinionService:
                         note.bridge_draft_ref,
                         note.bridge_review_ref,
                         note.citation_projection,
+                        note.human_edit,
                     )
                 )
         material_section = opinion.implant_materials_section
@@ -2282,6 +2457,7 @@ class AnalystOpinionService:
                     material_section.bridge_draft_ref,
                     material_section.bridge_review_ref,
                     None,
+                    None,
                 )
             )
         if not requested:
@@ -2295,7 +2471,7 @@ class AnalystOpinionService:
             "draft_text": [],
             "review_text": [],
         }
-        for _, _, _, draft_ref, review_ref, _ in requested:
+        for _, _, _, draft_ref, review_ref, _, _ in requested:
             draft_invocation_id = getattr(draft_ref, "invocation_id", None)
             if isinstance(draft_invocation_id, str):
                 referenced_invocations["draft_text"].add(draft_invocation_id)
@@ -2441,11 +2617,20 @@ class AnalystOpinionService:
             draft_ref,
             review_ref,
             citation_projection,
+            human_edit,
         ) in requested:
             text_sha256 = hashlib.sha256(text_value.encode("utf-8")).hexdigest()
             if review_ref is not None and review_ref.reviewed_text_sha256 != text_sha256:
                 raise OpinionError(OpinionErrorCode.REVIEW_TEXT_STALE)
-            if draft_ref is None or draft_ref.text_sha256 != text_sha256:
+            if draft_ref is None or (
+                draft_ref.text_sha256 != text_sha256
+                if human_edit is None
+                else (
+                    human_edit.edited_text_sha256 != text_sha256
+                    or human_edit.bridge_note_text_sha256 != draft_ref.text_sha256
+                    or human_edit.bridge_source_text_sha256 != draft_ref.original_text_sha256
+                )
+            ):
                 raise OpinionError(OpinionErrorCode.INVALID_SELECTION)
             draft_call = advisor_calls.get(draft_ref.invocation_id)
             source_observation_id = draft_ref.source_observation_id
@@ -2476,10 +2661,16 @@ class AnalystOpinionService:
                     anchor=anchor,
                 )
                 try:
-                    projection_matches = (
-                        source_text is not None
-                        and project_note_citation_text(source_text, citation_projection)
-                        == text_value
+                    projected_text = (
+                        project_note_citation_text(source_text, citation_projection)
+                        if source_text is not None
+                        else None
+                    )
+                    projection_matches = projected_text is not None and (
+                        hashlib.sha256(projected_text.encode("utf-8")).hexdigest()
+                        == human_edit.bridge_note_text_sha256
+                        if human_edit is not None
+                        else projected_text == text_value
                     )
                 except ValueError:
                     projection_matches = False
@@ -2557,15 +2748,12 @@ class AnalystOpinionService:
                 sentence_text = item.get("text")
                 if isinstance(sentence_text, str):
                     sentence_texts.append(sentence_text)
-            if (
-                len(sentence_texts) == len(sentences)
-                and (
-                    block.get("usable") is True
-                    or (
-                        "usable" not in block
-                        and output.get("usable") is True
-                        and call.get("advisor_status") == "succeeded"
-                    )
+            if len(sentence_texts) == len(sentences) and (
+                block.get("usable") is True
+                or (
+                    "usable" not in block
+                    and output.get("usable") is True
+                    and call.get("advisor_status") == "succeeded"
                 )
             ):
                 materialised = note_draft_text_from_sentences(sentence_texts)

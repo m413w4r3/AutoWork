@@ -166,6 +166,115 @@ class NoteCitationReferenceKind(StrEnum):
     OBSERVATION = "observation"
 
 
+class AnalystNoteEditActorKind(StrEnum):
+    HUMAN = "human"
+
+
+@dataclass(frozen=True, slots=True)
+class HumanNoteEditProvenanceV1:
+    """Auditable human edit layered over an immutable Bridge-authored Note."""
+
+    actor_id: str
+    reason: str
+    edited_text_sha256: str
+    bridge_origin_opinion_version: int
+    bridge_note_text_sha256: str
+    bridge_source_text_sha256: str
+    idempotency_key: str
+    request_sha256: str
+    edited_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    actor_kind: AnalystNoteEditActorKind = AnalystNoteEditActorKind.HUMAN
+
+    def __post_init__(self) -> None:
+        if self.actor_kind is not AnalystNoteEditActorKind.HUMAN:
+            raise TypeError("Analyst note edit actor must be human")
+        if not isinstance(self.actor_id, str) or not self.actor_id.strip():
+            raise ValueError("Analyst note editor identity must not be empty")
+        if self.actor_id.strip().casefold().startswith(("system:", "agent:", "bridge:")):
+            raise ValueError("Analyst note editor identity must be human")
+        if not isinstance(self.reason, str) or not self.reason.strip() or len(self.reason) > 4000:
+            raise ValueError("Analyst note edit reason must contain 1 to 4000 characters")
+        if (
+            isinstance(self.bridge_origin_opinion_version, bool)
+            or not isinstance(self.bridge_origin_opinion_version, int)
+            or self.bridge_origin_opinion_version < 1
+        ):
+            raise ValueError("Bridge-origin opinion version must be positive")
+        if not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip():
+            raise ValueError("Human note edit idempotency key must not be empty")
+        if len(self.idempotency_key) > 128:
+            raise ValueError("Human note edit idempotency key is too long")
+        for value, name in (
+            (self.edited_text_sha256, "edited note text hash"),
+            (self.bridge_note_text_sha256, "Bridge note text hash"),
+            (self.bridge_source_text_sha256, "Bridge source text hash"),
+            (self.request_sha256, "human note edit request hash"),
+        ):
+            _validate_sha256(value, name)
+        if (
+            not isinstance(self.edited_at, datetime)
+            or self.edited_at.tzinfo is None
+            or self.edited_at.utcoffset() is None
+        ):
+            raise ValueError("Human note edit timestamp must be timezone-aware")
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "actor_kind": self.actor_kind.value,
+            "actor_id": self.actor_id,
+            "reason": self.reason,
+            "edited_text_sha256": self.edited_text_sha256,
+            "edited_at": self.edited_at.isoformat(),
+            "bridge_origin_opinion_version": self.bridge_origin_opinion_version,
+            "bridge_note_text_sha256": self.bridge_note_text_sha256,
+            "bridge_source_text_sha256": self.bridge_source_text_sha256,
+            "idempotency_key": self.idempotency_key,
+            "request_sha256": self.request_sha256,
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> HumanNoteEditProvenanceV1:
+        expected = {
+            "actor_kind",
+            "actor_id",
+            "reason",
+            "edited_text_sha256",
+            "edited_at",
+            "bridge_origin_opinion_version",
+            "bridge_note_text_sha256",
+            "bridge_source_text_sha256",
+            "idempotency_key",
+            "request_sha256",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise ValueError("Human note edit provenance has missing or unknown fields")
+        string_fields = expected - {"edited_at", "bridge_origin_opinion_version"}
+        if any(not isinstance(value[key], str) for key in string_fields):
+            raise ValueError("Human note edit provenance values are invalid")
+        if isinstance(value["bridge_origin_opinion_version"], bool) or not isinstance(
+            value["bridge_origin_opinion_version"], int
+        ):
+            raise ValueError("Bridge-origin opinion version is invalid")
+        if not isinstance(value["edited_at"], str):
+            raise ValueError("Human note edit timestamp is invalid")
+        try:
+            edited_at = datetime.fromisoformat(value["edited_at"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Human note edit timestamp is invalid") from exc
+        return cls(
+            actor_kind=AnalystNoteEditActorKind(value["actor_kind"]),
+            actor_id=value["actor_id"],
+            reason=value["reason"],
+            edited_text_sha256=value["edited_text_sha256"],
+            edited_at=edited_at,
+            bridge_origin_opinion_version=value["bridge_origin_opinion_version"],
+            bridge_note_text_sha256=value["bridge_note_text_sha256"],
+            bridge_source_text_sha256=value["bridge_source_text_sha256"],
+            idempotency_key=value["idempotency_key"],
+            request_sha256=value["request_sha256"],
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class NoteCitationAliasV1:
     """One dossier-local Bridge alias mapped to a canonical Note reference."""
@@ -293,17 +402,13 @@ _NOTE_CITATION_ALIAS_PATTERN = re.compile(r"\[(E\d{1,8})\]")
 def project_note_citation_text(text: str, projection: NoteCitationProjectionV1) -> str:
     """Replace every resolved dossier-local alias with its stable reader number."""
     aliases_in_order = tuple(
-        dict.fromkeys(
-            match.group(1) for match in _NOTE_CITATION_ALIAS_PATTERN.finditer(text)
-        )
+        dict.fromkeys(match.group(1) for match in _NOTE_CITATION_ALIAS_PATTERN.finditer(text))
     )
     mapped_aliases = tuple(item.alias for item in projection.mappings)
     if aliases_in_order != mapped_aliases:
         raise ValueError("Note citation mapping must match aliases in source-text order")
     numbers = {item.alias: item.citation_number for item in projection.mappings}
-    return _NOTE_CITATION_ALIAS_PATTERN.sub(
-        lambda match: f"[{numbers[match.group(1)]}]", text
-    )
+    return _NOTE_CITATION_ALIAS_PATTERN.sub(lambda match: f"[{numbers[match.group(1)]}]", text)
 
 
 class AnalystOpinionStatus(StrEnum):
@@ -772,6 +877,7 @@ class AnalystObservationV1:
     content_blocks: tuple[NoteContentBlockV1, ...] = ()
     citation_projection: NoteCitationProjectionV1 | None = None
     anchor_review_required: bool = False
+    human_edit: HumanNoteEditProvenanceV1 | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, UUID):
@@ -806,11 +912,24 @@ class AnalystObservationV1:
             self.citation_projection, NoteCitationProjectionV1
         ):
             raise TypeError("Note citation projection is invalid")
+        if self.human_edit is not None and not isinstance(
+            self.human_edit, HumanNoteEditProvenanceV1
+        ):
+            raise TypeError("Human note edit provenance is invalid")
         if self.bridge_draft_ref is not None:
-            expected_text_sha = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
-            if self.bridge_draft_ref.text_sha256 != expected_text_sha:
-                raise ValueError("Bridge draft reference does not match analyst note")
             object.__setattr__(self, "bridge_authored", True)
+            expected_text_sha = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+            if self.human_edit is None and self.bridge_draft_ref.text_sha256 != expected_text_sha:
+                raise ValueError("Bridge draft reference does not match analyst note")
+            if self.human_edit is not None and (
+                self.human_edit.edited_text_sha256 != expected_text_sha
+                or self.human_edit.bridge_note_text_sha256 != self.bridge_draft_ref.text_sha256
+                or self.human_edit.bridge_source_text_sha256
+                != self.bridge_draft_ref.original_text_sha256
+            ):
+                raise ValueError("Human note edit provenance does not match its Bridge origin")
+        elif self.human_edit is not None:
+            raise ValueError("Human-edited analyst notes require their Bridge draft reference")
         if self.bridge_authored and self.bridge_draft_ref is None:
             raise ValueError("Bridge-authored analyst notes require a draft reference")
         if self.bridge_draft_ref is not None and self.bridge_block_type is None:
@@ -887,6 +1006,8 @@ class AnalystObservationV1:
             payload["citation_projection"] = self.citation_projection.to_payload()
         if self.anchor_review_required:
             payload["anchor_review_required"] = True
+        if self.human_edit is not None:
+            payload["human_edit"] = self.human_edit.to_payload()
         return payload
 
     @classmethod
@@ -906,25 +1027,27 @@ class AnalystObservationV1:
             "bridge_draft_ref",
             "bridge_review_ref",
         }
-        review_marker = {"anchor_review_required"}
-        if not isinstance(value, Mapping) or frozenset(value) not in {
-            frozenset(legacy_expected),
-            frozenset(expected),
-            frozenset(legacy_expected | {"content_blocks"}),
-            frozenset(expected | {"content_blocks"}),
-            frozenset(legacy_expected | {"citation_projection"}),
-            frozenset(expected | {"citation_projection"}),
-            frozenset(legacy_expected | {"content_blocks", "citation_projection"}),
-            frozenset(expected | {"content_blocks", "citation_projection"}),
-            frozenset(legacy_expected | review_marker),
-            frozenset(expected | review_marker),
-            frozenset(legacy_expected | {"content_blocks"} | review_marker),
-            frozenset(expected | {"content_blocks"} | review_marker),
-            frozenset(legacy_expected | {"citation_projection"} | review_marker),
-            frozenset(expected | {"citation_projection"} | review_marker),
-            frozenset(legacy_expected | {"content_blocks", "citation_projection"} | review_marker),
-            frozenset(expected | {"content_blocks", "citation_projection"} | review_marker),
-        }:
+        optional_fields = (
+            frozenset(),
+            frozenset({"content_blocks"}),
+            frozenset({"citation_projection"}),
+            frozenset({"content_blocks", "citation_projection"}),
+            frozenset({"anchor_review_required"}),
+            frozenset({"content_blocks", "anchor_review_required"}),
+            frozenset({"citation_projection", "anchor_review_required"}),
+            frozenset({"content_blocks", "citation_projection", "anchor_review_required"}),
+        )
+        valid_payload_fields = {
+            frozenset(base | optional)
+            for base in (legacy_expected, expected)
+            for optional in optional_fields
+        }
+        valid_payload_fields.update(
+            frozenset(base | optional | {"human_edit"})
+            for base in (legacy_expected, expected)
+            for optional in optional_fields
+        )
+        if not isinstance(value, Mapping) or frozenset(value) not in valid_payload_fields:
             raise ValueError("Analyst observation payload has missing or unknown fields")
         if any(
             not isinstance(value[key], str) for key in ("id", "anchor", "text", "state", "relation")
@@ -968,6 +1091,11 @@ class AnalystObservationV1:
                 else None
             ),
             anchor_review_required=anchor_review_required,
+            human_edit=(
+                HumanNoteEditProvenanceV1.from_payload(value["human_edit"])
+                if value.get("human_edit") is not None
+                else None
+            ),
         )
 
 
@@ -1392,6 +1520,7 @@ class AnalystOpinionV1:
                 "analyst-observations.v2",
                 "analyst-observations.v3",
                 "analyst-observations.v4",
+                "analyst-observations.v5",
             }
             or not isinstance(payload["items"], list)
         ):
@@ -1423,6 +1552,18 @@ class AnalystOpinionV1:
         ):
             raise ValueError(
                 "A v4 analyst-observation projection requires content, citation, and review fields"
+            )
+        elif schema == "analyst-observations.v5" and any(
+            not isinstance(item, Mapping)
+            or "content_blocks" not in item
+            or "citation_projection" not in item
+            or "anchor_review_required" not in item
+            or "human_edit" not in item
+            for item in raw_items
+        ):
+            raise ValueError(
+                "A v5 analyst-observation projection requires content, citation, review, "
+                "and human-edit provenance fields"
             )
         result = tuple(AnalystObservationV1.from_payload(item) for item in raw_items)
         if len({item.id for item in result}) != len(result):
@@ -1490,9 +1631,7 @@ def validate_analyst_opinion_rebase(previous: AnalystOpinionV1, rebased: Analyst
         raise ValueError("Opinion rebase requires a new base publication artifact")
     previous_notes = previous.observations
     rebased_notes = rebased.observations
-    if tuple(note.id for note in previous_notes) != tuple(
-        note.id for note in rebased_notes
-    ):
+    if tuple(note.id for note in previous_notes) != tuple(note.id for note in rebased_notes):
         raise ValueError("Opinion rebase must preserve analyst note identities")
     previous_notes_without_review = tuple(
         replace(note, anchor_review_required=False) for note in previous_notes
@@ -1744,23 +1883,29 @@ def opinion_blocks_with_observations(
     carries_blocks = any(note.content_blocks for note in notes)
     carries_citations = any(note.citation_projection is not None for note in notes)
     carries_review_markers = any(note.anchor_review_required for note in notes)
+    carries_human_edits = any(note.human_edit is not None for note in notes)
     item_payloads = [item.to_payload() for item in notes]
-    if carries_blocks or carries_citations or carries_review_markers:
+    if carries_blocks or carries_citations or carries_review_markers or carries_human_edits:
         # Schema v2 carries ``content_blocks`` on every note, including the
         # empty list, so a v2 reader never has to guess. Schema v3 adds the
         # versioned citation projection; v4 adds the persistent anchor review
         # marker. Older opinions keep their historical schema and hashes.
         for item_payload in item_payloads:
             item_payload.setdefault("content_blocks", [])
-    if carries_citations or carries_review_markers:
+    if carries_citations or carries_review_markers or carries_human_edits:
         for item_payload in item_payloads:
             item_payload.setdefault("citation_projection", None)
-    if carries_review_markers:
+    if carries_review_markers or carries_human_edits:
         for item_payload in item_payloads:
             item_payload.setdefault("anchor_review_required", False)
+    if carries_human_edits:
+        for item_payload in item_payloads:
+            item_payload.setdefault("human_edit", None)
     payload = {
         "schema": (
-            "analyst-observations.v4"
+            "analyst-observations.v5"
+            if carries_human_edits
+            else "analyst-observations.v4"
             if carries_review_markers
             else "analyst-observations.v3"
             if carries_citations

@@ -508,6 +508,7 @@ function renderView(options: RenderOptions = {}) {
   let createdProposal: NoteProposalViewV1 | null = null;
   let requestFailureUsed = false;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const pdfRequests: string[] = [];
   let opinionReads = 0;
   let diffReads = 0;
 
@@ -636,17 +637,69 @@ function renderView(options: RenderOptions = {}) {
       }
       return jsonResponse({ ...proposal, status_version: 5 });
     }
+    if (
+      url === `/api/opinions/${OPINION_ID}/observations/${NOTE_LEAD_ID}/edit` &&
+      method === "POST"
+    ) {
+      const input = bodyOf(request.init) as {
+        text: string;
+        reason: string;
+        expected_version: number;
+      };
+      const priorNotes = currentOpinion.observations ?? [];
+      currentOpinion = makeOpinion({
+        ...currentOpinion,
+        version: currentOpinion.version + 1,
+        status: "draft",
+        author_id: "editor:ui",
+        reviewer_id: null,
+        content_sha256: "8".repeat(64),
+        observations: priorNotes.map((note) =>
+          note.id === NOTE_LEAD_ID
+            ? {
+                ...note,
+                text: input.text,
+                human_edit: {
+                  actor_kind: "human",
+                  actor_id: "editor:ui",
+                  reason: input.reason,
+                  edited_text_sha256: "8".repeat(64),
+                  edited_at: "2026-11-30T12:00:00Z",
+                  bridge_origin_opinion_version: 3,
+                  bridge_note_text_sha256:
+                    note.bridge_draft_ref?.text_sha256 ?? "d".repeat(64),
+                  bridge_source_text_sha256:
+                    note.bridge_draft_ref?.text_sha256 ?? "d".repeat(64),
+                  idempotency_key:
+                    headersOf(request.init)["Idempotency-Key"] ?? "key",
+                  request_sha256: "9".repeat(64),
+                },
+              }
+            : note,
+        ),
+      });
+      return jsonResponse({ draft: currentOpinion });
+    }
+    if (url.startsWith(`/api/opinions/${OPINION_ID}/preview.pdf?`)) {
+      pdfRequests.push(url);
+      return new Response("%PDF-1.7\npreview", {
+        status: 200,
+        headers: { "content-type": "application/pdf" },
+      });
+    }
     if (url === `/api/opinions/${OPINION_ID}/approve`) {
       if (options.approveFailure !== undefined) return options.approveFailure;
+      const reviewedVersion = currentOpinion.version;
       currentOpinion = makeOpinion({
+        ...currentOpinion,
         status: "approved",
-        version: 4,
+        version: reviewedVersion + 1,
         content_sha256: APPROVED_HASH,
       });
       return jsonResponse({
         approved: currentOpinion,
-        reviewed_version: 3,
-        approved_version: 4,
+        reviewed_version: reviewedVersion,
+        approved_version: reviewedVersion + 1,
       });
     }
     if (url === `/api/opinions/${OPINION_ID}/publish`) {
@@ -680,6 +733,7 @@ function renderView(options: RenderOptions = {}) {
     calls,
     opinionReadCount: () => opinionReads,
     diffReadCount: () => diffReads,
+    pdfRequests,
   };
 }
 
@@ -696,6 +750,110 @@ async function openProposalReview() {
 }
 
 describe("OpinionNotesView — navigation des onglets", () => {
+  it("édite une Note exactement, crée un DRAFT puis actualise rendu et PDF après approbation", async () => {
+    const user = userEvent.setup();
+    const { calls, pdfRequests } = renderView({
+      opinion: makeOpinion({ unresolved_points: [] }),
+    });
+    await screen.findByRole("heading", {
+      name: "Demander une proposition à Bridge",
+    });
+    await user.click(screen.getByText(/^Notes existantes/));
+    await screen.findByRole("heading", { name: "Notes par ancre" });
+    await user.click(
+      screen.getAllByRole("button", { name: "Éditer la Note" })[0]!,
+    );
+
+    const text = screen.getByRole("textbox", {
+      name: "Texte exact de la Note",
+    });
+    expect(text).toHaveValue(makeNote().text);
+    await user.clear(text);
+    await user.type(text, "Réécriture humaine précise.");
+    await user.type(
+      screen.getByRole("textbox", { name: "Motif obligatoire" }),
+      "Préciser la portée de l’observation.",
+    );
+    const confirm = screen.getByRole("button", { name: "Confirmer l’édition" });
+    expect(confirm).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /Je confirme la création d’une nouvelle version DRAFT/,
+      }),
+    );
+    await user.click(confirm);
+
+    expect(
+      await screen.findByText(/Nouvelle version DRAFT v4 enregistrée/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /doit être revu et approuvé de nouveau avant publication/,
+      ),
+    ).toBeInTheDocument();
+    const editRequest = calls.find((call) =>
+      call.url.endsWith(`/observations/${NOTE_LEAD_ID}/edit`),
+    );
+    expect(headersOf(editRequest?.init)["Idempotency-Key"]).toBeTruthy();
+    expect(bodyOf(editRequest?.init)).toEqual({
+      expected_version: 3,
+      text: "Réécriture humaine précise.",
+      reason: "Préciser la portée de l’observation.",
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Avis v4" }));
+    expect(
+      await screen.findAllByText("Réécriture humaine précise."),
+    ).not.toHaveLength(0);
+    await user.click(screen.getByRole("tab", { name: "PDF" }));
+    expect(
+      await screen.findByRole("heading", {
+        name: "Aperçu PDF réel de l’avis v4",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(pdfRequests.some((url) => url.includes("version=4"))).toBe(true),
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Avis v4" }));
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /J’ai consulté l’aperçu PDF réel de la version v4/,
+      }),
+    );
+    await user.type(
+      screen.getByRole("textbox", {
+        name: "Raison de la décision d’approbation (obligatoire, journalisée)",
+      }),
+      "Relecture de la note éditée.",
+    );
+    const approveButton = screen.getByRole("button", {
+      name: /Approuver l’avis v4/,
+    });
+    expect(approveButton).toBeEnabled();
+    await user.click(approveButton);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Publication : décision humaine distincte",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Avis v5" })).toBeInTheDocument(),
+    );
+    expect(
+      await screen.findAllByText("Réécriture humaine précise."),
+    ).not.toHaveLength(0);
+    await user.click(screen.getByRole("tab", { name: "PDF" }));
+    expect(
+      await screen.findByRole("heading", {
+        name: "Aperçu PDF réel de l’avis v5",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(pdfRequests.some((url) => url.includes("version=5"))).toBe(true),
+    );
+  });
+
   it("réconcilie une invocation Bridge ambiguë côté analyste sans renvoi implicite", async () => {
     const user = userEvent.setup();
     const { calls } = renderView({
@@ -1134,9 +1292,7 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(
       screen.getByRole("option", { name: /Vérifier la persistance/ }),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("option", { name: /lead-[a-f0-9]+/ }),
-    ).toBeNull();
+    expect(screen.queryByRole("option", { name: /lead-[a-f0-9]+/ })).toBeNull();
     expect(
       screen.getByRole("option", {
         name: /Section 1 · §2 — Un contexte de campagne/,

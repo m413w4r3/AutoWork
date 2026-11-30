@@ -1,3 +1,7 @@
+import { useState } from "react";
+import type { FormEvent } from "react";
+
+import { useEditAnalystNote } from "../../../api/analystOpinion";
 import type {
   InvestigationFinding,
   InvestigationObservation,
@@ -15,6 +19,7 @@ import {
   NOTE_STATE_LABELS,
   truncate,
 } from "./labels";
+import { describeApiError } from "./errors";
 import type { AnalystNoteV1 } from "./types";
 
 function domId(anchor: string): string {
@@ -44,6 +49,10 @@ export function NoteAnchorList({
   sections,
   findings,
   observations,
+  investigationId,
+  opinionId,
+  opinionVersion,
+  opinionStatus,
 }: {
   groups: NoteAnchorGroup[];
   selectedAnchor: string;
@@ -52,6 +61,10 @@ export function NoteAnchorList({
   sections: ArticleSectionViewV1[];
   findings: InvestigationFinding[];
   observations: InvestigationObservation[];
+  investigationId: string;
+  opinionId: string | null;
+  opinionVersion: number | null;
+  opinionStatus: "draft" | "approved" | "rejected" | null;
 }) {
   return (
     <section className="job-card" aria-labelledby="opinion-notes-list-heading">
@@ -90,6 +103,19 @@ export function NoteAnchorList({
                       >
                         Examiner la note
                       </button>
+                      {opinionId !== null &&
+                      opinionVersion !== null &&
+                      (opinionStatus === "draft" ||
+                        opinionStatus === "approved") &&
+                      note.bridge_authored === true &&
+                      note.bridge_draft_ref != null ? (
+                        <HumanNoteEditAction
+                          investigationId={investigationId}
+                          opinionId={opinionId}
+                          opinionVersion={opinionVersion}
+                          note={note}
+                        />
+                      ) : null}
                       <p>{note.text}</p>
                       <ul aria-label="Qualification et provenance de la note">
                         <li>
@@ -98,7 +124,10 @@ export function NoteAnchorList({
                         </li>
                         <li>
                           {bridgeAuthored
-                            ? "Rédigée par Bridge"
+                            ? note.human_edit === undefined ||
+                              note.human_edit === null
+                              ? "Rédigée par Bridge"
+                              : `Rédigée par Bridge · éditée par ${note.human_edit.actor_id}`
                             : "Sans provenance Bridge"}
                           {note.bridge_block_type
                             ? ` · bloc ${BLOCK_LABELS[note.bridge_block_type]}`
@@ -171,6 +200,20 @@ export function NoteAnchorList({
                             <code>{note.bridge_draft_ref.text_sha256}</code>
                           </p>
                         ) : null}
+                        {note.human_edit ? (
+                          <>
+                            <p>
+                              Édition humaine de la version Bridge v
+                              {note.human_edit.bridge_origin_opinion_version} ·
+                              acteur <code>{note.human_edit.actor_id}</code>
+                            </p>
+                            <p>Motif : {note.human_edit.reason}</p>
+                            <p>
+                              Texte édité SHA-256{" "}
+                              <code>{note.human_edit.edited_text_sha256}</code>
+                            </p>
+                          </>
+                        ) : null}
                       </details>
                     </li>
                   );
@@ -181,5 +224,121 @@ export function NoteAnchorList({
         </div>
       )}
     </section>
+  );
+}
+
+function HumanNoteEditAction({
+  investigationId,
+  opinionId,
+  opinionVersion,
+  note,
+}: {
+  investigationId: string;
+  opinionId: string;
+  opinionVersion: number;
+  note: AnalystNoteV1;
+}) {
+  const edit = useEditAnalystNote(investigationId);
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(note.text);
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+
+  function beginEdit() {
+    edit.reset();
+    setText(note.text);
+    setReason("");
+    setConfirmed(false);
+    setEditing(true);
+  }
+
+  function submitEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!confirmed) return;
+    edit.mutate(
+      {
+        opinionId,
+        observationId: note.id,
+        expected_version: opinionVersion,
+        text,
+        reason,
+      },
+      { onSuccess: () => setEditing(false) },
+    );
+  }
+
+  return (
+    <div className="human-note-edit">
+      {editing ? null : (
+        <button
+          type="button"
+          className="button button--secondary"
+          onClick={beginEdit}
+        >
+          Éditer la Note
+        </button>
+      )}
+      {editing ? (
+        <form className="human-note-edit__form" onSubmit={submitEdit}>
+          <label htmlFor={`human-note-text-${note.id}`}>
+            Texte exact de la Note
+          </label>
+          <textarea
+            id={`human-note-text-${note.id}`}
+            value={text}
+            maxLength={6000}
+            required
+            rows={8}
+            onChange={(event) => setText(event.currentTarget.value)}
+          />
+          <label htmlFor={`human-note-reason-${note.id}`}>
+            Motif obligatoire
+          </label>
+          <textarea
+            id={`human-note-reason-${note.id}`}
+            value={reason}
+            maxLength={4000}
+            required
+            rows={3}
+            onChange={(event) => setReason(event.currentTarget.value)}
+          />
+          <label>
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(event) => setConfirmed(event.currentTarget.checked)}
+            />
+            Je confirme la création d’une nouvelle version DRAFT de l’avis.
+          </label>
+          <p>
+            Le texte Bridge d’origine reste conservé. Cette version devra être
+            approuvée de nouveau avant toute publication.
+          </p>
+          <button type="submit" disabled={!confirmed || edit.isPending}>
+            {edit.isPending ? "Enregistrement…" : "Confirmer l’édition"}
+          </button>
+          <button
+            type="button"
+            className="button button--secondary"
+            disabled={edit.isPending}
+            onClick={() => setEditing(false)}
+          >
+            Annuler
+          </button>
+          {edit.isError ? (
+            <p className="error-message" role="alert">
+              Édition refusée : {describeApiError(edit.error).message} · code :{" "}
+              {describeApiError(edit.error).code}
+            </p>
+          ) : null}
+        </form>
+      ) : null}
+      {edit.data ? (
+        <p role="status">
+          Nouvelle version DRAFT v{edit.data.draft.version} enregistrée. Elle
+          doit être approuvée de nouveau avant publication.
+        </p>
+      ) : null}
+    </div>
   );
 }

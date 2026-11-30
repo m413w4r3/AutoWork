@@ -79,6 +79,7 @@ from cti_app.domain.production import (
     ProductionArtifact,
     ProductionArtifactStage,
     ProductionArtifactStatus,
+    ProseAuthority,
 )
 from cti_app.domain.production_synthesis import production_synthesis_to_json
 from cti_app.domain.protocol_model import (
@@ -343,6 +344,9 @@ class _MemoryUow:
     async def commit(self) -> None:
         return None
 
+    async def rollback(self) -> None:
+        return None
+
 
 class _WriteProbe:
     def __init__(self, state: OpinionHarnessState, counter: str) -> None:
@@ -474,6 +478,299 @@ def make_opinion_harness(*, tlp: TLPLevel = TLPLevel.CLEAR) -> OpinionHarness:
         service=service,
     )
     return harness
+
+
+def seed_bridge_note_opinion(
+    harness: OpinionHarness,
+    *,
+    text: str = "Bridge note source text.",
+    anchor: str = "lead:0001",
+    state: AnalystObservationState = AnalystObservationState.UNRESOLVED,
+    relation: AnalystObservationRelation = AnalystObservationRelation.UNRESOLVED,
+    finding_refs: tuple[UUID, ...] = (),
+    evidence_refs: tuple[UUID, ...] = (),
+) -> tuple[AnalystOpinionV1, AnalystObservationV1]:
+    """Seed one fully verifiable Bridge-origin note without external calls."""
+    harness.investigation = replace(
+        harness.investigation, prose_authority=ProseAuthority.BRIDGE_ONLY
+    )
+    harness.uow.analyst_investigations.item = harness.investigation
+    invocation_id = str(uuid4())
+    output_sha256 = "e" * 64
+    input_refs: list[dict[str, str]] = []
+    output: dict[str, object] = {
+        "schema": "advisor-response.v3",
+        "usable": True,
+        "output_sha256": output_sha256,
+        "blocks": [
+            {
+                "block_type": OpinionBlockType.KEY_FINDINGS.value,
+                "form": "analyst_note",
+                "anchor": anchor,
+                "usable": True,
+                "sentences": [{"text": text, "assertion_ids": ["A1"]}],
+            }
+        ],
+        "bridge_provenance": {
+            "bridge_invocation_id": invocation_id,
+            "bridge_invocation_id_kind": "conversation_turn",
+            "output_sha256": output_sha256,
+            "input_refs": input_refs,
+        },
+    }
+    call = {
+        "schema": "operator-advisor-call.v1",
+        "consultation_type": "draft_text",
+        "advisor_status": "succeeded",
+        "bridge_invocation_id": invocation_id,
+        "bridge_invocation_id_kind": "conversation_turn",
+        "output_sha256": output_sha256,
+        "input_refs": input_refs,
+        "output": output,
+    }
+    raw = json.dumps(call, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    blob_id = uuid4()
+    harness.store.blobs[blob_id] = raw
+    call_observation = EvidenceObservation(
+        investigation_id=harness.investigation.id,
+        kind=EvidenceKind.OTHER,
+        blob_id=blob_id,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        source="advisor.consult",
+        source_version="advisor-consult.v1",
+        observed_at=datetime.now(UTC),
+        object_type="advisor_call",
+        object_id="draft_text",
+    )
+    harness.observations.items = (*harness.observations.items, call_observation)
+    note = AnalystObservationV1(
+        id=uuid4(),
+        anchor=anchor,
+        text=text,
+        state=state,
+        relation=relation,
+        finding_refs=finding_refs,
+        evidence_refs=evidence_refs,
+        bridge_authored=True,
+        bridge_block_type=OpinionBlockType.KEY_FINDINGS,
+        bridge_draft_ref=BridgeDraftReferenceV1(
+            invocation_id,
+            hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            source_observation_id=call_observation.id,
+        ),
+    )
+    opinion = AnalystOpinionV1(
+        investigation_id=harness.investigation.id,
+        synthesis_artifact_id=harness.investigation.synthesis_artifact_id,
+        synthesis_sha256=harness.artifacts.items[1].input_hash,
+        base_publication_artifact_id=harness.base_artifact.id,
+        base_publication_sha256=harness.base_artifact.input_hash,
+        blocks=opinion_blocks_with_observations((), (note,)),
+        author_id="system:note-proposal-acceptance",
+    )
+    harness.uow.analyst_opinions.items[opinion.id] = [opinion]
+    return opinion, note
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_is_append_only_audited_and_idempotent() -> None:
+    harness = make_opinion_harness()
+    original, source_note = seed_bridge_note_opinion(harness)
+    edited_text = "  Exact human wording.\n"
+
+    edited = await harness.service.edit_analyst_observation(
+        original.id,
+        source_note.id,
+        expected_version=original.version,
+        text=edited_text,
+        reason="Clarify the scope from the source.",
+        actor="editor:human-1",
+        idempotency_key="human-note-edit-1",
+    )
+
+    assert edited.version == original.version + 1
+    assert edited.status is AnalystOpinionStatus.DRAFT
+    assert edited.author_id == "editor:human-1"
+    edited_note = edited.observations[0]
+    assert edited_note.text == edited_text
+    assert edited_note.bridge_draft_ref == source_note.bridge_draft_ref
+    assert edited_note.human_edit is not None
+    assert edited_note.human_edit.actor_id == "editor:human-1"
+    assert edited_note.human_edit.reason == "Clarify the scope from the source."
+    assert (
+        edited_note.human_edit.edited_text_sha256
+        == hashlib.sha256(edited_text.encode("utf-8")).hexdigest()
+    )
+    assert edited_note.human_edit.bridge_origin_opinion_version == original.version
+    assert edited_note.human_edit.bridge_note_text_sha256 == (
+        source_note.bridge_draft_ref.text_sha256
+    )
+    assert edited_note.human_edit.idempotency_key == "human-note-edit-1"
+    assert edited_note.bridge_review_ref is None
+    projected = next(
+        block
+        for block in edited.blocks
+        if block.block_type is OpinionBlockType.ANALYST_OBSERVATIONS
+    )
+    assert json.loads(projected.text)["schema"] == "analyst-observations.v5"
+    assert AnalystObservationV1.from_payload(edited_note.to_payload()) == edited_note
+    assert harness.uow.analyst_opinions.items[original.id] == [original, edited]
+    replay = await harness.service.edit_analyst_observation(
+        original.id,
+        source_note.id,
+        expected_version=original.version,
+        text=edited_text,
+        reason="Clarify the scope from the source.",
+        actor="editor:human-1",
+        idempotency_key="human-note-edit-1",
+    )
+    assert replay == edited
+    assert harness.uow.analyst_opinions.items[original.id] == [original, edited]
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_of_approved_opinion_creates_new_draft() -> None:
+    harness = make_opinion_harness()
+    draft, note = seed_bridge_note_opinion(harness)
+    approved = replace(
+        draft,
+        status=AnalystOpinionStatus.APPROVED,
+        reviewer_id="reviewer:human-1",
+        content_sha256="",
+    )
+    harness.uow.analyst_opinions.items[draft.id] = [approved]
+
+    edited = await harness.service.edit_analyst_observation(
+        approved.id,
+        note.id,
+        expected_version=approved.version,
+        text="Approved note edited by a human.",
+        reason="Correct the published scope before another review.",
+        actor="editor:human-1",
+        idempotency_key="human-note-edit-approved",
+    )
+
+    assert edited.version == approved.version + 1
+    assert edited.status is AnalystOpinionStatus.DRAFT
+    assert edited.author_id == "editor:human-1"
+    assert harness.uow.analyst_opinions.items[approved.id] == [approved, edited]
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_refuses_stale_versions_and_idempotency_reuse() -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(harness)
+
+    with pytest.raises(OpinionError) as stale:
+        await harness.service.edit_analyst_observation(
+            original.id,
+            note.id,
+            expected_version=original.version + 1,
+            text="A changed note.",
+            reason="Clarify the evidence.",
+            actor="editor:human-1",
+            idempotency_key="human-note-edit-stale",
+        )
+    assert stale.value.code is OpinionErrorCode.STALE_VERSION
+
+    edited = await harness.service.edit_analyst_observation(
+        original.id,
+        note.id,
+        expected_version=original.version,
+        text="First edit.",
+        reason="Clarify the evidence.",
+        actor="editor:human-1",
+        idempotency_key="human-note-edit-reused",
+    )
+    with pytest.raises(OpinionError) as conflict:
+        await harness.service.edit_analyst_observation(
+            original.id,
+            note.id,
+            expected_version=original.version,
+            text="Different edit.",
+            reason="Clarify the evidence.",
+            actor="editor:human-1",
+            idempotency_key="human-note-edit-reused",
+        )
+    assert edited.version == original.version + 1
+    assert conflict.value.code is OpinionErrorCode.IDEMPOTENCY_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_replays_after_concurrent_append_conflict() -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(harness)
+    repository = harness.uow.analyst_opinions
+    append_version = repository.append_version
+
+    async def append_then_report_race(
+        candidate: AnalystOpinionV1, *, expected_version: int
+    ) -> AnalystOpinionV1:
+        await append_version(candidate, expected_version=expected_version)
+        raise ValueError("Opinion version is append-only")
+
+    repository.append_version = append_then_report_race
+    edited = await harness.service.edit_analyst_observation(
+        original.id,
+        note.id,
+        expected_version=original.version,
+        text="The concurrent identical edit.",
+        reason="Clarify the evidence.",
+        actor="editor:human-1",
+        idempotency_key="human-note-edit-race",
+    )
+
+    assert edited.version == original.version + 1
+    assert edited.observations[0].text == "The concurrent identical edit."
+    assert harness.uow.analyst_opinions.items[original.id] == [original, edited]
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_keeps_citation_and_anchor_guards() -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(
+        harness,
+        anchor="lead:9999",
+        state=AnalystObservationState.OBSERVED,
+        relation=AnalystObservationRelation.CONFIRMS,
+        finding_refs=(harness.finding.id,),
+        evidence_refs=(harness.observation.id,),
+    )
+
+    with pytest.raises(OpinionError) as error:
+        await harness.service.edit_analyst_observation(
+            original.id,
+            note.id,
+            expected_version=original.version,
+            text="Edited text with an invalid anchor.",
+            reason="Correct the prose.",
+            actor="editor:human-1",
+            idempotency_key="human-note-edit-invalid-anchor",
+        )
+
+    assert error.value.code is OpinionErrorCode.INVALID_OBSERVATION_ANCHOR
+    assert harness.uow.analyst_opinions.items[original.id] == [original]
+
+    harness2 = make_opinion_harness()
+    original2, note2 = seed_bridge_note_opinion(
+        harness2,
+        state=AnalystObservationState.OBSERVED,
+        relation=AnalystObservationRelation.CONFIRMS,
+        finding_refs=(harness2.finding.id,),
+        evidence_refs=(uuid4(),),
+    )
+    with pytest.raises(OpinionError) as citation_error:
+        await harness2.service.edit_analyst_observation(
+            original2.id,
+            note2.id,
+            expected_version=original2.version,
+            text="Edited text with an invalid citation.",
+            reason="Correct the prose.",
+            actor="editor:human-1",
+            idempotency_key="human-note-edit-invalid-citation",
+        )
+    assert citation_error.value.code is OpinionErrorCode.CITATIONS_INVALID
+    assert harness2.uow.analyst_opinions.items[original2.id] == [original2]
 
 
 def _publication_document_with_body(
@@ -648,9 +945,7 @@ async def test_rebase_to_current_publication_marks_changed_or_missing_note_ancho
             state=AnalystObservationState.UNRESOLVED,
             relation=AnalystObservationRelation.UNRESOLVED,
         )
-        for index, anchor in enumerate(
-            (unchanged_anchor, changed_anchor, removed_anchor), start=1
-        )
+        for index, anchor in enumerate((unchanged_anchor, changed_anchor, removed_anchor), start=1)
     )
     source = replace(
         source,

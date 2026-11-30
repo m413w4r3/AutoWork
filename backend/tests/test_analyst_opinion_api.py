@@ -24,7 +24,7 @@ from cti_app.application.analyst_opinion_service import (
     OpinionErrorCode,
 )
 from cti_app.application.analyst_publication_service import AnalystPublicationService
-from cti_app.application.identity import Identity
+from cti_app.application.identity import Identity, IdentityScope
 from cti_app.application.production_artifact_store import ProductionReuseStorageUnavailableError
 from cti_app.application.publication_augmentation import PublicationAugmentationArtifactService
 from cti_app.application.typst_compilation import CompiledTypstDocument
@@ -34,7 +34,10 @@ from cti_app.domain.production import (
     ProductionArtifactStatus,
 )
 from cti_app.domain.production_synthesis import ProductionSynthesisV1
-from tests.test_analyst_opinion_service import make_opinion_harness
+from tests.test_analyst_opinion_service import (
+    make_opinion_harness,
+    seed_bridge_note_opinion,
+)
 
 
 def test_opinion_api_includes_actionable_bridge_provenance_error_message() -> None:
@@ -173,6 +176,117 @@ def test_opinion_api_reports_review_text_stale_when_sha_differs_from_target_text
 class _IdentityProvider:
     async def current(self) -> Identity:
         return Identity(actor_id="editor:api")
+
+
+class _VerifiedIdentityProvider:
+    mode = "authenticated"
+    verified = True
+
+    def __init__(self, identity: Identity) -> None:
+        self.identity = identity
+
+    async def current(self) -> Identity:
+        return self.identity
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_route_requires_verified_human_and_returns_new_draft() -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(harness)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_service = harness.service
+    app.state.identity_provider = _VerifiedIdentityProvider(Identity(actor_id="editor:api"))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/opinions/{original.id}/observations/{note.id}/edit",
+            json={
+                "text": "Edited exact text.\n",
+                "reason": "Clarify the scope from the source.",
+                "expected_version": original.version,
+            },
+            headers={"Idempotency-Key": "human-note-edit-api"},
+        )
+
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]
+    assert draft["version"] == original.version + 1
+    assert draft["status"] == "draft"
+    assert draft["observations"][0]["text"] == "Edited exact text.\n"
+    assert draft["observations"][0]["human_edit"]["actor_id"] == "editor:api"
+    assert draft["observations"][0]["bridge_draft_ref"]["text_sha256"] == (
+        note.bridge_draft_ref.text_sha256
+    )
+    assert harness.uow.analyst_opinions.items[original.id][0] == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity",
+    (
+        Identity(
+            actor_id="operator:client",
+            scopes=frozenset({IdentityScope.OPERATOR_CLIENT}),
+        ),
+        Identity(actor_id="agent:session"),
+    ),
+)
+async def test_human_note_edit_route_refuses_operator_or_agent_identity(
+    identity: Identity,
+) -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(harness)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_service = harness.service
+    app.state.identity_provider = _VerifiedIdentityProvider(identity)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/opinions/{original.id}/observations/{note.id}/edit",
+            json={
+                "text": "This must be refused.",
+                "reason": "Test actor boundary.",
+                "expected_version": original.version,
+            },
+            headers={"Idempotency-Key": "human-note-edit-denied"},
+        )
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "verified_human_operator_required"
+    assert harness.uow.analyst_opinions.items[original.id] == [original]
+
+
+@pytest.mark.asyncio
+async def test_human_note_edit_route_refuses_unverified_human_identity() -> None:
+    harness = make_opinion_harness()
+    original, note = seed_bridge_note_opinion(harness)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_service = harness.service
+    app.state.identity_provider = _IdentityProvider()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/opinions/{original.id}/observations/{note.id}/edit",
+            json={
+                "text": "This must be refused without verified authentication.",
+                "reason": "Test the authentication boundary.",
+                "expected_version": original.version,
+            },
+            headers={"Idempotency-Key": "human-note-edit-unverified"},
+        )
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "verified_human_operator_required"
+    assert harness.uow.analyst_opinions.items[original.id] == [original]
 
 
 class _PreviewRenderer:
@@ -591,13 +705,16 @@ async def test_current_publication_rebase_route_is_append_only_and_idempotent() 
         "human_review_required": True,
     }
     assert len(harness.uow.analyst_opinions.items[source.id]) == 2
-    assert len(
-        [
-            item
-            for item in harness.artifacts.items
-            if item.stage is ProductionArtifactStage.PUBLICATION
-        ]
-    ) == 2
+    assert (
+        len(
+            [
+                item
+                for item in harness.artifacts.items
+                if item.stage is ProductionArtifactStage.PUBLICATION
+            ]
+        )
+        == 2
+    )
 
 
 @pytest.mark.asyncio

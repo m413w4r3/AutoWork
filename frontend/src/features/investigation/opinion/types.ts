@@ -3,9 +3,8 @@
  *
  * The frozen workshop client (`../api`) does not declare the opinion
  * `observations` list, so this module transcribes the read payload of
- * `GET /api/investigations/{id}/opinion` (08A/08B). No view code mutates the
- * opinion: a note enters the canonical version only through a human-accepted
- * Bridge proposal.
+ * `GET /api/investigations/{id}/opinion` (08A/08B). Notes enter canonical
+ * versions through a human-accepted Bridge proposal or an audited human edit.
  */
 
 import type {
@@ -45,6 +44,19 @@ export interface NoteCitationProjectionV1 {
   mappings: NoteCitationAliasV1[];
 }
 
+export interface HumanNoteEditProvenanceV1 {
+  actor_kind: "human";
+  actor_id: string;
+  reason: string;
+  edited_text_sha256: string;
+  edited_at: string;
+  bridge_origin_opinion_version: number;
+  bridge_note_text_sha256: string;
+  bridge_source_text_sha256: string;
+  idempotency_key: string;
+  request_sha256: string;
+}
+
 /** One `AnalystObservationV1` projected beside a stable article anchor. */
 export interface AnalystNoteV1 {
   id: Uuid;
@@ -61,6 +73,7 @@ export interface AnalystNoteV1 {
   bridge_modified_by_operator?: boolean;
   citation_projection?: NoteCitationProjectionV1 | null;
   anchor_review_required?: boolean;
+  human_edit?: HumanNoteEditProvenanceV1 | null;
 }
 
 export interface OpinionProvenanceV1 {
