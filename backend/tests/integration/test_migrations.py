@@ -60,7 +60,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cti_app.infrastructure.database.models import (  # noqa: F401
@@ -107,8 +107,8 @@ def _head_revision() -> str:
 
     The rest of this module compares the full migrated schema against
     ``Base.metadata`` plus explicitly migration-owned additive constraints.
-    The current head adds editorial workspace snapshots after acquisition
-    provenance at ``0010_acquisition_provenance``.
+    The current head includes additive migrations after the frozen C2 and
+    acquisition history, including the context budget check correction.
     """
     from alembic.script import ScriptDirectory
 
@@ -124,7 +124,7 @@ def test_alembic_script_has_one_head() -> None:
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(_alembic_config("postgresql://unused/unused"))
-    assert script.get_heads() == ["0030_editorial_text_style_operation"]
+    assert script.get_heads() == ["0032_context_budget_commit_constraint"]
 
 
 pytestmark = pytest.mark.integration
@@ -1461,7 +1461,7 @@ def test_fresh_install_and_repeated_upgrade_are_conflict_free(
     command.upgrade(config, "head")
     command.current(config)
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0030_editorial_text_style_operation"
+    assert _head_revision() == "0032_context_budget_commit_constraint"
     assert asyncio.run(_alembic_version_column_length(temporary_postgres_url)) == 64
 
     collection_attempt_columns = asyncio.run(
@@ -1913,7 +1913,7 @@ def test_frozen_collection_attempt_baseline_precedes_acquisition_additions(
 
     command.upgrade(config, "head")
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0030_editorial_text_style_operation"
+    assert _head_revision() == "0032_context_budget_commit_constraint"
     final_schema = asyncio.run(_database_snapshot(temporary_postgres_url))["collection_attempts"]
     table = Base.metadata.tables["collection_attempts"]
     assert final_schema["columns"] == _expected_columns(table)
@@ -1961,6 +1961,156 @@ def test_tool_seconds_migration_updates_the_existing_reservation_check(
     # PostgreSQL may render the comparison as ``dimension::text = 'tool_seconds'::text``.
     assert "'tool_seconds'" in normalized
     assert "committed_amount <= coalesce" in normalized
+
+
+def test_context_commit_measurements_ignore_legacy_limits_and_guard_downgrade(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "0031_agent_session_termination_summary")
+    investigation_id = uuid4()
+
+    async def _drop_parent_fks() -> None:
+        engine = create_async_engine(temporary_postgres_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "ALTER TABLE investigation_budget_limits "
+                        "DROP CONSTRAINT fk_budget_limits_record"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "ALTER TABLE investigation_budget_reservation_amounts "
+                        "DROP CONSTRAINT fk_budget_reservation_amounts_reservation"
+                    )
+                )
+        finally:
+            await engine.dispose()
+
+    async def _insert_limit() -> None:
+        engine = create_async_engine(temporary_postgres_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO investigation_budget_limits "
+                        "(investigation_id, dimension, amount) "
+                        "VALUES (:investigation_id, 'context_tokens', 2000000)"
+                    ),
+                    {"investigation_id": investigation_id},
+                )
+        finally:
+            await engine.dispose()
+
+    async def _insert_amount(
+        operation_key: str,
+        dimension: str,
+        reserved_amount: int | None,
+        committed_amount: int,
+    ) -> None:
+        engine = create_async_engine(temporary_postgres_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO investigation_budget_reservation_amounts "
+                        "(investigation_id, operation_key, dimension, "
+                        "reserved_amount, committed_amount) "
+                        "VALUES (:investigation_id, :operation_key, :dimension, "
+                        ":reserved_amount, :committed_amount)"
+                    ),
+                    {
+                        "investigation_id": investigation_id,
+                        "operation_key": operation_key,
+                        "dimension": dimension,
+                        "reserved_amount": reserved_amount,
+                        "committed_amount": committed_amount,
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    async def _context_total_and_limit() -> tuple[int, int]:
+        engine = create_async_engine(temporary_postgres_url)
+        try:
+            async with engine.connect() as connection:
+                result = await connection.execute(
+                    text(
+                        "SELECT (SELECT sum(committed_amount) "
+                        "FROM investigation_budget_reservation_amounts "
+                        "WHERE investigation_id = :investigation_id "
+                        "AND dimension = 'context_tokens'), "
+                        "(SELECT amount FROM investigation_budget_limits "
+                        "WHERE investigation_id = :investigation_id "
+                        "AND dimension = 'context_tokens')"
+                    ),
+                    {"investigation_id": investigation_id},
+                )
+                total, limit = result.one()
+                return int(total), int(limit)
+        finally:
+            await engine.dispose()
+
+    async def _delete_context_overruns() -> None:
+        engine = create_async_engine(temporary_postgres_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "DELETE FROM investigation_budget_reservation_amounts "
+                        "WHERE dimension IN ('context_tokens', 'context_bytes') "
+                        "AND committed_amount > coalesce(reserved_amount, 0)"
+                    )
+                )
+        finally:
+            await engine.dispose()
+
+    # Remove only parent FKs in this disposable database to isolate the amount CHECK.
+    asyncio.run(_drop_parent_fks())
+    asyncio.run(_insert_limit())
+    # A historical finite reservation can hold the prior measurement.
+    asyncio.run(_insert_amount("prior-context", "context_tokens", 2_000_000, 1_836_920))
+    # The unreserved context measurements reproduce the old PostgreSQL CHECK failure.
+    with pytest.raises(IntegrityError):
+        asyncio.run(_insert_amount("new-context-tokens", "context_tokens", None, 976_498))
+    with pytest.raises(IntegrityError):
+        asyncio.run(_insert_amount("new-context-bytes", "context_bytes", None, 976_498))
+
+    command.upgrade(config, "head")
+    asyncio.run(_insert_amount("new-context-tokens", "context_tokens", None, 976_498))
+    asyncio.run(_insert_amount("new-context-bytes", "context_bytes", None, 976_498))
+    asyncio.run(_insert_amount("tool-seconds", "tool_seconds", None, 60))
+    for dimension in ("vt_units", "shodan_credits", "downloads", "bridge_turns"):
+        with pytest.raises(IntegrityError):
+            asyncio.run(_insert_amount(f"bounded-{dimension}", dimension, None, 1))
+
+    total, limit = asyncio.run(_context_total_and_limit())
+    assert total == 2_813_418
+    assert total > limit == 2_000_000
+
+    with pytest.raises(RuntimeError, match="cannot downgrade while context budget overruns exist"):
+        command.downgrade(config, "0031_agent_session_termination_summary")
+
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
+    check = asyncio.run(
+        _check_constraints(temporary_postgres_url, "investigation_budget_reservation_amounts")
+    )["ck_budget_reservation_amounts_values"].lower()
+    assert "context_tokens" in check and "context_bytes" in check
+
+    asyncio.run(_delete_context_overruns())
+    command.downgrade(config, "0031_agent_session_termination_summary")
+    assert (
+        asyncio.run(_alembic_version(temporary_postgres_url))
+        == "0031_agent_session_termination_summary"
+    )
+    restored_check = asyncio.run(
+        _check_constraints(temporary_postgres_url, "investigation_budget_reservation_amounts")
+    )["ck_budget_reservation_amounts_values"].lower()
+    assert "tool_seconds" in restored_check
+    assert "context_tokens" not in restored_check
+    assert "context_bytes" not in restored_check
 
 
 def _assert_c2_absent(database_url: str) -> None:
