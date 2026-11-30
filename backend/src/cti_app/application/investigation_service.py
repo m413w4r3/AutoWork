@@ -3879,20 +3879,20 @@ class InvestigationService:
             details["negative_evidence_created"] = False
         if _reconciliation_outcome_may_have_executed(outcome):
             details["budget_settlement"] = "committed_conservatively"
-        # An operator abandon keeps the invocation's persisted provider response
-        # linked for audit; only attached (executed) references are ever new.
+        # Abandon keeps any persisted provider response linked for audit;
+        # only an executed result can attach new references.
         retained_refs = (
             invocation.response_refs
-            if actor_provenance is not None and outcome is InvocationReconciliationOutcome.ABANDON
+            if outcome is InvocationReconciliationOutcome.ABANDON
             else refs
         )
+        if outcome is InvocationReconciliationOutcome.ABANDON:
+            details["persisted_response_refs"] = [str(item) for item in retained_refs]
         if actor_provenance is not None:
             details["actor_provenance"] = {
                 "client": actor_provenance,
                 "actor_id": actor.strip(),
             }
-            if outcome is InvocationReconciliationOutcome.ABANDON:
-                details["persisted_response_refs"] = [str(item) for item in retained_refs]
             details["budget_settlement"] = "committed_conservatively"
         request_identity = {
             **details,

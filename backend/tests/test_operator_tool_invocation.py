@@ -2790,6 +2790,15 @@ async def test_legacy_advisor_summary_is_not_framework_pre_submission_proof() ->
             idempotency_key=f"{idempotency_key}-fresh",
         )
     assert error.value.code == "ambiguous_tool_invocation_requires_reconciliation"
+    assert error.value.details["human_reconciliation"] == {
+        "method": "POST",
+        "path": (
+            f"/api/investigations/{fixture.investigation_id}/invocations/"
+            f"{replay.invocation.id}/reconcile"
+        ),
+        "expected_version": replay.invocation.version,
+        "requires_verified_human_operator": True,
+    }
 
 
 @pytest.mark.asyncio

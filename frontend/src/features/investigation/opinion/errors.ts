@@ -13,6 +13,16 @@ const MESSAGES: Record<string, string> = {
     "Bridge ou l’API est indisponible ; aucune écriture n’a été effectuée.",
   bridge_checkpoint_pending:
     "Un point de contrôle Bridge est en attente ; réessayez après sa résolution.",
+  ambiguous_tool_invocation_requires_reconciliation:
+    "Une demande Bridge précédente reste incertaine. Pour éviter un nouvel envoi en doublon, réconciliez d’abord cette invocation.",
+  stale_invocation_version:
+    "L’invocation a changé depuis son affichage. Rechargez l’enquête avant de décider.",
+  invocation_reconciliation_conflict:
+    "Une décision différente existe déjà pour cette invocation. Rechargez l’enquête.",
+  invocation_reconciliation_not_required:
+    "Cette invocation n’exige plus de réconciliation. Rechargez l’enquête.",
+  invocation_audit_unavailable:
+    "La décision humaine n’a pas pu être enregistrée car l’audit est indisponible.",
   bridge_response_pending:
     "Bridge n’a pas encore renvoyé de réponse exploitable ; la proposition reste en attente.",
   bridge_response_unusable:
@@ -104,6 +114,45 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+export interface AmbiguousInvocationRecovery {
+  invocationId: string;
+  expectedVersion: number;
+}
+
+export function ambiguousInvocationRecovery(
+  error: unknown,
+): AmbiguousInvocationRecovery | null {
+  if (
+    !(
+      error instanceof WorkshopApiError ||
+      error instanceof InvestigationApiError
+    ) ||
+    error.code !== "ambiguous_tool_invocation_requires_reconciliation"
+  ) {
+    return null;
+  }
+  const outer = recordOf(error.details);
+  const details = recordOf(outer?.["details"]) ?? outer;
+  if (details?.["invocation_status"] !== "needs_review") return null;
+  const humanAction = recordOf(details["human_reconciliation"]);
+  const fallbackAction = recordOf(details["next_action"]);
+  const invocationId = details["existing_invocation_id"];
+  const expectedVersion =
+    humanAction?.["expected_version"] ?? fallbackAction?.["expected_version"];
+  if (
+    typeof invocationId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      invocationId,
+    ) ||
+    typeof expectedVersion !== "number" ||
+    !Number.isInteger(expectedVersion) ||
+    expectedVersion < 1
+  ) {
+    return null;
+  }
+  return { invocationId, expectedVersion };
 }
 
 function failedCitationAliases(error: unknown): string[] {

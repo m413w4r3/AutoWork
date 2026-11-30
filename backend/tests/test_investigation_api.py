@@ -2197,6 +2197,59 @@ def test_invocation_reconciliation_route_uses_verified_actor_cas_and_idempotency
     ]
 
 
+def test_advisor_invocation_can_be_reconciled_by_verified_human() -> None:
+    client, store = _client()
+    invocation_id = uuid4()
+    store.invocations.append(
+        ToolInvocation(
+            investigation_id=INVESTIGATION_ID,
+            operation_key="advisor-note-ambiguous",
+            tool_name="advisor.consult",
+            schema_version="1",
+            normalized_parameters={"query": "synthetic note request"},
+            purpose="Draft a synthetic note.",
+            status=ToolInvocationStatus.NEEDS_REVIEW,
+            id=invocation_id,
+            version=3,
+        )
+    )
+
+    response = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/invocations/{invocation_id}/reconcile",
+        json={
+            "expected_version": 3,
+            "outcome": "abandon",
+            "reason": "L'analyste clot cette invocation dont la reponse reste incertaine.",
+            "response_refs": [],
+        },
+        headers={"Idempotency-Key": "human-advisor-reconcile-3"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "invocation_id": str(invocation_id),
+        "status": "failed",
+        "version": 4,
+        "outcome": "abandon",
+        "response_refs": [],
+    }
+    assert store.reconciliations == [
+        {
+            "investigation_id": INVESTIGATION_ID,
+            "invocation_id": invocation_id,
+            "outcome": "abandon",
+            "actor": "analyst:test",
+            "reason": "L'analyste clot cette invocation dont la reponse reste incertaine.",
+            "response_refs": (),
+            "expected_version": 3,
+            "idempotency_key": "invocation:"
+            + str(invocation_id)
+            + ":idem:"
+            + hashlib.sha256(b"human-advisor-reconcile-3").hexdigest()[:32],
+        }
+    ]
+
+
 def test_invocation_reconciliation_rejects_operator_client_identity() -> None:
     class OperatorIdentityProvider:
         async def current(self):

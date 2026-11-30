@@ -642,6 +642,15 @@ def _ambiguous_invocation_details(
         "external_transport_occurred": None,
         "persisted_response_available": persisted_response_available,
         "persisted_response_refs": [str(item) for item in invocation.response_refs],
+        "human_reconciliation": {
+            "method": "POST",
+            "path": (
+                f"/api/investigations/{invocation.investigation_id}/invocations/"
+                f"{invocation.id}/reconcile"
+            ),
+            "expected_version": invocation.version,
+            "requires_verified_human_operator": True,
+        },
         "next_action": {
             "code": "reconcile_before_retry",
             "method": "POST",

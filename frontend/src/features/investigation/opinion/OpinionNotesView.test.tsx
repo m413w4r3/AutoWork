@@ -34,6 +34,7 @@ import type {
 const INVESTIGATION_ID = "11111111-1111-4111-8111-111111111111";
 const OPINION_ID = "22222222-2222-4222-8222-222222222222";
 const PROPOSAL_ID = "33333333-3333-4333-8333-333333333333";
+const AMBIGUOUS_INVOCATION_ID = "12121212-1212-4212-8212-121212121212";
 const CORRECTION_PROPOSAL_ID = "abababab-abab-4bab-8bab-abababababab";
 const NOTE_LEAD_ID = "44444444-4444-4444-8444-444444444444";
 const NOTE_SECTION_ID = "55555555-5555-4555-8555-555555555555";
@@ -505,6 +506,7 @@ function renderView(options: RenderOptions = {}) {
   const proposals = options.proposals ?? [proposal];
   const diff = options.diff ?? makeDiff(proposal);
   let createdProposal: NoteProposalViewV1 | null = null;
+  let requestFailureUsed = false;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   let opinionReads = 0;
   let diffReads = 0;
@@ -538,7 +540,10 @@ function renderView(options: RenderOptions = {}) {
     }
     if (url === `/api/investigations/${INVESTIGATION_ID}/note-proposals`) {
       if (method === "POST") {
-        if (options.requestFailure !== undefined) return options.requestFailure;
+        if (options.requestFailure !== undefined && !requestFailureUsed) {
+          requestFailureUsed = true;
+          return options.requestFailure;
+        }
         const requestBody = bodyOf(request.init) as { question?: string };
         if (
           requestBody.question?.includes("Consigne de correction de l’analyste")
@@ -569,6 +574,19 @@ function renderView(options: RenderOptions = {}) {
         });
       }
       return jsonResponse(proposals);
+    }
+    if (
+      url ===
+        `/api/investigations/${INVESTIGATION_ID}/invocations/${AMBIGUOUS_INVOCATION_ID}/reconcile` &&
+      method === "POST"
+    ) {
+      return jsonResponse({
+        invocation_id: AMBIGUOUS_INVOCATION_ID,
+        status: "failed",
+        version: 8,
+        outcome: "abandon",
+        response_refs: [],
+      });
     }
     if (
       url ===
@@ -678,6 +696,85 @@ async function openProposalReview() {
 }
 
 describe("OpinionNotesView — navigation des onglets", () => {
+  it("réconcilie une invocation Bridge ambiguë côté analyste sans renvoi implicite", async () => {
+    const user = userEvent.setup();
+    const { calls } = renderView({
+      requestFailure: errorResponse(
+        409,
+        "ambiguous_tool_invocation_requires_reconciliation",
+        "ambiguous_tool_invocation_requires_reconciliation",
+        {
+          existing_invocation_id: AMBIGUOUS_INVOCATION_ID,
+          invocation_status: "needs_review",
+          human_reconciliation: {
+            method: "POST",
+            path: `/api/investigations/${INVESTIGATION_ID}/invocations/${AMBIGUOUS_INVOCATION_ID}/reconcile`,
+            expected_version: 7,
+            requires_verified_human_operator: true,
+          },
+        },
+      ),
+    });
+
+    const submit = await screen.findByRole("button", {
+      name: "Demander à Bridge",
+    });
+    await user.click(submit);
+    expect(
+      await screen.findByText(
+        /La réponse de la demande précédente est incertaine/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/ambiguous_tool_invocation_requires_reconciliation/),
+    ).toBeNull();
+    expect(submit).toBeDisabled();
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Motif de la décision humaine" }),
+      "L’analyste clôt cette demande sans réponse récupérable.",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Marquer comme échouée" }),
+    );
+
+    await screen.findByText(/L’invocation est clôturée comme échouée/);
+    const reconcileRequest = calls.find(
+      (call) =>
+        call.url ===
+          `/api/investigations/${INVESTIGATION_ID}/invocations/${AMBIGUOUS_INVOCATION_ID}/reconcile` &&
+        call.init?.method === "POST",
+    );
+    expect(bodyOf(reconcileRequest?.init)).toEqual({
+      expected_version: 7,
+      outcome: "abandon",
+      reason: "L’analyste clôt cette demande sans réponse récupérable.",
+      response_refs: [],
+    });
+    expect(headersOf(reconcileRequest?.init)["Idempotency-Key"]).toBeTruthy();
+    expect(
+      calls.filter(
+        (call) =>
+          call.url ===
+            `/api/investigations/${INVESTIGATION_ID}/note-proposals` &&
+          call.init?.method === "POST",
+      ),
+    ).toHaveLength(1);
+
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await waitFor(() => {
+      expect(
+        calls.filter(
+          (call) =>
+            call.url ===
+              `/api/investigations/${INVESTIGATION_ID}/note-proposals` &&
+            call.init?.method === "POST",
+        ),
+      ).toHaveLength(2);
+    });
+  });
+
   it("identifie chaque proposition et traduit les échecs avant envoi", async () => {
     const failed = makeProposal({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
