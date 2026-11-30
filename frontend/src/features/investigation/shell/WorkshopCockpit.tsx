@@ -1,5 +1,5 @@
 /**
- * Shell du cockpit M24 — cinq vues, desktop uniquement.
+ * Shell du cockpit M24 — six vues, desktop uniquement.
  *
  * La vue active est portée par le paramètre d’URL `vue` et écrite avec le
  * `history.pushState` déjà utilisé par l’application ; aucun routeur n’est
@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
+import { DetectionReviewPanel } from "../InvestigationPanels";
 import { OpinionNotesView } from "../opinion";
 import { OverviewView } from "../overview/OverviewView";
 import { PlanTasksView } from "../plan";
@@ -25,6 +26,7 @@ const WORKSHOP_VIEWS = [
   { id: "overview", label: "Vue d’ensemble" },
   { id: "plan", label: "Plan et tâches" },
   { id: "samples", label: "Échantillons et résultats" },
+  { id: "detections", label: "Détections" },
   { id: "workspace", label: "Workspace et notes" },
   { id: "opinion", label: "Note de l’analyste" },
 ] as const;
@@ -145,6 +147,9 @@ export function WorkshopCockpit({
         ) : null}
         {activeView === "samples" ? (
           <SamplesResultsView investigationId={investigationId} />
+        ) : null}
+        {activeView === "detections" ? (
+          <DetectionReviewPanel investigationId={investigationId} />
         ) : null}
         {activeView === "workspace" ? (
           <WorkspaceNotesView investigationId={investigationId} />
