@@ -383,14 +383,20 @@ lease at `min(lease_seconds/3, 60 s)` by sending the shim's exact signed
 (`{"command":"heartbeat","expected_status_version":…,"lease_fence":…}`) through the
 existing broker relay with the session secret. The backend therefore applies the same D7
 session/fence/lease checks as a model heartbeat; the route grants no authority and writes
-nothing but the normal `lease_renewed` event. The loop stops on process exit, close,
-interrupt, supervisor stop, any refusal (expired lease/stale fence/status version, HTTP
-error) and any transport failure; it never retries or resurrects a lease. A model
-`task.heartbeat` remains valid and is a separate renewal (distinct idempotency key), never
-deduplicated by the supervisor. `awaiting_input` would stay renewable while the CLI
-process lives, but a model `request_input` advances `status_version` without releasing the
-lease and the supervisor cannot observe that command's result: its next renewal is refused
-and the loop stops, leaving the normal sweep as the safety net.
+nothing but the normal `lease_renewed` event. A typed refusal (expired lease/stale
+fence/status version, HTTP 4xx, inactive session, other relay rejections) stops the loop.
+A transport failure or unknown outcome (relay timeout, connection loss, unreadable
+answer, relay `backend_unreachable`/`backend_outcome_unknown`/`timeout` envelope, a
+non-relay 5xx) is retried every 5 s until the lease is presumed expired, `lease_seconds`
+after the last proven renewal; the retry is a fresh conditional heartbeat, so it can
+never resurrect a lease PostgreSQL already considers expired -- the backend refuses it
+and the loop stops. The loop also stops on process exit, close, interrupt and supervisor
+stop. It never retries a typed refusal. A model `task.heartbeat` remains valid and is a
+separate renewal (distinct idempotency key), never deduplicated by the supervisor.
+`awaiting_input` would stay renewable while the CLI process lives, but a model
+`request_input` advances `status_version` without releasing the lease and the supervisor
+cannot observe that command's result: its next renewal is refused and the loop stops,
+leaving the normal sweep as the safety net.
 
 ## 7. The tool shim (MCP stdio)
 
