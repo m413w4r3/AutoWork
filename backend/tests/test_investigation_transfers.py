@@ -69,11 +69,19 @@ from cti_app.application.investigation_persistence import (
 from cti_app.application.investigation_persistence import (
     HandoffRecord as PersistedHandoffRecord,
 )
-from cti_app.application.investigation_tasks import TaskSessionRelease
+from cti_app.application.investigation_task_events import TaskEventType
+from cti_app.application.investigation_tasks import (
+    InvestigationTaskService,
+    StaleTaskVersionError,
+    TaskSessionRelease,
+)
 from cti_app.application.investigation_transfers import (
     InvestigationTransferService,
     NoteReferenceError,
     TransferConflictError,
+    TransferHandoffFailureError,
+    TransferHandoffTooLargeError,
+    TransferIdempotencyConflictError,
     TransferInstructionInFlightError,
     TransferStaleVersionError,
     TransferTaskRequest,
@@ -454,6 +462,18 @@ class _FakeOperator:
             values["checkpoint_ref"] = "checkpoint-1"
             values["checkpoint_sha256"] = "c" * 64
         return SessionReconciliationV1(**values)
+
+
+class _FailingHandoffService:
+    """A handoff service whose append always refuses (F22 compensation oracles)."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.calls = 0
+
+    async def create(self, *args: Any, **kwargs: Any) -> HandoffRecord:
+        self.calls += 1
+        raise self.error
 
 
 class _FakeSecretDelivery:
@@ -1655,6 +1675,350 @@ async def test_transfer_request_shape_is_strict() -> None:
         )
     with pytest.raises(ValidationError):
         TransferTaskRequest(to_actor_kind="operator", expected_status_version=1, open_session=True)
+
+
+# ------------------------------------- F22 assignment/handoff atomicity
+
+
+def _install_failing_handoff(
+    monkeypatch: pytest.MonkeyPatch, harness: _Harness, error: Exception
+) -> _FailingHandoffService:
+    failing = _FailingHandoffService(error)
+    monkeypatch.setattr(harness.transfers, "_handoff_service", lambda: failing, raising=False)
+    return failing
+
+
+async def test_failed_handoff_returns_a_ready_task_to_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handoff refusal after the assignment must not leave a silent dead end.
+
+    Live shape of M25-F22 (UI-18): "Attribuer à Codex/Claude" on a ready task
+    committed the assignment, then the handoff step failed (for example
+    ``transfer_handoff_too_large``); the task stayed ``assigned`` with
+    ``handoff_ref=None`` and the session launcher had nothing to open.
+    """
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="f" * 64)
+    failing = _install_failing_handoff(
+        monkeypatch,
+        harness,
+        TransferHandoffTooLargeError(
+            "the investigation holds more observations than one handoff may reference",
+            details={"label": "observations", "count": "513", "limit": "512"},
+        ),
+    )
+    request = harness.transfer_request(expected_status_version=1)
+
+    with pytest.raises(TransferHandoffFailureError) as refusal:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-ready",
+            request=request,
+        )
+
+    error = refusal.value
+    assert error.code == "transfer_handoff_failed"
+    assert error.status_code == 409
+    assert error.details["cause_code"] == "transfer_handoff_too_large"
+    assert error.details["compensation"] == "applied"
+    assert error.details["restored_status"] == "ready"
+    # The actionable size details survive the wrapper.
+    assert error.details["count"] == "513"
+    assert error.details["limit"] == "512"
+
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.READY
+    assert row.assigned_actor_kind is None
+    assert row.assigned_actor_id is None
+    assert row.handoff_ref is None
+    assert row.status_version == 3  # ready -> assigned -> ready
+
+    events = await harness.tasks.list_events(task.id)
+    assert [event.event_type for event in events] == [
+        TaskEventType.ASSIGNED,
+        TaskEventType.STATUS_CHANGED,
+    ]
+    assert events[0].from_status is TaskStatus.READY
+    assert events[0].to_status is TaskStatus.ASSIGNED
+    assert events[1].from_status is TaskStatus.ASSIGNED
+    assert events[1].to_status is TaskStatus.READY
+    compensation = events[1].payload["compensation"]
+    assert compensation["cause_code"] == "transfer_handoff_too_large"
+    assert compensation["previous_status"] == "ready"
+    assert compensation["to_actor_id"] == CLAUDE_ID
+    assert compensation["next_action"] == request.instruction
+    assert await harness.handoffs.list_for_investigation(INVESTIGATION_ID, task_id=task.id) == ()
+    assert failing.calls == 1
+
+
+async def test_failed_handoff_replay_never_duplicates_the_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="d" * 64)
+    failing = _install_failing_handoff(
+        monkeypatch,
+        harness,
+        TransferHandoffTooLargeError(
+            "the workspace holds more files than one handoff may reference",
+            details={"label": "files", "count": "257", "limit": "256"},
+        ),
+    )
+    request = harness.transfer_request(expected_status_version=1)
+
+    with pytest.raises(TransferHandoffFailureError) as first:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-replay",
+            request=request,
+        )
+    before = harness.task_row(task.id)
+    events_before = await harness.tasks.list_events(task.id)
+    scans_before = harness.workspace.scans
+
+    with pytest.raises(TransferHandoffFailureError) as second:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-replay",
+            request=request,
+        )
+
+    assert second.value.code == first.value.code
+    assert second.value.details["cause_code"] == first.value.details["cause_code"]
+    assert second.value.details["compensation"] == "applied"
+    # No second assignment, rollback, handoff or workspace sync.
+    assert failing.calls == 1
+    assert harness.workspace.scans == scans_before
+    assert harness.task_row(task.id) == before
+    assert await harness.tasks.list_events(task.id) == events_before
+    assert await harness.handoffs.list_for_investigation(INVESTIGATION_ID, task_id=task.id) == ()
+
+    # The same key with another destination is a conflict, never a silent replay.
+    with pytest.raises(TransferIdempotencyConflictError):
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-replay",
+            request=harness.transfer_request(
+                adapter_kind=OperatorAdapterKind.CODEX_CLI,
+                expected_status_version=1,
+            ),
+        )
+
+
+async def test_failed_handoff_restores_the_previous_assignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _scenario_harness()
+    task = await harness.seed_task(
+        status=TaskStatus.ASSIGNED,
+        status_version=2,
+        assigned_actor_kind=TaskActorKind.OPERATOR,
+        assigned_actor_id=CODEX_ID,
+    )
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="e" * 64)
+    _install_failing_handoff(
+        monkeypatch,
+        harness,
+        TransferHandoffTooLargeError("the handoff is too large"),
+    )
+
+    with pytest.raises(TransferHandoffFailureError) as refusal:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-assigned",
+            request=harness.transfer_request(
+                expected_status_version=2,
+                adapter_kind=OperatorAdapterKind.CLAUDE_CODE,
+            ),
+        )
+
+    error = refusal.value
+    assert error.details["compensation"] == "applied"
+    assert error.details["previous_status"] == "assigned"
+    assert error.details["restored_status"] == "assigned"
+    assert error.details["restored_actor_id"] == CODEX_ID
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.ASSIGNED
+    assert row.assigned_actor_kind is TaskActorKind.OPERATOR
+    assert row.assigned_actor_id == CODEX_ID
+    assert row.handoff_ref is None
+    assert row.status_version == 6  # release, assign, rollback, restore
+    events = await harness.tasks.list_events(task.id)
+    assert [event.event_type for event in events] == [
+        TaskEventType.STATUS_CHANGED,  # assigned codex -> ready
+        TaskEventType.ASSIGNED,  # ready -> assigned claude
+        TaskEventType.STATUS_CHANGED,  # assigned claude -> ready (compensation)
+        TaskEventType.ASSIGNED,  # ready -> assigned codex (restored)
+    ]
+    assert events[1].payload["assigned_actor_id"] == CLAUDE_ID
+    assert events[3].payload["assigned_actor_id"] == CODEX_ID
+
+
+async def test_failure_after_the_assignment_commit_is_also_compensated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any failure between the assignment commit and the handoff is reverted.
+
+    The post-commit host teardown flush runs after the assignment UoW; a
+    transient host error there used to leave the same bare ``assigned`` row.
+    """
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="4" * 64)
+
+    async def failing_flush(releases: Sequence[TaskSessionRelease]) -> None:
+        raise RuntimeError("the host teardown could not be confirmed")
+
+    monkeypatch.setattr(harness.transfers, "_flush_host_releases", failing_flush, raising=False)
+
+    with pytest.raises(TransferHandoffFailureError) as refusal:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-flush",
+            request=harness.transfer_request(expected_status_version=1),
+        )
+
+    error = refusal.value
+    assert error.details["cause_code"] == "internal_error"
+    assert error.details["compensation"] == "applied"
+    assert error.details["restored_status"] == "ready"
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.READY
+    assert row.assigned_actor_id is None
+    assert row.handoff_ref is None
+    assert row.status_version == 3
+
+
+async def test_failed_handoff_compensation_cas_loss_is_reported_readably(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="1" * 64)
+    _install_failing_handoff(
+        monkeypatch,
+        harness,
+        TransferHandoffTooLargeError("the handoff is too large"),
+    )
+
+    async def never_released(self: InvestigationTaskService, **kwargs: Any) -> Any:
+        raise StaleTaskVersionError("the task changed before the command was applied")
+
+    monkeypatch.setattr(InvestigationTaskService, "release", never_released)
+
+    with pytest.raises(TransferHandoffFailureError) as refusal:
+        await harness.transfers.transfer(
+            INVESTIGATION_ID,
+            task_id=task.id,
+            actor=HUMAN,
+            idempotency_key="transfer-f22-cas-lost",
+            request=harness.transfer_request(expected_status_version=1),
+        )
+
+    error = refusal.value
+    assert error.details["compensation"] == "failed"
+    assert error.details["restored_status"] == "assigned"
+    assert "Libérer la tâche" in str(error)
+    assert "StaleTaskVersionError" in str(error.details["reason"])
+    # The bare assignment is visible and the error says how to act on it.
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.ASSIGNED
+    assert row.assigned_actor_id == CLAUDE_ID
+    assert row.handoff_ref is None
+
+
+async def test_transfer_route_returns_the_typed_compensated_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from cti_app.api.investigation_transfers import router as transfers_router
+    from cti_app.application.identity import LocalIdentityProvider
+    from cti_app.application.investigation_handoffs import (
+        HandoffError,
+        InvestigationHandoffService,
+    )
+    from cti_app.config import Settings
+
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="3" * 64)
+    await harness.approve_envelope()
+    app = FastAPI()
+    app.include_router(transfers_router)
+    app.state.uow_factory = lambda: harness.uow
+    app.state.identity_provider = LocalIdentityProvider("analyst:test")
+    app.state.settings = Settings(_env_file=None, m24_agent_session_key=SESSION_KEY)
+    app.state.workspace_agent_port = harness.workspace
+    app.state.agentic_operator_port = harness.operator
+    app.state.agent_session_secret_delivery = harness.delivery
+    app.state.investigation_composition_factory = _CompositionFactory()
+
+    async def failing_create(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise HandoffError("the handoff request is invalid")
+
+    monkeypatch.setattr(InvestigationHandoffService, "create", failing_create)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/transfer",
+            json={
+                "to_actor_kind": "operator",
+                "to_adapter_kind": "claude_code",
+                "expected_status_version": 1,
+            },
+            headers={"Idempotency-Key": "api-transfer-f22"},
+        )
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "transfer_handoff_failed"
+    assert "La passation n'a pas pu être créée" in detail["message"]
+    assert "l'attribution a été annulée" in detail["message"]
+    assert detail["details"]["cause_code"] == "transfer_conflict"
+    assert detail["details"]["compensation"] == "applied"
+    assert detail["details"]["restored_status"] == "ready"
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.READY
+    assert row.assigned_actor_id is None
+    assert row.handoff_ref is None
+
+
+async def test_successful_transfer_records_no_compensation_event() -> None:
+    harness = await _scenario_harness()
+    task = await harness.seed_task(status=TaskStatus.READY, status_version=1)
+    harness.workspace.add_revision(path=NOTE_PATH, sha256="2" * 64)
+
+    result = await harness.transfers.transfer(
+        INVESTIGATION_ID,
+        task_id=task.id,
+        actor=HUMAN,
+        idempotency_key="transfer-f22-success",
+        request=harness.transfer_request(expected_status_version=1),
+    )
+
+    row = harness.task_row(task.id)
+    assert row.status is TaskStatus.ASSIGNED
+    assert row.handoff_ref == UUID(result.handoff.handoff.handoff_id)
+    events = await harness.tasks.list_events(task.id)
+    assert [event.event_type for event in events] == [TaskEventType.ASSIGNED]
+    assert all("compensation" not in event.payload for event in events)
 
 
 # ------------------------------------------------- real sidecar host contract

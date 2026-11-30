@@ -13,6 +13,7 @@ import type { KeyboardEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { toWorkshopApiError } from "../api/client";
+import { agentSessionsKeys } from "../api/agentSessions";
 import type { AgentSessionView } from "../api/agentSessions";
 import {
   tasksKeys,
@@ -304,10 +305,12 @@ export function TaskCard({
   function handleMutationError(error: unknown) {
     const apiError = toWorkshopApiError(error);
     setMessage(null);
-    if (apiError.code === "stale_task_version") {
-      setErrorMessage(
-        "La tâche a changé depuis son chargement (version obsolète). Les données sont rechargées ; vérifiez l’état puis réessayez.",
-      );
+    // A compensated handoff failure reverted the assignment and advanced the
+    // status version: reload before the next action can send a stale CAS.
+    if (
+      apiError.code === "stale_task_version" ||
+      apiError.code === "transfer_handoff_failed"
+    ) {
       void queryClient.invalidateQueries({
         queryKey: tasksKeys.detail(investigationId, task.id),
       });
@@ -317,6 +320,18 @@ export function TaskCard({
       void queryClient.invalidateQueries({
         queryKey: tasksKeys.timeline(investigationId),
       });
+      if (apiError.code === "transfer_handoff_failed") {
+        // The transfer stops the source sessions before it assigns the task;
+        // a compensated failure can therefore leave a stale session panel.
+        void queryClient.invalidateQueries({
+          queryKey: agentSessionsKeys.all(investigationId),
+        });
+      }
+    }
+    if (apiError.code === "stale_task_version") {
+      setErrorMessage(
+        "La tâche a changé depuis son chargement (version obsolète). Les données sont rechargées ; vérifiez l’état puis réessayez.",
+      );
       return;
     }
     setErrorMessage(describeTaskError(apiError));

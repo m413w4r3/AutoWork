@@ -40,6 +40,29 @@ function describeHandoffTooLarge(error: WorkshopApiError): string {
   return `La passation est trop volumineuse${measured} : réduisez la sélection de preuves ou de fichiers de la tâche, puis réessayez.`;
 }
 
+/**
+ * A transfer assigns the task before it appends the handoff; when the handoff
+ * fails the server compensates the assignment and answers with this typed
+ * code. The message must say what happened to the task, not only why.
+ */
+function describeTransferHandoffFailure(error: WorkshopApiError): string {
+  const compensation = error.details?.["compensation"];
+  const cause = error.details?.["cause_code"];
+  const causeText =
+    cause === "transfer_handoff_too_large"
+      ? `${describeHandoffTooLarge(error)} `
+      : typeof cause === "string" && cause !== "transfer_handoff_failed"
+        ? `Cause : ${cause}. `
+        : "";
+  if (compensation === "failed") {
+    return `${causeText}La passation n’a pas pu être créée et l’attribution n’a pas pu être annulée automatiquement : la tâche est restée assignée sans passation. Utilisez « Libérer la tâche », puis réessayez.`;
+  }
+  if (compensation === "superseded") {
+    return `${causeText}La passation n’a pas pu être créée ; la tâche a changé entre-temps, aucune annulation n’a été appliquée. Rechargez la tâche avant de réessayer.`;
+  }
+  return `${causeText}La passation n’a pas pu être créée ; l’attribution a été annulée et la tâche est revenue à son état précédent. Vérifiez la tâche puis réessayez.`;
+}
+
 export function describeTaskError(error: WorkshopApiError): string {
   switch (error.code) {
     case "task_transition_not_allowed":
@@ -74,6 +97,8 @@ export function describeTaskError(error: WorkshopApiError): string {
       return "Cette tâche ne peut pas être transférée dans son état actuel.";
     case "transfer_handoff_too_large":
       return describeHandoffTooLarge(error);
+    case "transfer_handoff_failed":
+      return describeTransferHandoffFailure(error);
     case "transfer_forbidden":
       return "Le transfert est réservé à un humain vérifié.";
     case "handoff_task_stale":

@@ -76,8 +76,13 @@ from cti_app.application.investigation_persistence import (
 )
 from cti_app.application.investigation_tasks import (
     InvestigationTaskService,
+    StaleTaskVersionError,
+    TaskIdempotencyConflictError,
+    TaskNotFoundCommandError,
+    TaskPermissionError,
     TaskSessionOutcome,
     TaskSessionRelease,
+    TaskTransitionNotAllowedError,
 )
 from cti_app.application.persistence import (
     AnalystDecisionRepository,
@@ -209,6 +214,107 @@ class TransferAgentSessionsUnavailableError(TransferError):
 class TransferHandoffTooLargeError(TransferError):
     code = "transfer_handoff_too_large"
     status_code = 409
+
+
+class TransferHandoffFailureError(TransferError):
+    """The handoff could not be created after the task was already assigned.
+
+    A transfer assigns the task before it appends the immutable handoff (the
+    handoff snapshot must record the destination assignment, D5).  When the
+    handoff step then fails, the committed assignment is compensated before
+    this error is raised: the task returns to its pre-transfer status/actor
+    and the compensating release event carries the failure cause.
+
+    ``details["compensation"]`` is one of ``applied`` (the task was restored),
+    ``superseded`` (another writer already changed the task; nothing was
+    rolled back) or ``failed`` (the CAS moved under the compensation; the task
+    is still assigned without a passation and the readable ``reason`` says
+    so).  ``details["cause_code"]`` preserves the underlying typed refusal.
+    """
+
+    code = "transfer_handoff_failed"
+    status_code = 409
+
+    def __init__(
+        self,
+        *,
+        cause_code: str,
+        cause: str,
+        compensation: str,
+        previous_status: str | None,
+        restored_status: str | None,
+        cause_status: int | None = None,
+        previous_actor_kind: str | None = None,
+        previous_actor_id: str | None = None,
+        restored_actor_kind: str | None = None,
+        restored_actor_id: str | None = None,
+        reason: str | None = None,
+        cause_details: Mapping[str, Any] | None = None,
+    ) -> None:
+        details: dict[str, Any] = {
+            "cause_code": cause_code,
+            "cause": cause,
+            "compensation": compensation,
+            "previous_status": previous_status,
+            "restored_status": restored_status,
+        }
+        for name, value in (
+            ("cause_status", cause_status),
+            ("previous_actor_kind", previous_actor_kind),
+            ("previous_actor_id", previous_actor_id),
+            ("restored_actor_kind", restored_actor_kind),
+            ("restored_actor_id", restored_actor_id),
+            ("reason", reason),
+        ):
+            if value is not None:
+                details[name] = value
+        if cause_details:
+            # Bounded cause details (e.g. count/limit of an oversized handoff)
+            # stay visible so the human can act on the real cause.
+            for name, value in cause_details.items():
+                details.setdefault(name, value)
+        if compensation == "failed":
+            suffix = f" Motif : {reason}." if reason else ""
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) et l'attribution n'a pas pu être annulée "
+                f"automatiquement.{suffix} La tâche est restée assignée sans "
+                "passation : utilisez « Libérer la tâche », puis réessayez."
+            )
+        elif compensation == "superseded":
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) ; la tâche avait déjà changé entre-temps, "
+                "aucune annulation n'a été appliquée. Rechargez la tâche avant "
+                "de réessayer."
+            )
+        elif restored_status == TaskStatus.ASSIGNED.value:
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) ; l'attribution précédente a été restaurée. "
+                "Vérifiez la tâche puis réessayez."
+            )
+        elif previous_status in (TaskStatus.RUNNING.value, TaskStatus.AWAITING_INPUT.value):
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) ; l'attribution a été annulée et la tâche "
+                "repasse « prête ». Son bail n'est pas repris automatiquement : "
+                "réattribuez une session puis réessayez."
+            )
+        elif previous_status == TaskStatus.ASSIGNED.value:
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) ; la tâche a été libérée, mais son attribution "
+                "précédente n'a pas pu être restaurée. Vérifiez la tâche puis "
+                "réessayez."
+            )
+        else:
+            message = (
+                "La passation n'a pas pu être créée "
+                f"({cause_code}) ; l'attribution a été annulée et la tâche est "
+                "revenue à l'état « prête ». Vérifiez la tâche puis réessayez."
+            )
+        super().__init__(message, details=details)
 
 
 class TransferInstructionInFlightError(TransferError):
@@ -371,6 +477,8 @@ class _StepKeys:
     handoff: str
     open: str
     scan: str
+    rollback: str
+    restore: str
 
 
 def _step_keys(idempotency_key: str) -> _StepKeys:
@@ -382,6 +490,8 @@ def _step_keys(idempotency_key: str) -> _StepKeys:
         handoff=f"m24-transfer-{digest}-handoff",
         open=f"m24-transfer-{digest}-open",
         scan=f"m24t-scan-{digest}",
+        rollback=f"m24-transfer-{digest}-rollback",
+        restore=f"m24-transfer-{digest}-restore",
     )
 
 
@@ -589,6 +699,15 @@ class InvestigationTransferService:
             return replay
 
         task = await self._load_task(investigation_id, task_id)
+        # A replayed failed attempt answers with the recorded failure instead
+        # of re-assigning the task or appending a second handoff.  Checked
+        # before the status gate so the same key keeps its original outcome
+        # even if the task moved on afterwards.
+        recorded_failure = await self._recorded_handoff_failure(
+            task, destination, instruction, keys
+        )
+        if recorded_failure is not None:
+            raise recorded_failure
         if task.status not in _TRANSFER_ACTIVE_STATUSES:
             raise TransferStatusNotAllowedError(
                 f"a {task.status.value} task cannot be transferred",
@@ -615,17 +734,79 @@ class InvestigationTransferService:
         await self._stop_sessions(investigation_id, task, actor, now=timestamp)
         source = await self._source_instructions(investigation_id, task_id)
         self._refuse_instruction_in_flight(source)
-        assigned = await self._apply_assignment(task, actor, destination, keys, now=timestamp)
-        handoff, previous, freshness = await self._create_handoff(
-            investigation_id,
-            assigned,
-            actor,
-            destination,
-            instruction,
-            source,
-            keys,
-            now=timestamp,
-        )
+        # The assignment commits its own UoW (the handoff must snapshot the
+        # destination assignment, D5).  Any later failure — the host teardown
+        # flush, the handoff step itself, a cancellation — must not leave the
+        # bare assignment behind: the session launcher needs a handoff and the
+        # cockpit would show an unexplained dead end.  Both failure windows are
+        # compensated before a typed refusal is surfaced (F22).
+        try:
+            assigned = await self._apply_assignment(task, actor, destination, keys, now=timestamp)
+        except Exception as exc:
+            failure = await self._compensate_committed_assignment(
+                task_before=task,
+                actor=actor,
+                destination=destination,
+                instruction=instruction,
+                keys=keys,
+                cause=exc,
+                now=timestamp,
+            )
+            if failure is not None:
+                raise failure from exc
+            raise
+        except BaseException as exc:
+            try:
+                await self._compensate_committed_assignment(
+                    task_before=task,
+                    actor=actor,
+                    destination=destination,
+                    instruction=instruction,
+                    keys=keys,
+                    cause=exc,
+                    now=timestamp,
+                )
+            except BaseException:  # pragma: no cover - a second cancel during repair
+                pass
+            raise
+        try:
+            handoff, previous, freshness = await self._create_handoff(
+                investigation_id,
+                assigned,
+                actor,
+                destination,
+                instruction,
+                source,
+                keys,
+                now=timestamp,
+            )
+        except Exception as exc:
+            failure = await self._compensate_failed_handoff(
+                task_before=task,
+                assigned=assigned,
+                actor=actor,
+                destination=destination,
+                instruction=instruction,
+                keys=keys,
+                cause=exc,
+                now=timestamp,
+            )
+            raise failure from exc
+        except BaseException as exc:  # cancellation must not leave the dead end either
+            try:
+                await self._compensate_failed_handoff(
+                    task_before=task,
+                    assigned=assigned,
+                    actor=actor,
+                    destination=destination,
+                    instruction=instruction,
+                    keys=keys,
+                    cause=exc,
+                    now=timestamp,
+                )
+            except BaseException:  # pragma: no cover - a second cancel during repair
+                pass
+            raise
         await self._cancel_handed_off_instructions(
             investigation_id,
             task_id=task_id,
@@ -759,6 +940,41 @@ class InvestigationTransferService:
             session=session,
             replayed=True,
         )
+
+    async def _recorded_handoff_failure(
+        self,
+        task: InvestigationTaskV1,
+        destination: _Destination,
+        instruction: str | None,
+        keys: _StepKeys,
+    ) -> TransferHandoffFailureError | None:
+        """Return the failure a previous attempt with this key recorded.
+
+        The compensation release event is the durable mark of a transfer whose
+        handoff never committed.  Replaying the same Idempotency-Key answers
+        with that failure and performs no second assignment or handoff; a
+        different destination/instruction under the same key stays a conflict,
+        exactly like the success replay path.
+        """
+        async with self._uow_factory() as uow:
+            event = await uow.investigation_tasks.get_event(task.id, keys.rollback)
+        if event is None:
+            return None
+        record = event.payload.get("compensation")
+        if not isinstance(record, Mapping):
+            return None
+        if (
+            record.get("to_actor_kind") != destination.task.kind.value
+            or record.get("to_actor_id") != destination.task.actor_id
+        ):
+            raise TransferIdempotencyConflictError(
+                "Idempotency-Key already records another failed transfer destination"
+            )
+        if record.get("next_action") != (instruction or DEFAULT_NEXT_ACTION):
+            raise TransferIdempotencyConflictError(
+                "Idempotency-Key already records another failed transfer instruction"
+            )
+        return _failure_from_record(record, task)
 
     # -------------------------------------------------------------- steps
 
@@ -1202,6 +1418,276 @@ class InvestigationTransferService:
         )
         return handoff, previous, freshness
 
+    # -------------------------------------------------------- compensation
+
+    async def _compensate_committed_assignment(
+        self,
+        *,
+        task_before: InvestigationTaskV1,
+        actor: TaskActor,
+        destination: _Destination,
+        instruction: str | None,
+        keys: _StepKeys,
+        cause: BaseException,
+        now: datetime,
+    ) -> TransferHandoffFailureError | None:
+        """Compensate a failure raised after ``_apply_assignment`` committed.
+
+        A failure before the commit leaves the task in its previous state and
+        the original typed error is re-raised untouched.  The committed-assign
+        event is the precise signal that this transfer's assignment exists;
+        the status/actor/handoff checks keep a task another writer moved out of
+        our reach.
+        """
+        async with self._uow_factory() as uow:
+            assign_event = await uow.investigation_tasks.get_event(task_before.id, keys.assign)
+            current = await uow.investigation_tasks.get(task_before.id)
+        if assign_event is None or current is None:
+            return None
+        if current.status is not TaskStatus.ASSIGNED:
+            return None
+        if (current.assigned_actor_kind, current.assigned_actor_id) != (
+            destination.task.kind,
+            destination.task.actor_id,
+        ):
+            return None
+        if current.handoff_ref != task_before.handoff_ref:
+            return None
+        return await self._compensate_failed_handoff(
+            task_before=task_before,
+            assigned=current,
+            actor=actor,
+            destination=destination,
+            instruction=instruction,
+            keys=keys,
+            cause=cause,
+            now=now,
+        )
+
+    async def _compensate_failed_handoff(
+        self,
+        *,
+        task_before: InvestigationTaskV1,
+        assigned: InvestigationTaskV1,
+        actor: TaskActor,
+        destination: _Destination,
+        instruction: str | None,
+        keys: _StepKeys,
+        cause: BaseException,
+        now: datetime,
+    ) -> TransferHandoffFailureError:
+        """Undo the committed assignment when the handoff could not be created.
+
+        The release and its explanation are one task event.  When the task was
+        merely ``ready`` before the transfer it returns to ``ready``; when it
+        was ``assigned`` to another actor that assignment is restored.  A
+        ``running``/``awaiting_input`` lease was deliberately released by the
+        transfer and is never relaunched (D3/D7): the task returns ``ready``
+        and the recorded reason says so.  Every step is CAS-bound and its
+        idempotency key derives from the transfer key, so a racing retry never
+        doubles the release or the preserved assignment.
+        """
+        cause_code = cause.code if isinstance(cause, TransferError) else "internal_error"
+        cause_status = cause.status_code if isinstance(cause, TransferError) else None
+        cause_details = dict(cause.details) if isinstance(cause, TransferError) else {}
+        cause_message = str(cause) or type(cause).__name__
+        previous_actor_kind = (
+            task_before.assigned_actor_kind.value
+            if task_before.assigned_actor_kind is not None
+            else None
+        )
+        restore_previous = (
+            task_before.status is TaskStatus.ASSIGNED
+            and task_before.assigned_actor_kind is not None
+            and task_before.assigned_actor_id is not None
+        )
+        record = {
+            "reason": "handoff_creation_failed",
+            "cause_code": cause_code,
+            "cause_status": cause_status,
+            "cause": cause_message,
+            "previous_status": task_before.status.value,
+            "previous_actor_kind": previous_actor_kind,
+            "previous_actor_id": task_before.assigned_actor_id,
+            "restore": "previous_actor" if restore_previous else "ready",
+            "to_actor_kind": destination.task.kind.value,
+            "to_actor_id": destination.task.actor_id,
+            "next_action": instruction or DEFAULT_NEXT_ACTION,
+            "cause_details": cause_details or None,
+        }
+        try:
+            outcome, current, release_error = await self._release_after_failed_handoff(
+                task_before=task_before,
+                assigned=assigned,
+                actor=actor,
+                destination=destination,
+                keys=keys,
+                record=record,
+                now=now,
+            )
+        except Exception as exc:  # best effort: never mask the handoff refusal
+            outcome, current = "failed", None
+            release_error = f"{type(exc).__name__}: {exc}"
+        restored = current
+        if outcome == "released" and restore_previous:
+            restored = (
+                await self._restore_previous_assignment(
+                    task_before=task_before, actor=actor, keys=keys, now=now
+                )
+                or current
+            )
+        if restored is None:
+            restored = await self._task_or_none(task_before.id)
+        restored_actor_kind = (
+            restored.assigned_actor_kind.value
+            if restored is not None and restored.assigned_actor_kind is not None
+            else None
+        )
+        return TransferHandoffFailureError(
+            cause_code=cause_code,
+            cause=cause_message,
+            cause_status=cause_status,
+            compensation=("applied" if outcome == "released" else outcome),
+            previous_status=task_before.status.value,
+            restored_status=restored.status.value if restored is not None else None,
+            previous_actor_kind=previous_actor_kind,
+            previous_actor_id=task_before.assigned_actor_id,
+            restored_actor_kind=restored_actor_kind,
+            restored_actor_id=(
+                restored.assigned_actor_id
+                if restored is not None and restored.assigned_actor_kind is not None
+                else None
+            ),
+            reason=release_error,
+            cause_details=cause_details,
+        )
+
+    async def _release_after_failed_handoff(
+        self,
+        *,
+        task_before: InvestigationTaskV1,
+        assigned: InvestigationTaskV1,
+        actor: TaskActor,
+        destination: _Destination,
+        keys: _StepKeys,
+        record: Mapping[str, Any],
+        now: datetime,
+    ) -> tuple[str, InvestigationTaskV1 | None, str | None]:
+        """Release the failed assignment with a CAS retry and a typed outcome.
+
+        Returns ``("released", task, None)`` after the compensating event is
+        committed, ``("superseded", task, None)`` when another writer already
+        moved the task (or a handoff pointer appeared), and ``("failed", task,
+        reason)`` when repeated CAS losses make the compensation impossible.
+        """
+        last_error: str | None = None
+        for _attempt in range(3):
+            async with self._uow_factory() as uow:
+                current = await uow.investigation_tasks.get(task_before.id)
+                if current is None:
+                    return "superseded", None, None
+                if current.status is not TaskStatus.ASSIGNED or (
+                    current.assigned_actor_kind,
+                    current.assigned_actor_id,
+                ) != (destination.task.kind, destination.task.actor_id):
+                    # Another writer owns the task now; our assignment is gone.
+                    return "superseded", current, None
+                if current.handoff_ref != task_before.handoff_ref:
+                    # A handoff pointer was written after our assignment: a
+                    # committed handoff is never rolled back.
+                    return "superseded", current, None
+                assign_event = await uow.investigation_tasks.get_event(current.id, keys.assign)
+                if assign_event is None or current.status_version < assigned.status_version:
+                    # The assignment is not the one this transfer committed.
+                    return "superseded", current, None
+                engine = InvestigationTaskService(
+                    tasks=uow.investigation_tasks,
+                    decisions=uow.analyst_decisions,
+                    sessions=_EngineSessionPort(uow.agent_sessions),
+                    limits=self._task_limits,
+                )
+                try:
+                    await engine.release(
+                        task_id=current.id,
+                        actor=actor,
+                        expected_status_version=current.status_version,
+                        idempotency_key=keys.rollback,
+                        compensation=record,
+                        now=now,
+                    )
+                    await uow.commit()
+                    return "released", await self._task_or_none(task_before.id), None
+                except TaskIdempotencyConflictError:
+                    # The compensation key already recorded this failure (a
+                    # racing duplicate); the release is recorded, not replayed.
+                    recorded = await uow.investigation_tasks.get_event(current.id, keys.rollback)
+                    if recorded is not None:
+                        return "released", await self._task_or_none(task_before.id), None
+                    last_error = "idempotency_conflict"
+                except TaskNotFoundCommandError:
+                    return "superseded", None, None
+                except (
+                    StaleTaskVersionError,
+                    TaskTransitionNotAllowedError,
+                    TaskPermissionError,
+                ) as exc:
+                    # The row moved between the read and the release: re-read
+                    # and decide again with the fresh version.
+                    last_error = f"{type(exc).__name__}: {exc}"
+        return "failed", await self._task_or_none(task_before.id), last_error
+
+    async def _restore_previous_assignment(
+        self,
+        *,
+        task_before: InvestigationTaskV1,
+        actor: TaskActor,
+        keys: _StepKeys,
+        now: datetime,
+    ) -> InvestigationTaskV1 | None:
+        """Best-effort restore of the assignment that preceded the transfer.
+
+        Runs only after the compensating release committed.  A refusal (for
+        example the active-task cap moved) leaves the task ``ready`` — still a
+        coherent, recoverable state — and the caller reports that the previous
+        assignment could not be restored.
+        """
+        kind = task_before.assigned_actor_kind
+        actor_id = task_before.assigned_actor_id
+        if kind is None or actor_id is None:
+            return None
+        if kind not in (TaskActorKind.HUMAN, TaskActorKind.OPERATOR):
+            return None
+        try:
+            async with self._uow_factory() as uow:
+                current = await uow.investigation_tasks.get(task_before.id)
+                if current is None or current.status is not TaskStatus.READY:
+                    return current
+                engine = InvestigationTaskService(
+                    tasks=uow.investigation_tasks,
+                    decisions=uow.analyst_decisions,
+                    sessions=_EngineSessionPort(uow.agent_sessions),
+                    limits=self._task_limits,
+                )
+                restored = await engine.assign(
+                    task_id=current.id,
+                    actor=actor,
+                    target=TaskActor(kind=kind, actor_id=actor_id),
+                    expected_status_version=current.status_version,
+                    idempotency_key=keys.restore,
+                    now=now,
+                )
+                await uow.commit()
+                return restored.task
+        except Exception:
+            return None
+
+    async def _task_or_none(self, task_id: UUID) -> InvestigationTaskV1 | None:
+        try:
+            async with self._uow_factory() as uow:
+                return await uow.investigation_tasks.get(task_id)
+        except Exception:  # pragma: no cover - compensation never masks the refusal
+            return None
+
     async def _handoff_request(
         self,
         investigation_id: UUID,
@@ -1348,6 +1834,32 @@ def _task_state(task: InvestigationTaskV1) -> dict[str, Any]:
         "result_verification_status": task.result_verification_status.value,
         "updated_at": task.updated_at.isoformat(),
     }
+
+
+def _failure_from_record(
+    record: Mapping[str, Any], task: InvestigationTaskV1
+) -> TransferHandoffFailureError:
+    """Rebuild the typed refusal a compensated attempt recorded on the task."""
+    cause_status = record.get("cause_status")
+    previous_status = record.get("previous_status")
+    previous_actor_kind = record.get("previous_actor_kind")
+    previous_actor_id = record.get("previous_actor_id")
+    raw_details = record.get("cause_details")
+    cause_details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
+    restored_kind = task.assigned_actor_kind.value if task.assigned_actor_kind is not None else None
+    return TransferHandoffFailureError(
+        cause_code=str(record.get("cause_code") or "transfer_handoff_failed"),
+        cause=str(record.get("cause") or ""),
+        cause_status=cause_status if isinstance(cause_status, int) else None,
+        compensation="applied",
+        previous_status=previous_status if isinstance(previous_status, str) else None,
+        restored_status=task.status.value,
+        previous_actor_kind=(previous_actor_kind if isinstance(previous_actor_kind, str) else None),
+        previous_actor_id=(previous_actor_id if isinstance(previous_actor_id, str) else None),
+        restored_actor_kind=restored_kind,
+        restored_actor_id=task.assigned_actor_id if restored_kind is not None else None,
+        cause_details=cause_details,
+    )
 
 
 def _require_assignment(task: InvestigationTaskV1, destination: TaskActor) -> None:
@@ -1830,6 +2342,7 @@ __all__ = [
     "TransferConflictError",
     "TransferError",
     "TransferForbiddenError",
+    "TransferHandoffFailureError",
     "TransferHandoffTooLargeError",
     "TransferIdempotencyConflictError",
     "TransferInstructionInFlightError",

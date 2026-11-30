@@ -41,4 +41,35 @@ describe("describeTaskError", () => {
       "unmapped_code (HTTP 418)",
     );
   });
+
+  it("explains a compensated handoff failure and keeps the size bound", () => {
+    const message = describeTaskError(
+      apiError("transfer_handoff_failed", 409, {
+        cause_code: "transfer_handoff_too_large",
+        compensation: "applied",
+        label: "observations",
+        count: "513",
+        limit: "512",
+      }),
+    );
+
+    expect(message).toContain(
+      "La passation est trop volumineuse (513 sur 512 références de preuves)",
+    );
+    expect(message).toContain(
+      "l’attribution a été annulée et la tâche est revenue à son état précédent",
+    );
+  });
+
+  it("tells the human to release a task whose compensation failed", () => {
+    const message = describeTaskError(
+      apiError("transfer_handoff_failed", 409, {
+        cause_code: "transfer_conflict",
+        compensation: "failed",
+      }),
+    );
+
+    expect(message).toContain("Cause : transfer_conflict.");
+    expect(message).toContain("Utilisez « Libérer la tâche »");
+  });
 });

@@ -332,6 +332,32 @@ describe("TaskCard transfer refusals", () => {
     );
     expect(alert).not.toHaveTextContent(/transfer_handoff_too_large/);
   });
+
+  it("explains a compensated handoff failure instead of a silent dead end", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url, init }) => {
+      if (url.endsWith("/transfer") && (init?.method ?? "GET") === "POST") {
+        return errorResponse(409, "transfer_handoff_failed", undefined, {
+          cause_code: "transfer_handoff_too_large",
+          compensation: "applied",
+          label: "observations",
+          count: "900",
+          limit: "512",
+        });
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "Attribuer à Codex" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      /La passation est trop volumineuse \(900 sur 512 références de preuves\)/,
+    );
+    expect(alert).toHaveTextContent(/l’attribution a été annulée/);
+    expect(alert).not.toHaveTextContent(/transfer_handoff_failed/);
+  });
 });
 
 describe("TaskCard session launch", () => {
