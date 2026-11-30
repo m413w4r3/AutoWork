@@ -98,6 +98,24 @@ Un refus `citations_invalid` renvoie les alias associés aux violations
 canoniques ou non résolues dans `details.failed_citations` et son message
 français, sans code technique dans le texte présenté à l’opérateur.
 
+#### Décision du 2026-11-30 — Notes d’observation sans finding
+
+Une Note Bridge acceptée reste une `AnalystObservationV1` dans la projection
+`analyst_observations` ; son emplacement éditorial (`bridge_block_type`) ne la
+transforme pas en finding ni en fait établi. Une note à l’état `observed` peut
+s’appuyer soit sur au moins une observation canonique non consultative citée
+directement, soit sur un finding `supported` dont toutes les observations
+canoniques existent. Les références restent limitées à la même enquête et toute
+observation `advisor.*` ou `advisor_*` est refusée comme preuve. Le texte Bridge
+conserve sa provenance de brouillon et n’est jamais converti en observation
+canonique.
+
+Cette règle ne modifie pas la qualification des blocs de l’avis : un bloc de
+type `fact` exige toujours un finding `supported` appuyé par des observations
+existantes. L’examen de proposition expose les violations canoniques dans ses
+blocages d’acceptation avant l’écriture ; l’API d’acceptation réapplique la
+même validation.
+
 ## Bridge et outils
 
 `InvestigationContextV1` sépare les vues `full` et `delta`. Le delta ne contient

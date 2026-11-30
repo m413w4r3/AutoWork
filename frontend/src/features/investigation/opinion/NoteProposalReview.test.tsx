@@ -205,6 +205,7 @@ function makeDiff(
     limits: [],
     stale: false,
     accept_ready: true,
+    accept_blockers: [],
     bridge_reply_status: "text_received",
     bridge_reply_text: null,
     bridge_failure_code: null,
@@ -310,6 +311,32 @@ afterEach(() => {
 });
 
 describe("NoteProposalReview — blocs de contenu", () => {
+  it("explique un blocage canonique avant acceptation", async () => {
+    renderReview(
+      makeDiff({
+        accept_ready: false,
+        accept_blockers: [
+          {
+            code: "analyst_observation_not_supported",
+            block_type: "key_findings",
+            reference_id: OBSERVATION_ID,
+            message: "backend detail",
+          },
+        ],
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        new RegExp(`Une note déclarée observée.*${OBSERVATION_ID}`),
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Observation de l’analyste · état Observé"),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Accepter" })).toBeDisabled();
+  });
+
   it("affiche une demande de précision comme avis et retire Accepter", async () => {
     const reply =
       "Merci de fournir le texte intégral afin que je puisse corriger la note.";

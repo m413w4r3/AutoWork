@@ -12,6 +12,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { investigationOperatorQueryKeys } from "../../../api/investigationOperator";
+import type { CitationViolationPayload } from "../../../api/investigation";
 import { plansKeys } from "./plans";
 import { tasksKeys } from "./tasks";
 import {
@@ -229,6 +230,7 @@ export interface NoteProposalDiffViewV1 {
   limits: string[];
   stale: boolean;
   accept_ready: boolean;
+  accept_blockers: CitationViolationPayload[];
   bridge_reply_status: NoteProposalReplyStatus;
   bridge_reply_text: string | null;
   bridge_failure_code: string | null;

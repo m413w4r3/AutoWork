@@ -59,4 +59,34 @@ describe("errors — refus d’ancre canonique", () => {
     );
     expect(isAnchorReloadError(error)).toBe(false);
   });
+
+  it("traduit une violation canonique avec son identifiant de référence", () => {
+    const referenceId = "33333333-3333-4333-8333-333333333333";
+    const error = new InvestigationApiError(
+      "backend message",
+      "citations_invalid",
+      422,
+      {
+        code: "citations_invalid",
+        details: {
+          cited_references: [referenceId],
+          citation_violations: [
+            {
+              code: "fact_without_supported_finding",
+              block_type: "key_findings",
+              reference_id: null,
+              message: "backend detail",
+            },
+          ],
+        },
+      },
+    );
+
+    const described = describeApiError(error);
+    expect(described.message).toMatch(
+      /Un fait doit s’appuyer sur un finding supporté et ses observations canoniques/,
+    );
+    expect(described.message).toContain(referenceId);
+    expect(described.message).not.toContain("citations_invalid");
+  });
 });

@@ -336,6 +336,15 @@ class NoteProposalViewV1(BaseModel):
         return cls.model_validate(payload)
 
 
+class NoteProposalAcceptBlockerViewV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    block_type: OpinionBlockType
+    reference_id: UUID | None
+    message: str
+
+
 class NoteProposalDiffViewV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -358,6 +367,7 @@ class NoteProposalDiffViewV1(BaseModel):
     limits: tuple[str, ...]
     stale: bool
     accept_ready: bool
+    accept_blockers: tuple[NoteProposalAcceptBlockerViewV1, ...]
     bridge_reply_status: str
     bridge_reply_text: str | None
     bridge_failure_code: str | None
@@ -461,7 +471,12 @@ def _proposal_error(exc: NoteProposalError) -> Exception:
     return _http_error(exc.status_code, exc.code.value, str(exc))
 
 
-def _opinion_error(exc: OpinionError, *, failed_citations: tuple[str, ...] = ()) -> Exception:
+def _opinion_error(
+    exc: OpinionError,
+    *,
+    failed_citations: tuple[str, ...] = (),
+    cited_references: tuple[UUID, ...] = (),
+) -> Exception:
     status_code = 422
     if exc.code.value in {"note_proposal_not_found", "opinion_not_found"}:
         status_code = 404
@@ -476,12 +491,95 @@ def _opinion_error(exc: OpinionError, *, failed_citations: tuple[str, ...] = ())
     }:
         status_code = 409
     if exc.code.value == "citations_invalid":
-        suffix = f" : {', '.join(failed_citations)}" if failed_citations else ""
+        violation_messages = {
+            "finding_not_found": "Un finding cité n'existe pas dans cette enquête.",
+            "observation_not_found": "Une observation citée n'existe pas dans cette enquête.",
+            "advisory_observation_not_evidence": (
+                "Une observation consultative ne peut pas servir de preuve."
+            ),
+            "fact_without_supported_finding": (
+                "Un fait doit s'appuyer sur un finding supporté et ses observations canoniques ; "
+                "ajoutez un finding supporté ou qualifiez la note en observation."
+            ),
+            "supported_finding_without_observation": (
+                "Un finding supporté doit citer au moins une observation canonique existante ; "
+                "corrigez ses références d'observation."
+            ),
+            "analyst_observation_not_supported": (
+                "Une note déclarée observée doit citer une observation canonique ou "
+                "un finding supporté."
+            ),
+        }
+        descriptions: list[str] = []
+        block_labels = {
+            "key_findings": "Apports de l'enquête",
+            "additional_samples": "Échantillons complémentaires",
+            "infection_chain_and_capabilities": "Chaîne d'infection et capacités",
+            "network_and_infrastructure": "Activité réseau et infrastructure",
+            "claim_verification": "Vérification des affirmations",
+            "proposed_detections": "Détections proposées",
+            "uncertainties_and_next_leads": "Incertitudes et prochaines pistes",
+            "analyst_observations": "Observations de l'analyste",
+            "implant_materials": "Matériaux d'implant",
+        }
+        for violation in exc.citation_violations:
+            description = violation_messages.get(
+                violation.code.value,
+                "Une référence de la note n'est pas vérifiable.",
+            )
+            block_label = block_labels.get(violation.block_type.value, violation.block_type.value)
+            description = f"Bloc « {block_label} » : {description}"
+            if violation.reference_id is not None:
+                description += f" Référence : {violation.reference_id}."
+            descriptions.append(description)
+        reference_ids = tuple(
+            dict.fromkeys(
+                (
+                    *(item.reference_id for item in exc.citation_violations if item.reference_id),
+                    *cited_references,
+                )
+            )
+        )
+        references_text = (
+            f" Références citées : {', '.join(map(str, reference_ids))}."
+            if reference_ids
+            else " Vérifiez les références sélectionnées dans cette enquête."
+        )
+        aliases_text = (
+            f" Alias inline concernés : {', '.join(failed_citations)}." if failed_citations else ""
+        )
+        message = (
+            "Acceptation refusée : "
+            + (
+                " ".join(descriptions)
+                if descriptions
+                else "une référence de la note n'a pas pu être vérifiée."
+            )
+            + references_text
+            + aliases_text
+        )
         return _http_error(
             status_code,
             exc.code.value,
-            f"Les citations de la note acceptée ne sont pas vérifiables{suffix}.",
-            details={"failed_citations": list(failed_citations)},
+            message,
+            details={
+                "failed_citations": list(failed_citations),
+                "cited_references": [str(item) for item in cited_references],
+                "citation_violations": [
+                    {
+                        "code": item.code.value,
+                        "block_type": item.block_type.value,
+                        "reference_id": (
+                            str(item.reference_id) if item.reference_id is not None else None
+                        ),
+                        "message": violation_messages.get(
+                            item.code.value,
+                            "Une référence de la note n'est pas vérifiable.",
+                        ),
+                    }
+                    for item in exc.citation_violations
+                ],
+            },
         )
     return _http_error(status_code, exc.code.value, str(exc))
 
@@ -541,6 +639,15 @@ async def get_note_proposal(
         limits=diff.limits,
         stale=diff.stale,
         accept_ready=diff.accept_ready,
+        accept_blockers=tuple(
+            NoteProposalAcceptBlockerViewV1(
+                code=item.code.value,
+                block_type=item.block_type,
+                reference_id=item.reference_id,
+                message=item.message,
+            )
+            for item in diff.accept_blockers
+        ),
         bridge_reply_status=diff.bridge_reply_status,
         bridge_reply_text=diff.bridge_reply_text,
         bridge_failure_code=diff.bridge_failure_code,
@@ -656,12 +763,21 @@ async def accept_note_proposal(
         )
     except OpinionError as exc:
         failed_citations: tuple[str, ...] = ()
+        cited_references: tuple[UUID, ...] = ()
         if exc.code.value == "citations_invalid":
             try:
                 diff = await _proposal_service(request).get(investigation_id, proposal_id)
             except NoteProposalError:
                 pass
             else:
+                cited_references = tuple(
+                    dict.fromkeys(
+                        (
+                            *diff.proposal.cited_finding_refs,
+                            *diff.proposal.cited_observation_refs,
+                        )
+                    )
+                )
                 failed_reference_ids = {
                     item.reference_id
                     for item in exc.citation_violations
@@ -672,7 +788,11 @@ async def accept_note_proposal(
                     for item in diff.citation_mappings
                     if not item.resolved or item.reference_id in failed_reference_ids
                 )
-        raise _opinion_error(exc, failed_citations=failed_citations) from exc
+        raise _opinion_error(
+            exc,
+            failed_citations=failed_citations,
+            cited_references=cited_references,
+        ) from exc
     return NoteAcceptanceViewV1(
         proposal=NoteProposalViewV1.from_domain(acceptance.proposal),
         opinion_id=acceptance.opinion.id,

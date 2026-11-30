@@ -1750,6 +1750,7 @@ function proposalDiff(
     limits: ["Limite signalée par Bridge."],
     stale,
     accept_ready: !stale && !blocksStale,
+    accept_blockers: [],
     bridge_reply_status: "text_received",
     bridge_reply_text: null,
     bridge_failure_code: null,
