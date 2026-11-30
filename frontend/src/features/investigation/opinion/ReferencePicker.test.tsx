@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 describe("reference pickers", () => {
-  it("regroupe les observations similaires et réserve les identifiants au détail", async () => {
+  it("regroupe les observations par objet et affiche leur nature et leur provenance", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
     render(
@@ -78,11 +78,13 @@ describe("reference pickers", () => {
       />,
     );
 
-    expect(screen.getByRole("heading", { name: "VirusTotal" })).toBeVisible();
     expect(
-      screen.getAllByText("Rapport VT fichier · file/aaaaaaaaaa…"),
+      screen.getByRole("heading", { name: /Objet fichier · a{12}…/i }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText(/Rapport VirusTotal · fichier · a{12}… · 24\/11/),
     ).toHaveLength(2);
-    expect(screen.getByText("2 références regroupées")).toBeVisible();
+    expect(screen.getByText("2 observations pour cet objet")).toBeVisible();
     expect(screen.getAllByRole("checkbox")).toHaveLength(2);
     expect(screen.getByText(FIRST_SHA).closest("details")?.open).toBe(false);
     expect(screen.getByText(SECOND_SHA).closest("details")?.open).toBe(false);
@@ -115,8 +117,114 @@ describe("reference pickers", () => {
     );
     expect(writeText).toHaveBeenCalledWith(FIRST_SHA);
 
-    await user.click(screen.getByRole("checkbox", { name: /Observation 1/ }));
+    await user.click(screen.getAllByRole("checkbox")[0] as HTMLElement);
     expect(onChange).toHaveBeenCalledWith([FIRST_OBSERVATION_ID]);
+  });
+
+  it("affiche la source quand le type API est seulement ‘other’", () => {
+    render(
+      <ObservationReferencePicker
+        observations={[
+          makeObservation({
+            kind: "other",
+            source: "vt.object_report",
+            object_id: "3ac828391654" + "d".repeat(52),
+          }),
+        ]}
+        selectedIds={[]}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("checkbox", {
+        name: /vt object report · fichier · 3ac828391654/,
+      }),
+    ).toBeVisible();
+    expect(screen.queryByText(/Autre observation/)).not.toBeInTheDocument();
+  });
+
+  it("recherche dans toute la liste par objet visible, préfixe de hash, outil, date et affiche la suite", () => {
+    const md5ObjectId = "a1b2c3d4e5f60718" + "9".repeat(16);
+    const sha1ObjectId = "deadbeef" + "c".repeat(32);
+    const targetHash = "3ac828391654" + "d".repeat(52);
+    const targetEvidenceHash = "9bcdef123456" + "e".repeat(52);
+    const observations = Array.from({ length: 61 }, (_, index) =>
+      makeObservation({
+        id: `observation-${index}`,
+        source: "VirusTotal",
+        sha256: index === 60 ? targetEvidenceHash : FIRST_SHA,
+        object_id:
+          index === 60
+            ? targetHash
+            : index === 59
+              ? sha1ObjectId
+              : index === 58
+                ? md5ObjectId
+                : `object-${index}`,
+        observed_at:
+          index === 60 ? "2026-11-29T22:20:00Z" : "2026-11-24T09:00:00Z",
+      }),
+    );
+    render(
+      <ObservationReferencePicker
+        observations={observations}
+        selectedIds={[]}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const search = screen.getByRole("searchbox", {
+      name: "Rechercher une observation",
+    });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(50);
+    expect(screen.getByText(/50 sur 61 observations affichées/)).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "file/3ac82839" } });
+    expect(
+      screen.getByRole("checkbox", {
+        name: /Rapport VirusTotal.*3ac828391654/,
+      }),
+    ).toBeVisible();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "a1b2c3d4" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "deadbeef" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "3ac82839" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "9bcdef12" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "virustotal" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(50);
+    expect(
+      screen.getByRole("button", { name: "Afficher plus d’observations" }),
+    ).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "29/11/2026" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+
+    fireEvent.change(search, { target: { value: "sample" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(50);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Afficher plus d’observations" }),
+    );
+    expect(
+      screen.getByRole("checkbox", { name: /3ac828391654/ }),
+    ).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(50);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Afficher plus d’observations" }),
+    );
+    expect(screen.getAllByRole("checkbox")).toHaveLength(61);
+    expect(screen.getByText(/61 sur 61 observations affichées/)).toBeVisible();
   });
 
   it("garde les identifiants finding repliés et permet la recherche", async () => {

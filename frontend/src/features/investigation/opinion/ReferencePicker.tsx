@@ -7,7 +7,7 @@ import type {
 import { CopyableTechnicalValue } from "./CopyableTechnicalValue";
 import { FINDING_KIND_LABELS, truncate } from "./labels";
 import {
-  observationReferenceEntries,
+  analystNoteObservationReferenceEntries,
   type ReferencePickerEntry,
   type ReferenceTechnicalValue,
 } from "./references";
@@ -17,12 +17,32 @@ interface Group {
   section: string;
   label: string;
   entries: ReferencePickerEntry[];
+  count: number;
 }
 
 interface SectionGroup {
   key: string;
   label: string;
   groups: Group[];
+}
+
+const REFERENCE_PICKER_PAGE_SIZE = 50;
+
+function displayedItemLabel(
+  itemName: "finding" | "observation" | "element" | "figure",
+  count: number,
+): string {
+  const plural = count > 1;
+  switch (itemName) {
+    case "finding":
+      return plural ? "findings affichés" : "finding affiché";
+    case "observation":
+      return plural ? "observations affichées" : "observation affichée";
+    case "element":
+      return plural ? "éléments affichés" : "élément affiché";
+    case "figure":
+      return plural ? "figures affichées" : "figure affichée";
+  }
 }
 
 function findingEntries(
@@ -62,9 +82,11 @@ function groupEntries(entries: ReferencePickerEntry[]): Group[] {
         section: entry.section,
         label: entry.label,
         entries: [entry],
+        count: 1,
       });
     } else {
       existing.entries.push(entry);
+      existing.count += 1;
     }
   }
   return [...groups.values()].sort((left, right) =>
@@ -129,10 +151,12 @@ function GroupRow({
   group,
   selection,
   itemName,
+  businessObservationLabels,
 }: {
   group: Group;
   selection: RowReferenceSelection;
   itemName: "finding" | "observation" | "element" | "figure";
+  businessObservationLabels: boolean;
 }) {
   const selectedIds =
     selection.mode === "multiple" ? selection.selectedIds : [];
@@ -140,9 +164,13 @@ function GroupRow({
   if (selection.mode === "single") {
     return (
       <div className="opinion-reference-picker__group">
-        {group.entries.length > 1 ? (
+        {businessObservationLabels && itemName === "observation" ? (
           <p className="opinion-reference-picker__count">
-            {group.entries.length} références regroupées
+            {group.count} observation{group.count > 1 ? "s" : ""} pour cet objet
+          </p>
+        ) : group.count > 1 ? (
+          <p className="opinion-reference-picker__count">
+            {group.count} références regroupées
           </p>
         ) : null}
         {group.entries.map((entry, index) => (
@@ -163,7 +191,7 @@ function GroupRow({
                 <span className="opinion-reference-picker__label">
                   {entry.label}
                 </span>
-                {group.entries.length > 1 ? (
+                {!businessObservationLabels && group.count > 1 ? (
                   <span className="opinion-reference-picker__count">
                     {itemName === "observation"
                       ? `Observation ${index + 1}`
@@ -191,9 +219,14 @@ function GroupRow({
 
   return (
     <div className="opinion-reference-picker__group">
-      {group.entries.length > 1 ? (
+      {businessObservationLabels && itemName === "observation" ? (
         <p className="opinion-reference-picker__count">
-          {group.entries.length} références regroupées
+          {group.count} observation
+          {group.count > 1 ? "s" : ""} pour cet objet
+        </p>
+      ) : group.count > 1 ? (
+        <p className="opinion-reference-picker__count">
+          {group.count} références regroupées
         </p>
       ) : null}
       {group.entries.map((entry, index) => (
@@ -209,7 +242,7 @@ function GroupRow({
               <span className="opinion-reference-picker__label">
                 {entry.label}
               </span>
-              {group.entries.length > 1 ? (
+              {!businessObservationLabels && group.count > 1 ? (
                 <span className="opinion-reference-picker__count">
                   {itemName === "finding" ? "Finding" : "Observation"}{" "}
                   {index + 1}
@@ -237,14 +270,17 @@ export function GroupedReferencePicker({
   legend,
   itemName,
   selection,
+  businessObservationLabels = false,
 }: {
   entries: ReferencePickerEntry[];
   legend: string;
   itemName: "finding" | "observation" | "element" | "figure";
   selection: ReferenceSelection;
+  businessObservationLabels?: boolean;
 }) {
   const selectionId = useId();
   const [search, setSearch] = useState("");
+  const [visibleCount, setVisibleCount] = useState(REFERENCE_PICKER_PAGE_SIZE);
   const filteredEntries = useMemo(() => {
     const term = search.trim().toLocaleLowerCase();
     if (term === "") return entries;
@@ -252,10 +288,20 @@ export function GroupedReferencePicker({
       entry.searchText.toLocaleLowerCase().includes(term),
     );
   }, [entries, search]);
-  const groups = useMemo(
-    () => groupEntries(filteredEntries),
-    [filteredEntries],
+  const visibleEntries = useMemo(
+    () => filteredEntries.slice(0, visibleCount),
+    [filteredEntries, visibleCount],
   );
+  const groups = useMemo(() => {
+    const allGroups = groupEntries(filteredEntries);
+    const totalCounts = new Map(
+      allGroups.map((group) => [group.key, group.count]),
+    );
+    return groupEntries(visibleEntries).map((group) => ({
+      ...group,
+      count: totalCounts.get(group.key) ?? group.count,
+    }));
+  }, [filteredEntries, visibleEntries]);
   const sections = useMemo(() => {
     const grouped = new Map<string, SectionGroup>();
     for (const group of groups) {
@@ -302,44 +348,81 @@ export function GroupedReferencePicker({
             <input
               type="search"
               value={search}
-              onChange={(event) => setSearch(event.currentTarget.value)}
+              onChange={(event) => {
+                setSearch(event.currentTarget.value);
+                setVisibleCount(REFERENCE_PICKER_PAGE_SIZE);
+              }}
             />
           </label>
           {groups.length === 0 ? (
             <p role="status">Aucun résultat pour cette recherche.</p>
           ) : (
-            <div className="opinion-reference-picker__groups">
-              {sections.map((section) => (
-                <section
-                  className="opinion-reference-picker__source"
-                  key={section.key}
-                  aria-label={
-                    itemName === "observation"
-                      ? "Source " + section.label
-                      : itemName === "finding"
-                        ? "Type " + section.label
-                        : section.label
+            <>
+              <div className="opinion-reference-picker__groups">
+                {sections.map((section) => (
+                  <section
+                    className="opinion-reference-picker__source"
+                    key={section.key}
+                    aria-label={
+                      itemName === "observation" && businessObservationLabels
+                        ? "Objet " + section.label
+                        : itemName === "observation"
+                          ? "Source " + section.label
+                          : itemName === "finding"
+                            ? "Type " + section.label
+                            : section.label
+                    }
+                  >
+                    <h4>
+                      {itemName === "observation" && businessObservationLabels
+                        ? "Objet " + section.label
+                        : section.label}
+                    </h4>
+                    {section.groups.map((group) => (
+                      <GroupRow
+                        key={group.key}
+                        group={group}
+                        selection={
+                          selection.mode === "single"
+                            ? {
+                                ...selection,
+                                radioName: `${selectionId}-selection`,
+                              }
+                            : selection
+                        }
+                        itemName={itemName}
+                        businessObservationLabels={businessObservationLabels}
+                      />
+                    ))}
+                  </section>
+                ))}
+              </div>
+              {entries.length > REFERENCE_PICKER_PAGE_SIZE ? (
+                <p role="status">
+                  {visibleEntries.length} sur {filteredEntries.length}{" "}
+                  {displayedItemLabel(itemName, filteredEntries.length)}.
+                </p>
+              ) : null}
+              {filteredEntries.length > visibleCount ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={() =>
+                    setVisibleCount(
+                      (count) => count + REFERENCE_PICKER_PAGE_SIZE,
+                    )
                   }
                 >
-                  <h4>{section.label}</h4>
-                  {section.groups.map((group) => (
-                    <GroupRow
-                      key={group.key}
-                      group={group}
-                      selection={
-                        selection.mode === "single"
-                          ? {
-                              ...selection,
-                              radioName: `${selectionId}-selection`,
-                            }
-                          : selection
-                      }
-                      itemName={itemName}
-                    />
-                  ))}
-                </section>
-              ))}
-            </div>
+                  {itemName === "observation"
+                    ? "Afficher plus d’observations"
+                    : itemName === "finding"
+                      ? "Afficher plus de findings"
+                      : itemName === "figure"
+                        ? "Afficher plus de figures"
+                        : "Afficher plus d’éléments"}
+                </button>
+              ) : null}
+            </>
           )}
         </>
       )}
@@ -381,7 +464,7 @@ export function ObservationReferencePicker({
   onChange: (next: string[]) => void;
 }) {
   const entries = useMemo(
-    () => observationReferenceEntries(observations),
+    () => analystNoteObservationReferenceEntries(observations),
     [observations],
   );
   return (
@@ -390,6 +473,7 @@ export function ObservationReferencePicker({
       legend={"Observations disponibles (" + totalCount + ")"}
       itemName="observation"
       selection={{ mode: "multiple", selectedIds, onChange }}
+      businessObservationLabels
     />
   );
 }

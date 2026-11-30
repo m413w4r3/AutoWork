@@ -1105,6 +1105,40 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(screen.queryByText(instruction)).not.toBeInTheDocument();
   });
 
+  it("explique une demande désactivée sans référence et l’active après sélection", async () => {
+    const user = userEvent.setup();
+    renderView();
+
+    await screen.findByRole("heading", {
+      name: "Demander une proposition à Bridge",
+    });
+    await user.click(screen.getByText("Sélection avancée"));
+    await user.click(screen.getByText("Qualification et contenu vérifiable"));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "État de la note" }),
+      "observed",
+    );
+
+    const submit = screen.getByRole("button", { name: "Demander à Bridge" });
+    expect(submit).toBeDisabled();
+    const reason = screen.getByText(
+      "Sélectionnez au moins un finding ou une observation pour une note observée ou inférée.",
+    );
+    expect(submit).toHaveAttribute("aria-describedby", reason.id);
+
+    await user.click(
+      within(
+        screen.getByRole("group", { name: /Observations disponibles/ }),
+      ).getByRole("checkbox", { name: /Analyse binaire/ }),
+    );
+    expect(submit).toBeEnabled();
+    expect(
+      screen.queryByText(
+        "Sélectionnez au moins un finding ou une observation pour une note observée ou inférée.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("signale Bridge indisponible avec le code typé", async () => {
     const user = userEvent.setup();
     renderView({

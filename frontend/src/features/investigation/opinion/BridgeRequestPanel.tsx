@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import type {
   InvestigationFinding,
@@ -118,6 +118,7 @@ export function BridgeRequestPanel({
   children?: ReactNode;
 }) {
   const queryClient = useQueryClient();
+  const submitReasonId = useId();
   const request = useRequestNoteProposal(investigationId);
   const articleAnchorsQuery = useArticleAnchors(investigationId);
   const articleCatalog = articleAnchorsQuery.data;
@@ -187,7 +188,7 @@ export function BridgeRequestPanel({
           : selectedIntent.requiresCurrentBridgeNote && !reviewAvailable
             ? "La critique exige une note existante rédigée par Bridge à cette ancre."
             : sourcesMissing
-              ? "Une note observée ou inférée doit citer au moins un finding ou une observation."
+              ? "Sélectionnez au moins un finding ou une observation pour une note observée ou inférée."
               : correctionInstructionMissing
                 ? "Saisissez une consigne de correction pour Bridge."
                 : null;
@@ -290,24 +291,17 @@ export function BridgeRequestPanel({
       ) : null}
 
       <FindingReferencePicker
-        findings={findings.slice(0, 50)}
+        findings={findings}
         totalCount={findings.length}
         selectedIds={findingRefs}
         onChange={setFindingRefs}
       />
-      {findings.length > 50 ? (
-        <p>Liste bornée aux 50 premiers findings.</p>
-      ) : null}
-
       <ObservationReferencePicker
-        observations={observations.slice(0, 50)}
+        observations={observations}
         totalCount={observations.length}
         selectedIds={observationRefs}
         onChange={setObservationRefs}
       />
-      {observations.length > 50 ? (
-        <p>Liste bornée aux 50 premières observations.</p>
-      ) : null}
 
       <fieldset>
         <legend>Action demandée à Bridge</legend>
@@ -413,11 +407,6 @@ export function BridgeRequestPanel({
         {children}
       </details>
 
-      {submitBlockedReason ? (
-        <p className="verification-warning" role="note">
-          {submitBlockedReason}
-        </p>
-      ) : null}
       {request.isError ? (
         <>
           <p className="error-message" role="alert">
@@ -459,6 +448,9 @@ export function BridgeRequestPanel({
         type="button"
         className="button button--secondary"
         disabled={submitBlockedReason !== null || request.isPending}
+        aria-describedby={
+          submitBlockedReason === null ? undefined : submitReasonId
+        }
         aria-busy={request.isPending}
         onClick={submit}
       >
@@ -468,6 +460,11 @@ export function BridgeRequestPanel({
             ? "Envoyer la demande de correction"
             : "Demander à Bridge"}
       </button>
+      {submitBlockedReason ? (
+        <p id={submitReasonId} className="verification-warning" role="note">
+          {submitBlockedReason}
+        </p>
+      ) : null}
     </section>
   );
 }
