@@ -157,6 +157,11 @@ export function OpinionNotesView({
     );
   }
 
+  function selectArticleTarget(next: string) {
+    changeAnchor(next);
+    setActiveTab("notes");
+  }
+
   function beginCorrection(seed: BridgeCorrectionSeed) {
     setCorrectionSeed(seed);
     setSelectedAnchor(seed.anchor);
@@ -273,7 +278,7 @@ export function OpinionNotesView({
             notes={notes}
             proposals={proposals}
             selectedAnchor={selectedAnchor}
-            onSelectAnchor={changeAnchor}
+            onSelectAnchor={selectArticleTarget}
           />
         </div>
 
@@ -385,6 +390,7 @@ export function OpinionNotesView({
                   onSelect={setSelectedProposalId}
                   statusFilter={statusFilter}
                   onStatusFilterChange={setStatusFilter}
+                  anchorCatalog={articleCatalog}
                 />
 
                 {selectedProposalId === null ? null : (

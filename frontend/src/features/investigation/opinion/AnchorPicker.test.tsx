@@ -232,8 +232,8 @@ describe("AnchorPicker — sélecteur canonique", () => {
     );
     expect(groupLabels).toEqual([
       "Chapô de l’article",
-      "Section 2",
-      "Section 10",
+      "Section 3",
+      "Section 11",
     ]);
     const optionValues = within(select)
       .getAllByRole("option")
@@ -248,7 +248,7 @@ describe("AnchorPicker — sélecteur canonique", () => {
     ]);
     expect(
       within(select).getByRole("option", {
-        name: /lead:0001 — Le chapô observe un service de commande\./,
+        name: /Chapô · §1 — Le chapô observe un service de commande\./,
       }),
     ).toBeInTheDocument();
   });

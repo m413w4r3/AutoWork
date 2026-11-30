@@ -177,6 +177,19 @@ describe("ArticleReadingPane", () => {
     expect(onSelectAnchor).toHaveBeenCalledTimes(5);
   });
 
+  it("confirme visiblement la cible sélectionnée", async () => {
+    const user = userEvent.setup();
+    renderPane();
+
+    await user.click(screen.getByRole("button", { name: /Section 1, §2/ }));
+
+    expect(
+      screen.getByText(
+        /Cible de note sélectionnée : Section 1, §2 · Analyse/,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("signale une note existante et une proposition Bridge en attente", () => {
     renderPane({
       notes: [makeNote("section:0:paragraph:0001")],

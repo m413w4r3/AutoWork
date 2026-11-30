@@ -708,6 +708,68 @@ describe("OpinionNotesView — navigation des onglets", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/g2_context_budget_exhausted/)).toBeNull();
     expect(screen.queryByText(/Statut v\d/)).toBeNull();
+    expect(
+      screen.getByText(/Échec avant envoi · sans texte Bridge/),
+    ).toBeInTheDocument();
+  });
+
+  it("revient au formulaire Notes depuis Avis quand on choisit Insérer une Note", async () => {
+    const user = userEvent.setup();
+    renderView();
+
+    await user.click(await screen.findByRole("tab", { name: /Avis/ }));
+    await user.click(
+      screen.getByRole("button", { name: /Section 1, §1.*Insérer une Note/ }),
+    );
+
+    expect(screen.getByRole("tab", { name: "Notes 2" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByRole("heading", {
+        name: "Demander une proposition à Bridge",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Cible de note sélectionnée : Section 1, §1/),
+    ).toBeInTheDocument();
+  });
+
+  it("trie les propositions récentes d’abord et filtre par ancre", async () => {
+    const older = makeProposal({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      anchor: "lead:0001",
+      created_at: "2026-11-20T09:10:00Z",
+    });
+    const newer = makeProposal({
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      anchor: "section:2:paragraph:0007",
+      created_at: "2026-11-24T09:10:00Z",
+    });
+    const user = userEvent.setup();
+    renderView({ proposals: [older, newer] });
+
+    await user.click(
+      await screen.findByRole("tab", { name: "Propositions 2" }),
+    );
+    const proposalList = screen.getByRole("region", {
+      name: "Propositions Bridge",
+    });
+    const items = within(proposalList).getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent(newer.id);
+    expect(items[1]).toHaveTextContent(older.id);
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Filtrer par ancre" }),
+      "section:2:paragraph:0007",
+    );
+    expect(
+      within(proposalList).getByText(new RegExp(`Proposition #${newer.id}`)),
+    ).toBeInTheDocument();
+    expect(
+      within(proposalList).queryByText(new RegExp(`Proposition #${older.id}`)),
+    ).toBeNull();
   });
 
   it("déplace le focus et la sélection avec les flèches, Home et End", async () => {
@@ -967,6 +1029,22 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(screen.getByText(/Base de publication :/)).toBeInTheDocument();
     expect(screen.queryByText(/n’expose aucune lecture des/)).toBeNull();
     expect(container.querySelector("datalist")).toBeNull();
+    await user.click(
+      screen.getByText("Qualification et contenu vérifiable", {
+        selector: "summary",
+      }),
+    );
+    expect(
+      screen.getByRole("option", { name: /Vérifier la persistance/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: /lead-[a-f0-9]+/ }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("option", {
+        name: /Section 1 · §2 — Un contexte de campagne/,
+      }),
+    ).toBeInTheDocument();
     expect(
       screen.getByText("Diagnostic — saisie manuelle d’ancre"),
     ).toBeInTheDocument();
@@ -978,6 +1056,13 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     ).toBeNull();
 
     const submit = screen.getByRole("button", { name: "Demander à Bridge" });
+    const draftingInstruction = "Garder un ton sobre et préciser les limites.";
+    await user.type(
+      screen.getByRole("textbox", {
+        name: "Consigne pour Bridge (facultatif)",
+      }),
+      draftingInstruction,
+    );
     await waitFor(() => expect(submit).toBeEnabled());
     await user.click(submit);
 
@@ -1010,6 +1095,7 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
     expect(body).not.toHaveProperty("blocks");
     expect(body).not.toHaveProperty("proposed_text");
     expect(body.question).toEqual(expect.stringContaining("Rédige"));
+    expect(body.question).toContain(draftingInstruction);
     expect(body.question).not.toEqual(
       expect.stringContaining("Le chapô observe un service de commande."),
     );
