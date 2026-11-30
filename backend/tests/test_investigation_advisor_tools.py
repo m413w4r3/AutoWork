@@ -4639,10 +4639,12 @@ async def test_plan_dossier_omits_inherited_samples_without_sample_bytes_or_read
         item for item in context.budget.reservations if item.operation_key == operation_key
     )
     prompt_bytes = len(prompt.encode("utf-8"))
-    assert estimate[BudgetDimension.CONTEXT_BYTES] == 0
-    assert estimate[BudgetDimension.CONTEXT_TOKENS] == 0
+    assert BudgetDimension.CONTEXT_BYTES not in estimate
+    assert BudgetDimension.CONTEXT_TOKENS not in estimate
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
+    assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
+    assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == (prompt_bytes + 3) // 4
 
 
 @pytest.mark.asyncio
@@ -4762,8 +4764,11 @@ async def test_explicit_measurement_sends_only_blob_verified_targeted_range() ->
     assert measurement["fragment_sha256"] == hashlib.sha256(marker).hexdigest()
     assert f"fragment_sha256={hashlib.sha256(marker).hexdigest()}" in prompt
     assert "covers_whole_sample=true" not in prompt
-    assert estimate[BudgetDimension.CONTEXT_BYTES] == 0
-    assert estimate[BudgetDimension.CONTEXT_TOKENS] == 0
+    prompt_bytes = len(prompt.encode("utf-8"))
+    assert BudgetDimension.CONTEXT_BYTES not in estimate
+    assert BudgetDimension.CONTEXT_TOKENS not in estimate
+    assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
+    assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == (prompt_bytes + 3) // 4
 
 
 @pytest.mark.asyncio
@@ -5879,13 +5884,14 @@ async def test_unreferenced_restricted_sample_does_not_block_unrelated_consultat
         "question": "Review the unrelated permitted observation.",
         "evidence_refs": [str(observation.id)],
     }
-    measured_cost = await tool.reservation_cost(arguments, make_dispatch_context(investigation_id))
+    estimated_cost = await tool.reservation_cost(arguments, make_dispatch_context(investigation_id))
     result = await tool.execute(
         arguments,
         make_context(investigation_id, key="operator:advisor:unrelated-restricted-sample"),
     )
 
-    assert measured_cost[BudgetDimension.CONTEXT_BYTES] == 0
+    assert BudgetDimension.CONTEXT_BYTES not in estimated_cost
+    assert BudgetDimension.CONTEXT_TOKENS not in estimated_cost
     assert result.status is ToolInvocationStatus.SUCCEEDED, result.output
     assert len(transport.calls) == 1
     assert "Owner prohibits unrelated external disclosure" not in transport.calls[0]["prompt"]
@@ -9278,8 +9284,10 @@ async def test_dispatcher_admits_prompt_without_reserving_context_dimensions() -
     assert reservation.status.value == "committed"
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
-    assert BudgetDimension.CONTEXT_BYTES not in reservation.committed_amounts
-    assert BudgetDimension.CONTEXT_TOKENS not in reservation.committed_amounts
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == (
+        prompt_bytes + 3
+    ) // 4
     assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
     assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == (prompt_bytes + 3) // 4
 
@@ -10564,7 +10572,8 @@ async def test_large_sample_context_is_measured_without_reserving_context_dimens
         make_dispatch_context(investigation_id), idempotency_key=operation_key
     )
     estimated_cost = await tool.reservation_cost(arguments, estimate_context)
-    estimated_tokens = estimated_cost[BudgetDimension.CONTEXT_TOKENS]
+    assert BudgetDimension.CONTEXT_BYTES not in estimated_cost
+    assert BudgetDimension.CONTEXT_TOKENS not in estimated_cost
     current_envelope = await fixture.envelopes.get(investigation_id)
     assert current_envelope is not None
     limited_budget = InvestigationBudget(
@@ -10621,8 +10630,6 @@ async def test_large_sample_context_is_measured_without_reserving_context_dimens
     assert "length=3200000" in prompt
     prompt_bytes = len(prompt.encode("utf-8"))
     prompt_tokens = (prompt_bytes + 3) // 4
-    assert estimated_cost[BudgetDimension.CONTEXT_BYTES] == 0
-    assert estimated_tokens == 0
     assert BudgetDimension.CONTEXT_BYTES not in invocation.reserved_budget
     assert BudgetDimension.CONTEXT_TOKENS not in invocation.reserved_budget
     assert invocation.consumed_budget[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
@@ -10633,8 +10640,8 @@ async def test_large_sample_context_is_measured_without_reserving_context_dimens
     )
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
-    assert BudgetDimension.CONTEXT_BYTES not in reservation.committed_amounts
-    assert BudgetDimension.CONTEXT_TOKENS not in reservation.committed_amounts
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == prompt_tokens
 
 
 @pytest.mark.asyncio
@@ -10827,7 +10834,7 @@ async def test_prompt_sample_policy_unchanged_keeps_provenance_without_sample_by
 
 
 @pytest.mark.asyncio
-async def test_service_commits_aggregate_measured_reservation_for_editorial_children() -> None:
+async def test_service_commits_aggregate_context_measurement_for_editorial_children() -> None:
     from tests.test_investigation_service import _Fixture
 
     fixture = _Fixture(responses=[], tools=())
@@ -10978,8 +10985,8 @@ async def test_service_commits_aggregate_measured_reservation_for_editorial_chil
     assert reservation.status.value == "committed"
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
-    assert BudgetDimension.CONTEXT_BYTES not in reservation.committed_amounts
-    assert BudgetDimension.CONTEXT_TOKENS not in reservation.committed_amounts
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES] == measured_bytes
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == measured_tokens
 
 
 @pytest.mark.asyncio
@@ -11055,8 +11062,8 @@ async def test_service_measures_context_without_reserving_or_blocking() -> None:
     assert reservation.status.value == "committed"
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
-    assert BudgetDimension.CONTEXT_BYTES not in reservation.committed_amounts
-    assert BudgetDimension.CONTEXT_TOKENS not in reservation.committed_amounts
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == prompt_tokens
     assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
     assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == prompt_tokens
 

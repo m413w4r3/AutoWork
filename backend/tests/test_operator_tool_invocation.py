@@ -2051,7 +2051,7 @@ async def test_tool_invocation_continues_after_clearing_a_consumed_pending_conte
 
 
 @pytest.mark.asyncio
-async def test_reservation_adjustment_exception_is_not_recorded_as_ambiguous(monkeypatch) -> None:
+async def test_context_estimate_is_not_reserved_or_blocking_with_legacy_limits(monkeypatch) -> None:
     fixture = _Fixture(
         responses=[],
         tools=(("vt.file_report", "vt"),),
@@ -2060,6 +2060,13 @@ async def test_reservation_adjustment_exception_is_not_recorded_as_ambiguous(mon
     fixture.envelope = replace(
         fixture.envelope,
         allowed_providers=("bridge", "vt"),
+        budget=InvestigationBudget(
+            limits={
+                **dict(fixture.envelope.budget.limits),
+                BudgetDimension.CONTEXT_BYTES: 1,
+                BudgetDimension.CONTEXT_TOKENS: 1,
+            }
+        ),
     )
     fixture.envelopes._items[fixture.investigation_id] = fixture.envelope
     fixture.available_capabilities = frozenset((*fixture.available_capabilities, "bridge.advisor"))
@@ -2130,20 +2137,22 @@ async def test_reservation_adjustment_exception_is_not_recorded_as_ambiguous(mon
 
     async def small_reservation(_arguments, _context):
         return {
-            BudgetDimension.CONTEXT_BYTES: 1,
-            BudgetDimension.CONTEXT_TOKENS: 1,
+            BudgetDimension.CONTEXT_BYTES: 10_000,
+            BudgetDimension.CONTEXT_TOKENS: 2_500,
         }
 
     advisor.reservation_cost = small_reservation
     register_investigation_advisor_tool(fixture.registry, adapter=advisor)
-    original_adjustment = InvestigationBudget.adjust_reservation
+    original_reserve = InvestigationBudget.reserve
+    reserved_amounts = []
 
-    def fail_adjustment(self, operation_key, amounts):
-        if BudgetDimension.CONTEXT_BYTES in amounts:
-            raise RuntimeError("injected durable reservation adjustment failure")
-        return original_adjustment(self, operation_key, amounts)
+    def record_reservation(self, operation_key, amounts):
+        assert BudgetDimension.CONTEXT_BYTES not in amounts
+        assert BudgetDimension.CONTEXT_TOKENS not in amounts
+        reserved_amounts.append(dict(amounts))
+        return original_reserve(self, operation_key, amounts)
 
-    monkeypatch.setattr(InvestigationBudget, "adjust_reservation", fail_adjustment)
+    monkeypatch.setattr(InvestigationBudget, "reserve", record_reservation)
     service = _service(fixture)
     result = await service.invoke(
         tool_name="advisor.consult",
@@ -2152,21 +2161,33 @@ async def test_reservation_adjustment_exception_is_not_recorded_as_ambiguous(mon
             "consultation_type": "plan_investigation",
             "question": "Which loader behavior should be checked next?",
         },
-        purpose="Verify reservation adjustment exceptions are safely retryable.",
+        purpose="Verify legacy context limits do not block an authorized advisor call.",
         expected_version=state.version,
         idempotency_key="advisor-reservation-adjustment-exception",
     )
 
     assert result.invocation.status is not ToolInvocationStatus.NEEDS_REVIEW, result.output
-    assert result.invocation.consumed_budget.get(BudgetDimension.BRIDGE_TURNS, 0) == 0
-    assert transport.calls == []
+    assert len(transport.calls) == 1
+    assert reserved_amounts
+    assert result.invocation.consumed_budget[BudgetDimension.CONTEXT_BYTES] > 1
+    assert result.invocation.consumed_budget[BudgetDimension.CONTEXT_TOKENS] > 1
     latest_envelope = await fixture.envelopes.get(fixture.investigation_id)
     reservation = next(
         item
         for item in latest_envelope.budget.reservations
         if item.operation_key == result.invocation.operation_key
     )
-    assert reservation.status.value == "released"
+    assert reservation.status.value == "committed"
+    assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
+    assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
+    assert (
+        reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES]
+        == result.invocation.consumed_budget[BudgetDimension.CONTEXT_BYTES]
+    )
+    assert (
+        reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS]
+        == result.invocation.consumed_budget[BudgetDimension.CONTEXT_TOKENS]
+    )
 
 
 @pytest.mark.asyncio
@@ -4380,8 +4401,6 @@ async def test_advisor_presend_refusal_releases_budget_once_and_allows_retry(
     reserved = {
         BudgetDimension.BRIDGE_TURNS: 1,
         BudgetDimension.TOOL_SECONDS: 3_600,
-        BudgetDimension.CONTEXT_BYTES: 16_384,
-        BudgetDimension.CONTEXT_TOKENS: 4_096,
     }
     fixture = _Fixture(
         responses=[],
@@ -4562,8 +4581,6 @@ async def test_advisor_ambiguous_external_result_keeps_reservation_and_needs_rev
     reserved = {
         BudgetDimension.BRIDGE_TURNS: 1,
         BudgetDimension.TOOL_SECONDS: 3_600,
-        BudgetDimension.CONTEXT_BYTES: 16_384,
-        BudgetDimension.CONTEXT_TOKENS: 4_096,
     }
     fixture = _Fixture(
         responses=[],

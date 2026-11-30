@@ -516,7 +516,7 @@ async def test_m12_q_reservation_and_execution_characterization(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("consultation_type", RESERVATION_PROPERTY_TYPES)
 @pytest.mark.parametrize("include_sample_content", (False, True))
-async def test_reservation_estimate_covers_measured_prompt(
+async def test_reservation_estimate_omits_context_but_result_measures_prompt(
     consultation_type: str,
     include_sample_content: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -557,12 +557,6 @@ async def test_reservation_estimate_covers_measured_prompt(
     assert len(transport.calls) == 1, result.output
     prompt_bytes = len(transport.calls[0]["prompt"].encode("utf-8"))
     actual_tokens = (prompt_bytes + 3) // 4
-    reserved_bytes = reserved[BudgetDimension.CONTEXT_BYTES]
-    reserved_tokens = reserved[BudgetDimension.CONTEXT_TOKENS]
-    print(
-        f"reservation_selection type={consultation_type} sample_content={include_sample_content} "
-        f"estimated_bytes={reserved_bytes} actual_bytes={prompt_bytes}"
-    )
     prompt = transport.calls[0]["prompt"]
     assert "content_base64:" not in prompt
     if consultation_type == "plan_investigation":
@@ -577,8 +571,8 @@ async def test_reservation_estimate_covers_measured_prompt(
                 else "sample_inventory_not_selected_for_consultation"
             ),
         )
-    assert reserved_bytes == 0
-    assert reserved_tokens == 0
+    assert BudgetDimension.CONTEXT_BYTES not in reserved
+    assert BudgetDimension.CONTEXT_TOKENS not in reserved
     reservation = next(
         item for item in context.budget.reservations if item.operation_key == operation_key
     )

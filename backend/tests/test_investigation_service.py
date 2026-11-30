@@ -5590,6 +5590,7 @@ async def test_exhausted_confirmed_pre_submission_retries_resume_as_a_distinct_a
         budget,
         *,
         blocked,
+        context_usage,
         confirmed_non_submission=False,
     ):
         if confirmed_non_submission:
@@ -5602,6 +5603,7 @@ async def test_exhausted_confirmed_pre_submission_retries_resume_as_a_distinct_a
             operation_key,
             budget,
             blocked=blocked,
+            context_usage=context_usage,
             confirmed_non_submission=confirmed_non_submission,
         )
 

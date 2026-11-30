@@ -1375,6 +1375,14 @@ function sessionSummary(
       },
       envelope,
     },
+    termination: {
+      reason: null,
+      last_output: null,
+      exit_code: null,
+      duration_seconds: null,
+      captured_at: null,
+      signed_tool_call_count: 0,
+    },
     broker: {
       derived_from: "tool_invocations_journal",
       last_signed_call: null,
