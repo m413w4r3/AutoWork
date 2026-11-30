@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
+from typing import cast
 from uuid import UUID
 
 import httpx
@@ -27,7 +28,11 @@ from cti_app.application.agentic_host_sessions import (
     HostSessionContractError,
 )
 from cti_app.application.agentic_sessions import AgentSessionSecretDeliveryPort
-from cti_app.application.host_session_context import CanonicalHostSessionContextProvider
+from cti_app.application.host_session_context import (
+    CanonicalHostSessionContextProvider,
+    HostSessionContextUnitOfWork,
+)
+from cti_app.application.session_context_pack import ObservationPayloadReader
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import (
     AgenticOperatorPort,
@@ -222,11 +227,7 @@ def build_session_runtime(
             host_sessions=None,
             unavailable_reason="canonical_uow_unavailable",
         )
-    context_provider = CanonicalHostSessionContextProvider(
-        uow_factory=uow_factory,
-        settings=settings,
-        clock=clock,
-    )
+    artifact_reader = getattr(app_state, "production_artifact_store", None)
 
     async def resolve_adapter_kind(session_id: UUID) -> OperatorAdapterKind | None:
         """Read the canonical adapter kind so a restarted process can dispatch."""
@@ -236,7 +237,8 @@ def build_session_runtime(
 
     return build_agentic_operator_ports(
         settings,
-        context_provider=context_provider,
+        context_uow_factory=cast(Callable[[], HostSessionContextUnitOfWork], uow_factory),
+        context_artifact_reader=cast(ObservationPayloadReader | None, artifact_reader),
         transport=transport,
         clock=clock,
         resolve_adapter_kind=resolve_adapter_kind,
@@ -247,11 +249,18 @@ def build_agentic_operator_ports(
     settings: Settings,
     *,
     context_provider: HostSessionContextProvider | None = None,
+    context_uow_factory: Callable[[], HostSessionContextUnitOfWork] | None = None,
+    context_artifact_reader: ObservationPayloadReader | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     clock: Callable[[], datetime] | None = None,
     resolve_adapter_kind: SessionAdapterKindResolver | None = None,
 ) -> AgenticOperatorPorts:
-    """Build both adapters and the secret delivery, or a fail-closed empty set."""
+    """Build both adapters and the secret delivery, or a fail-closed empty set.
+
+    M25-F7b: when no explicit context provider is injected, the canonical one
+    is built with the host client's own workspace port (exact-byte note reads)
+    and the production artifact store (bounded observation summaries).
+    """
     socket_path = settings.workspace_agent_socket.strip()
     token_file = settings.workspace_agent_token_file.strip()
     if not socket_path or not token_file:
@@ -261,6 +270,14 @@ def build_agentic_operator_ports(
         token_file=token_file,
         transport=transport,
     )
+    if context_provider is None and context_uow_factory is not None:
+        context_provider = CanonicalHostSessionContextProvider(
+            uow_factory=context_uow_factory,
+            settings=settings,
+            clock=clock,
+            workspace_content=host.workspace_agent,
+            artifact_reader=context_artifact_reader,
+        )
     preparations = HostSessionPreparationRegistry()
     network_mode = settings.agent_sessions_cli_network_mode
     adapters: dict[OperatorAdapterKind, HostOperatorAdapter] = {

@@ -38,21 +38,41 @@ from cti_app.application.agentic_host_sessions import (
     HOST_MAX_ALLOWED_PATHS,
     HOST_MAX_SKILLS,
     HostBudgetV1,
+    HostContextFileV1,
+    HostContextPackV1,
     HostHandoffRefV1,
     HostSessionContextV1,
 )
 from cti_app.application.agentic_sessions import SessionError
 from cti_app.application.investigation_handoff_brief import render_handoff_brief
 from cti_app.application.investigation_persistence import (
+    EvidenceObservationRepository,
     InvestigationEnvelopeRepository,
     InvestigationHandoffRepository,
     InvestigationTaskRepository,
     WorkspaceBindingRepository,
+    WorkspaceFileRevisionRepository,
+    WorkspaceNoteAnnotationRepository,
 )
 from cti_app.application.persistence import AnalystInvestigationRepository
+from cti_app.application.session_context_pack import (
+    SESSION_CONTEXT_MAX_OBSERVATIONS,
+    ContextObservationOmission,
+    ObservationPayloadReader,
+    SessionContextPack,
+    WorkspaceContentReader,
+    build_session_context_pack,
+    cited_observation_ids,
+    select_linked_notes,
+)
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import OperatorAdapterKind
-from cti_app.domain.investigation import BudgetDimension, InvestigationEnvelope, TLPLevel
+from cti_app.domain.investigation import (
+    BudgetDimension,
+    EvidenceObservation,
+    InvestigationEnvelope,
+    TLPLevel,
+)
 from cti_app.domain.investigation_task import TaskActorKind, TaskStatus
 
 # Bounds inherited from the host wire contract (§6) and the session defaults.
@@ -94,6 +114,9 @@ class HostSessionContextUnitOfWork(Protocol):
     investigation_handoffs: InvestigationHandoffRepository
     workspace_bindings: WorkspaceBindingRepository
     investigation_envelopes: InvestigationEnvelopeRepository
+    workspace_file_revisions: WorkspaceFileRevisionRepository
+    workspace_note_annotations: WorkspaceNoteAnnotationRepository
+    evidence_observations: EvidenceObservationRepository
 
     async def __aenter__(self) -> Self: ...
 
@@ -114,10 +137,17 @@ class CanonicalHostSessionContextProvider:
         uow_factory: Callable[[], HostSessionContextUnitOfWork],
         settings: Settings,
         clock: Callable[[], datetime] | None = None,
+        workspace_content: WorkspaceContentReader | None = None,
+        artifact_reader: ObservationPayloadReader | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._settings = settings
         self._clock = clock or (lambda: datetime.now(UTC))
+        # M25-F7b: the exact-bytes workspace read and the observation payload
+        # read are host/store ports, not canonical writers.  A deployment that
+        # does not wire them still prepares; the pack then states the omission.
+        self._workspace_content = workspace_content
+        self._artifact_reader = artifact_reader
 
     async def host_session_context(
         self,
@@ -173,32 +203,129 @@ class CanonicalHostSessionContextProvider:
             envelope = await uow.investigation_envelopes.get(investigation_id)
             _require_external_model(envelope)
             assert envelope is not None  # narrowed by _require_external_model
-            try:
-                return HostSessionContextV1(
-                    workspace_id=binding.workspace_id,
-                    handoff=HostHandoffRefV1(
-                        handoff_id=handoff_id,
-                        version=handoff.handoff.version,
-                        sha256=handoff.handoff.content_sha256,
-                    ),
-                    # M25-F6: the operator receives the canonical handoff, not
-                    # only its reference.  The bytes are the persisted row's
-                    # canonical form (already validated for D5 exclusions and
-                    # bounded at 512 KiB); the brief is a bounded readable view
-                    # of the same payload.  Neither is canonical evidence.
-                    handoff_content=handoff.handoff.canonical_bytes.decode("utf-8"),
-                    handoff_brief=render_handoff_brief(handoff.handoff),
-                    lease_fence=task.lease_fence,
-                    allowed_workspace_paths=_allowed_paths(task.allowed_workspace_paths),
-                    skill_names=_skill_names(task.required_capabilities),
-                    budgets=_session_budget(envelope, self._settings),
-                    model=model,
+            # M25-F7b: selection is canonical metadata only.  Content reads
+            # (workspace exact bytes, observation payloads) happen after this
+            # transaction closes and only after the disclosure gate above.
+            revisions = await uow.workspace_file_revisions.list_for_workspace(
+                binding.workspace_id
+            )
+            annotations = await uow.workspace_note_annotations.list_for_investigation(
+                investigation_id
+            )
+            selection = select_linked_notes(
+                task_id=task_id, revisions=revisions, annotations=annotations
+            )
+            citations = cited_observation_ids(handoff=handoff.handoff, task=task)
+            observations, observation_omissions = await _resolve_citations(
+                uow, citations, investigation_id
+            )
+            workspace_id = binding.workspace_id
+            handoff_domain = handoff.handoff
+            handoff_content = handoff_domain.canonical_bytes.decode("utf-8")
+            handoff_brief = render_handoff_brief(handoff_domain)
+            lease_fence = task.lease_fence
+            allowed_paths = task.allowed_workspace_paths
+            capabilities = task.required_capabilities
+
+        try:
+            context_pack = await build_session_context_pack(
+                workspace_id=workspace_id,
+                task=task,
+                handoff=handoff_domain,
+                selection=selection,
+                citations=citations,
+                observations=observations,
+                observation_omissions=observation_omissions,
+                workspace_content=self._workspace_content,
+                artifact_reader=self._artifact_reader,
+            )
+            return HostSessionContextV1(
+                workspace_id=workspace_id,
+                handoff=HostHandoffRefV1(
+                    handoff_id=handoff_id,
+                    version=handoff_domain.version,
+                    sha256=handoff_domain.content_sha256,
+                ),
+                # M25-F6: the operator receives the canonical handoff, not
+                # only its reference.  The bytes are the persisted row's
+                # canonical form (already validated for D5 exclusions and
+                # bounded at 512 KiB); the brief is a bounded readable view
+                # of the same payload.  Neither is canonical evidence.
+                handoff_content=handoff_content,
+                handoff_brief=handoff_brief,
+                context_pack=_wire_context_pack(context_pack),
+                lease_fence=lease_fence,
+                allowed_workspace_paths=_allowed_paths(allowed_paths),
+                skill_names=_skill_names(capabilities),
+                budgets=_session_budget(envelope, self._settings),
+                model=model,
+            )
+        except ValueError as exc:
+            raise HostSessionContextError(
+                "the canonical session context is outside the host contract",
+                details={"session_id": str(session_id)},
+            ) from exc
+
+
+async def _resolve_citations(
+    uow: HostSessionContextUnitOfWork,
+    citations: tuple[tuple[str, tuple[str, ...], str | None], ...],
+    investigation_id: UUID,
+) -> tuple[list[EvidenceObservation], list[ContextObservationOmission]]:
+    """Resolve cited ids through canonical rows; never invent an observation.
+
+    A non-UUID reference (a bare hash in a plan's ``start_evidence_refs``), a
+    foreign or missing observation, and an id past the pack bound are explicit
+    omissions the index renders by reference only.
+    """
+    observations: list[EvidenceObservation] = []
+    omissions: list[ContextObservationOmission] = []
+    seen: set[UUID] = set()
+    for reference, _cited_by, _expected in citations:
+        try:
+            observation_id = UUID(reference)
+        except ValueError:
+            omissions.append(
+                ContextObservationOmission(reference=reference, reason="not_an_observation_id")
+            )
+            continue
+        if observation_id in seen:
+            continue
+        observation = await uow.evidence_observations.get(observation_id)
+        if observation is None:
+            omissions.append(
+                ContextObservationOmission(
+                    reference=reference, reason="observation_not_found"
                 )
-            except ValueError as exc:
-                raise HostSessionContextError(
-                    "the canonical session context is outside the host contract",
-                    details={"session_id": str(session_id)},
-                ) from exc
+            )
+            continue
+        if observation.investigation_id != investigation_id:
+            omissions.append(
+                ContextObservationOmission(
+                    reference=reference, reason="observation_not_in_investigation"
+                )
+            )
+            continue
+        if len(observations) >= SESSION_CONTEXT_MAX_OBSERVATIONS:
+            omissions.append(
+                ContextObservationOmission(
+                    reference=reference, reason="over_observation_limit"
+                )
+            )
+            continue
+        observations.append(observation)
+        seen.add(observation_id)
+    return observations, omissions
+
+
+def _wire_context_pack(pack: SessionContextPack) -> HostContextPackV1:
+    return HostContextPackV1(
+        pack_sha256=pack.pack_sha256,
+        files=tuple(
+            HostContextFileV1(path=document.path, sha256=document.sha256, content=document.content)
+            for document in pack.documents
+        ),
+    )
 
 
 def _require_external_model(envelope: InvestigationEnvelope | None) -> None:

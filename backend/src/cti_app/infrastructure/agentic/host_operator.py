@@ -314,6 +314,7 @@ class HostOperatorAdapter:
             handoff=context.handoff,
             handoff_content=context.handoff_content,
             handoff_brief=context.handoff_brief,
+            context_pack=context.context_pack,
             lease_fence=context.lease_fence,
             allowed_workspace_paths=context.allowed_workspace_paths,
             skill_names=context.skill_names,

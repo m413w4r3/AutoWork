@@ -79,6 +79,16 @@ HOST_SECRET_BYTES = 32
 # cap; the brief is the bounded Markdown view of the same bytes.
 HOST_MAX_HANDOFF_CONTENT_BYTES = HANDOFF_MAX_CONTENT_BYTES
 HOST_MAX_HANDOFF_BRIEF_BYTES = HANDOFF_BRIEF_MAX_BYTES
+# M25-F7b: the compact task context pack (linked notes + evidence index +
+# manifest) is materialized under ``<cwd>/context/``.  Each note is at most
+# 64 KiB and the backend renders at most 16; the wire bound is the receiver's
+# own defensive ceiling, not a second policy.
+HOST_MAX_CONTEXT_FILES = 24
+HOST_MAX_CONTEXT_FILE_BYTES = 128 * 1024
+HOST_MAX_CONTEXT_PACK_BYTES = 2 * 1024 * 1024
+_CONTEXT_NOTES_PREFIX = "notes/"
+_CONTEXT_INDEX_PATH = "INDEX.md"
+_CONTEXT_EVIDENCE_PATH = "evidence/index.md"
 
 _ADAPTER_KIND_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
 _WORKSPACE_ID_PATTERN = r"^ws-[0-9a-f]{32}$"
@@ -350,6 +360,85 @@ class HostBudgetV1(_HostWireModel):
     max_instructions: int = Field(ge=1, le=10_000)
 
 
+def _context_relative_path(value: str) -> str:
+    """One path relative to ``context/``; never a host path or a traversal."""
+    if not value or len(value) > 1024 or "\x00" in value:
+        raise ValueError("context file path must be bounded, non-empty and NUL-free")
+    if value.startswith("/") or "\\" in value:
+        raise ValueError("context file path must be relative to the context directory")
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("context file path must not contain empty, '.' or '..' segments")
+    if any(any(ord(char) < 32 or ord(char) == 127 for char in part) for part in parts):
+        raise ValueError("context file path must not contain control characters")
+    if value in {_CONTEXT_INDEX_PATH, _CONTEXT_EVIDENCE_PATH}:
+        return value
+    if value.startswith(_CONTEXT_NOTES_PREFIX) and len(parts) >= 3:
+        return value
+    raise ValueError(
+        "context file path must be INDEX.md, evidence/index.md or under notes/"
+    )
+
+
+class HostContextFileV1(_HostWireModel):
+    """One text file of the task context pack, hash-bound to its exact bytes."""
+
+    path: str = Field(min_length=1, max_length=1024)
+    sha256: str
+    # CTI working context is never log material.
+    content: str = Field(repr=False)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        return _context_relative_path(value)
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str) -> str:
+        return _sha256(value, "context file sha256")
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("context file content must be text")
+        if "\x00" in value:
+            raise ValueError("context file content must not contain NUL")
+        if len(value.encode("utf-8")) > HOST_MAX_CONTEXT_FILE_BYTES:
+            raise ValueError("context file content exceeds its byte bound")
+        return value
+
+
+class HostContextPackV1(_HostWireModel):
+    """The bounded pack the supervisor writes under ``<cwd>/context/``.
+
+    ``pack_sha256`` is the backend's deterministic digest over every document
+    except ``INDEX.md``; the supervisor recomputes it from the received bytes
+    before writing, so a truncated or reordered body is refused.
+    """
+
+    pack_sha256: str
+    files: tuple[HostContextFileV1, ...] = Field(min_length=1, max_length=HOST_MAX_CONTEXT_FILES)
+
+    @field_validator("pack_sha256")
+    @classmethod
+    def _validate_pack_sha256(cls, value: str) -> str:
+        return _sha256(value, "context pack sha256")
+
+    @model_validator(mode="after")
+    def _validate_pack(self) -> HostContextPackV1:
+        paths = [item.path for item in self.files]
+        if len(set(paths)) != len(paths):
+            raise ValueError("context pack file paths must be unique")
+        if paths.count(_CONTEXT_INDEX_PATH) != 1:
+            raise ValueError("context pack must contain exactly one INDEX.md")
+        total = sum(len(item.content.encode("utf-8")) for item in self.files)
+        if total > HOST_MAX_CONTEXT_PACK_BYTES:
+            raise ValueError("context pack exceeds its total byte bound")
+        return self
+
+
 class HostPrepareSessionRequestV1(_HostWireModel):
     """``POST /v1/sessions`` — the one request that carries the session secret."""
 
@@ -366,6 +455,8 @@ class HostPrepareSessionRequestV1(_HostWireModel):
     # ``repr=False``: the content is CTI working context and never log material.
     handoff_content: str | None = Field(default=None, repr=False)
     handoff_brief: str | None = Field(default=None, repr=False)
+    # M25-F7b: linked notes + cited evidence, materialized under context/.
+    context_pack: HostContextPackV1 | None = Field(default=None, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -721,6 +812,9 @@ class HostSessionPreparationV1(_HostWireModel):
     # without them.  ``repr=False`` keeps CTI working context out of logs.
     handoff_content: str = Field(min_length=1, repr=False)
     handoff_brief: str = Field(min_length=1, repr=False)
+    # M25-F7b: the compact context pack; optional only so an older backend
+    # pair still prepares (the supervisor then states the absence explicitly).
+    context_pack: HostContextPackV1 | None = Field(default=None, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -771,6 +865,7 @@ class HostSessionPreparationV1(_HostWireModel):
             handoff=self.handoff,
             handoff_content=self.handoff_content,
             handoff_brief=self.handoff_brief,
+            context_pack=self.context_pack,
             lease_fence=self.lease_fence,
             allowed_workspace_paths=self.allowed_workspace_paths,
             skill_names=self.skill_names,
@@ -797,6 +892,8 @@ class HostSessionContextV1(_HostWireModel):
     # ``repr=False`` keeps CTI working context out of logs.
     handoff_content: str = Field(min_length=1, repr=False)
     handoff_brief: str = Field(min_length=1, repr=False)
+    # M25-F7b: linked notes and cited observations, rendered as a bounded pack.
+    context_pack: HostContextPackV1 | None = Field(default=None, repr=False)
     lease_fence: int = Field(ge=0)
     allowed_workspace_paths: tuple[str, ...] = Field(max_length=HOST_MAX_ALLOWED_PATHS)
     skill_names: tuple[str, ...] = Field(max_length=HOST_MAX_SKILLS)
@@ -927,6 +1024,9 @@ __all__ = [
     "HOST_INSTRUCTION_BLOCK_HEADER_BYTES",
     "HOST_JSON_BODY_LIMIT",
     "HOST_MAX_ALLOWED_PATHS",
+    "HOST_MAX_CONTEXT_FILES",
+    "HOST_MAX_CONTEXT_FILE_BYTES",
+    "HOST_MAX_CONTEXT_PACK_BYTES",
     "HOST_MAX_HANDOFF_BRIEF_BYTES",
     "HOST_MAX_HANDOFF_CONTENT_BYTES",
     "HOST_MAX_INSTRUCTION_BLOCK_BYTES",
@@ -953,6 +1053,8 @@ __all__ = [
     "HostCollectRequestV1",
     "HostConfinementUnavailableError",
     "HostConfinementV1",
+    "HostContextFileV1",
+    "HostContextPackV1",
     "HostExitV1",
     "HostHandoffRefV1",
     "HostIdempotencyConflictError",

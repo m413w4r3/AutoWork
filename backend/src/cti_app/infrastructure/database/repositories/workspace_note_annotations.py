@@ -98,6 +98,19 @@ class SqlAlchemyWorkspaceNoteAnnotationRepository:
         )
         return tuple(_from_row(row) for row in rows)
 
+    async def list_for_investigation(
+        self, investigation_id: UUID
+    ) -> tuple[WorkspaceNoteAnnotationV1, ...]:
+        rows = await self._session.scalars(
+            select(WorkspaceNoteAnnotationRow)
+            .where(WorkspaceNoteAnnotationRow.investigation_id == investigation_id)
+            .order_by(
+                WorkspaceNoteAnnotationRow.created_at,
+                WorkspaceNoteAnnotationRow.id,
+            )
+        )
+        return tuple(_from_row(row) for row in rows)
+
     async def list_for_revision(
         self, workspace_id: str, revision_id: str
     ) -> tuple[WorkspaceNoteAnnotationV1, ...]:

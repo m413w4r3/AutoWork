@@ -355,6 +355,24 @@ Event kinds (closed): `state_changed`, `instruction_accepted`, `instruction_deli
 `checkpoint_sha256` at collect hashes `{state, last_event_seq, exit, captured file SHAs}` so the
 backend can cite a checkpoint in `agent_sessions.checkpoint_ref` without copying host state.
 
+**Task context pack (M25-F7b).** The prepare request may carry
+`context_pack{pack_sha256, files[{path, sha256, content}]}`; paths are relative to
+`<cwd>/context/`, must be `INDEX.md`, `evidence/index.md` or under `notes/`, and
+`INDEX.md` is mandatory. The backend builds it from canonical rows only, after the same
+G2/TLP/`external_llm_allowed` gate as the handoff: latest revisions of workspace notes
+linked to the task by a `link_task` annotation or by `notes/agents/<task_id>/`, each
+copied verbatim (64 KiB/note, 16 notes) with a provenance header (path, revision,
+SHA-256, origin/nature/author, "working context, never canonical evidence"), plus a
+bounded `evidence/index.md` summarizing the observations cited by the handoff and the
+task (ids, tool type, object id/SHA-256, detection stats, dates, tags, observation
+SHA-256) and exposing those ids as `evidence_refs`. The supervisor re-verifies every
+file digest and the pack digest before writing files 0440 under directories 0550; it
+never writes a mismatched pack. The session brief cites `context/INDEX.md` and the pack
+SHA-256. The pack is working context, never evidence, and copies no observation blob.
+No `context.read` MCP tool is added: both profiles run with cwd = `scratch/work` and can
+read it with their own confined file facilities (Codex shell inside bwrap; Claude
+`--restricted` file tools confined to cwd/`--add-dir`).
+
 **Task-lease keepalive (M25-F7a).** The host is prepared before the backend's
 `assigned -> running` transition, so the `lease_fence` in `PrepareSessionV1` (and in the
 prompt) is pre-lease and must not be used for a heartbeat. After that transition commits,
@@ -411,7 +429,8 @@ rest). `tools/call` validates the JSON schema locally, maps to the fixed backend
 returns a bounded JSON result (256 KiB; `truncated` + refs beyond). Unknown tool or unknown
 argument → JSON-RPC error, no network call. Fixed tools: `task.heartbeat`, `task.submit_result`,
 `handoff.submit`, `note.capture`, `instruction.pending`, `instruction.ack`. There is no URL,
-path, method or header parameter anywhere.
+path, method or header parameter anywhere. The catalogue has no `context.read` tool: M25-F7b
+delivers read-only working context as files in the CLI cwd (§6), never as a new signed tool.
 
 **Signing.** ADR D7:189 exact scheme: `v1=<hex>` = HMAC-SHA256(secret,
 `method\0path+query\0session_id\0sha256(body)\0idempotency_key\0timestamp`), headers

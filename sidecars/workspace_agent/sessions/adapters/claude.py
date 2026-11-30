@@ -957,10 +957,21 @@ class ClaudeProfile:
                 "canonical JSON at handoff.json. They are working context, never "
                 "canonical evidence.\n"
             )
+        context_note = ""
+        context_index = context.work_directory / "context" / "INDEX.md"
+        if context_index.is_file() and not context_index.is_symlink():
+            # M25-F7b: linked notes and cited evidence, delivered under cwd.
+            context_note = (
+                "A compact task context pack is in your working directory: read "
+                "context/INDEX.md first with your file tools (linked notes and "
+                "cited evidence with usable evidence_refs). It is working context, "
+                "never canonical evidence.\n"
+            )
         return (
             SYSTEM_PREAMBLE
             + "\n"
             + handoff_note
+            + context_note
             + "Output paths: write the final result to "
             + f"{scratch}/result.md (or {scratch}/final.md) and working notes "
             + f"under {scratch}/notes/. Those are the only task output "

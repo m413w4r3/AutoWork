@@ -10,6 +10,7 @@ alias.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -27,16 +28,29 @@ from cti_app.application.host_session_context import (
 )
 from cti_app.application.investigation_persistence import (
     HandoffRecord,
+    InMemoryEvidenceObservationRepository,
     InMemoryInvestigationEnvelopeRepository,
     InMemoryInvestigationHandoffRepository,
     InMemoryInvestigationTaskRepository,
     InMemoryWorkspaceBindingRepository,
+    InMemoryWorkspaceFileRevisionRepository,
+    InMemoryWorkspaceNoteAnnotationRepository,
+)
+from cti_app.application.session_context_pack import (
+    SESSION_CONTEXT_MAX_NOTE_BYTES,
+)
+from cti_app.application.workspace_agent import (
+    WorkspaceContentV1,
+    WorkspaceFileRevisionV1,
+    workspace_revision_id,
 )
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import OperatorAdapterKind
 from cti_app.domain.investigation import (
     BudgetDimension,
     DisclosureBounds,
+    EvidenceKind,
+    EvidenceObservation,
     InvestigationBudget,
     InvestigationEnvelope,
     TLPLevel,
@@ -61,6 +75,10 @@ from cti_app.domain.investigation_task import (
     TaskPriority,
     TaskStatus,
 )
+from cti_app.domain.workspace_note_annotation import (
+    NoteAnnotationKind,
+    WorkspaceNoteAnnotationV1,
+)
 
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
 INVESTIGATION_ID = uuid4()
@@ -79,6 +97,42 @@ class _InvestigationRepository:
         return self._investigation if investigation_id == self._investigation.id else None
 
 
+class _FakeWorkspaceContent:
+    """The host agent's exact-byte read, backed by an in-memory note map."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.calls = 0
+
+    async def read_content(self, workspace_id: str, *, path: str) -> WorkspaceContentV1:
+        self.calls += 1
+        raw = self.files.get(path)
+        if raw is None:
+            raise RuntimeError("note is not available")
+        return WorkspaceContentV1(
+            content=raw,
+            sha256=hashlib.sha256(raw).hexdigest(),
+            size=len(raw),
+            mtime_ns=0,
+        )
+
+
+class _FakeArtifactReader:
+    """The production artifact store's bounded JSON read, in memory."""
+
+    def __init__(self) -> None:
+        self.payloads: dict[UUID, dict[str, Any]] = {}
+        self.calls = 0
+
+    async def read_json(self, blob_id: UUID, *, max_bytes: int) -> dict[str, Any]:
+        self.calls += 1
+        assert max_bytes > 0
+        payload = self.payloads.get(blob_id)
+        if payload is None:
+            raise RuntimeError("blob is not available")
+        return payload
+
+
 class _FakeUnitOfWork:
     def __init__(self, harness: _Harness) -> None:
         self.analyst_investigations = harness.investigations
@@ -86,6 +140,9 @@ class _FakeUnitOfWork:
         self.investigation_handoffs = harness.handoffs
         self.workspace_bindings = harness.bindings
         self.investigation_envelopes = harness.envelopes
+        self.workspace_file_revisions = harness.revisions
+        self.workspace_note_annotations = harness.annotations
+        self.evidence_observations = harness.observations
 
     async def __aenter__(self) -> _FakeUnitOfWork:
         return self
@@ -101,6 +158,11 @@ class _Harness:
         self.handoffs = InMemoryInvestigationHandoffRepository()
         self.bindings = InMemoryWorkspaceBindingRepository()
         self.envelopes = InMemoryInvestigationEnvelopeRepository()
+        self.revisions = InMemoryWorkspaceFileRevisionRepository()
+        self.annotations = InMemoryWorkspaceNoteAnnotationRepository()
+        self.observations = InMemoryEvidenceObservationRepository()
+        self.workspace_content = _FakeWorkspaceContent()
+        self.artifact_reader = _FakeArtifactReader()
         self.uow = _FakeUnitOfWork(self)
         self.settings = Settings(
             _env_file=None,
@@ -110,6 +172,8 @@ class _Harness:
             uow_factory=cast(Callable[[], HostSessionContextUnitOfWork], lambda: self.uow),
             settings=self.settings,
             clock=lambda: NOW,
+            workspace_content=self.workspace_content,
+            artifact_reader=self.artifact_reader,
         )
 
     async def seed_task(
@@ -120,6 +184,7 @@ class _Harness:
         actor_kind: TaskActorKind = TaskActorKind.OPERATOR,
         capabilities: tuple[str, ...] = (),
         paths: tuple[str, ...] = ("notes/humaines", "results"),
+        evidence_refs: tuple[str, ...] = (),
     ) -> InvestigationTaskV1:
         task = InvestigationTaskV1(
             id=TASK_ID,
@@ -137,6 +202,7 @@ class _Harness:
             updated_at=NOW,
             required_capabilities=capabilities,
             allowed_workspace_paths=paths,
+            evidence_refs=evidence_refs,
             assigned_actor_kind=actor_kind,
             assigned_actor_id=(
                 "operator:codex_cli" if actor_kind is TaskActorKind.OPERATOR else "analyst:test"
@@ -144,6 +210,83 @@ class _Harness:
             lease_fence=lease_fence,
         )
         return await self.tasks.add(task)
+
+    async def add_note(
+        self,
+        path: str,
+        content: bytes | str,
+        *,
+        target_task_id: UUID | None = TASK_ID,
+        author: str | None = None,
+    ) -> WorkspaceFileRevisionV1:
+        """Seed one exact workspace revision and (optionally) its task link."""
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        sha256 = hashlib.sha256(raw).hexdigest()
+        revision = WorkspaceFileRevisionV1(
+            workspace_id=WORKSPACE_ID,
+            revision_id=workspace_revision_id(
+                workspace_id=WORKSPACE_ID, path=path, sha256=sha256
+            ),
+            path=path,
+            sha256=sha256,
+            size=len(raw),
+            mode="0640",
+            mtime_ns=0,
+            observed_at=NOW,
+            origin="filesystem",
+        )
+        await self.revisions.append_if_absent(revision)
+        self.workspace_content.files[path] = raw
+        if target_task_id is None and author is None:
+            return revision
+        kind = (
+            NoteAnnotationKind.LINK_TASK
+            if target_task_id is not None
+            else NoteAnnotationKind.ATTRIBUTE_AUTHOR
+        )
+        await self.annotations.append_if_absent(
+            WorkspaceNoteAnnotationV1(
+                investigation_id=INVESTIGATION_ID,
+                workspace_id=WORKSPACE_ID,
+                revision_id=revision.revision_id,
+                file_relpath=path,
+                kind=kind,
+                actor_id="analyst:test",
+                idempotency_key=f"note-{path}-{revision.revision_id}-{kind.value}",
+                target_task_id=target_task_id,
+                detail=author,
+                created_at=NOW,
+            )
+        )
+        return revision
+
+    async def add_observation(
+        self,
+        *,
+        observation_id: UUID,
+        payload: dict[str, Any],
+        sha256: str = "9" * 64,
+        kind: EvidenceKind = EvidenceKind.VT_FILE_REPORT,
+        object_type: str = "file",
+        object_id: str = "a" * 64,
+        limitations: tuple[str, ...] = ("The report is a dated observation.",),
+    ) -> EvidenceObservation:
+        observation = EvidenceObservation(
+            id=observation_id,
+            investigation_id=INVESTIGATION_ID,
+            kind=kind,
+            blob_id=uuid4(),
+            sha256=sha256,
+            source="VirusTotal",
+            source_version="vt-api.v3",
+            observed_at=NOW,
+            object_type=object_type,
+            object_id=object_id,
+            limitations=limitations,
+        )
+        await self.observations.append_if_absent(observation)
+        self.artifact_reader.payloads[observation.blob_id] = payload
+        return observation
 
     async def bind_workspace(self) -> None:
         from cti_app.application.workspace_agent import WorkspaceBindingV1
@@ -398,3 +541,206 @@ async def test_context_budget_never_exceeds_the_server_settings() -> None:
     context = await harness.context()
     assert context.budgets.wall_seconds == 24 * 60 * 60
     assert context.budgets.max_output_bytes == 4 * 1024 * 1024
+
+
+NOTE_PATH = "notes/humaines/loader.md"
+AGENT_NOTE_PATH = f"notes/agents/{TASK_ID}/finding.md"
+UNLINKED_NOTE_PATH = "notes/humaines/unrelated.md"
+
+
+def _wire_pack_digest(files: tuple[Any, ...]) -> str:
+    manifest = sorted(
+        (
+            {"path": item.path, "sha256": item.sha256}
+            for item in files
+            if item.path != "INDEX.md"
+        ),
+        key=lambda item: item["path"],
+    )
+    return hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _vt_payload(name: str, *, malicious: int) -> dict[str, Any]:
+    return {
+        "schema": "virustotal-investigation-summary.v1",
+        "file_hash": "a" * 64,
+        "meaningful_name": name,
+        "type_description": "Win32 EXE",
+        "size": 123456,
+        "last_analysis_stats": {
+            "malicious": malicious,
+            "suspicious": 1,
+            "undetected": 5,
+            "harmless": 0,
+        },
+        "last_analysis_date": 1_760_000_000,
+        "last_submission_date": 1_759_000_000,
+        "last_modification_date": 1_758_000_000,
+        "tags": ["pe", "loader"],
+    }
+
+
+async def test_context_pack_copies_linked_notes_and_indexes_cited_observations() -> None:
+    """M25-F7b: one human note linked to the task and three cited observations.
+
+    The pack must carry the note verbatim with a provenance header, summarize
+    the cited observations (including the fields the VT tools need), expose
+    their ids as ``evidence_refs``, exclude an unrelated note, and keep every
+    document hash-bound and bounded.  The note path keeps its workspace-relative
+    form under ``context/notes/``; INDEX.md maps both forms.
+    """
+    harness = _Harness()
+    obs_handoff = await harness.add_observation(
+        observation_id=OBSERVATION_ID,
+        sha256=OBSERVATION_SHA256,
+        payload=_vt_payload("stage2.exe", malicious=37),
+    )
+    obs_task_a = await harness.add_observation(
+        observation_id=uuid4(),
+        object_id="b" * 64,
+        payload=_vt_payload("dropper.exe", malicious=12),
+    )
+    obs_task_b = await harness.add_observation(
+        observation_id=uuid4(),
+        object_id="c" * 64,
+        payload=_vt_payload("beacon.dll", malicious=4),
+    )
+    task = await harness.seed_task(
+        evidence_refs=(str(obs_task_a.id), str(obs_task_b.id), "deadbeef")
+    )
+    await harness.bind_workspace()
+    await harness.add_handoff(task)
+    await harness.approve_envelope()
+    note = await harness.add_note(
+        NOTE_PATH, "# Draft\n\nThe first-stage gate is the update service.\n"
+    )
+    await harness.add_note(
+        AGENT_NOTE_PATH, "Agent finding: gate confirmed.\n", target_task_id=None
+    )
+    await harness.add_note(
+        UNLINKED_NOTE_PATH, "This note is not linked to the task.\n", target_task_id=None
+    )
+
+    context = await harness.context()
+    pack = context.context_pack
+    assert pack is not None
+    by_path = {item.path: item for item in pack.files}
+    assert set(by_path) == {
+        "INDEX.md",
+        "evidence/index.md",
+        f"notes/{NOTE_PATH}",
+        f"notes/{AGENT_NOTE_PATH}",
+    }
+    assert f"notes/{UNLINKED_NOTE_PATH}" not in by_path
+
+    note_document = by_path[f"notes/{NOTE_PATH}"].content
+    assert note_document.startswith("<!-- autowork-session-context-note.v1\n")
+    assert f"workspace_path: {NOTE_PATH}" in note_document
+    assert f"revision_id: {note.revision_id}" in note_document
+    assert f"sha256: {note.sha256}" in note_document
+    assert "nature: human working note" in note_document
+    assert "authority: working context, never canonical evidence" in note_document
+    assert "# Draft\n\nThe first-stage gate is the update service." in note_document
+
+    agent_document = by_path[f"notes/{AGENT_NOTE_PATH}"].content
+    assert "nature: agent working note" in agent_document
+    assert "Agent finding: gate confirmed." in agent_document
+
+    index = by_path["INDEX.md"].content
+    assert pack.pack_sha256 in index
+    assert NOTE_PATH in index
+    assert AGENT_NOTE_PATH in index
+    assert UNLINKED_NOTE_PATH not in index
+    assert "Notes not copied" not in index
+
+    evidence = by_path["evidence/index.md"].content
+    for observation, name in (
+        (obs_handoff, "stage2.exe"),
+        (obs_task_a, "dropper.exe"),
+        (obs_task_b, "beacon.dll"),
+    ):
+        assert f"`{observation.id}`" in evidence
+        assert name in evidence
+        assert f"evidence_ref: `{observation.id}`" in evidence
+    assert "tool_type: `vt.file_report`" in evidence
+    assert "malicious" in evidence and "undetected" in evidence
+    assert "last_submission_date" in evidence
+    assert "tags: pe, loader" in evidence
+    assert f"observation_sha256: `{OBSERVATION_SHA256}`" in evidence
+    assert f"object_sha256: `{'a' * 64}`" in evidence
+    assert "unresolved reference `deadbeef`: not_an_observation_id" in evidence
+    assert ("(match)" in evidence)  # the handoff reference SHA matches the row
+
+    for document in pack.files:
+        assert hashlib.sha256(document.content.encode("utf-8")).hexdigest() == document.sha256
+    assert _wire_pack_digest(pack.files) == pack.pack_sha256
+    assert harness.workspace_content.calls == 2  # human note + task agent note
+    assert harness.artifact_reader.calls == 3
+    for document in pack.files:
+        if document.path.startswith("notes/"):
+            assert len(document.content.encode("utf-8")) <= SESSION_CONTEXT_MAX_NOTE_BYTES + 2048
+
+
+async def test_context_pack_is_not_built_before_the_disclosure_gate() -> None:
+    """The G2/TLP/external_llm gate runs before any note or blob is read."""
+    harness = _Harness()
+    task = await harness.seed_task()
+    await harness.bind_workspace()
+    await harness.add_handoff(task)
+    await harness.add_note(NOTE_PATH, "note\n")
+    await harness.add_observation(
+        observation_id=OBSERVATION_ID, payload=_vt_payload("x", malicious=1)
+    )
+
+    with pytest.raises(HostSessionContextForbiddenError):
+        await harness.context()
+    assert harness.workspace_content.calls == 0
+    assert harness.artifact_reader.calls == 0
+
+    await harness.approve_envelope(external_llm_allowed=False)
+    with pytest.raises(HostSessionContextForbiddenError):
+        await harness.context()
+    assert harness.workspace_content.calls == 0
+    assert harness.artifact_reader.calls == 0
+
+
+async def test_context_pack_truncates_an_oversized_note_with_a_marker() -> None:
+    harness, _task = await _ready_harness()
+    oversized = "A" * (SESSION_CONTEXT_MAX_NOTE_BYTES + 100)
+    await harness.add_note(NOTE_PATH, oversized)
+    context = await harness.context()
+    assert context.context_pack is not None
+    document = next(
+        item for item in context.context_pack.files if item.path == f"notes/{NOTE_PATH}"
+    )
+    assert "Note truncated at" in document.content
+    body = document.content.split("-->\n", 1)[1]
+    assert len(body.encode("utf-8")) <= SESSION_CONTEXT_MAX_NOTE_BYTES + 256
+
+
+async def test_context_pack_omits_credential_like_note_and_reports_the_reason() -> None:
+    harness, _task = await _ready_harness()
+    await harness.add_note(NOTE_PATH, "api_key = abcdef123456\n")
+    context = await harness.context()
+    assert context.context_pack is not None
+    paths = {item.path for item in context.context_pack.files}
+    assert f"notes/{NOTE_PATH}" not in paths
+    index = next(item for item in context.context_pack.files if item.path == "INDEX.md").content
+    assert f"`{NOTE_PATH}`" in index
+    assert "credential_like_content_refused" in index
+
+
+async def test_context_pack_bounds_the_note_count_and_lists_overflow() -> None:
+    harness, _task = await _ready_harness()
+    for index in range(17):
+        await harness.add_note(f"notes/humaines/note-{index:02d}.md", f"note {index}\n")
+    context = await harness.context()
+    assert context.context_pack is not None
+    notes = [item for item in context.context_pack.files if item.path.startswith("notes/")]
+    assert len(notes) == 16
+    index_document = next(
+        item for item in context.context_pack.files if item.path == "INDEX.md"
+    )
+    assert "over_note_limit" in index_document.content
