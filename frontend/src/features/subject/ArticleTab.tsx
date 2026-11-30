@@ -6,6 +6,7 @@ import {
   subjectPublicationPdfUrl,
   type SubjectContentResponse,
 } from "../../api/subjectContent";
+import { ApiError } from "../../api/editions";
 import { collectedSourceDownloadUrl } from "../../api/collection";
 import { PublicationDocumentView } from "../publication/PublicationDocumentView";
 import { publicationDocumentBody } from "../publication/publicationArtifactDisplay";
@@ -24,6 +25,29 @@ export function ArticleTab({ subjectId, onOpenPipeline }: ArticleTabProps) {
 
   if (content.isPending) return <p role="status">Chargement du contenu…</p>;
   if (content.isError) {
+    if (
+      content.error instanceof ApiError &&
+      content.error.code === "publication_stale"
+    ) {
+      const editionId = content.error.details?.edition_id;
+      const productionHref =
+        typeof editionId === "string"
+          ? `/editions/${encodeURIComponent(editionId)}/production`
+          : `/subjects/${encodeURIComponent(subjectId)}/editor`;
+      return (
+        <section
+          className="empty-state"
+          aria-labelledby="article-stale-heading"
+        >
+          <h2 id="article-stale-heading">Publication obsolète</h2>
+          <p>
+            Publication obsolète après modification éditoriale — reconstruire la
+            publication depuis la production (Édition/Réparations)
+          </p>
+          <Link to={productionHref}>Ouvrir la production de l’édition</Link>
+        </section>
+      );
+    }
     return (
       <p className="error-message" role="alert">
         Le contenu de l’article est inaccessible : {String(content.error)}

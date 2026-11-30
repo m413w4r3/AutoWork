@@ -198,8 +198,21 @@ def _not_found() -> HTTPException:
 
 @router.get("/subjects/{subject_id}/content", response_model=ContentResponse)
 async def get_subject_content(subject_id: UUID, request: Request) -> ContentResponse:
-    value: SubjectContentView | None = await _service(request).content(subject_id)
+    service = _service(request)
+    value: SubjectContentView | None = await service.content(subject_id)
     if value is None:
+        stale = await service.stale_publication(subject_id)
+        if stale is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "publication_stale",
+                    "artifact_id": str(stale.artifact.id),
+                    "run_id": str(stale.run.id),
+                    "edition_id": str(stale.run.edition_id),
+                    "artifact_version": stale.artifact.version,
+                },
+            )
         raise _not_found()
     return ContentResponse.model_validate(value, from_attributes=True)
 

@@ -88,3 +88,43 @@ it("test_missing_legacy_kind_is_read_only", async () => {
   expect(screen.queryByText("Brève")).not.toBeInTheDocument();
   expect(screen.getByText(/ANNEXE TECHNIQUE/)).toBeInTheDocument();
 });
+
+it("explains a stale publication and links to production", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      Promise.resolve(
+        Response.json(
+          {
+            detail: {
+              code: "publication_stale",
+              artifact_id: "artifact-stale-1",
+              run_id: "run-1",
+              edition_id: "edition-1",
+              artifact_version: 3,
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    ),
+  );
+  render(
+    <QueryClientProvider client={client}>
+      <ArticleTab subjectId="subject-sample-1" onOpenPipeline={vi.fn()} />
+    </QueryClientProvider>,
+  );
+
+  expect(
+    await screen.findByText(
+      "Publication obsolète après modification éditoriale — reconstruire la publication depuis la production (Édition/Réparations)",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("link", { name: "Ouvrir la production de l’édition" }),
+  ).toHaveAttribute("href", "/editions/edition-1/production");
+  expect(screen.queryByText("Aucun contenu")).not.toBeInTheDocument();
+});

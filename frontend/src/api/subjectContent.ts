@@ -82,18 +82,28 @@ async function requestOrNull<T>(url: string): Promise<T | null> {
 
 async function apiError(response: Response): Promise<ApiError> {
   const body = (await response.json().catch(() => null)) as {
-    detail?: { code?: string; message?: string } | string;
+    detail?:
+      { code?: string; message?: string; [key: string]: unknown } | string;
   } | null;
   const detail = body?.detail;
   const message =
     typeof detail === "string"
       ? detail
       : detail?.message || "Le contenu du sujet est inaccessible.";
+  const details =
+    typeof detail === "object" && detail !== null
+      ? Object.fromEntries(
+          Object.entries(detail).filter(
+            ([key]) => key !== "code" && key !== "message",
+          ),
+        )
+      : null;
   return new ApiError(
     message,
     typeof detail === "object" && detail?.code
       ? detail.code
       : "subject_content_error",
     response.status,
+    details,
   );
 }

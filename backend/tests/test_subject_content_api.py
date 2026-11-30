@@ -73,6 +73,9 @@ class _Artifacts:
     async def get(self, artifact_id: UUID) -> ProductionArtifact | None:
         return next((item for item in self.artifacts if item.id == artifact_id), None)
 
+    async def list_for_run(self, run_id: UUID) -> list[ProductionArtifact]:
+        return [item for item in self.artifacts if item.production_run_id == run_id]
+
 
 class _PublicationRenders:
     def __init__(self) -> None:
@@ -285,6 +288,7 @@ def _artifact(
     canonical_blob_id: UUID,
     *,
     version: int = 1,
+    status: ProductionArtifactStatus = ProductionArtifactStatus.VERIFIED,
 ) -> ProductionArtifact:
     return ProductionArtifact(
         id=uuid4(),
@@ -293,6 +297,7 @@ def _artifact(
         stage=stage,
         version=version,
         input_hash="a" * 64,
+        status=status,
         raw_blob_id=uuid4(),
         canonical_blob_id=canonical_blob_id,
     )
@@ -354,6 +359,35 @@ async def test_content_without_production_is_stable_404(subject: Subject) -> Non
         response = await api.get(f"/api/subjects/{SUBJECT_ID}/content")
     assert response.status_code == 404
     assert response.json()["detail"]["code"] == "subject_content_not_found"
+
+
+@pytest.mark.anyio
+async def test_content_reports_stale_publication_without_serving_its_payload(
+    subject: Subject,
+) -> None:
+    run = _run(generation=4)
+    canonical_id = uuid4()
+    stale_artifact = _artifact(
+        run,
+        ProductionArtifactStage.PUBLICATION,
+        canonical_id,
+        status=ProductionArtifactStatus.STALE,
+    )
+    payloads = _Payloads({canonical_id: _document("Obsolete title")})
+    app = _app(_Uow(subject, [run], [stale_artifact]), payloads)
+
+    async with await _client(app) as api:
+        response = await api.get(f"/api/subjects/{SUBJECT_ID}/content")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == {
+        "code": "publication_stale",
+        "artifact_id": str(stale_artifact.id),
+        "run_id": str(run.id),
+        "edition_id": str(run.edition_id),
+        "artifact_version": stale_artifact.version,
+    }
+    assert payloads.reads == 0
 
 
 @pytest.mark.anyio

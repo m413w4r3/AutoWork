@@ -74,6 +74,12 @@ class CurrentSubjectPublication:
 
 
 @dataclass(frozen=True, slots=True)
+class StaleSubjectPublication:
+    run: ProductionRun
+    artifact: ProductionArtifact
+
+
+@dataclass(frozen=True, slots=True)
 class SubjectIndicatorView:
     id: str
     artifact_type: ArtifactType
@@ -250,6 +256,24 @@ class SubjectContentService:
                 artifact=artifact,
                 routing_decision=routing_decision,
             )
+
+    async def stale_publication(self, subject_id: UUID) -> StaleSubjectPublication | None:
+        """Return stale publication identity only; never load its canonical payload."""
+        async with self._uow_factory() as uow:
+            run = await uow.production_runs.get_current_for_subject(subject_id)
+            if run is None:
+                return None
+            artifacts = await uow.production_artifacts.list_for_run(run.id)
+            stale_publications = [
+                artifact
+                for artifact in artifacts
+                if artifact.stage is ProductionArtifactStage.PUBLICATION
+                and artifact.status is ProductionArtifactStatus.STALE
+            ]
+            if not stale_publications:
+                return None
+            artifact = max(stale_publications, key=lambda item: item.version)
+            return StaleSubjectPublication(run=run, artifact=artifact)
 
     async def indicators(self, subject_id: UUID) -> list[SubjectIndicatorView]:
         async with self._uow_factory() as uow:
