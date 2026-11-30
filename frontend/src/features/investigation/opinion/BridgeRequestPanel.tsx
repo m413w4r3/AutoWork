@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import type {
   InvestigationFinding,
@@ -8,6 +8,7 @@ import type {
 import { articleAnchorsKeys, useArticleAnchors } from "../api/articleAnchors";
 import {
   useRequestNoteProposal,
+  useReconcileAmbiguousNoteInvocation,
   type AnalystObservationRelation,
   type AnalystObservationState,
   type NoteContentBlockV1,
@@ -17,7 +18,11 @@ import {
 import type { TaskView } from "../api/tasks";
 import { AnchorPicker } from "./AnchorPicker";
 import { ANCHOR_EXAMPLES, classifyAnchor } from "./anchor";
-import { describeApiError, isAnchorReloadError } from "./errors";
+import {
+  ambiguousInvocationRecovery,
+  describeApiError,
+  isAnchorReloadError,
+} from "./errors";
 import {
   BLOCK_LABELS,
   BLOCK_ORDER,
@@ -34,6 +39,7 @@ import {
   type DraftingIntent,
 } from "./intents";
 import type { AnalystNoteV1, OpinionVersionV1 } from "./types";
+import { createIdempotencyKey } from "../api/client";
 
 export interface BridgeCorrectionSeed {
   proposalId: string;
@@ -121,6 +127,7 @@ export function BridgeRequestPanel({
   const queryClient = useQueryClient();
   const submitReasonId = useId();
   const request = useRequestNoteProposal(investigationId);
+  const reconcile = useReconcileAmbiguousNoteInvocation(investigationId);
   const articleAnchorsQuery = useArticleAnchors(investigationId);
   const articleCatalog = articleAnchorsQuery.data;
   // A task-card link pre-fills the request; the URL is read once at mount so a
@@ -132,6 +139,15 @@ export function BridgeRequestPanel({
       : "corriger",
   );
   const [correctionInstruction, setCorrectionInstruction] = useState("");
+  const [reconciliationReason, setReconciliationReason] = useState("");
+  const [reconciliationNotice, setReconciliationNotice] = useState<
+    string | null
+  >(null);
+  const reconciliationIdempotency = useRef<{
+    invocationId: string;
+    expectedVersion: number;
+    key: string;
+  } | null>(null);
   const [findingRefs, setFindingRefs] = useState<string[]>(
     () => correctionSeed?.findingRefs ?? [],
   );
@@ -150,6 +166,12 @@ export function BridgeRequestPanel({
   const currentNote = notes.find((note) => note.anchor === anchor) ?? null;
   const reviewAvailable = currentNote?.bridge_authored === true;
   const selectedIntent = getDraftingIntent(intent);
+  const requestError = request.isError ? describeApiError(request.error) : null;
+  const ambiguousRequestError =
+    requestError?.code === "ambiguous_tool_invocation_requires_reconciliation";
+  const ambiguousRecovery = request.isError
+    ? ambiguousInvocationRecovery(request.error)
+    : null;
 
   useEffect(() => {
     if (correctionSeed !== null || requestedTaskId === "" || taskId !== "") {
@@ -181,8 +203,9 @@ export function BridgeRequestPanel({
   const correctionSourceMissing =
     intent === "corriger" && correctionSeed === null;
 
-  const submitBlockedReason =
-    targetType === null
+  const submitBlockedReason = ambiguousRequestError
+    ? "Réconciliez l’invocation Bridge précédente avant de demander une nouvelle proposition."
+    : targetType === null
       ? `Ancre invalide. Utilisez ${ANCHOR_EXAMPLES}.`
       : workingStateError
         ? "L’état de travail de l’enquête est indisponible : la demande est désactivée."
@@ -197,6 +220,44 @@ export function BridgeRequestPanel({
                 : correctionSourceMissing
                   ? "Ouvrez une proposition Bridge à corriger avant de demander une révision."
                   : null;
+
+  function reconcileAmbiguousInvocation() {
+    if (ambiguousRecovery === null || reconciliationReason.trim() === "") {
+      return;
+    }
+    let idempotency = reconciliationIdempotency.current;
+    if (
+      idempotency === null ||
+      idempotency.invocationId !== ambiguousRecovery.invocationId ||
+      idempotency.expectedVersion !== ambiguousRecovery.expectedVersion
+    ) {
+      idempotency = {
+        invocationId: ambiguousRecovery.invocationId,
+        expectedVersion: ambiguousRecovery.expectedVersion,
+        key: createIdempotencyKey(),
+      };
+      reconciliationIdempotency.current = idempotency;
+    }
+    setReconciliationNotice(null);
+    reconcile.mutate(
+      {
+        invocationId: ambiguousRecovery.invocationId,
+        expectedVersion: ambiguousRecovery.expectedVersion,
+        reason: reconciliationReason.trim(),
+        idempotencyKey: idempotency.key,
+      },
+      {
+        onSuccess: () => {
+          request.reset();
+          setReconciliationReason("");
+          setReconciliationNotice(
+            "L’invocation est clôturée comme échouée. Aucune nouvelle demande Bridge n’a été envoyée ; vous pouvez en lancer une explicitement.",
+          );
+          reconciliationIdempotency.current = null;
+        },
+      },
+    );
+  }
 
   function submit() {
     if (targetType === null || workingStateVersion === null) return;
@@ -433,8 +494,58 @@ export function BridgeRequestPanel({
             {describeApiError(request.error).message}
             {intent === "corriger"
               ? null
-              : ` · code : ${describeApiError(request.error).code}`}
+              : ambiguousRequestError
+                ? null
+                : ` · code : ${requestError?.code ?? "network_error"}`}
           </p>
+          {ambiguousRequestError ? (
+            <div className="verification-warning" role="alert">
+              <p>
+                La réponse de la demande précédente est incertaine. Vous pouvez
+                clôturer l’invocation comme échouée avec un motif humain avant
+                toute nouvelle demande.
+              </p>
+              {ambiguousRecovery === null ? (
+                <p>
+                  Les détails de l’invocation ne sont plus disponibles.
+                  Rechargez l’enquête avant de poursuivre.
+                </p>
+              ) : (
+                <>
+                  <label htmlFor="opinion-invocation-reconciliation-reason">
+                    Motif de la décision humaine
+                  </label>
+                  <textarea
+                    id="opinion-invocation-reconciliation-reason"
+                    maxLength={4000}
+                    value={reconciliationReason}
+                    onChange={(event) =>
+                      setReconciliationReason(event.currentTarget.value)
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    disabled={
+                      reconciliationReason.trim() === "" || reconcile.isPending
+                    }
+                    aria-busy={reconcile.isPending}
+                    onClick={reconcileAmbiguousInvocation}
+                  >
+                    {reconcile.isPending
+                      ? "Enregistrement de la décision…"
+                      : "Marquer comme échouée"}
+                  </button>
+                </>
+              )}
+              {reconcile.isError ? (
+                <p className="error-message" role="alert">
+                  Impossible d’enregistrer la décision humaine :{" "}
+                  {describeApiError(reconcile.error).message}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
           {isAnchorReloadError(request.error) ? (
             <div className="verification-warning" role="alert">
               <p>
@@ -447,6 +558,9 @@ export function BridgeRequestPanel({
             </div>
           ) : null}
         </>
+      ) : null}
+      {reconciliationNotice !== null ? (
+        <p role="status">{reconciliationNotice}</p>
       ) : null}
       {request.isPending ? (
         <p role="status" aria-live="polite">

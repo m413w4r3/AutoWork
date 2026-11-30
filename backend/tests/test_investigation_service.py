@@ -1181,6 +1181,44 @@ async def test_operator_passive_vt_reconciliation_only_adopts_its_persisted_resu
 
 
 @pytest.mark.asyncio
+async def test_human_abandon_keeps_existing_response_refs_for_audit() -> None:
+    fixture, invocation, _ = await _seed_operator_passive_vt_reconciliation(
+        persisted_response_count=1
+    )
+    reason = "The analyst closes the ambiguous invocation without claiming non-execution."
+
+    resolved = await fixture.service.reconcile_invocation(
+        fixture.investigation_id,
+        invocation.id,
+        outcome=InvocationReconciliationOutcome.ABANDON,
+        actor="analyst:test",
+        reason=reason,
+        expected_version=invocation.version,
+        idempotency_key="human-abandon-preserve-response",
+    )
+
+    assert resolved.status is ToolInvocationStatus.FAILED
+    assert resolved.response_refs == invocation.response_refs
+    decision = fixture.analyst_decisions.items[-1]
+    assert decision.actor_id == "analyst:test"
+    assert decision.reason == reason
+    assert decision.details["persisted_response_refs"] == [
+        str(item) for item in invocation.response_refs
+    ]
+    replay = await fixture.service.reconcile_invocation(
+        fixture.investigation_id,
+        invocation.id,
+        outcome=InvocationReconciliationOutcome.ABANDON,
+        actor="analyst:test",
+        reason=reason,
+        expected_version=invocation.version,
+        idempotency_key="human-abandon-preserve-response",
+    )
+    assert replay == resolved
+    assert len(fixture.analyst_decisions.items) == 1
+
+
+@pytest.mark.asyncio
 async def test_passive_vt_execution_with_result_requires_recoverable_observations() -> None:
     fixture, invocation, _ = await _seed_operator_passive_vt_reconciliation()
 

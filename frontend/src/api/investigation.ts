@@ -79,6 +79,42 @@ export type ToolInvocationStatus =
   | "failed"
   | "partial";
 
+export type InvocationReconciliationOutcome =
+  | "executed_with_result"
+  | "executed_empty_response"
+  | "transport_error"
+  | "external_result_unknown"
+  | "result_unavailable"
+  | "reconciled_without_result"
+  | "not_executed"
+  | "abandon";
+
+export interface InvocationReconciliationResponse {
+  invocation_id: string;
+  status: ToolInvocationStatus;
+  version: number;
+  outcome: InvocationReconciliationOutcome;
+  response_refs: string[];
+}
+
+export function reconcileInvestigationInvocation(
+  investigationId: string,
+  invocationId: string,
+  input: {
+    expected_version: number;
+    outcome: InvocationReconciliationOutcome;
+    reason: string;
+    response_refs: string[];
+  },
+  idempotencyKey: string,
+): Promise<InvocationReconciliationResponse> {
+  return postJson<InvocationReconciliationResponse>(
+    `/api/investigations/${encodeURIComponent(investigationId)}/invocations/${encodeURIComponent(invocationId)}/reconcile`,
+    input,
+    idempotencyKey,
+  );
+}
+
 export interface InvestigationAgendaItem {
   question: string;
   potential: number;

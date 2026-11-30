@@ -12,7 +12,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { investigationOperatorQueryKeys } from "../../../api/investigationOperator";
-import type { CitationViolationPayload } from "../../../api/investigation";
+import {
+  reconcileInvestigationInvocation,
+  type CitationViolationPayload,
+} from "../../../api/investigation";
 import { plansKeys } from "./plans";
 import { tasksKeys } from "./tasks";
 import {
@@ -302,6 +305,13 @@ export interface NoteProposalTransitionV1 {
   reason?: string;
 }
 
+export interface ReconcileAmbiguousNoteInvocationInput {
+  invocationId: string;
+  expectedVersion: number;
+  reason: string;
+  idempotencyKey: string;
+}
+
 export interface NoteProposalAcceptV1 {
   expected_status_version: number;
   expected_base_version?: number;
@@ -496,6 +506,36 @@ export function useRequestNoteProposal(investigationId: string) {
       });
       void queryClient.invalidateQueries({
         queryKey: tasksKeys.timeline(investigationId),
+      });
+    },
+  });
+}
+
+/** Record an analyst decision for an ambiguous Bridge invocation without replaying it. */
+export function useReconcileAmbiguousNoteInvocation(investigationId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ReconcileAmbiguousNoteInvocationInput) =>
+      reconcileInvestigationInvocation(
+        investigationId,
+        input.invocationId,
+        {
+          expected_version: input.expectedVersion,
+          outcome: "abandon",
+          reason: input.reason,
+          response_refs: [],
+        },
+        input.idempotencyKey,
+      ),
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: investigationOperatorQueryKeys.activity(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: opinionProposalsKeys.all(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: plansKeys.consultations(investigationId),
       });
     },
   });
