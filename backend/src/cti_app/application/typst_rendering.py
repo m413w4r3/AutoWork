@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -59,8 +60,10 @@ from cti_app.application.typst_bundle import hash_bundle_contents, resolve_bundl
 from cti_app.domain.analyst_opinion import (
     AnalystObservationRelation,
     AnalystObservationState,
+    AnalystObservationV1,
     AnalystOpinionStatus,
     AnalystOpinionV1,
+    NoteCitationReferenceKind,
     OpinionBlockType,
     OpinionProtocolFigureV1,
     normalize_opinion_text,
@@ -356,6 +359,114 @@ def _opinion_observation_reader_label(observation: EvidenceObservation | None) -
     if object_label is None:
         return kind_label
     return f"{kind_label} — {object_label}"
+
+
+def _analyst_observation_heading(state: AnalystObservationState) -> str:
+    return {
+        AnalystObservationState.OBSERVED: "Observation de l'analyste",
+        AnalystObservationState.INFERRED: "Inférence de l'analyste",
+        AnalystObservationState.UNRESOLVED: "Piste de l'analyste",
+    }[state]
+
+
+def _normalize_analyst_note_heading(value: str) -> str:
+    cleaned = re.sub(r"^\s{0,3}#{1,6}\s*", "", value.strip())
+    cleaned = cleaned.strip(" *_`#")
+    cleaned = unicodedata.normalize("NFKD", cleaned)
+    cleaned = "".join(char for char in cleaned if not unicodedata.combining(char))
+    cleaned = cleaned.replace("\u2019", "'").replace("\u2018", "'").casefold()
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", cleaned).split())
+
+
+_REDUNDANT_ANALYST_NOTE_HEADINGS = frozenset(
+    {
+        "note de l analyste",
+        "note d analyste",
+        "note analyste",
+        "analyst note",
+        "analyst s note",
+        "faits cles",
+        "key facts",
+        "observation de l analyste",
+        "inference de l analyste",
+        "piste de l analyste",
+    }
+)
+
+
+def _strip_redundant_analyst_note_heading(text: str, displayed_heading: str) -> str:
+    lines = text.splitlines()
+    first_line = _normalize_analyst_note_heading(lines[0]) if lines else ""
+    if lines and (
+        first_line in _REDUNDANT_ANALYST_NOTE_HEADINGS
+        or first_line == _normalize_analyst_note_heading(displayed_heading)
+    ):
+        return "\n".join(lines[1:]).lstrip("\r\n")
+    return text
+
+
+def _note_citation_render_references(
+    *,
+    note: AnalystObservationV1,
+    investigation_id: UUID,
+    findings: Sequence[InvestigationFinding],
+    observations: Sequence[EvidenceObservation],
+) -> list[dict[str, Any]]:
+    projection = note.citation_projection
+    if projection is None:
+        return []
+    findings_by_id = {item.id: item for item in findings}
+    observations_by_id = {item.id: item for item in observations}
+    references: list[dict[str, Any]] = []
+    for mapping in projection.citation_references:
+        if mapping.reference_kind is NoteCitationReferenceKind.OBSERVATION:
+            observation = observations_by_id.get(mapping.reference_id)
+            if (
+                observation is None
+                or observation.investigation_id != investigation_id
+                or mapping.reference_id not in note.evidence_refs
+                or (
+                    mapping.reference_sha256 is not None
+                    and mapping.reference_sha256 != observation.sha256
+                )
+            ):
+                raise NoteContentBlockRenderError(
+                    "note_citation_reference_stale",
+                    "The canonical observation for a Note citation is unavailable or changed",
+                )
+            object_hash = (
+                observation.object_id
+                if re.fullmatch(r"[0-9a-f]{64}", observation.object_id, re.IGNORECASE)
+                else observation.sha256
+            )
+            description = (
+                f"{_opinion_observation_reader_label(observation)} · "
+                f"objet SHA-256 {object_hash[:12]} · "
+                f"{observation.observed_at.date().isoformat()}"
+            )
+            reference_kind = "observation"
+        else:
+            finding = findings_by_id.get(mapping.reference_id)
+            if finding is None or mapping.reference_id not in note.finding_refs:
+                raise NoteContentBlockRenderError(
+                    "note_citation_reference_stale",
+                    "The canonical finding for a Note citation is unavailable",
+                )
+            description = (
+                f"{_opinion_finding_reader_label(finding)} · "
+                f"{finding.created_at.date().isoformat()}"
+            )
+            reference_kind = "finding"
+        references.append(
+            {
+                "number": mapping.citation_number,
+                "description": description,
+                "reference_kind": reference_kind,
+                "reference_id": str(mapping.reference_id),
+                "reference_id_short": str(mapping.reference_id)[:8],
+            }
+        )
+    return references
 
 
 def _reader_ioc_relevance_label(classification: object, reason_code: object) -> str:
@@ -3307,6 +3418,15 @@ def project_publication_to_typst_model(
     unanchored_observations: list[dict[str, Any]] = []
     notes_with_content_blocks: list[dict[str, Any]] = []
     note_blocks_by_id: dict[UUID, list[dict[str, Any]]] = {}
+    citation_observations_by_id = {
+        item.id: item
+        for item in (draft_preview.evidence_observations if draft_preview is not None else ())
+    }
+    if note_block_context is not None:
+        citation_observations_by_id.update(
+            {item.id: item for item in note_block_context.observations}
+        )
+    citation_findings = draft_preview.findings if draft_preview is not None else ()
     if opinion is not None and any(item.content_blocks for item in opinion.observations):
         context_observations = (
             note_block_context.observations
@@ -3334,14 +3454,26 @@ def project_publication_to_typst_model(
         for observation in opinion.observations:
             if not observation.text.strip():
                 continue
+            heading = _analyst_observation_heading(observation.state)
+            render_text = _strip_redundant_analyst_note_heading(
+                observation.text,
+                heading,
+            )
             opinion_cited_finding_ids.update(observation.finding_refs)
             note: dict[str, Any] = {
                 "type": "analyst_observation",
-                "text": observation.text,
+                "heading": heading,
+                "text": render_text,
                 "text_spans": _opinion_text_spans(
-                    observation.text,
+                    render_text,
                     parse_fenced_code=True,
                     known_iocs=opinion_refang_replacements,
+                ),
+                "citation_references": _note_citation_render_references(
+                    note=observation,
+                    investigation_id=opinion.investigation_id,
+                    findings=citation_findings,
+                    observations=tuple(citation_observations_by_id.values()),
                 ),
                 "finding_refs": collect_opinion_references(
                     f"Note ancrée {observation.anchor}", "finding", observation.finding_refs

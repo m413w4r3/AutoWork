@@ -1139,6 +1139,8 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
           reference_type: null,
           object_id: null,
           observed_at: null,
+          reference_sha256: null,
+          citation_number: null,
         },
         {
           alias: "E718",
@@ -1148,6 +1150,8 @@ describe("OpinionNotesView — notes Bridge par ancre", () => {
           reference_type: null,
           object_id: null,
           observed_at: null,
+          reference_sha256: null,
+          citation_number: null,
         },
       ],
     });

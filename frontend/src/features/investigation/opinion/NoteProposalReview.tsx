@@ -31,6 +31,12 @@ import {
 } from "./labels";
 import { NoteContentBlocks } from "./NoteContentBlocks";
 import { CopyableTechnicalValue } from "./CopyableTechnicalValue";
+import {
+  analystNoteHeading,
+  noteCitationReferences,
+  projectNoteCitationText,
+  stripRedundantNoteHeading,
+} from "./noteCitations";
 import { opinionNotesKeys } from "./queries";
 import {
   describeErrorCode,
@@ -696,10 +702,37 @@ export function NoteProposalReview({
         {diff.proposed_text === null ? (
           <p>Aucun aperçu tant que le texte stocké n’existe pas.</p>
         ) : (
-          <article aria-label="Rendu de la note proposée">
-            <h5>Note de l’analyste</h5>
-            <p>{diff.proposed_text}</p>
-          </article>
+          (() => {
+            const heading = analystNoteHeading(proposal.note_state);
+            const previewText = stripRedundantNoteHeading(
+              projectNoteCitationText(diff.proposed_text, diff.citation_mappings),
+              heading,
+            );
+            const references = noteCitationReferences(
+              diff.citation_mappings,
+              findings,
+              observations,
+            );
+            return (
+              <article aria-label="Rendu de la note proposée">
+                <h5>{heading}</h5>
+                <p>{previewText}</p>
+                {references.length === 0 ? null : (
+                  <section aria-label="Références de la Note">
+                    <h6>Références de la Note</h6>
+                    <ol>
+                      {references.map((reference) => (
+                        <li key={reference.number}>
+                          [{reference.number}] {reference.description} ·{" "}
+                          {reference.referenceKind} {reference.referenceIdShort}
+                        </li>
+                      ))}
+                    </ol>
+                  </section>
+                )}
+              </article>
+            );
+          })()
         )}
         {diff.anchor_excerpt === null ? null : (
           <blockquote>

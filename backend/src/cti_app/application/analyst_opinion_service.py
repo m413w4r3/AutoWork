@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -53,6 +54,9 @@ from cti_app.domain.analyst_opinion import (
     CitationViolationCode,
     ImplantMaterialEditorialV1,
     ImplantMaterialType,
+    NoteCitationAliasV1,
+    NoteCitationProjectionV1,
+    NoteCitationReferenceKind,
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
@@ -62,6 +66,7 @@ from cti_app.domain.analyst_opinion import (
     opinion_blocks_with_observations,
     opinion_bridge_drafting_summary,
     opinion_internal_text_markers,
+    project_note_citation_text,
     verify_opinion_citations,
 )
 from cti_app.domain.editorial import (
@@ -249,7 +254,15 @@ def _require_complete_bridge_provenance(opinion: AnalystOpinionV1) -> None:
             continue
         _require_bridge_provenanced_text(draft_ref=block.bridge_draft_ref)
     for note in opinion.observations:
-        _require_bridge_provenanced_text(draft_ref=note.bridge_draft_ref)
+        if note.citation_projection is not None:
+            if (
+                note.bridge_draft_ref is None
+                or note.bridge_draft_ref.source_text_sha256 is None
+                or note.bridge_draft_ref.source_observation_id is None
+            ):
+                raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+        else:
+            _require_bridge_provenanced_text(draft_ref=note.bridge_draft_ref)
     material_section = opinion.implant_materials_section
     if material_section is not None and material_section.text.strip():
         _require_bridge_provenanced_text(draft_ref=material_section.bridge_draft_ref)
@@ -1378,11 +1391,60 @@ class AnalystOpinionService:
                 (item for item in base_notes if item.anchor == proposal.anchor), None
             )
             if proposal.consultation_type is NoteProposalConsultationType.DRAFT_TEXT:
+                accepted_text = proposed_text
+                accepted_text_sha256 = proposed_text_sha256
+                citation_projection: NoteCitationProjectionV1 | None = None
+                raw_manifest = (
+                    source_call_payload.get("dossier_manifest")
+                    if source_call_payload is not None
+                    else None
+                )
+                citation_mappings = await resolve_note_citation_aliases(
+                    uow,
+                    investigation_id,
+                    proposed_text,
+                    raw_manifest if isinstance(raw_manifest, list) else None,
+                    selected_finding_refs=proposal.cited_finding_refs,
+                    selected_observation_refs=proposal.cited_observation_refs,
+                )
+                if citation_mappings and all(item.resolved for item in citation_mappings):
+                    if any(
+                        item.citation_number is None
+                        or item.reference_kind not in {"finding", "observation"}
+                        or item.reference_id is None
+                        for item in citation_mappings
+                    ):
+                        raise OpinionError(OpinionErrorCode.BRIDGE_PROVENANCE_INVALID)
+                    citation_projection = NoteCitationProjectionV1(
+                        tuple(
+                            NoteCitationAliasV1(
+                                alias=item.alias,
+                                citation_number=cast(int, item.citation_number),
+                                reference_kind=NoteCitationReferenceKind(
+                                    cast(str, item.reference_kind)
+                                ),
+                                reference_id=cast(UUID, item.reference_id),
+                                reference_sha256=(
+                                    item.reference_sha256
+                                    if item.reference_sha256 is not None
+                                    and re.fullmatch(r"[0-9a-f]{64}", item.reference_sha256)
+                                    else None
+                                ),
+                            )
+                            for item in citation_mappings
+                        )
+                    )
+                    accepted_text = project_note_citation_text(
+                        proposed_text, citation_projection
+                    )
+                    accepted_text_sha256 = hashlib.sha256(
+                        accepted_text.encode("utf-8")
+                    ).hexdigest()
                 target_note_id = note_proposal_note_id(proposal.id)
                 note = AnalystObservationV1(
                     id=target_note_id,
                     anchor=proposal.anchor,
-                    text=proposed_text,
+                    text=accepted_text,
                     state=proposal.note_state,
                     relation=proposal.note_relation,
                     finding_refs=proposal.cited_finding_refs,
@@ -1390,10 +1452,14 @@ class AnalystOpinionService:
                     bridge_block_type=proposal.bridge_block_type,
                     bridge_draft_ref=BridgeDraftReferenceV1(
                         invocation_id=bridge_invocation_id,
-                        text_sha256=proposed_text_sha256,
+                        text_sha256=accepted_text_sha256,
+                        source_text_sha256=(
+                            proposed_text_sha256 if citation_projection is not None else None
+                        ),
                         source_observation_id=source_observation_id,
                     ),
                     content_blocks=proposal.content_blocks,
+                    citation_projection=citation_projection,
                 )
                 notes = (
                     *(item for item in base_notes if item.anchor != proposal.anchor),
@@ -1952,6 +2018,7 @@ class AnalystOpinionService:
                 str | None,
                 BridgeDraftReferenceV1 | None,
                 BridgeReviewReferenceV1 | None,
+                NoteCitationProjectionV1 | None,
             ]
         ] = []
         for block in opinion.blocks:
@@ -1968,6 +2035,7 @@ class AnalystOpinionService:
                         None,
                         block.bridge_draft_ref,
                         block.bridge_review_ref,
+                        None,
                     )
                 )
         for note in opinion.observations:
@@ -1983,6 +2051,7 @@ class AnalystOpinionService:
                         note.anchor,
                         note.bridge_draft_ref,
                         note.bridge_review_ref,
+                        note.citation_projection,
                     )
                 )
         material_section = opinion.implant_materials_section
@@ -1998,6 +2067,7 @@ class AnalystOpinionService:
                     None,
                     material_section.bridge_draft_ref,
                     material_section.bridge_review_ref,
+                    None,
                 )
             )
         if not requested:
@@ -2011,7 +2081,7 @@ class AnalystOpinionService:
             "draft_text": [],
             "review_text": [],
         }
-        for _, _, _, draft_ref, review_ref in requested:
+        for _, _, _, draft_ref, review_ref, _ in requested:
             draft_invocation_id = getattr(draft_ref, "invocation_id", None)
             if isinstance(draft_invocation_id, str):
                 referenced_invocations["draft_text"].add(draft_invocation_id)
@@ -2150,7 +2220,14 @@ class AnalystOpinionService:
                     ),
                 )
 
-        for text_value, block_type, anchor, draft_ref, review_ref in requested:
+        for (
+            text_value,
+            block_type,
+            anchor,
+            draft_ref,
+            review_ref,
+            citation_projection,
+        ) in requested:
             text_sha256 = hashlib.sha256(text_value.encode("utf-8")).hexdigest()
             if review_ref is not None and review_ref.reviewed_text_sha256 != text_sha256:
                 raise OpinionError(OpinionErrorCode.REVIEW_TEXT_STALE)
@@ -2177,7 +2254,24 @@ class AnalystOpinionService:
                         "reference does not match the persisted consultation"
                     ),
                 )
-            if not self._bridge_call_contains_draft(
+            if citation_projection is not None:
+                source_text = self._bridge_call_draft_text(
+                    draft_call,
+                    source_text_sha256=draft_ref.original_text_sha256,
+                    block_type=block_type,
+                    anchor=anchor,
+                )
+                try:
+                    projection_matches = (
+                        source_text is not None
+                        and project_note_citation_text(source_text, citation_projection)
+                        == text_value
+                    )
+                except ValueError:
+                    projection_matches = False
+                if not projection_matches:
+                    raise OpinionError(OpinionErrorCode.INVALID_SELECTION)
+            elif not self._bridge_call_contains_draft(
                 draft_call,
                 source_text_sha256=draft_ref.original_text_sha256,
                 block_type=block_type,
@@ -2203,15 +2297,33 @@ class AnalystOpinionService:
         block_type: str,
         anchor: str | None,
     ) -> bool:
+        return (
+            AnalystOpinionService._bridge_call_draft_text(
+                call,
+                source_text_sha256=source_text_sha256,
+                block_type=block_type,
+                anchor=anchor,
+            )
+            is not None
+        )
+
+    @staticmethod
+    def _bridge_call_draft_text(
+        call: Mapping[str, Any] | None,
+        *,
+        source_text_sha256: str,
+        block_type: str,
+        anchor: str | None,
+    ) -> str | None:
         if call is None or call.get("consultation_type") != "draft_text":
-            return False
+            return None
         if not AnalystOpinionService._bridge_call_has_real_provenance(call):
-            return False
+            return None
         output = call.get("output")
         if not isinstance(output, Mapping):
-            return False
+            return None
         if output.get("schema") != "advisor-response.v3":
-            return False
+            return None
         for block in output.get("blocks", ()):
             if not isinstance(block, Mapping):
                 continue
@@ -2241,12 +2353,16 @@ class AnalystOpinionService:
                         and call.get("advisor_status") == "succeeded"
                     )
                 )
-                and AnalystOpinionService._sentence_text_matches_source(
-                    sentence_texts, source_text_sha256
-                )
             ):
-                return True
-        return False
+                materialised = note_draft_text_from_sentences(sentence_texts)
+                if hashlib.sha256(materialised.encode("utf-8")).hexdigest() == source_text_sha256:
+                    return materialised
+                legacy = " ".join(sentence_texts)
+                if legacy != materialised and (
+                    hashlib.sha256(legacy.encode("utf-8")).hexdigest() == source_text_sha256
+                ):
+                    return legacy
+        return None
 
     @staticmethod
     def _sentence_text_matches_source(sentence_texts: list[str], source_text_sha256: str) -> bool:

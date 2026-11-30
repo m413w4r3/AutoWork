@@ -40,12 +40,14 @@ from cti_app.application.opinion_note_proposals import (
     AdvisorDraftingOutcomeV1,
     NoteArticleElementFactV1,
     NoteContentBlockContextV1,
+    NoteProposalCitationMappingV1,
     NoteProposalError,
     NoteProposalErrorCode,
     OpinionNoteProposalService,
     ResolvedArticleElementBlockV1,
     ResolvedCanonicalCodeBlockV1,
     ResolvedIocTableBlockV1,
+    number_note_citation_mappings,
     validate_note_content_blocks,
 )
 from cti_app.application.production_artifact_store import ProductionArtifactStore
@@ -65,12 +67,16 @@ from cti_app.domain.analyst_opinion import (
     CanonicalCodeNoteBlockV1,
     IocTableNoteBlockV1,
     NoteArticleElementKind,
+    NoteCitationAliasV1,
+    NoteCitationProjectionV1,
+    NoteCitationReferenceKind,
     OpinionBlock,
     OpinionBlockType,
     investigation_opinion_id,
     note_content_block_from_payload,
     note_ioc_table_title,
     opinion_blocks_with_observations,
+    project_note_citation_text,
 )
 from cti_app.domain.editorial import (
     AnalystDecisionTargetType,
@@ -727,10 +733,33 @@ def test_note_acceptance_allows_observation_only_citations_without_findings() ->
         assert note.state is AnalystObservationState.OBSERVED
         assert note.finding_refs == ()
         assert note.evidence_refs == (fixture.harness.observation.id,)
+        assert note.text == "Observation citée : [1]."
+        assert note.citation_projection is not None
+        (citation,) = note.citation_projection.mappings
+        assert citation.alias == "E715"
+        assert citation.citation_number == 1
+        assert citation.reference_id == fixture.harness.observation.id
         assert note.bridge_authored is True
         assert note.bridge_draft_ref is not None
+        assert note.bridge_draft_ref.text_sha256 == _sha256(note.text.encode("utf-8"))
+        assert note.bridge_draft_ref.source_text_sha256 == _sha256(
+            "Observation citée : [E715].".encode()
+        )
+        assert (
+            AnalystObservationV1.from_payload(note.to_payload()).citation_projection
+            == note.citation_projection
+        )
+        projection_payload = json.loads(acceptance.opinion.blocks[-1].text)
+        assert projection_payload["schema"] == "analyst-observations.v3"
+        assert projection_payload["items"][0]["citation_projection"]["schema"] == (
+            "note-citations.v1"
+        )
         assert (
             note.bridge_draft_ref.source_observation_id != proposal.bridge_response_observation_id
+        )
+        assert acceptance.proposal.proposed_text == "Observation citée : [E715]."
+        assert acceptance.proposal.proposed_text_sha256 == _sha256(
+            "Observation citée : [E715].".encode()
         )
         assert acceptance.opinion.blocks[-1].block_type is OpinionBlockType.ANALYST_OBSERVATIONS
 
@@ -1445,7 +1474,9 @@ def test_review_diff_resolves_cited_aliases_and_blocks_unresolved_ones() -> None
         assert resolved.reference_type == fixture.harness.observation.object_type
         assert resolved.object_id == fixture.harness.observation.object_id
         assert resolved.observed_at == fixture.harness.observation.observed_at.isoformat()
+        assert resolved.citation_number == 1
         assert unresolved.resolved is False
+        assert unresolved.citation_number is None
         assert unresolved.reference_id is None
         assert diff.accept_ready is False
 
@@ -1459,6 +1490,49 @@ def test_review_diff_resolves_cited_aliases_and_blocks_unresolved_ones() -> None
         assert unselected.accept_ready is False
 
     _run(scenario())
+
+
+def test_note_citations_are_numbered_by_first_appearance_and_projected() -> None:
+    observation_id = UUID(int=715)
+    finding_id = UUID(int=820)
+    numbered = number_note_citation_mappings(
+        (
+            NoteProposalCitationMappingV1(
+                alias="E821",
+                resolved=True,
+                reference_kind="observation",
+                reference_id=observation_id,
+            ),
+            NoteProposalCitationMappingV1(
+                alias="E820",
+                resolved=True,
+                reference_kind="finding",
+                reference_id=finding_id,
+            ),
+            NoteProposalCitationMappingV1(
+                alias="E822",
+                resolved=True,
+                reference_kind="observation",
+                reference_id=observation_id,
+            ),
+        )
+    )
+
+    assert [item.citation_number for item in numbered] == [1, 2, 1]
+    projection = NoteCitationProjectionV1(
+        (
+            NoteCitationAliasV1(
+                "E821", 1, NoteCitationReferenceKind.OBSERVATION, observation_id
+            ),
+            NoteCitationAliasV1("E820", 2, NoteCitationReferenceKind.FINDING, finding_id),
+            NoteCitationAliasV1(
+                "E822", 1, NoteCitationReferenceKind.OBSERVATION, observation_id
+            ),
+        )
+    )
+    assert project_note_citation_text(
+        "Premier [E821], ensuite [E820], puis [E822].", projection
+    ) == "Premier [1], ensuite [2], puis [1]."
 
 
 def test_rejected_proposal_is_terminal_and_retry_needs_a_new_key() -> None:

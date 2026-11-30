@@ -1101,6 +1101,7 @@
   let finding-refs = item.at("finding_refs", default: ())
   let evidence-refs = item.at("evidence_refs", default: ())
   let blocks = item.at("blocks", default: ())
+  let citation-references = item.at("citation_references", default: ())
   let should-show-internal-references = (
     show-internal-references
     and not analyst-opinion-style
@@ -1115,6 +1116,18 @@
     #if blocks.len() > 0 [
       #for block in blocks [#render-note-block(block)]
     ]
+    #if citation-references.len() > 0 [
+      #v(3pt)
+      #text(size: 7pt, weight: "bold")[Références de la Note]
+      #v(1pt)
+      #set par(justify: false, leading: 1.05em, spacing: 2pt)
+      #for reference in citation-references [
+        #text(size: 7pt)[
+          #reference.number → #reference.description · #reference.reference_kind #reference.reference_id_short
+        ]
+        #linebreak()
+      ]
+    ]
     #if should-show-internal-references [
       #v(3pt)
       #text(size: 7pt, fill: grey)[Références : ]
@@ -1123,7 +1136,13 @@
       #render-opinion-references(evidence-refs, reference-scope: reference-scope)
     ]
   ]
-  if panel { noteAnalyste(content, breakable: true) } else { content }
+  if panel {
+    noteAnalyste(
+      content,
+      title: [#item.at("heading", default: "Observation de l'analyste")],
+      breakable: true,
+    )
+  } else { content }
 }
 
 #let render-body-block(

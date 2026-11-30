@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -448,6 +448,8 @@ describe("NoteProposalReview — blocs de contenu", () => {
             reference_type: "binary",
             object_id: "sample-1",
             observed_at: "2026-11-22T08:00:00Z",
+            reference_sha256: BLOB_HASH,
+            citation_number: 1,
           },
           {
             alias: "E716",
@@ -457,6 +459,8 @@ describe("NoteProposalReview — blocs de contenu", () => {
             reference_type: "file",
             object_id: "sample-2.bin",
             observed_at: "2026-11-22T08:30:00Z",
+            reference_sha256: null,
+            citation_number: null,
           },
           {
             alias: "E718",
@@ -466,6 +470,8 @@ describe("NoteProposalReview — blocs de contenu", () => {
             reference_type: null,
             object_id: null,
             observed_at: null,
+            reference_sha256: null,
+            citation_number: null,
           },
         ],
       }),
@@ -643,5 +649,41 @@ describe("NoteProposalReview — blocs de contenu", () => {
       screen.getByRole("button", { name: "Recharger la proposition" }),
     );
     await waitFor(() => expect(readCount()).toBeGreaterThan(readsBefore));
+  });
+
+  it("projette les alias et le titre redondant dans l’aperçu lecteur", async () => {
+    renderReview(
+      makeDiff({
+        proposed_text: "Note de l’analyste\nObservation relevée [E715].",
+        citation_mappings: [
+          {
+            alias: "E715",
+            resolved: true,
+            reference_kind: "observation",
+            reference_id: OBSERVATION_ID,
+            reference_type: "binary",
+            object_id: "sample-1",
+            observed_at: "2026-11-22T08:00:00Z",
+            reference_sha256: BLOB_HASH,
+            citation_number: 1,
+          },
+        ],
+      }),
+    );
+
+    const preview = await screen.findByRole("article", {
+      name: "Rendu de la note proposée",
+    });
+    expect(
+      within(preview).getByRole("heading", {
+        name: "Observation de l’analyste",
+      }),
+    ).toBeVisible();
+    expect(within(preview).getByText("Observation relevée [1].")).toBeVisible();
+    expect(within(preview).queryByText(/E715/)).not.toBeInTheDocument();
+    expect(within(preview).getByText("Références de la Note")).toBeVisible();
+    expect(within(preview).getByRole("listitem")).toHaveTextContent(
+      "[1] Analyse binaire · objet SHA-256 bbbbbbbbbbbb · 2026-11-22 · observation 55555555",
+    );
   });
 });

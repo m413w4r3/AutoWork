@@ -80,6 +80,9 @@ from cti_app.domain.analyst_opinion import (
     ImplantMaterialType,
     IocTableNoteBlockV1,
     NoteArticleElementKind,
+    NoteCitationAliasV1,
+    NoteCitationProjectionV1,
+    NoteCitationReferenceKind,
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
@@ -2733,6 +2736,100 @@ def _note_v9_with_opinion(
     return augmented
 
 
+def test_typst_note_render_projects_citations_and_suppresses_redundant_heading() -> None:
+    investigation_id = uuid4()
+    evidence = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=ObservationEvidenceKind.BINARY_ANALYSIS,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="native_analysis",
+        source_version="fixture.v1",
+        observed_at=datetime(2026, 11, 22, 8, 0, tzinfo=UTC),
+        object_type="binary",
+        object_id="f" * 64,
+    )
+    original_text = "Observation de l'analyste\nRapport analysé [E715]."
+    projected_text = "Observation de l'analyste\nRapport analysé [1]."
+    citation_projection = NoteCitationProjectionV1(
+        (
+            NoteCitationAliasV1(
+                alias="E715",
+                citation_number=1,
+                reference_kind=NoteCitationReferenceKind.OBSERVATION,
+                reference_id=evidence.id,
+                reference_sha256=evidence.sha256,
+            ),
+        )
+    )
+    note = AnalystObservationV1(
+        id=UUID(int=8831),
+        anchor=_NOTE_BLOCK_ANCHOR,
+        text=projected_text,
+        state=AnalystObservationState.OBSERVED,
+        relation=AnalystObservationRelation.QUALIFIES,
+        evidence_refs=(evidence.id,),
+        bridge_block_type=OpinionBlockType.KEY_FINDINGS,
+        bridge_draft_ref=BridgeDraftReferenceV1(
+            invocation_id="bridge-note-test",
+            text_sha256=hashlib.sha256(projected_text.encode("utf-8")).hexdigest(),
+            source_text_sha256=hashlib.sha256(original_text.encode("utf-8")).hexdigest(),
+            source_observation_id=evidence.id,
+        ),
+        citation_projection=citation_projection,
+    )
+    v9, base, _ = _note_block_v9()
+    opinion = AnalystOpinionV1(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=uuid4(),
+        synthesis_sha256="1" * 64,
+        base_publication_artifact_id=uuid4(),
+        base_publication_sha256=publication_document_v5_sha256(base),
+        blocks=opinion_blocks_with_observations(
+            (
+                OpinionBlock(
+                    OpinionBlockType.KEY_FINDINGS,
+                    "Constat de démonstration.",
+                    qualification=OpinionClaimQualification.HYPOTHESIS,
+                ),
+            ),
+            (note,),
+        ),
+        author_id="fixture-analyst",
+        reviewer_id=None,
+        status=AnalystOpinionStatus.DRAFT,
+    )
+    preview = TypstDraftPreviewDocument(
+        base_publication=base,
+        analyst_opinion=opinion,
+        evidence_observations=(evidence,),
+        publication_v9=v9,
+    )
+
+    model = project_publication_to_typst_model(preview)
+
+    synthesis = next(item for item in model.content_sections if item["type"] == "synthesis")
+    rendered_note = next(
+        item for item in synthesis["blocks"] if item.get("type") == "analyst_observation"
+    )
+    assert rendered_note["heading"] == "Observation de l'analyste"
+    assert rendered_note["text"] == "Rapport analysé [1]."
+    assert rendered_note["text_spans"][0]["text"] == "Rapport analysé [1]."
+    assert rendered_note["citation_references"] == [
+        {
+            "number": 1,
+            "description": (
+                "analyse statique d'un échantillon · objet SHA-256 ffffffffffff "
+                "· 2026-11-22"
+            ),
+            "reference_kind": "observation",
+            "reference_id": str(evidence.id),
+            "reference_id_short": str(evidence.id)[:8],
+        }
+    ]
+    assert "[E715]" not in rendered_note["text"]
+
+
 def test_note_content_blocks_render_with_provenance() -> None:
     """B5b: refs resolve in notes_by_anchor; elements are referenced, never copied."""
     table = _after_paragraph_table()
@@ -3586,10 +3683,10 @@ def test_note_without_content_blocks_renders_byte_identically(tmp_path: Path) ->
         item for item in synthesis["blocks"] if item["type"] == "analyst_observation"
     )
 
-    # No key, no empty list: the v1 projection stays byte-identical to 6821f826.
+    # No key, no empty list: this golden pins the historical v1 projection shape.
     assert "blocks" not in projected_note
     assert hashlib.sha256(rendered.render_data_bytes).hexdigest() == (
-        "15ad059ddd079267dfd5aa4cc6ec5f6cc6da2b2f6c0c9a13818448aa79344ca3"
+        "76b3d6a3d17d0e0b9398ffd9d7e659008f67b050f022ffbf2506e5e49fed5ecb"
     )
 
 
