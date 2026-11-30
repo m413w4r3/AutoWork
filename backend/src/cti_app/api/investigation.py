@@ -131,6 +131,7 @@ from cti_app.application.research_context_builder import (
 )
 from cti_app.application.workspace_agent import WorkspaceAgentError
 from cti_app.domain.analyst_opinion import AnalystOpinionV1
+from cti_app.domain.external_effects import ADVISOR_CONSULTATION_CLAIM_FAMILIES
 from cti_app.domain.investigation import (
     BudgetDimension,
     DisclosureBounds,
@@ -4910,7 +4911,7 @@ async def reconcile_operator_advisor_invocation(
         if not claims or any(
             claim.investigation_id != investigation_id
             or claim.invocation_id != invocation_id
-            or claim.family != "advisor.consult"
+            or claim.family not in ADVISOR_CONSULTATION_CLAIM_FAMILIES
             or claim.provider != "bridge"
             or claim.bridge_turn_id is None
             or claim.model_run_id is None

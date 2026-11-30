@@ -58,6 +58,7 @@ from cti_app.application.virustotal_evidence import (
 )
 from cti_app.domain.blobs import BlobDescriptor
 from cti_app.domain.external_effects import (
+    ADVISOR_CONSULTATION_CLAIM_FAMILIES,
     EffectClaimState,
     EvidenceReference,
     ExternalEffectAuthority,
@@ -481,7 +482,7 @@ class SqlAlchemyExternalEffectClaimStore:
                 .where(
                     ExternalEffectClaimRow.investigation_id == investigation_id,
                     ExternalEffectClaimRow.invocation_id == invocation_id,
-                    ExternalEffectClaimRow.family == "advisor.consult",
+                    ExternalEffectClaimRow.family.in_(ADVISOR_CONSULTATION_CLAIM_FAMILIES),
                     ExternalEffectClaimRow.provider == "bridge",
                 )
                 .order_by(
@@ -502,7 +503,7 @@ class SqlAlchemyExternalEffectClaimStore:
                 .where(
                     ExternalEffectClaimRow.investigation_id == investigation_id,
                     ExternalEffectClaimRow.invocation_id == invocation_id,
-                    ExternalEffectClaimRow.family == "advisor.consult",
+                    ExternalEffectClaimRow.family.in_(ADVISOR_CONSULTATION_CLAIM_FAMILIES),
                     ExternalEffectClaimRow.provider == "bridge",
                 )
                 .order_by(

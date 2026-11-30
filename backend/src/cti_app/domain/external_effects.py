@@ -23,6 +23,12 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 _DEFAULT_OCCURRENCE_JSON = b'{"kind":"default","version":"effect-occurrence.v1"}'
 
+ADVISOR_CONSULTATION_CLAIM_FAMILY = "advisor.consultation.v1"
+ADVISOR_CONSULTATION_CLAIM_FAMILIES = (
+    ADVISOR_CONSULTATION_CLAIM_FAMILY,
+    "advisor.consult",
+)
+
 
 class ExternalEffectValidationError(ValueError):
     """A prepared effect is malformed or does not match its declared digest."""

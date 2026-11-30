@@ -78,6 +78,7 @@ from cti_app.domain.editorial import (
     AnalystDecisionTargetType,
     AnalystDecisionType,
 )
+from cti_app.domain.external_effects import ADVISOR_CONSULTATION_CLAIM_FAMILIES
 from cti_app.domain.investigation import (
     EvidenceObservation,
     ToolInvocation,
@@ -489,7 +490,7 @@ async def _visible_recovery_eligibility(
         if getattr(claim, "investigation_id", None) == consultation.investigation_id
         and getattr(claim, "invocation_id", None) == consultation.invocation_id
         and getattr(getattr(claim, "family", None), "value", getattr(claim, "family", None))
-        == "advisor.consult"
+        in ADVISOR_CONSULTATION_CLAIM_FAMILIES
         and getattr(getattr(claim, "provider", None), "value", getattr(claim, "provider", None))
         == "bridge"
         and getattr(claim, "model_run_id", None) is not None
