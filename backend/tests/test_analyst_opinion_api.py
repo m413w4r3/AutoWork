@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from uuid import UUID
 
 import httpx
@@ -17,6 +18,7 @@ from cti_app.api.analyst_opinion import (
 from cti_app.application.analyst_opinion_preview import AnalystOpinionPreviewService
 from cti_app.application.analyst_opinion_service import (
     AnalystOpinionService,
+    OpinionCompositionSelection,
     OpinionError,
     OpinionErrorCode,
 )
@@ -156,6 +158,11 @@ class _PreviewRenderer:
             compiler="typst",
             compiler_version="0.15.1",
         )
+
+
+class _FailingGraphSource:
+    async def project(self, **_kwargs: object) -> None:
+        raise ValueError("Graph edges cannot point to the same node")
 
 
 @pytest.mark.asyncio
@@ -350,6 +357,7 @@ async def test_opinion_api_composes_revises_approves_and_publishes_without_repin
         assert preview.headers["content-type"] == "application/pdf"
         assert preview.headers["x-opinion-status"] == "draft-unapproved"
         assert preview.headers["x-pdf-sha256"] == hashlib.sha256(preview.content).hexdigest()
+        assert preview.headers["x-opinion-preview-warnings"] == "[]"
         assert isinstance(preview_renderer.rendered_synthesis, ProductionSynthesisV1)
         assert preview_renderer.rendered_synthesis.subject_id == harness.investigation.subject_id
         assert tuple(harness.uow.analyst_opinions.items[opinion_id]) == versions_before_preview
@@ -719,3 +727,67 @@ async def test_opinion_api_revise_accepts_implant_material_bridge_references(mon
     )
     assert section["bridge_review_ref"] is None
     assert revised["implant_materials"][0]["value"] == "ghp_" + "b" * 36
+
+
+@pytest.mark.asyncio
+async def test_opinion_preview_reports_graph_degradation_as_typed_warning() -> None:
+    harness = make_opinion_harness()
+    opinion = await harness.service.compose_from_findings(
+        harness.investigation.id,
+        OpinionCompositionSelection(),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_preview_service = AnalystOpinionPreviewService(
+        uow_factory=harness.uow_factory,  # type: ignore[arg-type]
+        artifact_store=harness.store,  # type: ignore[arg-type]
+        renderer=_PreviewRenderer(),
+        graph_source=_FailingGraphSource(),  # type: ignore[arg-type]
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        preview = await client.get(
+            f"/api/opinions/{opinion.id}/preview.pdf",
+            params={
+                "version": opinion.version,
+                "opinion_sha256": opinion.content_sha256,
+                "base_publication_sha256": opinion.base_publication_sha256,
+            },
+        )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.content.startswith(b"%PDF-")
+    warnings = json.loads(preview.headers["x-opinion-preview-warnings"])
+    assert [item["code"] for item in warnings] == ["infrastructure_graph_projection_failed"]
+    assert "sans graphe" in warnings[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_opinion_preview_maps_unexpected_failure_to_typed_server_error() -> None:
+    class _ExplodingPreviewService:
+        async def preview_pdf(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("unexpected preview fixture failure")
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_preview_service = _ExplodingPreviewService()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        preview = await client.get(
+            f"/api/opinions/{UUID(int=1)}/preview.pdf",
+            params={
+                "version": 1,
+                "opinion_sha256": "a" * 64,
+                "base_publication_sha256": "b" * 64,
+            },
+        )
+
+    assert preview.status_code == 500
+    detail = preview.json()["detail"]
+    assert detail["code"] == "opinion_preview_failed"
+    assert "erreur interne" in detail["message"]

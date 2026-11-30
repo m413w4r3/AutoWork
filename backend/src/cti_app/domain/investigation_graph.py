@@ -277,6 +277,7 @@ class InvestigationGraph:
     edges: tuple[InvestigationGraphEdge, ...]
     omitted_count: int = 0
     omitted_edge_count: int = 0
+    omitted_self_edges: int = 0
     policy_version: str = "investigation-infrastructure-graph-v1"
 
     def __post_init__(self) -> None:
@@ -306,6 +307,8 @@ class InvestigationGraph:
             raise ValueError("Graph omitted_count must be a non-negative integer")
         if type(self.omitted_edge_count) is not int or self.omitted_edge_count < 0:
             raise ValueError("Graph omitted_edge_count must be a non-negative integer")
+        if type(self.omitted_self_edges) is not int or self.omitted_self_edges < 0:
+            raise ValueError("Graph omitted_self_edges must be a non-negative integer")
         if not self.policy_version.strip():
             raise ValueError("Graph policy version must be non-empty")
         object.__setattr__(self, "nodes", tuple(sorted(self.nodes, key=lambda item: item.node_id)))
@@ -319,7 +322,7 @@ class InvestigationGraph:
         return hashlib.sha256(encoded).hexdigest()
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": _GRAPH_SCHEMA,
             "investigation_id": str(self.investigation_id),
             "publication_sha256": self.publication_sha256,
@@ -329,6 +332,12 @@ class InvestigationGraph:
             "nodes": [item.to_payload() for item in self.nodes],
             "edges": [item.to_payload() for item in self.edges],
         }
+        # Keep legacy payloads byte-identical when nothing was omitted for this
+        # reason; self-referencing edges can only appear in graphs projected by
+        # the current policy, which records the count explicitly.
+        if self.omitted_self_edges:
+            payload["omitted_self_edges"] = self.omitted_self_edges
+        return payload
 
     @classmethod
     def from_payload(cls, raw: Any) -> InvestigationGraph:
@@ -342,7 +351,13 @@ class InvestigationGraph:
             "nodes",
             "edges",
         }
-        if not isinstance(raw, dict) or set(raw) != fields or raw["schema"] != _GRAPH_SCHEMA:
+        allowed_fields = fields | {"omitted_self_edges"}
+        if (
+            not isinstance(raw, dict)
+            or set(raw) - allowed_fields
+            or fields - set(raw)
+            or raw["schema"] != _GRAPH_SCHEMA
+        ):
             raise ValueError("Investigation graph payload has an unsupported shape")
         nodes = raw["nodes"]
         edges = raw["edges"]
@@ -350,7 +365,12 @@ class InvestigationGraph:
             raise ValueError("Graph nodes and edges must be arrays")
         omitted_count = raw["omitted_count"]
         omitted_edge_count = raw["omitted_edge_count"]
-        if type(omitted_count) is not int or type(omitted_edge_count) is not int:
+        omitted_self_edges = raw.get("omitted_self_edges", 0)
+        if (
+            type(omitted_count) is not int
+            or type(omitted_edge_count) is not int
+            or type(omitted_self_edges) is not int
+        ):
             raise ValueError("Graph omission counts must be integers")
         return cls(
             investigation_id=_uuid(raw["investigation_id"], "investigation id"),
@@ -358,6 +378,7 @@ class InvestigationGraph:
             policy_version=_text(raw["policy_version"], "graph policy version"),
             omitted_count=omitted_count,
             omitted_edge_count=omitted_edge_count,
+            omitted_self_edges=omitted_self_edges,
             nodes=tuple(InvestigationGraphNode.from_payload(item) for item in nodes),
             edges=tuple(InvestigationGraphEdge.from_payload(item) for item in edges),
         )

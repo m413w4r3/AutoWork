@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
@@ -53,6 +54,8 @@ from cti_app.domain.publication_document import (
     serialize_publication_document,
 )
 
+_logger = logging.getLogger(__name__)
+
 
 class DraftOpinionPdfRenderer(Protocol):
     async def render_draft_preview(
@@ -93,6 +96,17 @@ class DraftOpinionRenderInputBuilder(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class AnalystOpinionPreviewWarning:
+    """A typed, reader-safe degradation notice attached to a preview response."""
+
+    code: str
+    message: str
+
+    def to_payload(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message}
+
+
+@dataclass(frozen=True, slots=True)
 class AnalystOpinionDraftPdf:
     content: bytes
     sha256: str
@@ -101,6 +115,7 @@ class AnalystOpinionDraftPdf:
     opinion_sha256: str
     base_publication_sha256: str
     lineage_manifest: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[AnalystOpinionPreviewWarning, ...] = ()
 
 
 class AnalystOpinionPreviewService:
@@ -310,12 +325,37 @@ class AnalystOpinionPreviewService:
             renderer_kwargs["base_publication_body_sha256"] = publication_document_v5_sha256(
                 base_document_v5
             )
-        infrastructure_graph = await self._graph_source.project(
-            investigation_id=opinion.investigation_id,
-            publication=base_document_v5,
-            observations=observations,
-            findings=findings,
-        )
+        preview_warnings: tuple[AnalystOpinionPreviewWarning, ...] = ()
+        try:
+            infrastructure_graph = await self._graph_source.project(
+                investigation_id=opinion.investigation_id,
+                publication=base_document_v5,
+                observations=observations,
+                findings=findings,
+            )
+        except Exception:
+            # The infrastructure graph is an optional annex of the opinion.
+            # A projection defect must never prevent the reader from reviewing
+            # the opinion body and its notes: omit the graph and surface a
+            # typed warning in the preview response instead.
+            _logger.exception(
+                "Infrastructure graph projection failed; preview continues without it",
+                extra={
+                    "event": "opinion_preview_graph_projection_failed",
+                    "opinion_id": str(opinion.id),
+                    "opinion_version": opinion.version,
+                },
+            )
+            infrastructure_graph = None
+            preview_warnings = (
+                AnalystOpinionPreviewWarning(
+                    code="infrastructure_graph_projection_failed",
+                    message=(
+                        "Le graphe d'infrastructure n'a pas pu être projeté ; "
+                        "l'aperçu PDF est rendu sans graphe d'infrastructure."
+                    ),
+                ),
+            )
         base_publication_identity = {
             "artifact": {
                 "id": str(base.id),
@@ -436,6 +476,7 @@ class AnalystOpinionPreviewService:
             opinion_sha256=opinion.content_sha256,
             base_publication_sha256=base_sha256,
             lineage_manifest=lineage,
+            warnings=preview_warnings,
         )
 
 

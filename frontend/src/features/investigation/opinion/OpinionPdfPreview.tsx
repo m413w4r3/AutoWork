@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 
 import {
   AnalystOpinionPreviewError,
+  describeAnalystOpinionPreviewError,
   fetchAnalystOpinionPreviewPdf,
 } from "../../../api/analystOpinion";
 import type { OpinionVersionV1 } from "./types";
@@ -162,7 +163,7 @@ export function OpinionPdfPreview({
       ) : null}
       {status === "failed" ? (
         <div className="opinion-pdf-preview__failure" role="alert">
-          <p>Le serveur n’a pas pu préparer l’aperçu PDF.</p>
+          <p>{describeAnalystOpinionPreviewError(previewQuery.error)}</p>
           <button
             type="button"
             className="button button--secondary"
@@ -170,6 +171,14 @@ export function OpinionPdfPreview({
           >
             Réessayer
           </button>
+        </div>
+      ) : null}
+
+      {currentPdf !== undefined && currentPdf.warnings.length > 0 ? (
+        <div className="opinion-pdf-preview__warning" role="status">
+          {currentPdf.warnings.map((warning) => (
+            <p key={warning.code + warning.message}>{warning.message}</p>
+          ))}
         </div>
       ) : null}
 

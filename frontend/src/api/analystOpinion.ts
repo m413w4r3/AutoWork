@@ -230,12 +230,18 @@ export function analystOpinionPreviewPdfUrl(
   return `/api/opinions/${encodeURIComponent(opinion.id)}/preview.pdf?${query.toString()}`;
 }
 
+export interface AnalystOpinionPreviewWarning {
+  code: string;
+  message: string;
+}
+
 export interface AnalystOpinionPreviewPdf {
   blob: Blob;
   opinionId: string;
   opinionVersion: number;
   opinionSha256: string;
   basePublicationSha256: string;
+  warnings: AnalystOpinionPreviewWarning[];
 }
 
 export class AnalystOpinionPreviewError extends Error {
@@ -267,6 +273,87 @@ async function previewResponseError(
         ? detail.message
         : `Le serveur n’a pas pu préparer le PDF (HTTP ${response.status}).`;
   return new AnalystOpinionPreviewError(message, code, response.status);
+}
+
+const PREVIEW_FAILURE_MESSAGES: Record<string, string> = {
+  typst_compiler_unavailable:
+    "Le compilateur Typst n’est pas disponible sur le serveur.",
+  typst_compiler_version_mismatch:
+    "La version du compilateur Typst ne correspond pas à celle attendue par AutoWork.",
+  typst_compilation_error: "La compilation Typst de l’aperçu a échoué.",
+  publication_render_template_invalid:
+    "Le modèle Typst de publication est invalide ou incomplet.",
+  publication_render_document_invalid:
+    "Le document de l’avis ne peut pas être rendu en PDF.",
+  publication_render_artifact_missing:
+    "Une donnée de publication nécessaire à l’aperçu est absente.",
+  publication_render_artifact_invalid:
+    "Une donnée de publication nécessaire à l’aperçu est invalide.",
+  publication_render_media_missing: "Un média référencé par l’avis est absent.",
+  publication_render_media_kind_mismatch:
+    "Un média référencé par l’avis n’a pas le type attendu.",
+  publication_render_media_integrity_mismatch:
+    "Un média référencé par l’avis ne correspond pas à son empreinte.",
+  publication_render_failed: "Le rendu de la publication a échoué.",
+  publication_render_error: "Le rendu de la publication a échoué.",
+  opinion_preview_render_failed:
+    "Le serveur n’a pas pu produire l’aperçu PDF (échec de rendu).",
+  opinion_preview_rendering_unavailable:
+    "Le service d’aperçu PDF n’est pas configuré sur le serveur.",
+  opinion_preview_failed:
+    "L’aperçu PDF a échoué à cause d’une erreur interne du serveur.",
+};
+
+export function describeAnalystOpinionPreviewError(error: unknown): string {
+  if (!(error instanceof AnalystOpinionPreviewError)) {
+    return "L’aperçu PDF n’a pas pu être chargé.";
+  }
+  const serverMessage = error.message.trim();
+  const hasSpecificServerMessage =
+    serverMessage !== "" &&
+    serverMessage !== error.code &&
+    !serverMessage.startsWith("Le serveur n’a pas pu préparer le PDF (HTTP");
+  if (hasSpecificServerMessage) {
+    return error.code === null
+      ? serverMessage
+      : `${serverMessage} (code : ${error.code})`;
+  }
+  const known =
+    error.code === null ? undefined : PREVIEW_FAILURE_MESSAGES[error.code];
+  if (known !== undefined) {
+    return `${known} (code : ${error.code})`;
+  }
+  if (error.code !== null) {
+    return `${serverMessage} (code : ${error.code})`;
+  }
+  if (error.status !== null && error.status >= 500) {
+    return `${serverMessage} (HTTP ${error.status})`;
+  }
+  return serverMessage;
+}
+
+function readAnalystOpinionPreviewWarnings(
+  headers: Pick<Headers, "get">,
+): AnalystOpinionPreviewWarning[] {
+  const raw = headers.get("x-opinion-preview-warnings");
+  if (raw === null || raw === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((item) => {
+    if (
+      !isRecord(item) ||
+      typeof item.code !== "string" ||
+      typeof item.message !== "string"
+    ) {
+      return [];
+    }
+    return [{ code: item.code, message: item.message }];
+  });
 }
 
 function readPdfSignature(blob: Blob): Promise<string> {
@@ -321,6 +408,7 @@ export async function fetchAnalystOpinionPreviewPdf(
     opinionVersion: opinion.version,
     opinionSha256: opinion.content_sha256,
     basePublicationSha256,
+    warnings: readAnalystOpinionPreviewWarnings(response.headers),
   };
 }
 

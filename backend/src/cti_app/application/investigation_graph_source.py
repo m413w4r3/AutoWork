@@ -197,6 +197,12 @@ class InvestigationGraphSource:
                     )
                 )
 
+        # A provider can assert a relation whose source and target resolve to
+        # the same canonical entity (for example a file listed as related to
+        # itself, or the same SHA-256 under two aliases). Such self-loops are
+        # not renderable graph edges: omit them deterministically, record the
+        # count, and never let them invalidate the whole projection.
+        provider_edges, omitted_self_edges = _without_self_edges(provider_edges)
         reachable_edges = _edges_reachable_from_roots(provider_edges, set(roots))
         if not reachable_edges:
             return None
@@ -238,6 +244,7 @@ class InvestigationGraphSource:
             len(reachable_edges) + len(article_edges) - len(candidates_after_node_bound)
         )
         omitted_edge_count += max(0, len(candidates_after_node_bound) - self._max_edges)
+        omitted_edge_count += omitted_self_edges
         selected_candidates = candidates_after_node_bound[: self._max_edges]
 
         selected_nodes = [candidates_by_entity[item] for item in selected_entities]
@@ -301,6 +308,7 @@ class InvestigationGraphSource:
             edges=tuple(graph_edges),
             omitted_count=omitted_count,
             omitted_edge_count=omitted_edge_count,
+            omitted_self_edges=omitted_self_edges,
         )
 
     async def _read_canonical_payload(
@@ -686,6 +694,34 @@ def _candidate(
         evidence_ref=evidence_ref,
         finding_refs=finding_refs,
     )
+
+
+def _without_self_edges(
+    edges: Sequence[_CandidateEdge],
+) -> tuple[list[_CandidateEdge], int]:
+    """Drop self-referencing candidates, logging each omission deterministically."""
+    kept: list[_CandidateEdge] = []
+    self_edges: list[_CandidateEdge] = []
+    for edge in edges:
+        if edge.source == edge.target:
+            self_edges.append(edge)
+        else:
+            kept.append(edge)
+    for edge in sorted(self_edges, key=_candidate_sort):
+        _logger.warning(
+            "Self-referencing evidence relation omitted from infrastructure graph",
+            extra={
+                "event": "investigation_graph_self_edge_omitted",
+                "observation_id": (
+                    str(edge.evidence_ref.observation_id)
+                    if edge.evidence_ref.observation_id is not None
+                    else None
+                ),
+                "relation": edge.relation,
+                "source_kind": edge.source_kind.value,
+            },
+        )
+    return kept, len(self_edges)
 
 
 def _edges_reachable_from_roots(
