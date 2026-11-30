@@ -39,7 +39,11 @@ from cti_app.application.investigation_governance import InvestigationEnvelopeSe
 from cti_app.application.virustotal import VirusTotalQuotaExceededError
 from cti_app.config import Settings
 from cti_app.domain.editorial import AnalystDecisionType
-from cti_app.domain.investigation import BudgetDimension, ToolInvocationStatus
+from cti_app.domain.investigation import (
+    BudgetDimension,
+    ToolInvocationStatus,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
+)
 from tests.investigation_c2_fakes import _Decisions
 from tests.test_investigation_bootstrap import (
     _DEFAULT_SEED,
@@ -428,6 +432,13 @@ async def test_settings_caps_and_download_route_are_visible_in_the_proposal() ->
         virustotal_download_max_bytes=4321,
     )
     proposal = await _service(harness, settings).propose_for_bootstrap(harness.investigation.id)
+
+    context_limits = {item.dimension: item for item in proposal.costs.limits}
+    for dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS):
+        assert context_limits[dimension].limit == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+        assert context_limits[dimension].source is BootstrapBudgetLimitSource.UNBOUNDED
+    assert proposal.costs.caps.context_bytes == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    assert proposal.costs.caps.context_tokens == UNBOUNDED_CONTEXT_BUDGET_LIMIT
 
     # The configuration ceilings are carried in the human-visible proposal.
     assert proposal.costs.caps.vt_units == 7

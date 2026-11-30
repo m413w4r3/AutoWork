@@ -521,14 +521,14 @@ async def test_context_refuses_human_assignment_and_invalid_model_alias() -> Non
         await harness.context(requested_model="/home/analyst/bin/codex")
 
 
-async def test_context_budget_never_exceeds_the_server_settings() -> None:
+async def test_context_bytes_do_not_clamp_the_separate_host_output_ceiling() -> None:
     harness, _task = await _ready_harness()
     await harness.envelopes.save_if_version(
         InvestigationEnvelope(
             investigation_id=INVESTIGATION_ID,
             allowed_providers=("vt",),
             budget=InvestigationBudget(
-                limits={BudgetDimension.TOOL_SECONDS: 10**9, BudgetDimension.CONTEXT_BYTES: 10**9}
+                limits={BudgetDimension.TOOL_SECONDS: 10**9, BudgetDimension.CONTEXT_BYTES: 1}
             ),
             acquire_hits_allowed=False,
             disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),

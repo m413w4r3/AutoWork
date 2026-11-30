@@ -106,7 +106,6 @@ from cti_app.domain.errors import BlobIntegrityError
 from cti_app.domain.external_effects import EvidenceReference
 from cti_app.domain.investigation import (
     BudgetDimension,
-    BudgetExceeded,
     BudgetReservation,
     BudgetReservationStatus,
     EvidenceKind,
@@ -1018,8 +1017,7 @@ class _AdvisorToolResultSnapshot:
 
 
 class InvestigationAdvisorTool:
-    # The context cost is measured on the one real prompt, not estimated up front.
-    reservation_cost_deferred = True
+    context_measurement_deferred = True
 
     def __init__(
         self,
@@ -1325,13 +1323,10 @@ class InvestigationAdvisorTool:
         arguments: Mapping[str, Any],
         context: ToolExecutionContext,
     ) -> Mapping[BudgetDimension, int]:
-        """Defer context accounting until the single rendered prompt is measured."""
+        """Do not estimate context before rendering the one prompt sent to Bridge."""
         del arguments
         del context
-        return {
-            BudgetDimension.CONTEXT_BYTES: 0,
-            BudgetDimension.CONTEXT_TOKENS: 0,
-        }
+        return {}
 
     async def execute(
         self,
@@ -2686,7 +2681,6 @@ class InvestigationAdvisorTool:
             ]
             self._record_prompt_sample_hashes(context.investigation_id, prompt, prompt_data)
             encoded = prompt.encode("utf-8")
-            reservation_overrun_details = _advisor_reservation_overrun_details(dossier.manifest)
             timing.record_elapsed("dossier_rendering_ms", time.perf_counter() - dossier_started_at)
             if timing is not None:
                 timing.mark(
@@ -2695,152 +2689,6 @@ class InvestigationAdvisorTool:
                     from_stage="advisor_started",
                 )
             reservation_key = _reservation_operation_key or context.idempotency_key
-            reservation = _advisor_context_reservation(context, reservation_key)
-            reserved_amounts = dict(reservation.amounts) if reservation is not None else {}
-            measured_tokens = max(1, (len(encoded) + 3) // 4)
-            measured_amounts = {
-                BudgetDimension.CONTEXT_BYTES: len(encoded),
-                BudgetDimension.CONTEXT_TOKENS: measured_tokens,
-            }
-            if reservation is not None and (
-                BudgetDimension.CONTEXT_BYTES in reservation.amounts
-                or BudgetDimension.CONTEXT_TOKENS in reservation.amounts
-            ):
-                exact_reservation = dict(reservation.amounts)
-                exact_reservation.update(measured_amounts)
-                if exact_reservation != dict(reservation.amounts):
-                    try:
-                        if context.reservation_adjuster is not None:
-                            adjustment = await context.reservation_adjuster(
-                                context, reservation_key, measured_amounts
-                            )
-                            if isinstance(adjustment, FrameworkPreSubmissionProof):
-                                budget_exhausted = (
-                                    adjustment is FrameworkPreSubmissionProof.BUDGET_REJECTED
-                                )
-                                return await self._persist_preflight_failure(
-                                    context,
-                                    consultation_type=consultation_type,
-                                    evidence_refs=tuple(item.id for item in evidence),
-                                    output={
-                                        "advisor_status": "budget_refused",
-                                        "preflight_status": "BUDGET_BLOCKED",
-                                        "failure_stage": "g2_context_reservation",
-                                        "failure_reason": (
-                                            "approved_g2_budget_cannot_cover_measured_prompt"
-                                            if budget_exhausted
-                                            else "measured_reservation_update_unavailable"
-                                        ),
-                                        "reservation_check_code": adjustment.value,
-                                        "reserved_context_bytes": reservation.amounts.get(
-                                            BudgetDimension.CONTEXT_BYTES, 0
-                                        ),
-                                        "measured_context_bytes": len(encoded),
-                                        "reserved_context_tokens": reservation.amounts.get(
-                                            BudgetDimension.CONTEXT_TOKENS, 0
-                                        ),
-                                        "measured_context_tokens": measured_tokens,
-                                        "remaining_context_tokens": context.budget.remaining.get(
-                                            BudgetDimension.CONTEXT_TOKENS
-                                        ),
-                                        **reservation_overrun_details,
-                                        "confirmed_non_execution": True,
-                                        "bridge_turns_consumed": 0,
-                                        "usable": False,
-                                    },
-                                    error_code=(
-                                        "g2_context_budget_exhausted"
-                                        if budget_exhausted
-                                        else "advisor_budget_reservation_update_failed"
-                                    ),
-                                )
-                            context = adjustment
-                        else:
-                            context.budget.adjust_reservation(reservation_key, exact_reservation)
-                        reservation = _advisor_context_reservation(context, reservation_key)
-                        reserved_amounts = (
-                            dict(reservation.amounts) if reservation is not None else {}
-                        )
-                    except BudgetExceeded as exc:
-                        return await self._persist_preflight_failure(
-                            context,
-                            consultation_type=consultation_type,
-                            evidence_refs=tuple(item.id for item in evidence),
-                            output={
-                                "advisor_status": "budget_refused",
-                                "preflight_status": "BUDGET_BLOCKED",
-                                "failure_stage": "g2_context_reservation",
-                                "failure_reason": "approved_g2_budget_cannot_cover_measured_prompt",
-                                "budget_dimension": exc.dimension.value,
-                                "reserved_context_bytes": reserved_amounts.get(
-                                    BudgetDimension.CONTEXT_BYTES, 0
-                                ),
-                                "measured_context_bytes": len(encoded),
-                                "reserved_context_tokens": reserved_amounts.get(
-                                    BudgetDimension.CONTEXT_TOKENS, 0
-                                ),
-                                "measured_context_tokens": measured_tokens,
-                                **reservation_overrun_details,
-                                "confirmed_non_execution": True,
-                                "bridge_turns_consumed": 0,
-                                "usable": False,
-                            },
-                            error_code="g2_context_budget_exhausted",
-                        )
-                    except Exception as exc:
-                        return await self._persist_preflight_failure(
-                            context,
-                            consultation_type=consultation_type,
-                            evidence_refs=tuple(item.id for item in evidence),
-                            output={
-                                "advisor_status": "budget_refused",
-                                "preflight_status": "BUDGET_BLOCKED",
-                                "failure_stage": "g2_context_reservation",
-                                "failure_reason": "measured_reservation_update_unavailable",
-                                "reserved_context_bytes": reserved_amounts.get(
-                                    BudgetDimension.CONTEXT_BYTES, 0
-                                ),
-                                "measured_context_bytes": len(encoded),
-                                "reserved_context_tokens": reserved_amounts.get(
-                                    BudgetDimension.CONTEXT_TOKENS, 0
-                                ),
-                                "measured_context_tokens": measured_tokens,
-                                **reservation_overrun_details,
-                                "confirmed_non_execution": True,
-                                "bridge_turns_consumed": 0,
-                                "usable": False,
-                            },
-                            error_code="advisor_budget_reservation_update_failed",
-                            exception_class=type(exc).__name__,
-                        )
-                if (
-                    reserved_amounts.get(BudgetDimension.CONTEXT_BYTES, 0) < len(encoded)
-                    or reserved_amounts.get(BudgetDimension.CONTEXT_TOKENS, 0) < measured_tokens
-                ):
-                    return await self._persist_preflight_failure(
-                        context,
-                        consultation_type=consultation_type,
-                        evidence_refs=tuple(item.id for item in evidence),
-                        output={
-                            "advisor_status": "budget_refused",
-                            "preflight_status": "BUDGET_BLOCKED",
-                            "failure_stage": "g2_context_reservation",
-                            "failure_reason": "approved_g2_budget_cannot_cover_measured_prompt",
-                            "reserved_context_bytes": reserved_amounts.get(
-                                BudgetDimension.CONTEXT_BYTES, 0
-                            ),
-                            "measured_context_bytes": len(encoded),
-                            "reserved_context_tokens": reserved_amounts.get(
-                                BudgetDimension.CONTEXT_TOKENS, 0
-                            ),
-                            "measured_context_tokens": measured_tokens,
-                            **reservation_overrun_details,
-                            "confirmed_non_execution": True,
-                            "bridge_turns_consumed": 0,
-                            "usable": False,
-                        },
-                        error_code="g2_context_budget_exhausted",
-                    )
             if _critical_prompt_data_was_truncated(consultation_type, prompt_data):
                 size_block_completeness = evaluate_advisor_evidence_preflight(
                     prompt_data, dossier, prompt
@@ -8876,26 +8724,6 @@ class InvestigationAdvisorTool:
                 )
             )
             safe_output.setdefault("refusal_guidance", message)
-        elif stage == "g2_context_reservation":
-            items = safe_output.get("heaviest_items", ())
-            rendered_items = (
-                [
-                    f"{_safe_text(item.get('kind'), 32)}:{_safe_text(item.get('id'), 96)} "
-                    f"{item.get('size_bytes', 0)} bytes ({_safe_text(item.get('origin'), 64)})"
-                    for item in items
-                    if isinstance(item, Mapping)
-                ]
-                if isinstance(items, (list, tuple))
-                else []
-            )
-            guidance = _safe_text(safe_output.get("exclusion_guidance"), 512)
-            message = (
-                "The approved G2 budget cannot cover the measured advisor prompt. "
-                "Largest selected dossier items: "
-                + ("; ".join(rendered_items) if rendered_items else "unavailable")
-                + (f". To exclude content: {guidance}" if guidance else ".")
-            )
-            safe_output.setdefault("refusal_guidance", message)
         result = ToolResult(
             ToolInvocationStatus.UNAVAILABLE,
             observation_refs=evidence_refs,
@@ -9165,7 +8993,8 @@ def register_investigation_advisor_tool(
             confidentiality=ToolConfidentiality.CONFIDENTIAL,
             limitations=(
                 "Returns untrusted typed proposals only; no tool execution or canonical mutation.",
-                "The consultation is billed to the existing Bridge and context budgets.",
+                "The consultation uses existing Bridge-turn and tool-seconds allowances; "
+                "prompt size is retained only as measured metadata.",
                 "Provider usage is recorded only when exposed by the Bridge transport.",
                 "Advisor output is non-authoritative and cannot satisfy the human G3 "
                 "qualification/publication gate.",
@@ -10859,7 +10688,7 @@ def _advisor_response_state(result: ToolResult, submission: TurnSubmission) -> s
     return "response_not_received"
 
 
-def _advisor_context_reservation(
+def _advisor_operation_reservation(
     context: ToolExecutionContext, operation_key: str
 ) -> BudgetReservation | None:
     return next(
@@ -10873,38 +10702,6 @@ def _advisor_context_reservation(
     )
 
 
-def _advisor_reservation_overrun_details(
-    manifest: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    rows: list[dict[str, Any]] = []
-    for item in manifest:
-        identifier = _safe_text(item.get("id"), 128)
-        kind = _safe_text(item.get("kind"), 32)
-        origin = _safe_text(item.get("origin"), 96)
-        rendered_bytes = item.get("rendered_bytes")
-        if not identifier or type(rendered_bytes) is not int or rendered_bytes < 0:
-            continue
-        row: dict[str, Any] = {
-            "kind": kind,
-            "id": identifier,
-            "size_bytes": rendered_bytes,
-            "origin": origin,
-        }
-        source_size = item.get("byte_length")
-        if type(source_size) is int and source_size >= 0:
-            row["source_size_bytes"] = source_size
-        rows.append(row)
-    rows.sort(key=lambda item: (-item["size_bytes"], item["kind"], item["id"]))
-    heaviest = rows[:5]
-    return {
-        "heaviest_items": heaviest,
-        "exclusion_guidance": (
-            "remove an unneeded observation from evidence_refs, omit an unneeded measurements "
-            "selector, or narrow question to the facts and offsets needed"
-        ),
-    }
-
-
 def _advisor_reserved_budget(
     registry: ToolRegistry,
     context: ToolExecutionContext | None = None,
@@ -10912,7 +10709,7 @@ def _advisor_reserved_budget(
     reservation_key: str | None = None,
 ) -> dict[str, int]:
     if context is not None:
-        reservation = _advisor_context_reservation(
+        reservation = _advisor_operation_reservation(
             context, reservation_key or context.idempotency_key
         )
         if reservation is not None:
@@ -10959,7 +10756,6 @@ def _attest_advisor_pre_submission(result: ToolResult) -> ToolResult:
             "secret_preflight",
             "sample_disclosure_restricted",
             "evidence_preflight",
-            "g2_context_reservation",
             "advisor_context_preparation",
             "preflight",
             "bridge_transport_pre_submission",

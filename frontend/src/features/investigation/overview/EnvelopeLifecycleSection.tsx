@@ -37,7 +37,6 @@ import {
 import { actorKindLabel, formatTimestamp } from "../tasks/labels";
 import {
   BUDGET_DIMENSION_LABELS,
-  formatBytes,
   formatCount,
 } from "./overviewPresentation";
 import {
@@ -61,14 +60,17 @@ interface EnvelopeLifecycleView extends InvestigationEnvelopeView {
   currently_authorized: boolean;
 }
 
-const BUDGET_DIMENSIONS: readonly BudgetDimension[] = [
+type EditableBudgetDimension = Exclude<
+  BudgetDimension,
+  "context_tokens" | "context_bytes"
+>;
+
+const BUDGET_DIMENSIONS: readonly EditableBudgetDimension[] = [
   "bridge_turns",
   "vt_units",
   "shodan_credits",
   "downloads",
   "tool_seconds",
-  "context_tokens",
-  "context_bytes",
 ];
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -117,13 +119,13 @@ function parseLimit(raw: string): number | null {
 
 function budgetValues(
   envelope: InvestigationEnvelopeView,
-): Record<BudgetDimension, string> {
+): Record<EditableBudgetDimension, string> {
   return Object.fromEntries(
     BUDGET_DIMENSIONS.map((dimension) => [
       dimension,
       envelope.budget[dimension].limit?.toString() ?? "",
     ]),
-  ) as Record<BudgetDimension, string>;
+  ) as Record<EditableBudgetDimension, string>;
 }
 
 function isConflict(error: WorkshopApiError | null): boolean {
@@ -449,7 +451,7 @@ function EnvelopeBudget({
 }
 
 function budgetLine(
-  dimension: BudgetDimension,
+  dimension: EditableBudgetDimension,
   value: InvestigationEnvelopeDimensionView,
   active: boolean,
   explicitlyRevoked: boolean,
@@ -459,20 +461,18 @@ function budgetLine(
       ? `Historique : ${budgetQuantity(dimension, value.consumed)} (autorisation révoquée, aucun plafond actif)`
       : `Historique : ${budgetQuantity(dimension, value.consumed)} (aucune autorisation active, aucun plafond actif)`;
   }
-  const format = dimension === "context_bytes" ? formatBytes : formatCount;
-  const limit = value.limit === null ? "illimité" : format(value.limit);
+  const limit = value.limit === null ? "illimité" : formatCount(value.limit);
   const remaining =
-    value.remaining === null ? "illimité" : format(value.remaining);
+    value.remaining === null ? "illimité" : formatCount(value.remaining);
   return `Consommation : ${budgetQuantity(dimension, value.consumed)} · réservé : ${budgetQuantity(dimension, value.reserved, true)} · plafond actif : ${limit} · restant : ${remaining}`;
 }
 
 function budgetQuantity(
-  dimension: BudgetDimension,
+  dimension: EditableBudgetDimension,
   value: number,
   reserved = false,
 ): string {
-  const count =
-    dimension === "context_bytes" ? formatBytes(value) : formatCount(value);
+  const count = formatCount(value);
   const plural = value === 1 ? "" : "s";
   switch (dimension) {
     case "bridge_turns":
@@ -485,15 +485,11 @@ function budgetQuantity(
       return `${count} fichier${plural} ${reserved ? "réservé" : "téléchargé"}${plural}`;
     case "tool_seconds":
       return `${count} seconde${plural} d’outil ${reserved ? "réservée" : "consommée"}${plural}`;
-    case "context_tokens":
-      return `${count} token${plural} de contexte ${reserved ? "réservé" : "consommé"}${plural}`;
-    case "context_bytes":
-      return `${count} ${reserved ? "réservés" : "consommés"}`;
   }
 }
 
 function isExternalBudgetActive(
-  dimension: BudgetDimension,
+  dimension: EditableBudgetDimension,
   envelope: EnvelopeLifecycleView,
   accessIsActive: boolean,
 ): boolean {
@@ -673,7 +669,7 @@ function ExtensionForm({
   const [providers, setProviders] = useState<string[]>([
     ...envelope.allowed_providers,
   ]);
-  const [limits, setLimits] = useState<Record<BudgetDimension, string>>(() =>
+  const [limits, setLimits] = useState<Record<EditableBudgetDimension, string>>(() =>
     budgetValues(envelope),
   );
   const [acquireHits, setAcquireHits] = useState(envelope.acquire_hits_allowed);
@@ -731,7 +727,7 @@ function ExtensionForm({
     event.preventDefault();
     if (submittingRef.current || !canSubmit) return;
     submittingRef.current = true;
-    const budgetLimits: Partial<Record<BudgetDimension, number>> = {};
+    const budgetLimits: Partial<Record<EditableBudgetDimension, number>> = {};
     for (const dimension of BUDGET_DIMENSIONS) {
       const parsed = parseLimit(limits[dimension]);
       if (parsed !== null) budgetLimits[dimension] = parsed;

@@ -445,13 +445,19 @@ function EnvelopeProposal({
       <section aria-labelledby="overview-envelope-costs-heading">
         <h3 id="overview-envelope-costs-heading">Coûts et quotas</h3>
         <ul>
-          {proposal.costs.limits.map((limit) => (
-            <li key={limit.dimension}>
-              {BUDGET_DIMENSION_LABELS[limit.dimension]} :{" "}
-              {formatCount(limit.limit)} · source{" "}
-              {BOOTSTRAP_LIMIT_SOURCE_LABELS[limit.source]}
-            </li>
-          ))}
+          {proposal.costs.limits
+            .filter(
+              (limit) =>
+                limit.dimension !== "context_bytes" &&
+                limit.dimension !== "context_tokens",
+            )
+            .map((limit) => (
+              <li key={limit.dimension}>
+                {BUDGET_DIMENSION_LABELS[limit.dimension]} :{" "}
+                {formatCount(limit.limit)} · source{" "}
+                {BOOTSTRAP_LIMIT_SOURCE_LABELS[limit.source]}
+              </li>
+            ))}
         </ul>
         <dl className="workshop-meta">
           <dt>Unités VT</dt>
@@ -462,11 +468,6 @@ function EnvelopeProposal({
           <dd>{formatBytes(proposal.costs.caps.per_sample_bytes)}</dd>
           <dt>Secondes d’outil</dt>
           <dd>{formatCount(proposal.costs.caps.tool_seconds)}</dd>
-          <dt>Contexte</dt>
-          <dd>
-            {formatBytes(proposal.costs.caps.context_bytes)} ·{" "}
-            {formatCount(proposal.costs.caps.context_tokens)} tokens
-          </dd>
         </dl>
         <p>{proposal.costs.summary}</p>
       </section>

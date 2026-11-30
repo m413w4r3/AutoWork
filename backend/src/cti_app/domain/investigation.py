@@ -148,6 +148,14 @@ class BudgetDimension(StrEnum):
     CONTEXT_BYTES = "context_bytes"
 
 
+# Context dimensions stay in versioned JSON contracts for compatibility.  The
+# largest exactly representable JSON integer is their canonical unbounded value.
+UNBOUNDED_CONTEXT_BUDGET_LIMIT = (1 << 53) - 1
+CONTEXT_BUDGET_DIMENSIONS = frozenset(
+    {BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS}
+)
+
+
 class BudgetReservationStatus(StrEnum):
     RESERVED = "reserved"
     COMMITTED = "committed"
@@ -254,7 +262,8 @@ class BudgetReservation:
         object.__setattr__(self, "amounts", _budget_values(self.amounts))
         object.__setattr__(self, "committed_amounts", _budget_values(self.committed_amounts))
         if any(
-            dimension is not BudgetDimension.TOOL_SECONDS
+            dimension not in CONTEXT_BUDGET_DIMENSIONS
+            and dimension is not BudgetDimension.TOOL_SECONDS
             and amount > self.amounts.get(dimension, 0)
             for dimension, amount in self.committed_amounts.items()
         ):
@@ -298,9 +307,13 @@ class InvestigationBudget:
         return MappingProxyType(
             {
                 dimension: (
-                    max(0, limit - consumed[dimension] - reserved[dimension])
-                    if (limit := self.limits.get(dimension)) is not None
-                    else None
+                    None
+                    if dimension in CONTEXT_BUDGET_DIMENSIONS
+                    else (
+                        max(0, limit - consumed[dimension] - reserved[dimension])
+                        if (limit := self.limits.get(dimension)) is not None
+                        else None
+                    )
                 )
                 for dimension in BudgetDimension
             }
@@ -309,15 +322,28 @@ class InvestigationBudget:
     def reserve(
         self, operation_key: str, amounts: Mapping[BudgetDimension, int]
     ) -> BudgetReservation:
-        requested = _budget_values(amounts)
+        supplied = _budget_values(amounts)
+        # Context is measured for accounting, but is never reserved or admitted
+        # against legacy context limits.  Preserve old in-flight reservations
+        # when replaying the same operation key.
+        requested = {
+            dimension: amount
+            for dimension, amount in supplied.items()
+            if dimension not in CONTEXT_BUDGET_DIMENSIONS
+        }
         existing = self._reservations.get(operation_key)
         if existing is not None:
-            if dict(existing.amounts) != dict(requested):
+            existing_reservable = {
+                dimension: amount
+                for dimension, amount in existing.amounts.items()
+                if dimension not in CONTEXT_BUDGET_DIMENSIONS
+            }
+            if existing_reservable != requested:
                 raise ValueError("An operation key cannot be reused with a different reservation")
             return existing
         for dimension, amount in requested.items():
-            # Context bytes and tool time are recorded for accounting, not used as caps.
-            if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.TOOL_SECONDS):
+            # Tool time is recorded for accounting; its runtime ceiling is separate.
+            if dimension is BudgetDimension.TOOL_SECONDS:
                 continue
             limit = self.limits.get(dimension)
             if limit is not None and (
@@ -360,9 +386,13 @@ class InvestigationBudget:
             raise KeyError(operation_key)
         if existing.status is not BudgetReservationStatus.RESERVED:
             raise ValueError("Only an active reservation can be adjusted")
-        requested = _budget_values(amounts)
+        requested = {
+            dimension: amount
+            for dimension, amount in _budget_values(amounts).items()
+            if dimension not in CONTEXT_BUDGET_DIMENSIONS
+        }
         for dimension, limit in self.limits.items():
-            if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.TOOL_SECONDS):
+            if dimension in CONTEXT_BUDGET_DIMENSIONS or dimension is BudgetDimension.TOOL_SECONDS:
                 continue
             other_reserved = self.reserved[dimension] - existing.amounts.get(dimension, 0)
             if self.consumed[dimension] + other_reserved + requested.get(dimension, 0) > limit:
@@ -385,7 +415,8 @@ class InvestigationBudget:
             raise ValueError("A released reservation cannot be committed")
         actual = _budget_values(consumed if consumed is not None else existing.amounts)
         if any(
-            dimension is not BudgetDimension.TOOL_SECONDS
+            dimension not in CONTEXT_BUDGET_DIMENSIONS
+            and dimension is not BudgetDimension.TOOL_SECONDS
             and amount > existing.amounts.get(dimension, 0)
             for dimension, amount in actual.items()
         ):

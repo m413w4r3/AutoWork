@@ -12,10 +12,11 @@ faire passer à **confirmed** ou **rejected** au G3.
 proposition locale, non persistée et non approuvée. Elle n'autorise aucun
 provider ni acquisition, fixe les budgets **VT_UNITS** et **DOWNLOADS** à zéro,
 interdit la soumission et l'envoi à un LLM externe. Elle enregistre aussi
-**TOOL_SECONDS=3600** pour le suivi comptable et inclut les plafonds globaux
-**CONTEXT_BYTES=4 000 000** et
-**CONTEXT_TOKENS=1 000 000** par défaut. L'enveloppe persistée n'existe
-qu'après une décision G2.
+**TOOL_SECONDS=3600** pour le suivi comptable. Les dimensions de contrat
+**CONTEXT_BYTES** et **CONTEXT_TOKENS** sont conservées avec la sentinelle non
+bornée `(1 << 53) - 1`; les anciennes valeurs finies restent lisibles mais ne
+bloquent ni ne réservent une invocation. L'enveloppe persistée n'existe qu'après
+une décision G2.
 
 **approve(proposal, actor_id, reason, correlation_id)** écrit une décision
 **PIVOT_APPROVE** ciblant **PIVOT** et enregistre l'enveloppe version 1 par CAS.
@@ -24,9 +25,9 @@ créée. Une corrélation réutilisée pour une décision différente est refus�
 **extend(...)** vérifie **expected_version**, ajoute une nouvelle décision
 **PIVOT_APPROVE** et crée une nouvelle version. Chaque extension doit autoriser
 explicitement les providers, droits, budgets et bornes de divulgation. Si la
-proposition ou l'approbation omet un plafond global, les valeurs configurées
-par `investigation_max_tool_seconds` et `investigation_max_context_bytes` sont
-ajoutées; le plafond de tokens vaut le nombre d'octets divisé par quatre.
+proposition ou l'approbation omet un plafond global, le plafond configuré de
+`investigation_max_tool_seconds` est ajouté. Les deux dimensions de contexte
+restent non bornées selon l'ADR-0012.
 **reject(...)** persiste **PIVOT_REJECT** pour une proposition qui n'a pas encore
 été approuvée. **revoke(...)** révoque une enveloppe approuvée en ajoutant une
 décision auditée et une nouvelle version sans droits externes; les limites G2
@@ -46,9 +47,9 @@ révoqué fixe ses droits externes à zéro et reste l'autorité d'accès.
 
 Le dispatcher réserve et comptabilise **TOOL_SECONDS**, sans refuser un appel
 quand ce montant comptable est épuisé. Les délais de garde configurés par appel
-continuent de limiter la durée d'exécution. Les plafonds
-**CONTEXT_BYTES** et **CONTEXT_TOKENS** sont inscrits dans l'enveloppe, mais
-leur consommation par le constructeur de contexte n'est pas encore branchée.
+continuent de limiter la durée d'exécution. **CONTEXT_BYTES** et
+**CONTEXT_TOKENS** peuvent être mesurés, mais ne sont ni réservés ni appliqués
+comme plafonds G2.
 
 Une association déjà présente dans l'instantané d'article retourne **empty**
 sans nouveau téléchargement. Un succès d'acquisition déjà associé à la même

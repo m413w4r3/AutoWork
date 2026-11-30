@@ -381,7 +381,7 @@ def _skill_names(capabilities: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _session_budget(envelope: InvestigationEnvelope, settings: Settings) -> HostBudgetV1:
-    """G2 bounds clamped by server settings; the host never receives more."""
+    """Enforce the G2 time bound and the separate host output ceiling."""
     limits: Mapping[BudgetDimension, int] = envelope.budget.limits
     wall_seconds = _positive_limit(
         limits,
@@ -389,13 +389,8 @@ def _session_budget(envelope: InvestigationEnvelope, settings: Settings) -> Host
         DEFAULT_SESSION_WALL_SECONDS,
         "the G2 envelope grants no operator session time",
     )
-    context_bytes = limits.get(BudgetDimension.CONTEXT_BYTES)
     output_ceiling = max(1, settings.m24_max_contribution_bytes)
-    max_output_bytes = (
-        output_ceiling
-        if context_bytes is None
-        else max(1, min(context_bytes, output_ceiling, MAX_HOST_OUTPUT_BYTES))
-    )
+    max_output_bytes = min(output_ceiling, MAX_HOST_OUTPUT_BYTES)
     return HostBudgetV1(
         wall_seconds=min(max(wall_seconds, 60), 24 * 60 * 60),
         max_output_bytes=max_output_bytes,

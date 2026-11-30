@@ -28,6 +28,7 @@ from cti_app.domain.investigation import (
     SampleAssociation,
     SampleQualification,
     TLPLevel,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
 )
 from cti_app.domain.osint_open import OsintCapabilities
 from cti_app.domain.production import AnalystInvestigation
@@ -329,6 +330,8 @@ class InvestigationEnvelopeService:
             authorization = g2_envelope_authorization_state(current, decisions)
             limits = dict(current.budget.limits)
             limits.update(budget.limits)
+            limits[BudgetDimension.CONTEXT_BYTES] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
+            limits[BudgetDimension.CONTEXT_TOKENS] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
             requested_budget = InvestigationBudget(limits=limits)
             _require_acquisition_budget(acquire_hits_allowed, requested_budget)
             payload = {
@@ -792,6 +795,8 @@ def _require_revoked_reextension(
         raise ValueError("A re-extension cannot restore unapproved acquisition rights")
     _require_disclosure_within_bounds(disclosure, ceiling.disclosure)
     for dimension in BudgetDimension:
+        if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS):
+            continue
         limit = requested_budget.limits.get(dimension)
         ceiling_limit = ceiling.budget_limits.get(dimension)
         if ceiling_limit is not None and (limit is None or limit > ceiling_limit):
@@ -873,11 +878,10 @@ def _with_global_budget_defaults(
 ) -> InvestigationBudget:
     limits = dict(budget.limits)
     limits.setdefault(BudgetDimension.TOOL_SECONDS, settings.investigation_max_tool_seconds)
-    limits.setdefault(BudgetDimension.CONTEXT_BYTES, settings.investigation_max_context_bytes)
-    limits.setdefault(
-        BudgetDimension.CONTEXT_TOKENS,
-        max(1, limits[BudgetDimension.CONTEXT_BYTES] // 4),
-    )
+    # Keep both required contract dimensions while making their unbounded
+    # semantics explicit.  Legacy finite values are ignored by admission.
+    limits[BudgetDimension.CONTEXT_BYTES] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    limits[BudgetDimension.CONTEXT_TOKENS] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
     return _copy_budget(budget, limits=limits)
 
 
@@ -935,6 +939,8 @@ def _disclosure_identity(disclosure: DisclosureBounds) -> dict[str, object]:
 
 def _require_budget_extension(current: InvestigationBudget, extended: InvestigationBudget) -> None:
     for dimension in BudgetDimension:
+        if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS):
+            continue
         previous = current.limits.get(dimension)
         proposed = extended.limits.get(dimension)
         if previous is None and proposed is not None:

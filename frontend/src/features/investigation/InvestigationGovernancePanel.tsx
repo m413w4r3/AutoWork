@@ -18,24 +18,25 @@ import {
 } from "../../api/investigationGovernance";
 import { envelopeAccessState } from "./overview/envelopeAccess";
 
-const BUDGET_DIMENSIONS: BudgetDimension[] = [
+type EditableBudgetDimension = Exclude<
+  BudgetDimension,
+  "context_tokens" | "context_bytes"
+>;
+
+const BUDGET_DIMENSIONS: EditableBudgetDimension[] = [
   "bridge_turns",
   "vt_units",
   "shodan_credits",
   "downloads",
   "tool_seconds",
-  "context_tokens",
-  "context_bytes",
 ];
 
-const BUDGET_LABELS: Record<BudgetDimension, string> = {
+const BUDGET_LABELS: Record<EditableBudgetDimension, string> = {
   bridge_turns: "Tours Bridge",
   vt_units: "Unités VirusTotal",
   shodan_credits: "Crédits Shodan",
   downloads: "Téléchargements",
   tool_seconds: "Temps outils (secondes)",
-  context_tokens: "Contexte (tokens)",
-  context_bytes: "Contexte (octets)",
 };
 
 const TLP_OPTIONS: Array<{ value: GovernanceTlpBound; label: string }> = [
@@ -76,19 +77,19 @@ function displayError(error: unknown): string {
 
 function envelopeBudgetValues(
   envelope: ReturnType<typeof useInvestigationEnvelope>["data"],
-): Record<BudgetDimension, string> {
+): Record<EditableBudgetDimension, string> {
   return Object.fromEntries(
     BUDGET_DIMENSIONS.map((dimension) => [
       dimension,
       envelope?.budget[dimension].limit?.toString() ?? "",
     ]),
-  ) as Record<BudgetDimension, string>;
+  ) as Record<EditableBudgetDimension, string>;
 }
 
 function budgetLimits(
-  values: Record<BudgetDimension, string>,
-): Partial<Record<BudgetDimension, number>> {
-  const result: Partial<Record<BudgetDimension, number>> = {};
+  values: Record<EditableBudgetDimension, string>,
+): Partial<Record<EditableBudgetDimension, number>> {
+  const result: Partial<Record<EditableBudgetDimension, number>> = {};
   for (const dimension of BUDGET_DIMENSIONS) {
     const rawValue = values[dimension].trim();
     if (rawValue !== "") result[dimension] = Number(rawValue);
@@ -97,8 +98,8 @@ function budgetLimits(
 }
 
 function panelBudgetLine(
-  dimension: BudgetDimension,
-  value: InvestigationEnvelopeView["budget"][BudgetDimension],
+  dimension: EditableBudgetDimension,
+  value: InvestigationEnvelopeView["budget"][EditableBudgetDimension],
   envelope: GovernanceEnvelopeView,
   accessIsActive: boolean,
   accessIsRevoked: boolean,
@@ -126,7 +127,7 @@ function panelBudgetLine(
 }
 
 function panelBudgetQuantity(
-  dimension: BudgetDimension,
+  dimension: EditableBudgetDimension,
   value: number,
   reserved = false,
 ): string {
@@ -142,10 +143,6 @@ function panelBudgetQuantity(
       return `${value} fichier${plural} ${reserved ? "réservé" : "téléchargé"}${plural}`;
     case "tool_seconds":
       return `${value} seconde${plural} d’outil ${reserved ? "réservée" : "consommée"}${plural}`;
-    case "context_tokens":
-      return `${value} token${plural} de contexte ${reserved ? "réservé" : "consommé"}${plural}`;
-    case "context_bytes":
-      return `${value} octet${plural} de contexte ${reserved ? "réservé" : "consommé"}${plural}`;
   }
 }
 
@@ -165,7 +162,7 @@ export function InvestigationGovernancePanel({
   const accessIsRevoked = access?.isRevoked === true;
   const [mode, setMode] = useState<EnvelopeMode>("approve");
   const [providers, setProviders] = useState<string[]>([]);
-  const [limits, setLimits] = useState<Record<BudgetDimension, string>>(
+  const [limits, setLimits] = useState<Record<EditableBudgetDimension, string>>(
     envelopeBudgetValues(undefined),
   );
   const [acquireHits, setAcquireHits] = useState(false);

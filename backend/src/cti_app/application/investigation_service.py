@@ -137,6 +137,7 @@ from cti_app.domain.external_effects import (
 from cti_app.domain.investigation import (
     AgendaItem,
     AgentNextAction,
+    CONTEXT_BUDGET_DIMENSIONS,
     BudgetDimension,
     BudgetExceeded,
     BudgetReservation,
@@ -261,7 +262,8 @@ _VT_OBJECT_GROUNDING_EVIDENCE_KINDS = frozenset(
         EvidenceKind.VT_RELATIONSHIP,
     }
 )
-_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER = "_advisor_preflight_refusal_expected"
+_ADVISOR_PARAMETERS_REDACTED = "_advisor_parameters_redacted"
+_LEGACY_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER = "_advisor_preflight_refusal_expected"
 _VT_HASH_NOT_GROUNDED_REASON = "vt_hash_not_grounded"
 _VT_HASH_NOT_GROUNDED_CORRECTION = (
     "Cite an observation anchored to this SHA-256, a hash-verified canonical VT relationship "
@@ -1224,8 +1226,6 @@ class InvestigationService:
                     bridge_key,
                     {
                         BudgetDimension.BRIDGE_TURNS: 1,
-                        BudgetDimension.CONTEXT_BYTES: context_size_bytes,
-                        BudgetDimension.CONTEXT_TOKENS: (context_size_bytes + 3) // 4,
                     },
                 )
             except BudgetExceeded:
@@ -1703,7 +1703,7 @@ class InvestigationService:
         definition = registered[0] if registered else None
         requested_cost = thaw_json(definition.cost_model) if definition is not None else {}
         existing: ToolInvocation | None = None
-        advisor_preflight_refusal_expected = False
+        advisor_parameters_redacted = False
         if registered is not None:
             adapter = registered[1]
             existing_lookup = getattr(self._invocations, "get_by_operation_key", None)
@@ -1724,8 +1724,8 @@ class InvestigationService:
                 try:
                     dynamic_cost = await estimate_cost(arguments, estimate_context)
                 except Exception as exc:
-                    # Fail closed. The adapter's pre-transport reservation check
-                    # will refuse any non-empty prompt without a measured cost.
+                    # Context is no longer a reservation dimension.  Keep the
+                    # invocation dispatchable and retain the diagnostic only.
                     dynamic_cost = {
                         BudgetDimension.CONTEXT_BYTES: 0,
                         BudgetDimension.CONTEXT_TOKENS: 0,
@@ -1736,27 +1736,19 @@ class InvestigationService:
                         type(exc).__name__,
                     )
                 requested_cost.update(dynamic_cost)
-                if tool_name == "advisor.consult":
-                    token_limit_remaining = budget.remaining.get(BudgetDimension.CONTEXT_TOKENS)
-                    estimated_tokens = requested_cost.get(BudgetDimension.CONTEXT_TOKENS, 0)
-                    if (
-                        token_limit_remaining is not None
-                        and estimated_tokens > token_limit_remaining
-                    ):
-                        # Keep the operation dispatchable so the advisor can build
-                        # its one real prompt, then resize this provisional amount
-                        # to the measured cost before the provider handoff.
-                        requested_cost[BudgetDimension.CONTEXT_TOKENS] = token_limit_remaining
-                # An adapter that defers its context estimate to the one real, measured prompt
-                # (the registered Advisor) keeps the full operator request as the durable, audited
-                # parameters; for any other adapter a zero estimate still predicts a refusal and
-                # only non-free-text identity fields are persisted.
-                advisor_preflight_refusal_expected = (
+                advisor_parameters_redacted = (
                     tool_name == "advisor.consult"
-                    and not getattr(adapter, "reservation_cost_deferred", False)
+                    and not getattr(adapter, "context_measurement_deferred", False)
                     and dynamic_cost.get(BudgetDimension.CONTEXT_BYTES, 0) == 0
                     and dynamic_cost.get(BudgetDimension.CONTEXT_TOKENS, 0) == 0
                 )
+        # Keep context dimensions in the cost/reporting contracts, but never in
+        # a reservation attached to a new invocation.
+        requested_cost = {
+            dimension: amount
+            for dimension, amount in requested_cost.items()
+            if dimension not in CONTEXT_BUDGET_DIMENSIONS
+        }
         external_effect = definition is not None and definition.effect in {
             ToolEffect.EXTERNAL_READ,
             ToolEffect.ACQUIRE,
@@ -1804,10 +1796,10 @@ class InvestigationService:
                 }
         elif tool_name == "advisor.consult" and existing is not None:
             invocation_parameters = existing.normalized_parameters
-        elif tool_name == "advisor.consult" and advisor_preflight_refusal_expected:
-            # The local advisor preflight has already established that no prompt
-            # can be submitted. Keep only non-free-text identity fields in the
-            # durable invocation; the operation key still binds the full input.
+        elif tool_name == "advisor.consult" and advisor_parameters_redacted:
+            # Keep free text out of the durable invocation when a non-deferred
+            # adapter cannot estimate it. The call still dispatches; this is
+            # storage redaction, never an admission or reservation decision.
             consultation_type = arguments.get("consultation_type")
             invocation_parameters = {
                 **(
@@ -1815,7 +1807,7 @@ class InvestigationService:
                     if isinstance(consultation_type, str)
                     else {}
                 ),
-                _ADVISOR_PREFLIGHT_REFUSAL_PARAMETER: True,
+                _ADVISOR_PARAMETERS_REDACTED: True,
             }
         passive_read_retry_trusted = (
             bool(
@@ -2225,128 +2217,6 @@ class InvestigationService:
                 ):
                     return FrameworkPreSubmissionProof.DISCLOSURE_REVOKED
             return None
-
-        measured_context_amounts_by_child: dict[str, dict[BudgetDimension, int]] = {}
-
-        async def adjust_measured_reservation(
-            _context: ToolExecutionContext,
-            reservation_operation_key: str,
-            measured_amounts: Mapping[BudgetDimension, int],
-        ) -> ToolExecutionContext | FrameworkPreSubmissionProof:
-            nonlocal budget, cost, envelope, external_effect_authority, invocation
-            nonlocal reservation_persisted, tool_envelope
-            if (
-                tool_name != "advisor.consult"
-                or reservation_operation_key != operation_key
-                or _context.investigation_id != investigation.id
-            ):
-                return FrameworkPreSubmissionProof.BUDGET_REJECTED
-            if set(measured_amounts) != {
-                BudgetDimension.CONTEXT_BYTES,
-                BudgetDimension.CONTEXT_TOKENS,
-            }:
-                return FrameworkPreSubmissionProof.BUDGET_REJECTED
-
-            # Batched editorial children have their own replay keys but consume
-            # one parent reservation. Replacing the amount for a repeated child
-            # key keeps this aggregation idempotent.
-            measured_context_amounts_by_child[_context.idempotency_key] = dict(measured_amounts)
-            requested = dict(cost)
-            for dimension in (
-                BudgetDimension.CONTEXT_BYTES,
-                BudgetDimension.CONTEXT_TOKENS,
-            ):
-                requested[dimension] = sum(
-                    child_amounts[dimension]
-                    for child_amounts in measured_context_amounts_by_child.values()
-                )
-            if requested == dict(cost):
-                return _context
-
-            # Recheck the approved envelope and the current reservation before
-            # changing its amount. A concurrent revocation or reservation edit
-            # prevents the adjustment and therefore prevents transport.
-            admission_proof = await check_current_admission(_context)
-            if admission_proof is not None:
-                return admission_proof
-            if envelope is None:
-                try:
-                    budget.adjust_reservation(operation_key, requested)
-                    tool_budget.adjust_reservation(operation_key, requested)
-                except (BudgetExceeded, KeyError, ValueError):
-                    return FrameworkPreSubmissionProof.BUDGET_REJECTED
-                revised = replace(
-                    invocation,
-                    reserved_budget=requested,
-                    updated_at=datetime.now(UTC),
-                    version=invocation.version + 1,
-                )
-                invocation = await self._invocations.update_if_version(
-                    revised, expected_version=invocation.version
-                )
-                cost = requested
-                reservation_persisted = True
-                await self._commit_current_uow()
-                return replace(_context, budget=tool_budget)
-
-            current_envelope = await self._envelopes.get(investigation.id)
-            current_reservation = next(
-                (
-                    item
-                    for item in (current_envelope.budget.reservations if current_envelope else ())
-                    if item.operation_key == operation_key
-                ),
-                None,
-            )
-            if (
-                current_envelope is None
-                or current_reservation is None
-                or current_reservation.status is not BudgetReservationStatus.RESERVED
-                or dict(current_reservation.amounts) != dict(cost)
-            ):
-                return FrameworkPreSubmissionProof.RESERVATION_CHANGED
-            adjusted_budget = _copy_investigation_budget(current_envelope.budget)
-            try:
-                adjusted_budget.adjust_reservation(operation_key, requested)
-                tool_budget.adjust_reservation(operation_key, requested)
-            except (BudgetExceeded, KeyError, ValueError):
-                return FrameworkPreSubmissionProof.BUDGET_REJECTED
-            try:
-                envelope = await self._save_envelope_version(
-                    replace(current_envelope, budget=adjusted_budget)
-                )
-            except VersionConflictError:
-                return FrameworkPreSubmissionProof.RESERVATION_CHANGED
-            budget = envelope.budget
-            revised = replace(
-                invocation,
-                reserved_budget=requested,
-                updated_at=datetime.now(UTC),
-                version=invocation.version + 1,
-            )
-            invocation = await self._invocations.update_if_version(
-                revised, expected_version=invocation.version
-            )
-            cost = requested
-            reservation_persisted = True
-            tool_envelope = replace(envelope, budget=tool_budget)
-            if external_effect_authority is not None:
-                external_effect_authority = replace(
-                    external_effect_authority,
-                    reservation_amounts={
-                        dimension.value: amount for dimension, amount in requested.items()
-                    },
-                    expected_envelope_version=envelope.version,
-                )
-            await self._commit_current_uow()
-            return replace(
-                _context,
-                envelope=tool_envelope,
-                budget=tool_budget,
-                external_effect_authority=external_effect_authority,
-            )
-
-        tool_context = replace(tool_context, reservation_adjuster=adjust_measured_reservation)
 
         result = await self._dispatcher.dispatch(
             tool_context,
@@ -3579,7 +3449,11 @@ class InvestigationService:
                 item.status is ToolInvocationStatus.FAILED
                 and (
                     not item.response_refs
-                    or item.normalized_parameters.get(_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER) is True
+                    or item.normalized_parameters.get(_ADVISOR_PARAMETERS_REDACTED) is True
+                    or item.normalized_parameters.get(
+                        _LEGACY_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER
+                    )
+                    is True
                 )
                 for item in all_matching_invocations
             )
@@ -5379,6 +5253,8 @@ def _envelope_reduced_since(
     if previous.acquire_hits_allowed and not current.acquire_hits_allowed:
         return True
     for dimension, previous_limit in previous.budget.limits.items():
+        if dimension in CONTEXT_BUDGET_DIMENSIONS:
+            continue
         current_limit = current.budget.limits.get(dimension)
         if previous_limit is None and current_limit is not None:
             return True

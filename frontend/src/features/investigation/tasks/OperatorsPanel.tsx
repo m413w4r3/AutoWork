@@ -68,14 +68,15 @@ const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>([
   "failed",
 ]);
 
-const BUDGET_DIMENSIONS: readonly BudgetDimension[] = [
+const BUDGET_DIMENSIONS: readonly Exclude<
+  BudgetDimension,
+  "context_tokens" | "context_bytes"
+>[] = [
   "bridge_turns",
   "vt_units",
   "shodan_credits",
   "downloads",
   "tool_seconds",
-  "context_tokens",
-  "context_bytes",
 ];
 
 /** Same colour semantics as the task status badge (F12). */

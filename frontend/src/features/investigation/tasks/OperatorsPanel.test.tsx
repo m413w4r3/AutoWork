@@ -623,6 +623,9 @@ describe("OperatorsPanel", () => {
     // The budget block cannot tell an active envelope from a revoked one, so
     // it must not call the recorded version "approved".
     expect(screen.getByText("Enveloppe G2 liée au budget")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Contexte \(tokens\)|Contexte \(octets\)/),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("Enveloppe approuvée")).not.toBeInTheDocument();
     expect(screen.getByText(/plafond 100 · restant 89/)).toBeInTheDocument();
     expect(screen.getByText(/plafond 4 · restant 3/)).toBeInTheDocument();

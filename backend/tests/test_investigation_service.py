@@ -2102,7 +2102,7 @@ async def test_secret_refused_advisor_question_is_redacted_and_retry_limited() -
     assert next_state is not None
     next_context = await _fixture_context(fixture, next_state)
     assert sentinel.encode() not in next_context.canonical_bytes()
-    assert first_invocation.normalized_parameters["_advisor_preflight_refusal_expected"] is True
+    assert first_invocation.normalized_parameters["_advisor_parameters_redacted"] is True
     await fixture.service.resume(state.investigation_id)
     second = await fixture.service.run(state.investigation_id)
     assert second.stop_reason is StopReason.SUBMISSION_NEEDS_REVIEW
@@ -2359,16 +2359,14 @@ async def test_operator_view_explains_local_conversation_and_reconciliation_stat
 
 
 @pytest.mark.parametrize(
-    ("dimension", "limit", "expected_stop_reason"),
+    ("dimension", "limit"),
     (
-        (BudgetDimension.CONTEXT_BYTES, 1, StopReason.AGENT_FINISHED),
-        (BudgetDimension.CONTEXT_TOKENS, 0, StopReason.BUDGET_EXHAUSTED),
+        (BudgetDimension.CONTEXT_BYTES, 1),
+        (BudgetDimension.CONTEXT_TOKENS, 1),
     ),
 )
 @pytest.mark.asyncio
-async def test_context_budget_limits_bytes_to_accounting_and_enforces_tokens(
-    dimension, limit, expected_stop_reason
-) -> None:
+async def test_legacy_small_context_budget_limits_do_not_block_bridge(dimension, limit) -> None:
     fixture = _Fixture(
         responses=[_decision(goal="finish", next_action="finish")],
         tools=(),
@@ -2386,16 +2384,14 @@ async def test_context_budget_limits_bytes_to_accounting_and_enforces_tokens(
 
     result = await fixture.service.run(state.investigation_id)
 
-    assert result.stop_reason is expected_stop_reason
-    assert fixture.bridge_transport.attempt_count == (
-        0 if expected_stop_reason is StopReason.BUDGET_EXHAUSTED else 1
-    )
+    # Owner decision 2026-11-30: legacy context caps remain readable but are
+    # no longer applied to Bridge admission.
+    assert result.stop_reason is StopReason.AGENT_FINISHED
+    assert fixture.bridge_transport.attempt_count == 1
     persisted = await fixture.envelopes.get(state.investigation_id)
     assert persisted is not None
-    if dimension is BudgetDimension.CONTEXT_BYTES:
-        assert persisted.budget.consumed[dimension] > 0
-    else:
-        assert persisted.budget.consumed[dimension] == 0
+    assert persisted.budget.consumed[dimension] > limit
+    assert persisted.budget.reserved[dimension] == 0
 
 
 @pytest.mark.asyncio
@@ -5140,7 +5136,7 @@ async def test_untyped_advisor_failure_does_not_release_reserved_units() -> None
     assert reservation.status is BudgetReservationStatus.RESERVED
     assert latest_envelope.budget.reserved[BudgetDimension.BRIDGE_TURNS] == 1
     assert latest_envelope.budget.reserved[BudgetDimension.TOOL_SECONDS] == 240
-    assert latest_envelope.budget.reserved[BudgetDimension.CONTEXT_BYTES] == 110_592
+    assert latest_envelope.budget.reserved[BudgetDimension.CONTEXT_BYTES] == 0
 
 
 @pytest.mark.asyncio

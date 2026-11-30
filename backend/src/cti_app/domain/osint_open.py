@@ -10,7 +10,12 @@ from enum import StrEnum
 from types import MappingProxyType
 from uuid import UUID
 
-from cti_app.domain.investigation import BudgetDimension, DisclosureBounds, TLPLevel
+from cti_app.domain.investigation import (
+    BudgetDimension,
+    DisclosureBounds,
+    TLPLevel,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
+)
 
 
 class OsintPolicyMode(StrEnum):
@@ -82,6 +87,10 @@ class OsintCapabilities:
             limits[dimension] = amount
         if not _REQUIRED_BUDGETS.issubset(limits):
             raise ValueError("All required OSINT_OPEN budget dimensions must be finite")
+        # Keep the dimensions in the persisted contract, but canonicalize both
+        # context budgets as unbounded, including values from older policy rows.
+        limits[BudgetDimension.CONTEXT_BYTES] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
+        limits[BudgetDimension.CONTEXT_TOKENS] = UNBOUNDED_CONTEXT_BUDGET_LIMIT
         if self.acquire_hits_allowed and (
             "vt" not in providers
             or limits[BudgetDimension.VT_UNITS] < 1
@@ -128,6 +137,8 @@ class OsintCapabilities:
         if not set(current.allowed_providers).issubset(self.allowed_providers):
             raise ValueError("A policy extension cannot remove an allowed provider")
         for dimension, previous in current.budget_limits.items():
+            if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS):
+                continue
             if self.budget_limits.get(dimension, 0) < previous:
                 raise ValueError(f"A policy extension cannot reduce {dimension.value}")
         if current.acquire_hits_allowed and not self.acquire_hits_allowed:

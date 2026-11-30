@@ -598,7 +598,7 @@ async def test_plan_investigation_sends_sample_provenance_without_whole_bytes() 
 
 
 @pytest.mark.asyncio
-async def test_large_sample_stays_provenance_only_with_exact_reservation(monkeypatch) -> None:
+async def test_large_sample_stays_provenance_only_without_context_reservation(monkeypatch) -> None:
     investigation_id = uuid4()
     sample_content = bytes(index % 251 for index in range(3_200_000))
     tool, transport, observation, _sample_id, _association_id, _blob_id, sample_hash = (
@@ -609,9 +609,10 @@ async def test_large_sample_stays_provenance_only_with_exact_reservation(monkeyp
         output_text="Complete sample received for review.",
     )
     context = make_dispatch_context(investigation_id)
-    approved_context_tokens = 10_000
-    context.budget.limits = {BudgetDimension.CONTEXT_TOKENS: approved_context_tokens}
-    initial_context_tokens = context.budget.remaining[BudgetDimension.CONTEXT_TOKENS]
+    context.budget.limits = {
+        BudgetDimension.CONTEXT_BYTES: 1,
+        BudgetDimension.CONTEXT_TOKENS: 1,
+    }
     dossier_builds = 0
     original_build_dossier = advisor_tools_module.build_advisor_dossier
 
@@ -687,18 +688,11 @@ async def test_large_sample_stays_provenance_only_with_exact_reservation(monkeyp
     assert result.budget_consumed[context_bytes_dimension] == prompt_bytes
     assert result.budget_consumed[context_tokens_dimension] == prompt_tokens
     assert context.budget.consumed[context_tokens_dimension] == prompt_tokens
-    assert (
-        context.budget.remaining[context_tokens_dimension] == initial_context_tokens - prompt_tokens
-    )
+    assert context.budget.remaining[context_tokens_dimension] is None
     reservation = next(
         item
         for item in context.budget.reservations
         if item.operation_key == context.idempotency_key
     )
-    assert (
-        reservation.amounts[
-            next(key for key in reservation.amounts if key.value == "context_bytes")
-        ]
-        == prompt_bytes
-    )
-    assert reservation.amounts[context_tokens_dimension] == prompt_tokens
+    assert context_bytes_dimension not in reservation.amounts
+    assert context_tokens_dimension not in reservation.amounts

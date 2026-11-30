@@ -42,6 +42,7 @@ observations are canonical only in their authorized application stores.
 | Frozen baseline / additive C2 migration | [`adr/ADR-0007-frozen-baseline-and-c2-migration.md`](adr/ADR-0007-frozen-baseline-and-c2-migration.md) | ACTIVE_AUTHORITATIVE |
 | Optional BRIEF Editorial Enrichment | [`adr/ADR-0009-brief-editorial-enrichment.md`](adr/ADR-0009-brief-editorial-enrichment.md) | ACTIVE_AUTHORITATIVE (amends ADR-0008 point 4) |
 | Editorial workshop contracts | [`adr/ADR-0010-editorial-workshop-contracts.md`](adr/ADR-0010-editorial-workshop-contracts.md) | ACTIVE_AUTHORITATIVE (Accepted 2026-11-21; amended 2026-11-22) |
+| G2 context budget | [`adr/ADR-0012-context-budget-no-longer-enforced.md`](adr/ADR-0012-context-budget-no-longer-enforced.md) | ACTIVE_AUTHORITATIVE (owner decision 2026-11-30) |
 | Exact DB DDL | [`../backend/migrations/versions/0001_baseline.py`](../backend/migrations/versions/0001_baseline.py) and [`0002_c2_experiments.py`](../backend/migrations/versions/0002_c2_experiments.py) | VERSIONED_CODE; inspect before any change |
 
 `0001_baseline` is frozen. `0002_c2_experiments` is additive and handles only

@@ -19,6 +19,7 @@ from cti_app.domain.investigation import (
     DisclosureBounds,
     InvestigationBudget,
     TLPLevel,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
 )
 from cti_app.domain.osint_open import (
     OsintCapabilities,
@@ -443,8 +444,8 @@ class OsintOpenPolicyService:
             BudgetDimension.DOWNLOADS: settings.osint_open_default_downloads,
             BudgetDimension.BRIDGE_TURNS: settings.osint_open_default_bridge_turns,
             BudgetDimension.TOOL_SECONDS: settings.osint_open_default_tool_seconds,
-            BudgetDimension.CONTEXT_BYTES: settings.osint_open_default_context_bytes,
-            BudgetDimension.CONTEXT_TOKENS: settings.osint_open_default_context_tokens,
+            BudgetDimension.CONTEXT_BYTES: UNBOUNDED_CONTEXT_BUDGET_LIMIT,
+            BudgetDimension.CONTEXT_TOKENS: UNBOUNDED_CONTEXT_BUDGET_LIMIT,
         }
         if settings.osint_open_default_shodan_credits is not None:
             budget[BudgetDimension.SHODAN_CREDITS] = settings.osint_open_default_shodan_credits
@@ -480,6 +481,8 @@ class OsintOpenPolicyService:
             BudgetDimension.SHODAN_CREDITS: self.settings.osint_open_max_shodan_credits,
         }
         for dimension, amount in capabilities.budget_limits.items():
+            if dimension in (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS):
+                continue
             if amount > maxima[dimension]:
                 raise OsintPolicyError(f"{dimension.value} exceeds the configured maximum")
         if (
