@@ -719,7 +719,7 @@ function unavailableToolReason(
   return "Non disponible à cette étape de l’enquête.";
 }
 
-function capabilityBudgetDimension(tool: string): BudgetDimension | null {
+function capabilityBudgetDimension(tool: string): DisplayBudgetDimension | null {
   if (tool === "advisor.consult") return "bridge_turns";
   if (tool === "vt.download_sample") return "downloads";
   if (tool.startsWith("vt.")) return "vt_units";

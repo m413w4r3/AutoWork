@@ -135,9 +135,9 @@ from cti_app.domain.external_effects import (
     invocation_arguments_digest,
 )
 from cti_app.domain.investigation import (
+    CONTEXT_BUDGET_DIMENSIONS,
     AgendaItem,
     AgentNextAction,
-    CONTEXT_BUDGET_DIMENSIONS,
     BudgetDimension,
     BudgetExceeded,
     BudgetReservation,
@@ -1193,6 +1193,10 @@ class InvestigationService:
                 return await self._bridge_submission_allowed(investigation_id, approved_envelope)
 
             context_size_bytes = len(context_bytes)
+            context_usage = {
+                BudgetDimension.CONTEXT_BYTES: context_size_bytes,
+                BudgetDimension.CONTEXT_TOKENS: max(1, (context_size_bytes + 3) // 4),
+            }
             context_sha256 = hashlib.sha256(context_bytes).hexdigest()
             user_request_ids = tuple(
                 dict.fromkeys(
@@ -1301,6 +1305,7 @@ class InvestigationService:
                         budget,
                         blocked=True,
                         confirmed_non_submission=True,
+                        context_usage=context_usage,
                     )
                 )
                 await asyncio.shield(self._commit_current_uow())
@@ -1316,6 +1321,7 @@ class InvestigationService:
                     budget,
                     blocked=True,
                     confirmed_non_submission=True,
+                    context_usage=context_usage,
                 )
                 await self._commit_current_uow()
                 return await self.conclude(investigation_id, StopReason.MODEL_UNAVAILABLE)
@@ -1347,6 +1353,7 @@ class InvestigationService:
                         bridge_key,
                         budget,
                         blocked=submitted == 0,
+                        context_usage=context_usage,
                     )
                 )
                 await asyncio.shield(self._commit_current_uow())
@@ -1356,6 +1363,7 @@ class InvestigationService:
                 bridge_key,
                 budget,
                 blocked=turn.submissions_made == 0,
+                context_usage=context_usage,
                 confirmed_non_submission=(
                     turn.status is TurnSubmissionStatus.PRE_SUBMISSION_RETRY_EXHAUSTED
                     and turn.submission_state == "pre_submission"
@@ -4956,6 +4964,7 @@ class InvestigationService:
         budget: InvestigationBudget,
         *,
         blocked: bool,
+        context_usage: Mapping[BudgetDimension, int],
         confirmed_non_submission: bool = False,
     ) -> None:
         if await self._envelopes.get(investigation_id) is None:
@@ -4964,7 +4973,14 @@ class InvestigationService:
             elif blocked:
                 budget.release(operation_key)
             else:
-                budget.commit(operation_key)
+                in_memory_reservation = next(
+                    item
+                    for item in budget.reservations
+                    if item.operation_key == operation_key
+                )
+                consumed = dict(in_memory_reservation.amounts)
+                consumed.update(context_usage)
+                budget.commit(operation_key, consumed)
             return
         for _ in range(3):
             envelope = await self._envelopes.get(investigation_id)
@@ -4984,7 +5000,9 @@ class InvestigationService:
                 if blocked:
                     envelope.budget.release(operation_key)
                 elif reservation is not None:
-                    envelope.budget.commit(operation_key)
+                    consumed = dict(reservation.amounts)
+                    consumed.update(context_usage)
+                    envelope.budget.commit(operation_key, consumed)
                 if reservation is None and blocked:
                     return
                 if reservation is None:
