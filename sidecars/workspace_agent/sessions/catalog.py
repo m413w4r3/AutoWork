@@ -234,6 +234,71 @@ def _uuid_list(max_items: int) -> dict[str, Any]:
     return _array(_uuid(), max_items=max_items, unique=True)
 
 
+_RULE_UUID_PATTERN = (
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
+    r"[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+)
+_RULE_TEXT_PATTERN = r"^[^\x00-\x1f\x7f]*$"
+_RULE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_RULE_CONDITIONS = ("any", "all", "majority")
+
+
+def _rule_uuid() -> dict[str, Any]:
+    return _string(pattern=_RULE_UUID_PATTERN)
+
+
+def _rule_optional(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Mirror the backend's optional empty-string sentinel for rule inputs."""
+    result = dict(schema)
+    schema_type = result["type"]
+    if schema_type == "string":
+        pattern = result.get("pattern")
+        result["pattern"] = f"(?:{pattern})|^$" if pattern else "^$"
+    else:
+        result["type"] = [schema_type, "string"]
+        result["pattern"] = "^$"
+    return result
+
+
+_RULE_MOTIF = _object(
+    {
+        "kind": _string(enum=("string", "hex", "wide", "base64", "code_sequence")),
+        "value": _string(min_length=1, max_length=512, pattern=_RULE_TEXT_PATTERN),
+        "provenance_kind": _string(enum=("p09_invariant", "p10_proposal", "bridge", "manual")),
+        "provenance_id": _string(min_length=1, max_length=128, pattern=_RULE_TEXT_PATTERN),
+        "observation_refs": _array(_rule_uuid(), min_items=1, max_items=16, unique=True),
+        "article_claim_refs": _array(
+            _string(min_length=1, max_length=128),
+            min_items=1,
+            max_items=16,
+            unique=True,
+        ),
+        "sample_sha256": _string(pattern=_RULE_SHA256_PATTERN),
+        "offsets": _array(_integer(minimum=0), min_items=1, max_items=64, unique=True),
+        "rationale": _string(max_length=1_000, pattern=_RULE_TEXT_PATTERN),
+        "positive_support": _integer(minimum=0),
+        "benign_prevalence": _integer(minimum=0),
+        "goodware_occurrence_count": _integer(minimum=0),
+    },
+    ("kind", "value", "provenance_kind", "provenance_id"),
+)
+_RULE_META = {
+    "type": ["object", "string", "null"],
+    "maxLength": 8_192,
+    "properties": {
+        "classification": _string(max_length=128, pattern=_RULE_TEXT_PATTERN),
+        "family": _string(max_length=128, pattern=_RULE_TEXT_PATTERN),
+        "description": _string(max_length=512, pattern=_RULE_TEXT_PATTERN),
+        "hypothesis": _string(max_length=512, pattern=_RULE_TEXT_PATTERN),
+        "dotnet_imports_discussion": _string(max_length=512, pattern=_RULE_TEXT_PATTERN),
+        "source": _string(max_length=128, pattern=_RULE_TEXT_PATTERN),
+    },
+    "additionalProperties": False,
+}
+_RULE_MOTIFS = _array(_RULE_MOTIF, max_items=128)
+_RULE_FEATURE_REFS = _array(_rule_uuid(), max_items=64, unique=True)
+
+
 _BRIDGE_CONSULT = ToolSpec(
     mcp_name="autowork_bridge_consult",
     broker_name="advisor.consult",
@@ -737,6 +802,107 @@ _BROKER_CATALOGUE: tuple[ToolSpec, ...] = (
             "page": _integer(minimum=1, maximum=100),
         },
         ("query", "justification", "evidence_refs"),
+    ),
+    _broker_tool(
+        "rule.get",
+        "Read one persisted local YARA candidate and version.",
+        {
+            "candidate_id": _rule_uuid(),
+            "version": _rule_optional(_integer(minimum=1)),
+            "include_history": _rule_optional({"type": "boolean"}),
+            "source_offset": _rule_optional(_integer(minimum=0)),
+        },
+        ("candidate_id",),
+    ),
+    _broker_tool(
+        "rule.propose",
+        "Propose a local YARA candidate from bounded structured motifs.",
+        {
+            "motifs": _rule_optional(_RULE_MOTIFS),
+            "feature_refs": _rule_optional(_RULE_FEATURE_REFS),
+            "candidate_id": _rule_optional(_rule_uuid()),
+            "condition": _string(enum=_RULE_CONDITIONS),
+            "meta": _RULE_META,
+        },
+        ("condition",),
+    ),
+    _broker_tool(
+        "rule.propose_from_candidates",
+        "Propose a local YARA candidate from existing sample feature candidates.",
+        {
+            "sample_sha256s": _array(
+                _string(pattern=_RULE_SHA256_PATTERN),
+                min_items=2,
+                max_items=32,
+                unique=True,
+            ),
+            "feature_keys": _array(
+                _string(pattern=_RULE_SHA256_PATTERN),
+                min_items=1,
+                max_items=32,
+                unique=True,
+            ),
+            "condition": _string(enum=_RULE_CONDITIONS),
+            "candidate_id": _rule_uuid(),
+            "parent_version": _integer(minimum=1),
+        },
+        ("sample_sha256s", "feature_keys", "condition"),
+    ),
+    _broker_tool(
+        "rule.propose_bridge",
+        "Import a persisted Bridge YARA draft as an unapproved local candidate.",
+        {
+            "bridge_observation_id": _rule_uuid(),
+            "bridge_invocation_id": _rule_uuid(),
+            "rule_source_sha256": _string(pattern=_RULE_SHA256_PATTERN),
+            "rule_index": _integer(minimum=1),
+            "rule_name": _string(min_length=1, max_length=128),
+            "candidate_id": _rule_optional(_rule_uuid()),
+        },
+        ("bridge_observation_id",),
+    ),
+    _broker_tool(
+        "rule.test",
+        "Run a local YARA candidate against its bounded configured corpus.",
+        {
+            "candidate_id": _rule_uuid(),
+            "version": _rule_optional(_integer(minimum=1)),
+        },
+        ("candidate_id",),
+    ),
+    _broker_tool(
+        "rule.compare",
+        "Compare two persisted local YARA candidate versions.",
+        {
+            "candidate_id": _rule_uuid(),
+            "version_a": _integer(minimum=1),
+            "version_b": _integer(minimum=1),
+        },
+        ("candidate_id", "version_a", "version_b"),
+    ),
+    _broker_tool(
+        "rule.revise",
+        "Revise a local YARA candidate while preserving its parent lineage.",
+        {
+            "candidate_id": _rule_uuid(),
+            "parent_version": _integer(minimum=1),
+            "motifs": _rule_optional(_RULE_MOTIFS),
+            "condition": _string(enum=(*_RULE_CONDITIONS, "")),
+            "meta": _RULE_META,
+        },
+        ("candidate_id", "parent_version"),
+    ),
+    _broker_tool(
+        "rule.operator_syntax_fix",
+        "Apply a bounded operator syntax correction to a local YARA candidate.",
+        {
+            "candidate_id": _rule_uuid(),
+            "parent_version": _integer(minimum=1),
+            "source": _string(min_length=1, max_length=65_536, pattern=r"^(?!.*\x00)[\s\S]*$"),
+            "author": _string(min_length=1, max_length=256),
+            "revision_mode": _string(enum=("syntax_only", "full_source")),
+        },
+        ("candidate_id", "parent_version", "source", "author"),
     ),
     _RUN_SCRIPT,
     _NOTE_CAPTURE,

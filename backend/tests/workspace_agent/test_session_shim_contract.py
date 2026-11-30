@@ -669,6 +669,44 @@ def test_tools_list_is_the_closed_catalogue() -> None:
     assert transport.calls == []
 
 
+def test_rule_catalogue_schema_and_route_are_bounded() -> None:
+    transport = RecordingTransport()
+    server = _server(transport)
+    arguments = {
+        "investigation_id": support.INVESTIGATION_ID,
+        "condition": "all",
+    }
+
+    response = server.handle_message(_tools_call("autowork_rule_propose", arguments))
+    assert response is not None
+    assert "result" in response
+    assert len(transport.calls) == 1
+    call = transport.calls[0]
+    assert call["method"] == "POST"
+    assert call["path"] == (
+        f"/api/investigations/{support.INVESTIGATION_ID}/agent-sessions/"
+        f"{support.SESSION_ID}/tool-calls"
+    )
+    assert json.loads(cast(bytes, call["body"])) == {
+        "tool_name": "rule.propose",
+        "schema_version": "1",
+        "arguments": {"condition": "all"},
+    }
+
+    source_spec = catalog.by_mcp_name()["autowork_rule_operator_syntax_fix"]
+    source_schema = cast(dict[str, Any], source_spec.input_schema["properties"]["source"])
+    assert source_schema["maxLength"] == 65_536
+    invalid = {
+        "investigation_id": support.INVESTIGATION_ID,
+        "candidate_id": "550e8400-e29b-41d4-a716-446655440000",
+        "parent_version": 1,
+        "source": "x" * 65_537,
+        "author": "operator",
+    }
+    with pytest.raises(catalog.SchemaValidationError):
+        catalog.validate_arguments(source_spec.input_schema, invalid)
+
+
 def test_catalogue_has_no_url_shell_path_or_proxy_knob() -> None:
     forbidden = {
         "url",

@@ -139,6 +139,14 @@ AGENTIC_REGISTRY_TOOLS: frozenset[str] = frozenset(
         "shodan.domain",
         "shodan.count",
         "shodan.search",
+        "rule.get",
+        "rule.propose",
+        "rule.propose_from_candidates",
+        "rule.propose_bridge",
+        "rule.test",
+        "rule.compare",
+        "rule.revise",
+        "rule.operator_syntax_fix",
     }
 )
 AGENTIC_TASK_TOOLS: frozenset[str] = frozenset({"task.heartbeat", "task.submit_result"})
