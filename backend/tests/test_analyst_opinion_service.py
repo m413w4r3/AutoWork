@@ -742,8 +742,10 @@ async def test_rebase_to_current_publication_marks_changed_or_missing_note_ancho
         notes[1].id,
         notes[2].id,
     }
-    roundtripped = AnalystOpinionV1.from_payload(rebased.to_payload())
-    assert roundtripped.observations == rebased.observations
+    roundtripped = tuple(
+        AnalystObservationV1.from_payload(note.to_payload()) for note in rebased.observations
+    )
+    assert roundtripped == rebased.observations
 
     replay = await harness.service.rebase_current_publication(
         source.id,

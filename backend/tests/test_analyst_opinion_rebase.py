@@ -4,6 +4,8 @@ import hashlib
 from dataclasses import replace
 from uuid import UUID, uuid4
 
+import pytest
+
 from cti_app.domain.analyst_opinion import (
     AnalystObservationRelation,
     AnalystObservationState,

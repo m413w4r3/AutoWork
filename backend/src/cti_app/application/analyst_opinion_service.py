@@ -2193,7 +2193,8 @@ class AnalystOpinionService:
                 raise OpinionError(OpinionErrorCode.BASE_INVALID)
             anchors = publication_note_body_anchors(base_document)
             if any(
-                note.anchor not in anchors or not note.anchor.startswith(("lead:", "section:"))
+                (note.anchor not in anchors and not note.anchor_review_required)
+                or not note.anchor.startswith(("lead:", "section:"))
                 for note in opinion.observations
             ):
                 raise OpinionError(
