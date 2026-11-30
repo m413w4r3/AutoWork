@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -385,6 +385,13 @@ const sampleFixture = {
   changes: [],
 } as const;
 
+const secondSampleFixture = {
+  ...sampleFixture,
+  id: "assoc-2",
+  sample_sha256: SHA_C,
+  origin: "seed",
+} as const;
+
 const activeSessionFixture = {
   id: "session-1",
   investigation_id: "inv-1",
@@ -505,6 +512,7 @@ interface HandlerOptions {
   files?: WorkspaceFileListV1;
   content?: WorkspaceContentViewV1;
   sessions?: "active" | "none";
+  samples?: readonly unknown[];
 }
 
 function makeHandler(options: HandlerOptions = {}) {
@@ -528,7 +536,9 @@ function makeHandler(options: HandlerOptions = {}) {
     if (url.endsWith("/tasks")) {
       return jsonResponse({ items: [taskFixture], total: 1 });
     }
-    if (url.endsWith("/samples")) return jsonResponse([sampleFixture]);
+    if (url.endsWith("/samples")) {
+      return jsonResponse(options.samples ?? [sampleFixture]);
+    }
     if (url.endsWith("/agent-sessions")) {
       return jsonResponse(sessions === "active" ? [activeSessionFixture] : []);
     }
@@ -1245,5 +1255,129 @@ describe("WorkspaceNotesView", () => {
     expect(headersOf(put?.init)["Idempotency-Key"]).toMatch(
       /^[A-Za-z0-9._:-]{8,128}$/,
     );
+  });
+
+  it("annonce le préfixe notes/humaines/ et l’aide de l’extension .md", async () => {
+    renderView(makeHandler());
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", { name: "Nouvelle note" }),
+    );
+
+    const pathInput = await screen.findByLabelText("Chemin de la note");
+    expect(pathInput).toHaveValue("notes/humaines/");
+    expect(pathInput).toHaveAccessibleDescription(
+      /notes\/humaines\/.*extension \.md est ajoutée automatiquement/i,
+    );
+  });
+
+  it("normalise le chemin (préfixe et extension .md) avant l’envoi", async () => {
+    const recorder = renderView(makeHandler());
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", { name: "Nouvelle note" }),
+    );
+    const pathInput = await screen.findByLabelText("Chemin de la note");
+    await user.clear(pathInput);
+    await user.type(pathInput, "ma-note");
+    await user.tab();
+
+    expect(pathInput).toHaveValue("notes/humaines/ma-note.md");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.type(
+      screen.getByLabelText("Contenu Markdown"),
+      "# Hypothèse\n\nÀ vérifier.",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Enregistrer la note" }),
+    );
+
+    await waitFor(() => {
+      expect(recorder.calls.some((call) => call.init?.method === "PUT")).toBe(
+        true,
+      );
+    });
+    const put = recorder.calls.find((call) => call.init?.method === "PUT");
+    expect(bodyOf(put?.init)).toEqual({
+      path: "notes/humaines/ma-note.md",
+      expected_sha256: "new",
+      text: "# Hypothèse\n\nÀ vérifier.",
+    });
+  });
+
+  it("valide le chemin en ligne, en français et avant tout envoi", async () => {
+    const recorder = renderView(makeHandler());
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", { name: "Nouvelle note" }),
+    );
+    const pathInput = await screen.findByLabelText("Chemin de la note");
+    await user.clear(pathInput);
+    await user.type(pathInput, "notes/autre/hors-scope");
+    await user.tab();
+
+    expect(
+      await screen.findByText("La note doit être créée sous notes/humaines/."),
+    ).toBeVisible();
+    expect(pathInput).toHaveAttribute("aria-invalid", "true");
+    expect(recorder.calls.some((call) => call.init?.method === "PUT")).toBe(
+      false,
+    );
+  });
+
+  it("distingue les échantillons par SHA-256 tronqué et par origine", async () => {
+    const recorder = renderView(
+      makeHandler({ samples: [sampleFixture, secondSampleFixture] }),
+    );
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Associer à une tâche" }),
+    );
+
+    const select = await screen.findByLabelText("Lier un échantillon");
+    expect(select).toHaveAccessibleName("Lier un échantillon");
+    const options = within(select).getAllByRole("option");
+    const sampleOptions = options.filter(
+      (option) => option.getAttribute("value") !== "",
+    );
+    expect(sampleOptions).toHaveLength(2);
+    expect(sampleOptions[0]).toHaveTextContent("bbbbbbbbbbbb…");
+    expect(sampleOptions[0]).toHaveTextContent(
+      "Candidat — décision G3 humaine requise",
+    );
+    expect(sampleOptions[0]).toHaveTextContent("Pivot VT");
+    expect(sampleOptions[1]).toHaveTextContent("cccccccccccc…");
+    expect(sampleOptions[1]).toHaveTextContent("Seed (article)");
+    expect(
+      new Set(sampleOptions.map((option) => option.textContent)).size,
+    ).toBe(2);
+
+    await user.selectOptions(select, "assoc-2");
+    await user.click(
+      screen.getByRole("button", { name: "Lier l’échantillon" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        recorder.calls.some(
+          (call) =>
+            call.init?.method === "POST" && call.url.includes("/annotations"),
+        ),
+      ).toBe(true);
+    });
+    const post = recorder.calls.find(
+      (call) =>
+        call.init?.method === "POST" && call.url.includes("/annotations"),
+    );
+    expect(bodyOf(post?.init)).toEqual({
+      kind: "link_sample",
+      sample_id: "assoc-2",
+    });
   });
 });
