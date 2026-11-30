@@ -1841,27 +1841,35 @@ class AnalystOpinionService:
             ),
             None,
         )
-        foreign = (
-            any(
-                (finding := finding_by_id.get(ref)) is not None
-                and finding.investigation_id != opinion.investigation_id
-                for block in opinion.blocks
-                for ref in block.finding_refs
-            )
-            or any(
-                (observation := observation_by_id.get(ref)) is not None
-                and observation.investigation_id != opinion.investigation_id
-                for block in opinion.blocks
-                for ref in block.evidence_refs
-            )
-            or any(
-                (observation := observation_by_id.get(ref)) is not None
-                and observation.investigation_id != opinion.investigation_id
-                for ref in material_observation_refs
-            )
-        )
-        if violations or foreign or missing_material_evidence:
-            citation_violations = violations
+        foreign_violations: list[CitationViolation] = []
+        for block in opinion.blocks:
+            for ref in block.finding_refs:
+                finding = finding_by_id.get(ref)
+                if finding is not None and finding.investigation_id != opinion.investigation_id:
+                    foreign_violations.append(
+                        CitationViolation(
+                            CitationViolationCode.FINDING_NOT_FOUND,
+                            block.block_type,
+                            ref,
+                            "The cited finding belongs to another investigation.",
+                        )
+                    )
+            for ref in block.evidence_refs:
+                observation = observation_by_id.get(ref)
+                if (
+                    observation is not None
+                    and observation.investigation_id != opinion.investigation_id
+                ):
+                    foreign_violations.append(
+                        CitationViolation(
+                            CitationViolationCode.OBSERVATION_NOT_FOUND,
+                            block.block_type,
+                            ref,
+                            "The cited observation belongs to another investigation.",
+                        )
+                    )
+        if violations or foreign_violations or missing_material_evidence:
+            citation_violations = (*violations, *foreign_violations)
             field_path = None
             if invalid_material_index is not None:
                 invalid_item = opinion.implant_materials[invalid_material_index]

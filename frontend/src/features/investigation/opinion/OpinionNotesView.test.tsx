@@ -462,6 +462,7 @@ function makeDiff(
     limits: ["Limite signalée par Bridge."],
     stale: false,
     accept_ready: true,
+    accept_blockers: [],
     bridge_reply_status: proposal.bridge_reply_status,
     bridge_reply_text: null,
     bridge_failure_code: proposal.bridge_failure_code,

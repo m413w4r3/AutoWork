@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type {
+  CitationViolationPayload,
   InvestigationFinding,
   InvestigationObservation,
 } from "../../../api/investigation";
@@ -24,6 +25,7 @@ import {
   BLOCK_LABELS,
   EVIDENCE_KIND_LABELS,
   FINDING_KIND_LABELS,
+  NOTE_STATE_LABELS,
   PROPOSAL_STATUS_LABELS,
   truncate,
 } from "./labels";
@@ -32,6 +34,7 @@ import { CopyableTechnicalValue } from "./CopyableTechnicalValue";
 import { opinionNotesKeys } from "./queries";
 import {
   describeErrorCode,
+  describeCitationViolation,
   describeApiError,
   isStaleProposalError,
   pendingIngestCode,
@@ -195,6 +198,7 @@ export function NoteProposalReview({
     unresolvedCitationMappings.length === 0 &&
     diff.bridge_reply_status !== "no_note_text" &&
     diff.content_blocks_valid &&
+    diff.accept_blockers.length === 0 &&
     !diff.stale &&
     proposal.materialised &&
     diff.proposed_text !== null;
@@ -271,6 +275,13 @@ export function NoteProposalReview({
           <div>
             <dt>Statut</dt>
             <dd>{statusLabel}</dd>
+          </div>
+          <div>
+            <dt>Nature</dt>
+            <dd>
+              Observation de l’analyste · état{" "}
+              {NOTE_STATE_LABELS[proposal.note_state]}
+            </dd>
           </div>
           <div>
             <dt>Sources citées</dt>
@@ -663,6 +674,20 @@ export function NoteProposalReview({
               <li key={limit}>{limit}</li>
             ))}
           </ul>
+        )}
+        {diff.accept_blockers.length === 0 ? null : (
+          <div className="error-message" role="alert">
+            <h5>À corriger avant acceptation</h5>
+            <ul aria-label="Blocages de l’acceptation">
+              {diff.accept_blockers.map(
+                (blocker: CitationViolationPayload, index: number) => (
+                  <li key={`${blocker.code}:${blocker.reference_id ?? index}`}>
+                    {describeCitationViolation(blocker)}
+                  </li>
+                ),
+              )}
+            </ul>
+          </div>
         )}
       </section>
 

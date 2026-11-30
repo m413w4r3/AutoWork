@@ -44,6 +44,7 @@ from cti_app.domain.analyst_opinion import (
     AnalystOpinionV1,
     ArticleElementNoteBlockV1,
     CanonicalCodeNoteBlockV1,
+    CitationViolation,
     IocTableNoteBlockV1,
     NoteArticleElementKind,
     NoteContentBlockV1,
@@ -52,6 +53,7 @@ from cti_app.domain.analyst_opinion import (
     ProtocolFigureNoteBlockV1,
     investigation_opinion_id,
     note_content_blocks_to_payload,
+    verify_analyst_observation_citations,
     verify_citation_references,
 )
 from cti_app.domain.investigation import (
@@ -69,6 +71,7 @@ from cti_app.domain.opinion_note_proposal import (
     NoteTargetBlockType,
     anchor_target_block_type,
     note_draft_text_from_sentences,
+    note_proposal_note_id,
 )
 from cti_app.domain.production_editorial_enrichment import EnrichmentPlacementKind
 from cti_app.domain.protocol_model import ProtocolDiagramKind
@@ -774,6 +777,7 @@ class NoteProposalDiffV1:
     bridge_reply_text: str | None = None
     bridge_failure_code: str | None = None
     citation_mappings: tuple[NoteProposalCitationMappingV1, ...] = ()
+    accept_blockers: tuple[CitationViolation, ...] = ()
 
     @property
     def content_blocks_valid(self) -> bool:
@@ -816,6 +820,17 @@ class NoteProposalDiffV1:
             "bridge_reply_text": self.bridge_reply_text,
             "bridge_failure_code": self.bridge_failure_code,
             "citation_mappings": [item.to_payload() for item in self.citation_mappings],
+            "accept_blockers": [
+                {
+                    "code": item.code.value,
+                    "block_type": item.block_type.value,
+                    "reference_id": (
+                        str(item.reference_id) if item.reference_id is not None else None
+                    ),
+                    "message": item.message,
+                }
+                for item in self.accept_blockers
+            ],
         }
 
 
@@ -1324,6 +1339,21 @@ class OpinionNoteProposalService:
             citation_mappings = await self._citation_mappings_for_review(
                 uow, investigation_id, proposal
             )
+            findings = tuple(
+                await uow.investigation_findings.list_for_investigation(investigation_id)
+            )
+            observations = tuple(
+                await uow.evidence_observations.list_for_investigation(investigation_id)
+            )
+            accept_blockers = verify_analyst_observation_citations(
+                investigation_id=investigation_id,
+                note_id=note_proposal_note_id(proposal.id),
+                state=proposal.note_state,
+                finding_refs=proposal.cited_finding_refs,
+                observation_refs=proposal.cited_observation_refs,
+                findings=findings,
+                observations=observations,
+            )
             unresolved_citations = any(not item.resolved for item in citation_mappings)
             return NoteProposalDiffV1(
                 proposal=proposal,
@@ -1340,6 +1370,7 @@ class OpinionNoteProposalService:
                     and not stale
                     and block_error is None
                     and not unresolved_citations
+                    and not accept_blockers
                 ),
                 limits=limits,
                 resolved_content_blocks=resolved_blocks,
@@ -1348,6 +1379,7 @@ class OpinionNoteProposalService:
                 bridge_reply_text=reply_info.text,
                 bridge_failure_code=reply_info.failure_code,
                 citation_mappings=citation_mappings,
+                accept_blockers=accept_blockers,
             )
 
     async def _reply_info(

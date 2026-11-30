@@ -1,4 +1,5 @@
 import { InvestigationApiError } from "../../../api/investigation";
+import type { CitationViolationPayload } from "../../../api/investigation";
 import { WorkshopApiError } from "../api/client";
 
 export interface DescribedApiError {
@@ -76,7 +77,7 @@ const MESSAGES: Record<string, string> = {
   advisory_observation_not_evidence:
     "Une observation consultative ne peut jamais être citée comme preuve.",
   citations_invalid:
-    "Les citations de la note acceptée ne sont pas vérifiables.",
+    "Les références de la note n’ont pas passé la vérification canonique. Vérifiez les findings et observations cités, choisissez la nature observation si aucun finding supporté n’existe, puis retirez toute observation consultative.",
   invalid_note_proposal_status:
     "Le statut de la proposition ne permet pas cette action.",
   invalid_opinion_state: "L’état de l’avis ne permet pas cette action.",
@@ -121,6 +122,93 @@ function failedCitationAliases(error: unknown): string[] {
   );
 }
 
+function citationDetails(error: unknown): {
+  violations: CitationViolationPayload[];
+  references: string[];
+} {
+  let details: Record<string, unknown> | null = null;
+  if (error instanceof WorkshopApiError) {
+    details = error.details;
+  } else if (error instanceof InvestigationApiError) {
+    const outer = recordOf(error.details);
+    details = recordOf(outer?.["details"]);
+  }
+  const rawViolations = details?.["citation_violations"];
+  const violations = Array.isArray(rawViolations)
+    ? rawViolations.flatMap((item): CitationViolationPayload[] => {
+        const record = recordOf(item);
+        if (
+          record === null ||
+          typeof record["code"] !== "string" ||
+          typeof record["block_type"] !== "string" ||
+          !(
+            typeof record["reference_id"] === "string" ||
+            record["reference_id"] === null
+          ) ||
+          typeof record["message"] !== "string"
+        ) {
+          return [];
+        }
+        return [
+          {
+            code: record["code"],
+            block_type: record["block_type"],
+            reference_id: record["reference_id"],
+            message: record["message"],
+          },
+        ];
+      })
+    : [];
+  const rawReferences = details?.["cited_references"];
+  const references = Array.isArray(rawReferences)
+    ? [...new Set(rawReferences)].filter(
+        (reference): reference is string => typeof reference === "string",
+      )
+    : [];
+  return { violations, references };
+}
+
+const CITATION_VIOLATION_MESSAGES: Record<string, string> = {
+  finding_not_found: "Un finding cité n’existe pas dans cette enquête.",
+  observation_not_found:
+    "Une observation citée n’existe pas dans cette enquête.",
+  advisory_observation_not_evidence:
+    "Une observation consultative ne peut pas servir de preuve.",
+  fact_without_supported_finding:
+    "Un fait doit s’appuyer sur un finding supporté et ses observations canoniques ; ajoutez un finding supporté ou qualifiez la note en observation.",
+  supported_finding_without_observation:
+    "Un finding supporté doit citer au moins une observation canonique existante ; corrigez ses références d’observation.",
+  analyst_observation_not_supported:
+    "Une note déclarée observée doit citer une observation canonique ou un finding supporté.",
+};
+
+const CITATION_BLOCK_LABELS: Record<string, string> = {
+  key_findings: "Apports de l’enquête",
+  additional_samples: "Échantillons complémentaires",
+  infection_chain_and_capabilities: "Chaîne d’infection et capacités",
+  network_and_infrastructure: "Activité réseau et infrastructure",
+  claim_verification: "Vérification des affirmations",
+  proposed_detections: "Détections proposées",
+  uncertainties_and_next_leads: "Incertitudes et prochaines pistes",
+  analyst_observations: "Observations de l’analyste",
+  implant_materials: "Matériaux d’implant",
+};
+
+export function describeCitationViolation(
+  violation: CitationViolationPayload,
+): string {
+  const explanation =
+    CITATION_VIOLATION_MESSAGES[violation.code] ??
+    "Une référence de la note n’est pas vérifiable.";
+  const reference =
+    violation.reference_id === null
+      ? ""
+      : ` Référence concernée : ${violation.reference_id}.`;
+  const block =
+    CITATION_BLOCK_LABELS[violation.block_type] ?? violation.block_type;
+  return `Bloc « ${block} » : ${explanation}${reference}`;
+}
+
 function localizedMessage(
   code: string,
   error: unknown,
@@ -128,9 +216,18 @@ function localizedMessage(
 ): string {
   if (code !== "citations_invalid") return fallback;
   const aliases = failedCitationAliases(error);
-  return aliases.length === 0
-    ? (MESSAGES.citations_invalid ?? fallback)
-    : `${MESSAGES.citations_invalid} Citations fautives : ${aliases.join(", ")}.`;
+  const { violations, references } = citationDetails(error);
+  const messages = violations.map(describeCitationViolation);
+  if (messages.length === 0) {
+    messages.push(MESSAGES.citations_invalid ?? fallback);
+  }
+  if (references.length > 0) {
+    messages.push(`Références citées : ${references.join(", ")}.`);
+  }
+  if (aliases.length > 0) {
+    messages.push(`Alias inline concernés : ${aliases.join(", ")}.`);
+  }
+  return `Acceptation refusée : ${messages.join(" ")}`;
 }
 
 export function describeApiError(error: unknown): DescribedApiError {

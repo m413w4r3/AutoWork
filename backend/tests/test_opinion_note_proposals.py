@@ -706,6 +706,94 @@ def test_note_acceptance_uses_stored_bridge_text_and_human_decision() -> None:
     _run(scenario())
 
 
+def test_note_acceptance_allows_observation_only_citations_without_findings() -> None:
+    """An observed analyst note may cite canonical observations without a finding."""
+    fixture = _Fixture()
+    fixture.harness.uow.investigation_findings.items = ()
+
+    async def scenario() -> None:
+        proposal = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Observation citée : [E715]."),
+                note_state=AnalystObservationState.OBSERVED,
+                note_relation=AnalystObservationRelation.QUALIFIES,
+                observation_refs=(fixture.harness.observation.id,),
+            ),
+        )
+        acceptance = await fixture.accept(proposal)
+        note = acceptance.opinion.observations[0]
+
+        assert note.state is AnalystObservationState.OBSERVED
+        assert note.finding_refs == ()
+        assert note.evidence_refs == (fixture.harness.observation.id,)
+        assert note.bridge_authored is True
+        assert note.bridge_draft_ref is not None
+        assert (
+            note.bridge_draft_ref.source_observation_id != proposal.bridge_response_observation_id
+        )
+        assert acceptance.opinion.blocks[-1].block_type is OpinionBlockType.ANALYST_OBSERVATIONS
+
+    _run(scenario())
+
+
+def test_acceptance_blocker_and_api_message_explain_missing_note_support() -> None:
+    fixture = _Fixture()
+    fixture.harness.uow.investigation_findings.items = ()
+
+    async def scenario() -> NoteProposalV1:
+        proposal = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Observation à vérifier."),
+                note_state=AnalystObservationState.OBSERVED,
+                note_relation=AnalystObservationRelation.QUALIFIES,
+                observation_refs=(fixture.harness.observation.id,),
+            ),
+        )
+        observation = fixture.observations.items[fixture.harness.observation.id]
+        fixture.observations.items[observation.id] = replace(
+            observation,
+            source="advisor.consult",
+            object_type="advisor_call",
+        )
+        diff = await fixture.proposal_service.get(fixture.investigation.id, proposal.id)
+
+        assert diff.accept_ready is False
+        assert [item.code.value for item in diff.accept_blockers] == [
+            "advisory_observation_not_evidence",
+            "analyst_observation_not_supported",
+        ]
+        assert diff.accept_blockers[0].reference_id == fixture.harness.observation.id
+        assert diff.accept_blockers[1].reference_id == note_proposal_note_id(proposal.id)
+        return proposal
+
+    stored = _run(scenario())
+    client, _ = _api(fixture, fixture.advisor())
+    response = client.post(
+        f"/api/investigations/{fixture.investigation.id}/note-proposals/{stored.id}/accept",
+        json={
+            "expected_status_version": stored.status_version,
+            "expected_base_version": None,
+            "expected_base_sha256": None,
+        },
+        headers={"Idempotency-Key": "api-note-support-blocker"},
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "citations_invalid"
+    assert "note déclarée observée" in detail["message"]
+    assert str(note_proposal_note_id(stored.id)) in detail["message"]
+    assert str(fixture.harness.observation.id) in detail["message"]
+    assert detail["details"]["failed_citations"] == []
+    assert detail["details"]["cited_references"] == [str(fixture.harness.observation.id)]
+    assert [item["code"] for item in detail["details"]["citation_violations"]] == [
+        "advisory_observation_not_evidence",
+        "analyst_observation_not_supported",
+    ]
+
+
 def test_bridge_sentences_preserve_stored_paragraph_and_list_breaks() -> None:
     """R07 M2: sentence transport must not flatten stored paragraph/list breaks."""
     fixture = _Fixture()

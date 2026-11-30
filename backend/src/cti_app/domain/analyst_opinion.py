@@ -942,6 +942,79 @@ def verify_citation_references(
     return tuple(violations)
 
 
+def verify_analyst_observation_citations(
+    *,
+    investigation_id: UUID,
+    note_id: UUID,
+    state: AnalystObservationState,
+    finding_refs: Iterable[UUID],
+    observation_refs: Iterable[UUID],
+    findings: Iterable[InvestigationFinding],
+    observations: Iterable[EvidenceObservation],
+) -> tuple[CitationViolation, ...]:
+    """Validate a note's canonical references and its claim of being observed.
+
+    A direct non-advisory observation can support an analyst observation on its
+    own. A note may also be supported by a finding only when that finding is
+    supported and all of its observations remain canonical. This does not
+    qualify Bridge prose as evidence; it only validates the references stored
+    beside the analyst note.
+    """
+    finding_items = tuple(
+        finding for finding in findings if finding.investigation_id == investigation_id
+    )
+    observation_items = tuple(
+        observation
+        for observation in observations
+        if observation.investigation_id == investigation_id
+    )
+    finding_references = tuple(finding_refs)
+    observation_references = tuple(observation_refs)
+    violations = list(
+        verify_citation_references(
+            block_type=OpinionBlockType.KEY_FINDINGS,
+            finding_refs=finding_references,
+            observation_refs=observation_references,
+            findings=finding_items,
+            observations=observation_items,
+            analyst_observation=True,
+        )
+    )
+    finding_by_id = {finding.id: finding for finding in finding_items}
+    observation_by_id = {observation.id: observation for observation in observation_items}
+    canonical_observation_ids = {
+        observation.id
+        for observation in observation_items
+        if not is_advisory_observation(observation)
+    }
+    supported_finding = any(
+        (finding := finding_by_id.get(reference)) is not None
+        and finding.assessment is FindingAssessment.SUPPORTED
+        and finding.observation_refs
+        and all(ref in canonical_observation_ids for ref in finding.observation_refs)
+        for reference in finding_references
+    )
+    directly_observed = any(
+        reference in canonical_observation_ids and reference in observation_by_id
+        for reference in observation_references
+    )
+    if (
+        state is AnalystObservationState.OBSERVED
+        and not supported_finding
+        and not directly_observed
+    ):
+        violations.append(
+            CitationViolation(
+                CitationViolationCode.OBSERVATION_NOT_SUPPORTED,
+                OpinionBlockType.KEY_FINDINGS,
+                note_id,
+                "An observed analyst note requires a canonical observation or a supported "
+                "finding backed by observations.",
+            )
+        )
+    return tuple(violations)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AnalystOpinionV1:
     investigation_id: UUID
@@ -1776,34 +1849,16 @@ def verify_opinion_citations(
             )
     for note in opinion.observations:
         violations.extend(
-            verify_citation_references(
-                block_type=OpinionBlockType.KEY_FINDINGS,
+            verify_analyst_observation_citations(
+                investigation_id=opinion.investigation_id,
+                note_id=note.id,
+                state=note.state,
                 finding_refs=note.finding_refs,
                 observation_refs=note.evidence_refs,
                 findings=finding_by_id.values(),
                 observations=observation_items,
-                analyst_observation=True,
             )
         )
-        note_referenced_findings = [
-            finding_by_id[reference]
-            for reference in note.finding_refs
-            if reference in finding_by_id
-        ]
-        if note.state is AnalystObservationState.OBSERVED and not any(
-            finding.assessment is FindingAssessment.SUPPORTED
-            and finding.observation_refs
-            and all(ref in observation_ids for ref in finding.observation_refs)
-            for finding in note_referenced_findings
-        ):
-            violations.append(
-                CitationViolation(
-                    CitationViolationCode.OBSERVATION_NOT_SUPPORTED,
-                    OpinionBlockType.KEY_FINDINGS,
-                    note.id,
-                    "An observed analyst note requires a supported finding backed by evidence.",
-                )
-            )
     return tuple(violations)
 
 
@@ -1838,6 +1893,7 @@ __all__ = [
     "note_ioc_table_title",
     "opinion_bridge_drafting_summary",
     "opinion_internal_text_markers",
+    "verify_analyst_observation_citations",
     "verify_citation_references",
     "verify_opinion_citations",
 ]
