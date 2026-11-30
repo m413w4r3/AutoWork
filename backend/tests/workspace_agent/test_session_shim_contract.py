@@ -707,6 +707,76 @@ def test_rule_catalogue_schema_and_route_are_bounded() -> None:
         catalog.validate_arguments(source_spec.input_schema, invalid)
 
 
+def test_static_tool_schema_and_route_are_bounded() -> None:
+    transport = RecordingTransport()
+    server = _server(transport)
+    sha256 = "a" * 64
+    arguments = {
+        "investigation_id": support.INVESTIGATION_ID,
+        "sample_sha256": sha256,
+        "offset": 4,
+        "limit": 20,
+        "max_chars": 1_000,
+    }
+
+    response = server.handle_message(_tools_call("autowork_strings_list", arguments))
+    assert response is not None
+    assert "result" in response
+    assert len(transport.calls) == 1
+    call = transport.calls[0]
+    assert call["method"] == "POST"
+    assert call["path"] == (
+        f"/api/investigations/{support.INVESTIGATION_ID}/agent-sessions/"
+        f"{support.SESSION_ID}/tool-calls"
+    )
+    assert json.loads(cast(bytes, call["body"])) == {
+        "tool_name": "strings.list",
+        "schema_version": "1",
+        "arguments": {
+            "sample_sha256": sha256,
+            "offset": 4,
+            "limit": 20,
+            "max_chars": 1_000,
+        },
+    }
+
+    spec = catalog.by_mcp_name()["autowork_strings_list"]
+    assert spec.path_template == catalog.BROKER_TOOL_PATH
+    assert spec.path_params == ("investigation_id",)
+    assert spec.max_arguments_bytes <= catalog.MAX_ARGUMENTS_BYTES
+    assert spec.max_response_bytes <= catalog.MAX_TOOL_RESULT_BYTES
+    properties = cast(dict[str, Any], spec.input_schema["properties"])
+    assert cast(dict[str, Any], properties["offset"])["maximum"] == 10_000_000
+    assert cast(dict[str, Any], properties["limit"])["maximum"] == 200
+    assert cast(dict[str, Any], properties["max_chars"])["maximum"] == 16_384
+
+    invalid = dict(arguments, max_chars=16_385)
+    with pytest.raises(catalog.SchemaValidationError):
+        catalog.validate_arguments(spec.input_schema, invalid)
+    arbitrary_route = dict(arguments, path="/api/unrelated", url="https://example.invalid")
+    with pytest.raises(catalog.SchemaValidationError):
+        catalog.validate_arguments(spec.input_schema, arbitrary_route)
+
+    field_spec = catalog.by_mcp_name()["autowork_field_data_read"]
+    field_arguments = {
+        "investigation_id": support.INVESTIGATION_ID,
+        "sample_sha256": sha256,
+        "field_token": "0x04000001",
+        "length": 4_096,
+    }
+    catalog.validate_arguments(field_spec.input_schema, field_arguments)
+    with pytest.raises(catalog.SchemaValidationError):
+        catalog.validate_arguments(
+            field_spec.input_schema,
+            dict(field_arguments, length=4_097),
+        )
+    with pytest.raises(catalog.SchemaValidationError):
+        catalog.validate_arguments(
+            field_spec.input_schema,
+            {"investigation_id": support.INVESTIGATION_ID, "sample_sha256": sha256},
+        )
+
+
 def test_catalogue_has_no_url_shell_path_or_proxy_knob() -> None:
     forbidden = {
         "url",

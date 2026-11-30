@@ -506,14 +506,19 @@ def _broker_tool(
     *,
     timeout_seconds: float = _BROKER_TOOL_TIMEOUT_SECONDS,
     max_arguments_bytes: int = MAX_ARGUMENTS_BYTES,
+    input_schema: Mapping[str, Any] | None = None,
 ) -> ToolSpec:
     return ToolSpec(
         mcp_name="autowork_" + broker_name.replace(".", "_"),
         broker_name=broker_name,
         schema_version="1",
         description=description,
-        input_schema=_object(
-            {"investigation_id": _uuid(), **properties}, ("investigation_id", *required)
+        input_schema=(
+            dict(input_schema)
+            if input_schema is not None
+            else _object(
+                {"investigation_id": _uuid(), **properties}, ("investigation_id", *required)
+            )
         ),
         path_template=BROKER_TOOL_PATH,
         path_params=("investigation_id",),
@@ -521,6 +526,65 @@ def _broker_tool(
         timeout_seconds=timeout_seconds,
         max_arguments_bytes=max_arguments_bytes,
     )
+
+
+_STATIC_SHA256 = _string(min_length=64, max_length=64, pattern=_SHA256_PATTERN)
+_DOTNET_OFFSET = _integer(minimum=0, maximum=10_000_000)
+_DOTNET_LIMIT = _integer(minimum=1, maximum=200)
+_DOTNET_MAX_CHARS = _integer(minimum=1, maximum=16_384)
+_GHIDRA_LIMIT = _integer(minimum=1, maximum=100)
+_GHIDRA_ADDRESS_PATTERN = r"^(?:0x)?[0-9a-fA-F]{1,16}$"
+_SAFE_GHIDRA_QUERY_PATTERN = (
+    r"^(?!.*\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|authorization|"
+    r"credential|password|token)\b\s*[:=])"
+    r"(?!.*[?&](?:x-amz-[^=]+|x-goog-[^=]+|signature|sig|access_token|api_key)=)"
+    r"(?!.*[\x00-\x1f\x7f])[\s\S]*$"
+)
+
+
+def _field_data_broker_schema() -> dict[str, Any]:
+    """Mirror the registry selector alternatives with the worker's smaller byte cap."""
+    investigation_id = _uuid()
+    sample_sha256 = _STATIC_SHA256
+    offset = _integer(minimum=0, maximum=4_294_967_295)
+    length = _integer(minimum=1, maximum=4_096)
+    field_token = _string(min_length=10, max_length=10, pattern=r"^0x04[0-9a-fA-F]{6}$")
+    type_name = _string(
+        min_length=1,
+        max_length=256,
+        pattern=r"^[A-Za-z0-9_$<>{}./+`-]{1,256}$",
+    )
+    field_name = _string(
+        min_length=1,
+        max_length=256,
+        pattern=r"^[A-Za-z0-9_$<>.`-]{1,256}$",
+    )
+    common = {
+        "investigation_id": investigation_id,
+        "sample_sha256": sample_sha256,
+        "offset": offset,
+        "length": length,
+    }
+    schema = _object(
+        {
+            **common,
+            "field_token": field_token,
+            "type_name": type_name,
+            "field_name": field_name,
+        },
+        ("investigation_id", "sample_sha256"),
+    )
+    schema["oneOf"] = [
+        _object(
+            {**common, "field_token": field_token},
+            ("investigation_id", "sample_sha256", "field_token"),
+        ),
+        _object(
+            {**common, "type_name": type_name, "field_name": field_name},
+            ("investigation_id", "sample_sha256", "type_name", "field_name"),
+        ),
+    ]
+    return schema
 
 
 def _observation_declaration() -> dict[str, Any]:
@@ -666,6 +730,214 @@ _RUN_SCRIPT = _broker_tool(
 # widen it. Human-only tools (opinion.*, sample.set_qualification, finding.*)
 # and the dynamic/local.run_command schema are deliberately absent.
 _BROKER_CATALOGUE: tuple[ToolSpec, ...] = (
+    _broker_tool(
+        "evidence.get",
+        "Read one persisted investigation evidence observation by its UUID.",
+        {"observation_id": _uuid()},
+        ("observation_id",),
+    ),
+    _broker_tool(
+        "strings.list",
+        "Read a bounded page of measured strings from a quarantined .NET sample.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+            "max_chars": _DOTNET_MAX_CHARS,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "methods.list",
+        "Read a bounded page of .NET methods identified by stable metadata tokens.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "references.imports",
+        "Read a bounded page of managed and native imports from a quarantined .NET sample.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+            "max_chars": _DOTNET_MAX_CHARS,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "resources.list",
+        "Read bounded metadata for embedded .NET resources without extracting their bytes.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+            "max_chars": _DOTNET_MAX_CHARS,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "types.list",
+        "Read a bounded page of .NET type definitions by stable metadata token.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "field.data.read",
+        "Read at most 4096 bytes from one selected .NET FieldRVA static data field.",
+        {},
+        (),
+        input_schema=_field_data_broker_schema(),
+    ),
+    _broker_tool(
+        "sample.get_feature_pack",
+        "Read the persisted static feature pack for one sample SHA-256.",
+        {"sample_sha256": _STATIC_SHA256},
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "sample.extract_obfuscated_strings",
+        "Extract a bounded number of obfuscated strings from a quarantined sample using FLOSS.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "max_strings": _integer(minimum=1, maximum=4_096),
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "features.common",
+        "Compare measured feature packs for up to 32 exact sample hashes.",
+        {
+            "sample_sha256s": _array(
+                _STATIC_SHA256, min_items=1, max_items=32, unique=True
+            ),
+            "limit": _integer(minimum=1, maximum=64),
+        },
+        ("sample_sha256s",),
+    ),
+    _broker_tool(
+        "features.explain",
+        "Explain one persisted measured feature across up to 32 exact sample hashes.",
+        {
+            "sample_sha256s": _array(
+                _STATIC_SHA256, min_items=1, max_items=32, unique=True
+            ),
+            "feature_key": _STATIC_SHA256,
+        },
+        ("sample_sha256s", "feature_key"),
+    ),
+    _broker_tool(
+        "samples.compare",
+        "Compare persisted feature packs for up to 32 exact sample hashes.",
+        {
+            "sample_sha256s": _array(
+                _STATIC_SHA256, min_items=1, max_items=32, unique=True
+            ),
+        },
+        ("sample_sha256s",),
+    ),
+    _broker_tool(
+        "signatures.candidates",
+        "Propose bounded, evidence-backed signature motifs from measured sample features.",
+        {
+            "sample_sha256s": _array(
+                _STATIC_SHA256, min_items=1, max_items=32, unique=True
+            ),
+            "limit": _integer(minimum=1, maximum=64),
+        },
+        ("sample_sha256s",),
+    ),
+    _broker_tool(
+        "article.get_claims",
+        "Read up to 128 persisted article claims by claim identifier.",
+        {
+            "claim_ids": _array(_string(max_length=128), max_items=128),
+        },
+        (),
+    ),
+    _broker_tool(
+        "assembly.inspect",
+        "Read bounded PE/CLI metadata from a quarantined .NET sample.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "offset": _DOTNET_OFFSET,
+            "limit": _DOTNET_LIMIT,
+            "max_chars": _DOTNET_MAX_CHARS,
+        },
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "method.decompile",
+        "Decompile one bounded .NET method selected by its stable MethodDef RID.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "method_rid": _integer(minimum=1, maximum=16_777_215),
+            "offset": _DOTNET_OFFSET,
+            "max_chars": _DOTNET_MAX_CHARS,
+        },
+        ("sample_sha256", "method_rid"),
+    ),
+    _broker_tool(
+        "ghidra.list_imports",
+        "Read up to 100 imports from a read-only Ghidra analysis of a sample.",
+        {"sample_sha256": _STATIC_SHA256, "limit": _GHIDRA_LIMIT},
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "ghidra.list_functions",
+        "Read up to 100 functions from a read-only Ghidra analysis of a sample.",
+        {"sample_sha256": _STATIC_SHA256, "limit": _GHIDRA_LIMIT},
+        ("sample_sha256",),
+    ),
+    _broker_tool(
+        "ghidra.search",
+        "Search a read-only Ghidra analysis with bounded text and result count.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "query": _string(
+                min_length=1,
+                max_length=512,
+                pattern=_SAFE_GHIDRA_QUERY_PATTERN,
+            ),
+            "limit": _GHIDRA_LIMIT,
+        },
+        ("sample_sha256", "query"),
+    ),
+    _broker_tool(
+        "ghidra.xrefs",
+        "Read up to 100 cross-references to or from one bounded hexadecimal address.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "address": _string(
+                min_length=1,
+                max_length=18,
+                pattern=_GHIDRA_ADDRESS_PATTERN,
+            ),
+            "direction": _string(enum=("to", "from")),
+            "limit": _GHIDRA_LIMIT,
+        },
+        ("sample_sha256", "address", "direction"),
+    ),
+    _broker_tool(
+        "ghidra.decompile_function",
+        "Decompile one function at a bounded hexadecimal address in read-only Ghidra.",
+        {
+            "sample_sha256": _STATIC_SHA256,
+            "address": _string(
+                min_length=1,
+                max_length=18,
+                pattern=_GHIDRA_ADDRESS_PATTERN,
+            ),
+        },
+        ("sample_sha256", "address"),
+    ),
     _broker_tool(
         "vt.file_report",
         "VirusTotal file report for an investigation sample hash.",
