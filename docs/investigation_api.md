@@ -25,6 +25,7 @@ construire le contexte d'article.
 | `GET /api/investigations/{investigation_id}/samples` | Lit les associations et leur historique de qualification, sans retourner les octets en quarantaine. |
 | `POST /api/investigations/{investigation_id}/samples/{association_id}/qualify` | Décision G3 par CAS : état cible, raison, preuves et `correlation_id`; en-tête `Idempotency-Key`. `confirmed` et `rejected` sont des actions humaines. |
 | `POST /api/investigations/{investigation_id}/requests` | Ajoute une demande d'analyse bornée (`text` ≤ 2 000 caractères, cible optionnelle `hash`, `ioc` ou `claim_id`). En-tête `Idempotency-Key`; une enquête arrêtée est remise en file. |
+| `POST /api/opinions/{opinion_id}/rebase-current-publication` | Corps : `expected_version`, `expected_sha256`. Épingle une nouvelle version brouillon sur la publication `VERIFIED` courante du même sujet/run. Les ancres conservées gardent leur note ; les ancres absentes ou dont le texte diffère sont signalées pour revue humaine. |
 
 Les commandes `resume` et `interrupt` portent l'acteur provenant de l'`IdentityProvider`.
 Une version qui ne correspond plus à `expected_version` retourne `409` avec un
@@ -66,6 +67,30 @@ Les demandes d'analyse sont sauvegardées dans l'état de travail, ajoutées au
 delta de contexte rétrocompatible `user_requests` et consommées par le prochain
 tour Bridge. Une reprise après pause crée un nouveau job; une clé répétée ne
 crée ni seconde demande ni second job.
+
+## Actualiser l’Avis sur la publication courante
+
+`POST /api/opinions/{opinion_id}/rebase-current-publication` prend le SHA-256 et
+la version attendus de l’Avis. Le serveur résout la publication courante
+`VERIFIED` du même sujet et du même run, relit les deux publications canoniques
+et compare le texte exact à chaque ancre de Note. Une ancre présente avec le
+même texte conserve sa Note. Une ancre absente de la nouvelle publication ou
+dont le texte a changé conserve son identité et sa position, mais sa Note est
+marquée `anchor_review_required`; elle apparaît dans
+`analyst_observation_ids_requiring_review` et `human_review_required` vaut
+`true`.
+
+La commande ajoute par CAS la version `expected_version + 1` à l’historique,
+avec le statut `draft`, et revalide les citations et la provenance Bridge. Une
+relecture du même CAS retourne le brouillon déjà ajouté. Aucun avis n’est
+approuvé ni publié par cette commande. Elle renvoie `409` avec un code stable
+`opinion_rebase_current_base_invalid` si aucune publication courante vérifiée
+compatible n’existe, `opinion_rebase_source_base_invalid` si la base épinglée
+par l’Avis ne peut pas être validée, `stale_version` si la version ne correspond
+plus et `version_hash_mismatch` si son empreinte ne correspond plus. Le
+`POST /api/opinions/{opinion_id}/rebase` existant reste réservé à une chaîne de
+corrections textuelles ciblées validées. La garde `stale_base` de l’aperçu PDF
+reste appliquée.
 
 ## Lire une réponse Bridge
 

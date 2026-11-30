@@ -6,6 +6,7 @@ import {
   describeAnalystOpinionPreviewError,
   fetchAnalystOpinionPreviewPdf,
 } from "../../../api/analystOpinion";
+import { OpinionCurrentPublicationRebaseAction } from "./OpinionCurrentPublicationRebaseAction";
 import type { OpinionVersionV1 } from "./types";
 
 const STALE_PREVIEW_CODES = new Set([
@@ -161,6 +162,10 @@ export function OpinionPdfPreview({
           d’ouvrir ce PDF.
         </p>
       ) : null}
+      <OpinionCurrentPublicationRebaseAction
+        opinion={opinion}
+        stale={status === "stale"}
+      />
       {status === "failed" ? (
         <div className="opinion-pdf-preview__failure" role="alert">
           <p>{describeAnalystOpinionPreviewError(previewQuery.error)}</p>

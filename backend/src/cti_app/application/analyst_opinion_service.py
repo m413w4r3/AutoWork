@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid5
@@ -17,6 +18,7 @@ from cti_app.application.analyst_opinion_inputs import ImplantMaterialEdit
 from cti_app.application.investigation_article_anchors import (
     ArticleBaseUnavailable,
     resolve_current_publication_base,
+    resolve_pinned_publication_base,
 )
 from cti_app.application.investigation_contracts import (
     OperatorOpinionProtocolFigureSelectionV1,
@@ -179,6 +181,8 @@ class OpinionErrorCode(StrEnum):
     INVALID_OBSERVATION_ANCHOR = "invalid_observation_anchor"
     INVALID_STATE = "invalid_opinion_state"
     REBASE_BASE_INVALID = "opinion_rebase_base_invalid"
+    REBASE_CURRENT_BASE_INVALID = "opinion_rebase_current_base_invalid"
+    REBASE_SOURCE_BASE_INVALID = "opinion_rebase_source_base_invalid"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     PROTOCOL_FIGURES_INVALID = "invalid_protocol_figures"
     PROTOCOL_FIGURES_NOT_IN_INVESTIGATION = "protocol_figures_not_in_investigation"
@@ -899,6 +903,215 @@ class AnalystOpinionService:
                 note.id for note in current.observations if note.anchor in changed_anchors
             )
             return OpinionRebaseResult(appended, target_anchor, affected_notes)
+
+    @staticmethod
+    def _current_publication_rebase_candidate(
+        source: AnalystOpinionV1,
+        *,
+        base_publication_artifact_id: UUID,
+        base_publication_sha256: str,
+        source_anchors: Mapping[str, str],
+        current_anchors: Mapping[str, str],
+        actor_id: str,
+        created_at: datetime | None = None,
+    ) -> tuple[AnalystOpinionV1, tuple[UUID, ...]]:
+        review_ids = tuple(
+            note.id
+            for note in source.observations
+            if note.anchor_review_required
+            or source_anchors.get(note.anchor) is None
+            or source_anchors.get(note.anchor) != current_anchors.get(note.anchor)
+        )
+        review_id_set = frozenset(review_ids)
+        observations = tuple(
+            replace(note, anchor_review_required=note.id in review_id_set)
+            for note in source.observations
+        )
+        candidate = AnalystOpinionV1(
+            id=source.id,
+            version=source.version + 1,
+            investigation_id=source.investigation_id,
+            synthesis_artifact_id=source.synthesis_artifact_id,
+            synthesis_sha256=source.synthesis_sha256,
+            base_publication_artifact_id=base_publication_artifact_id,
+            base_publication_sha256=base_publication_sha256,
+            blocks=opinion_blocks_with_observations(source.blocks, observations),
+            unresolved_points=source.unresolved_points,
+            protocol_figures=source.protocol_figures,
+            author_id=actor_id,
+            status=AnalystOpinionStatus.DRAFT,
+            reviewer_id=None,
+            bridge_drafting_gap_acknowledged=source.bridge_drafting_gap_acknowledged,
+            **({"created_at": created_at} if created_at is not None else {}),
+        )
+        return candidate, review_ids
+
+    async def rebase_current_publication(
+        self,
+        opinion_id: UUID,
+        expected_version: int,
+        expected_sha256: str,
+        actor: str,
+    ) -> OpinionRebaseResult:
+        """Append a draft pinned to the current verified publication, preserving note anchors."""
+        actor_id = self._require_actor(actor)
+        async with self._uow_factory() as uow:
+            latest_opinion = await self._require_current(uow, opinion_id)
+
+            # A replay returns its already-appended successor only when the full
+            # immutable candidate still matches. This keeps retries idempotent
+            # without hiding an intervening edit.
+            if latest_opinion.version == expected_version + 1:
+                source = await uow.analyst_opinions.get(opinion_id, version=expected_version)
+                if source is not None:
+                    self._require_expected_sha(source, expected_sha256)
+                if source is not None and latest_opinion.status is AnalystOpinionStatus.DRAFT:
+                    investigation = await uow.analyst_investigations.get(
+                        source.investigation_id
+                    )
+                    if investigation is not None:
+                        try:
+                            source_base = await resolve_pinned_publication_base(
+                                uow,
+                                self._artifact_store,
+                                artifact_id=source.base_publication_artifact_id,
+                                sha256=source.base_publication_sha256,
+                            )
+                            rebased_base = await resolve_pinned_publication_base(
+                                uow,
+                                self._artifact_store,
+                                artifact_id=latest_opinion.base_publication_artifact_id,
+                                sha256=latest_opinion.base_publication_sha256,
+                            )
+                        except ArticleBaseUnavailable as exc:
+                            raise OpinionError(OpinionErrorCode.STALE_VERSION) from exc
+                        if (
+                            source_base.artifact.stage is ProductionArtifactStage.PUBLICATION
+                            and rebased_base.artifact.stage is ProductionArtifactStage.PUBLICATION
+                            and source_base.artifact.production_run_id
+                            == investigation.production_run_id
+                            and rebased_base.artifact.production_run_id
+                            == investigation.production_run_id
+                            and source_base.artifact.subject_id == investigation.subject_id
+                            and rebased_base.artifact.subject_id == investigation.subject_id
+                            and source_base.artifact.id != rebased_base.artifact.id
+                        ):
+                            candidate, review_ids = self._current_publication_rebase_candidate(
+                                source,
+                                base_publication_artifact_id=rebased_base.artifact.id,
+                                base_publication_sha256=rebased_base.sha256,
+                                source_anchors=publication_note_body_anchors(source_base.document),
+                                current_anchors=publication_note_body_anchors(
+                                    rebased_base.document
+                                ),
+                                actor_id=actor_id,
+                                created_at=latest_opinion.created_at,
+                            )
+                            if candidate == latest_opinion:
+                                await self._validate_bridge_provenance(uow, candidate)
+                                await self.require_bridge_only_provenance(uow, candidate)
+                                await self._validate_citations(uow, candidate)
+                                return OpinionRebaseResult(candidate, None, review_ids)
+                raise OpinionError(OpinionErrorCode.STALE_VERSION)
+
+            self._require_expected_sha(latest_opinion, expected_sha256)
+            if latest_opinion.version != expected_version:
+                raise OpinionError(OpinionErrorCode.STALE_VERSION)
+            if latest_opinion.status not in {
+                AnalystOpinionStatus.DRAFT,
+                AnalystOpinionStatus.APPROVED,
+            }:
+                raise OpinionError(OpinionErrorCode.INVALID_STATE)
+
+            investigation = await uow.analyst_investigations.get(
+                latest_opinion.investigation_id
+            )
+            if investigation is None:
+                raise OpinionError(OpinionErrorCode.INVESTIGATION_NOT_FOUND)
+            await uow.production_runs.lock_creation_for_subject(investigation.subject_id)
+
+            try:
+                current_base = await resolve_current_publication_base(
+                    uow, self._artifact_store, investigation
+                )
+            except ProductionReuseStorageUnavailableError:
+                raise
+            except (ArticleBaseUnavailable, OSError, TypeError, ValueError) as exc:
+                raise OpinionError(OpinionErrorCode.REBASE_CURRENT_BASE_INVALID) from exc
+
+            history = tuple(
+                await uow.production_artifacts.list_for_run(investigation.production_run_id)
+            )
+            latest_publication_version = max(
+                (
+                    item.version
+                    for item in history
+                    if item.stage is ProductionArtifactStage.PUBLICATION
+                ),
+                default=0,
+            )
+            current_run = await uow.production_runs.get_current_for_subject(
+                investigation.subject_id
+            )
+            current_article = publication_document_article_v5_body(current_base.document)
+            if (
+                current_base.artifact.stage is not ProductionArtifactStage.PUBLICATION
+                or current_base.artifact.status is not ProductionArtifactStatus.VERIFIED
+                or current_base.artifact.production_run_id != investigation.production_run_id
+                or current_base.artifact.subject_id != investigation.subject_id
+                or current_base.artifact.canonical_blob_id is None
+                or current_base.artifact.version != latest_publication_version
+                or current_run is None
+                or current_run.id != investigation.production_run_id
+                or current_article is None
+                or current_article.subject_id != investigation.subject_id
+                or current_base.artifact.id
+                == latest_opinion.base_publication_artifact_id
+            ):
+                raise OpinionError(OpinionErrorCode.REBASE_CURRENT_BASE_INVALID)
+
+            try:
+                source_base = await resolve_pinned_publication_base(
+                    uow,
+                    self._artifact_store,
+                    artifact_id=latest_opinion.base_publication_artifact_id,
+                    sha256=latest_opinion.base_publication_sha256,
+                )
+            except ProductionReuseStorageUnavailableError:
+                raise
+            except (ArticleBaseUnavailable, OSError, TypeError, ValueError) as exc:
+                raise OpinionError(OpinionErrorCode.REBASE_SOURCE_BASE_INVALID) from exc
+            source_article = publication_document_article_v5_body(source_base.document)
+            if (
+                source_base.artifact.stage is not ProductionArtifactStage.PUBLICATION
+                or source_base.artifact.production_run_id != investigation.production_run_id
+                or source_base.artifact.subject_id != investigation.subject_id
+                or source_article is None
+                or source_article.subject_id != investigation.subject_id
+            ):
+                raise OpinionError(OpinionErrorCode.REBASE_SOURCE_BASE_INVALID)
+
+            candidate, review_ids = self._current_publication_rebase_candidate(
+                latest_opinion,
+                base_publication_artifact_id=current_base.artifact.id,
+                base_publication_sha256=current_base.sha256,
+                source_anchors=publication_note_body_anchors(source_base.document),
+                current_anchors=publication_note_body_anchors(current_base.document),
+                actor_id=actor_id,
+            )
+            await self._validate_bridge_provenance(uow, candidate)
+            await self.require_bridge_only_provenance(uow, candidate)
+            await self._validate_citations(uow, candidate)
+            try:
+                appended = await uow.analyst_opinions.append_rebased_version(
+                    candidate, expected_version=expected_version
+                )
+            except Exception as exc:
+                if type(exc).__name__ in {"VersionConflictError", "IntegrityError"}:
+                    raise OpinionError(OpinionErrorCode.STALE_VERSION) from exc
+                raise
+            await uow.commit()
+            return OpinionRebaseResult(appended, None, review_ids)
 
     async def approve(
         self,

@@ -50,6 +50,13 @@ fait doit citer un finding `supported` dont toutes les observations existent.
 Les inférences et hypothèses restent explicitement qualifiées et peuvent porter
 leurs réserves sans être promues au rang de fait.
 
+Une Note peut porter `anchor_review_required` dans la projection
+`analyst-observations.v4`. Le rebase vers la publication `VERIFIED` courante
+conserve les Notes si la même ancre contient le même texte; si l’ancre manque ou
+si son texte diffère, il conserve l’ancre sans la déplacer et marque la Note
+pour revue humaine. Ce marqueur est persisté dans la nouvelle version brouillon
+et ne vaut ni approbation ni publication.
+
 ### Révision d’une proposition de note Bridge
 
 Une demande de correction identifie la proposition source par son UUID. Le

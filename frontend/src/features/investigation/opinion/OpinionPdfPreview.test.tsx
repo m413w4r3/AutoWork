@@ -116,6 +116,29 @@ afterEach(() => {
 });
 
 describe("OpinionPdfPreview", () => {
+  it("offers a confirmed current-publication rebase when the base is stale", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue({
+        ok: false,
+        status: 409,
+        headers: { get: () => null },
+        json: () => Promise.resolve({ detail: { code: "stale_base" } }),
+      } as unknown as Response),
+    );
+    renderPdfPreview();
+
+    expect(await screen.findByText("PDF obsolète")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Actualisez l’avis avant d’ouvrir ce PDF",
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Actualiser l’Avis sur la publication courante",
+      }),
+    ).toBeVisible();
+  });
+
   it("keeps version and generation status visible while the PDF request is pending", () => {
     vi.stubGlobal(
       "fetch",

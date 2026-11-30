@@ -28,7 +28,11 @@ from cti_app.application.identity import Identity
 from cti_app.application.production_artifact_store import ProductionReuseStorageUnavailableError
 from cti_app.application.publication_augmentation import PublicationAugmentationArtifactService
 from cti_app.application.typst_compilation import CompiledTypstDocument
-from cti_app.domain.production import ProductionArtifactStage
+from cti_app.domain.production import (
+    ProductionArtifact,
+    ProductionArtifactStage,
+    ProductionArtifactStatus,
+)
 from cti_app.domain.production_synthesis import ProductionSynthesisV1
 from tests.test_analyst_opinion_service import make_opinion_harness
 
@@ -538,6 +542,62 @@ async def test_opinion_mutation_routes_require_idempotency_key() -> None:
 
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "idempotency_key_required"
+
+
+@pytest.mark.asyncio
+async def test_current_publication_rebase_route_is_append_only_and_idempotent() -> None:
+    harness = make_opinion_harness()
+    source = await harness.service.compose_from_findings(harness.investigation.id)
+    current_sha256 = hashlib.sha256(harness.base_bytes).hexdigest()
+    current_artifact = ProductionArtifact(
+        id=UUID("00000000-0000-4000-8000-000000000752"),
+        production_run_id=harness.base_artifact.production_run_id,
+        subject_id=harness.base_artifact.subject_id,
+        stage=ProductionArtifactStage.PUBLICATION,
+        version=harness.base_artifact.version + 1,
+        input_hash=current_sha256,
+        canonical_blob_id=harness.base_artifact.canonical_blob_id,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    harness.artifacts.items.append(current_artifact)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.analyst_opinion_service = harness.service
+    app.state.identity_provider = _IdentityProvider()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = f"/api/opinions/{source.id}/rebase-current-publication"
+        payload = {
+            "expected_version": source.version,
+            "expected_sha256": source.content_sha256,
+        }
+        first = await client.post(path, json=payload)
+        replay = await client.post(path, json=payload)
+
+    assert first.status_code == 200, first.text
+    assert replay.status_code == 200, replay.text
+    first_body = first.json()
+    replay_body = replay.json()
+    assert first_body == replay_body
+    assert first_body["draft"]["version"] == source.version + 1
+    assert first_body["draft"]["status"] == "draft"
+    assert first_body["draft"]["base_publication_artifact_id"] == str(current_artifact.id)
+    assert first_body["draft"]["base_publication_sha256"] == current_sha256
+    assert first_body["rebase"] == {
+        "corrected_anchor": None,
+        "analyst_observation_ids_requiring_review": [],
+        "human_review_required": True,
+    }
+    assert len(harness.uow.analyst_opinions.items[source.id]) == 2
+    assert len(
+        [
+            item
+            for item in harness.artifacts.items
+            if item.stage is ProductionArtifactStage.PUBLICATION
+        ]
+    ) == 2
 
 
 @pytest.mark.asyncio

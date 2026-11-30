@@ -24,6 +24,7 @@ import {
 } from "./labels";
 import { ReferenceList } from "./ReferenceList";
 import { findingLabel, observationLabel } from "./references";
+import { OpinionCurrentPublicationRebaseAction } from "./OpinionCurrentPublicationRebaseAction";
 import {
   analystNoteHeading,
   noteCitationReferences,
@@ -194,6 +195,12 @@ export function OpinionPreview({
               {group.notes.map((note) => (
                 <article key={note.id}>
                   <h6>{analystNoteHeading(note.state)}</h6>
+                  {note.anchor_review_required === true ? (
+                    <p className="opinion-pdf-preview__warning" role="status">
+                      À revoir : le texte de cette ancre a changé ou n’existe
+                      plus dans la publication courante.
+                    </p>
+                  ) : null}
                   <p>
                     {stripRedundantNoteHeading(
                       note.text,
@@ -213,7 +220,8 @@ export function OpinionPreview({
                           {references.map((reference) => (
                             <li key={reference.number}>
                               [{reference.number}] {reference.description} ·{" "}
-                              {reference.referenceKind} {reference.referenceIdShort}
+                              {reference.referenceKind}{" "}
+                              {reference.referenceIdShort}
                             </li>
                           ))}
                         </ol>
@@ -334,6 +342,10 @@ export function OpinionPreview({
               : "L’avis ou sa base de publication a changé depuis cette demande. Actualisez l’avis avant de générer un nouvel aperçu."}
           </p>
         ) : null}
+        <OpinionCurrentPublicationRebaseAction
+          opinion={opinion}
+          stale={status === "stale"}
+        />
 
         {status === "failed" ? (
           <div className="opinion-pdf-preview__failure">
