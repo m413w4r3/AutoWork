@@ -388,6 +388,7 @@ def _raise_opinion_error(exc: OpinionError) -> None:
         OpinionErrorCode.NOTE_FIGURE_SOURCE_MISSING: status.HTTP_422_UNPROCESSABLE_CONTENT,
         OpinionErrorCode.NOTE_CODE_REF_STALE: status.HTTP_409_CONFLICT,
         OpinionErrorCode.NOTE_IOC_REF_UNRESOLVED: status.HTTP_422_UNPROCESSABLE_CONTENT,
+        OpinionErrorCode.BRIDGE_RESPONSE_UNUSABLE: status.HTTP_422_UNPROCESSABLE_CONTENT,
     }[exc.code]
     detail: dict[str, Any] = {"code": exc.code.value}
     if str(exc) != exc.code.value:
