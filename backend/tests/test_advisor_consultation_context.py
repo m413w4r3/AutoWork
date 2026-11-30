@@ -582,7 +582,7 @@ async def test_reservation_estimate_covers_measured_prompt(
     reservation = next(
         item for item in context.budget.reservations if item.operation_key == operation_key
     )
-    assert reservation.amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
-    assert reservation.amounts[BudgetDimension.CONTEXT_TOKENS] == actual_tokens
+    assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
+    assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
     assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
     assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == actual_tokens

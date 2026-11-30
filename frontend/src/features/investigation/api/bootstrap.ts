@@ -317,7 +317,7 @@ export interface BootstrapSampleAcquisitionProposalV1 {
 export interface BootstrapBudgetLimitV1 {
   dimension: BudgetDimension;
   limit: number;
-  source: "inventory" | "settings_cap" | "settings_default";
+  source: "inventory" | "settings_cap" | "settings_default" | "unbounded";
 }
 
 export interface BootstrapSettingsCapsV1 {

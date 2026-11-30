@@ -983,6 +983,19 @@ describe("OverviewView", () => {
       name: "Cycle de vie de l’enveloppe G2",
     });
     expect(
+      within(lifecycle).queryByText(/Tokens de contexte|Octets de contexte/),
+    ).toBeNull();
+    const proposalCostsHeading = await screen.findByRole("heading", {
+      name: "Coûts et quotas",
+    });
+    const proposalCosts = proposalCostsHeading.closest("section");
+    expect(proposalCosts).not.toBeNull();
+    expect(
+      within(proposalCosts as HTMLElement).queryByText(
+        /Tokens de contexte|Octets de contexte|Contexte \(tokens\)|Contexte \(octets\)/,
+      ),
+    ).toBeNull();
+    expect(
       within(lifecycle).getByRole("button", { name: "Étendre l’enveloppe" }),
     ).toBeTruthy();
     expect(

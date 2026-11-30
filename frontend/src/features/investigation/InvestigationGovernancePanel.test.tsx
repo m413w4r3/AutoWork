@@ -513,6 +513,11 @@ describe("InvestigationGovernancePanel", () => {
         /Consommation : 1 unité VirusTotal consommée · réservé : 0 unités VirusTotal réservées · plafond actif : 10/,
       ),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        /Tokens de contexte|Octets de contexte|Contexte \(tokens\)|Contexte \(octets\)/,
+      ),
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Révoquer" }));
     await user.type(
@@ -609,6 +614,8 @@ describe("InvestigationGovernancePanel", () => {
     await user.click(
       await screen.findByRole("button", { name: "Étendre l’enveloppe" }),
     );
+    expect(screen.queryByLabelText("Contexte (tokens)")).toBeNull();
+    expect(screen.queryByLabelText("Contexte (octets)")).toBeNull();
     await user.type(
       screen.getByLabelText("Raison obligatoire"),
       "Un budget supplémentaire est nécessaire pour cette piste.",

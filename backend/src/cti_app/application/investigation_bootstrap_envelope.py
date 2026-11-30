@@ -49,6 +49,7 @@ from cti_app.domain.investigation import (
     DisclosureBounds,
     InvestigationBudget,
     TLPLevel,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
     canonical_json_bytes,
 )
 
@@ -146,6 +147,7 @@ class BootstrapBudgetLimitSource(StrEnum):
     INVENTORY = "inventory"
     SETTINGS_CAP = "settings_cap"
     SETTINGS_DEFAULT = "settings_default"
+    UNBOUNDED = "unbounded"
 
 
 class BootstrapBudgetLimitV1(_StrictModel):
@@ -155,7 +157,7 @@ class BootstrapBudgetLimitV1(_StrictModel):
 
 
 class BootstrapSettingsCapsV1(_StrictModel):
-    """The configuration ceilings the proposal was computed under."""
+    """Configuration ceilings; context fields carry the canonical sentinel."""
 
     vt_units: int = Field(ge=0)
     downloads: int = Field(ge=0)
@@ -308,14 +310,13 @@ class _Coverage:
 
 
 def _settings_caps(settings: Settings) -> _AuthorityCaps:
-    context_bytes = max(1, int(settings.investigation_max_context_bytes))
     return _AuthorityCaps(
         vt_units=max(0, int(settings.investigation_max_vt_read_units)),
         downloads=max(0, int(settings.investigation_max_hits_acquired)),
         per_sample_bytes=max(0, int(settings.virustotal_download_max_bytes)),
         tool_seconds=max(1, int(settings.investigation_max_tool_seconds)),
-        context_bytes=context_bytes,
-        context_tokens=max(1, context_bytes // 4),
+        context_bytes=UNBOUNDED_CONTEXT_BUDGET_LIMIT,
+        context_tokens=UNBOUNDED_CONTEXT_BUDGET_LIMIT,
     )
 
 
@@ -537,12 +538,12 @@ class InvestigationBootstrapEnvelopeService:
             BootstrapBudgetLimitV1(
                 dimension=BudgetDimension.CONTEXT_BYTES,
                 limit=caps.context_bytes,
-                source=BootstrapBudgetLimitSource.SETTINGS_DEFAULT,
+                source=BootstrapBudgetLimitSource.UNBOUNDED,
             ),
             BootstrapBudgetLimitV1(
                 dimension=BudgetDimension.CONTEXT_TOKENS,
                 limit=caps.context_tokens,
-                source=BootstrapBudgetLimitSource.SETTINGS_DEFAULT,
+                source=BootstrapBudgetLimitSource.UNBOUNDED,
             ),
         )
         budget_limits = {item.dimension: item.limit for item in limits}
@@ -662,7 +663,12 @@ class InvestigationBootstrapEnvelopeService:
                 ),
                 summary=(
                     "Budgets : "
-                    + ", ".join(f"{item.dimension.value}={item.limit}" for item in limits)
+                    + ", ".join(
+                        f"{item.dimension.value}={item.limit}"
+                        for item in limits
+                        if item.dimension
+                        not in {BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS}
+                    )
                     + " (plafonds de configuration)."
                 ),
             ),

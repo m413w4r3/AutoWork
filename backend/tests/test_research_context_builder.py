@@ -70,6 +70,7 @@ from cti_app.application.research_context_builder import (
     CanonicalEvidenceSummaryPort,
     RepositoryInvestigationGraphReadPort,
     ResearchContextBuilder,
+    current_tool_readiness_block,
     provider_authorization_blocked_capabilities,
 )
 from cti_app.domain.analyst_opinion import (
@@ -1502,6 +1503,40 @@ async def test_context_exposes_exact_registered_tool_argument_schema() -> None:
     assert len(context.available_tools) == 1
     actual_schema = getattr(context.available_tools[0], "arguments_schema", None)
     assert actual_schema == schema
+
+
+@pytest.mark.parametrize(
+    "dimension",
+    (BudgetDimension.CONTEXT_BYTES, BudgetDimension.CONTEXT_TOKENS),
+)
+def test_legacy_context_remaining_does_not_hide_tools(dimension: BudgetDimension) -> None:
+    definition = ToolDefinition(
+        name="local.contextual_tool",
+        schema_version="1",
+        input_schema={
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        effect=ToolEffect.LOCAL_COMPUTE,
+        cost_model={dimension: 2},
+        confidentiality=ToolConfidentiality.INTERNAL,
+        limitations=(),
+        capability_key="local.test",
+    )
+    context = ToolExecutionContext(
+        investigation_id=uuid4(),
+        envelope=None,
+        budget=InvestigationBudget(limits={dimension: 1}),
+        idempotency_key="legacy-context-remains-informational",
+    )
+
+    assert current_tool_readiness_block(
+        definition,
+        snapshot=SimpleNamespace(),
+        tool_context=context,
+        budget_remaining={dimension.value: 0},
+    ) is None
 
 
 @pytest.mark.asyncio

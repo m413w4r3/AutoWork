@@ -17,6 +17,7 @@ from cti_app.config import Settings
 from cti_app.domain.editorial import AnalystDecisionType
 from cti_app.domain.investigation import (
     BudgetDimension,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
     DisclosureBounds,
     InvestigationBudget,
     QualificationActorKind,
@@ -48,8 +49,14 @@ async def test_default_proposal_is_local_only_and_requires_a_separate_g2_approva
     assert proposal.budget.limits[BudgetDimension.VT_UNITS] == 0
     assert proposal.budget.limits[BudgetDimension.DOWNLOADS] == 0
     assert proposal.budget.limits[BudgetDimension.TOOL_SECONDS] == 3600
-    assert proposal.budget.limits[BudgetDimension.CONTEXT_BYTES] == 4_000_000
-    assert proposal.budget.limits[BudgetDimension.CONTEXT_TOKENS] == 1_000_000
+    assert (
+        proposal.budget.limits[BudgetDimension.CONTEXT_BYTES]
+        == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
+    assert (
+        proposal.budget.limits[BudgetDimension.CONTEXT_TOKENS]
+        == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
     assert proposal.disclosure.do_not_submit is True
     assert proposal.disclosure.external_llm_allowed is False
     assert await service.current(investigation.id) is None
@@ -139,7 +146,12 @@ async def test_budget_extension_is_a_distinct_cas_g2_decision() -> None:
         expected_version=initial.version,
         allowed_providers=("vt",),
         budget=InvestigationBudget(
-            limits={BudgetDimension.VT_UNITS: 3, BudgetDimension.DOWNLOADS: 3}
+            limits={
+                BudgetDimension.VT_UNITS: 3,
+                BudgetDimension.DOWNLOADS: 3,
+                BudgetDimension.CONTEXT_BYTES: 0,
+                BudgetDimension.CONTEXT_TOKENS: 0,
+            }
         ),
         acquire_hits_allowed=True,
         disclosure=initial.disclosure,
@@ -150,6 +162,14 @@ async def test_budget_extension_is_a_distinct_cas_g2_decision() -> None:
 
     assert extended.version == 2
     assert extended.budget.limits[BudgetDimension.DOWNLOADS] == 3
+    assert (
+        extended.budget.limits[BudgetDimension.CONTEXT_BYTES]
+        == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
+    assert (
+        extended.budget.limits[BudgetDimension.CONTEXT_TOKENS]
+        == UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
     assert extended.budget.consumed[BudgetDimension.DOWNLOADS] == 1
     assert investigation.budget.max_hits_acquired == 3
     assert investigation.budget.max_new_samples == 3

@@ -240,6 +240,7 @@ class Settings(BaseSettings):
     osint_open_default_downloads: int = Field(default=1_000, ge=1)
     osint_open_default_bridge_turns: int = Field(default=100, ge=1)
     osint_open_default_tool_seconds: int = Field(default=3_600, ge=1)
+    # Legacy context-budget settings remain accepted; ADR-0012 makes them unbounded.
     osint_open_default_context_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
     osint_open_default_context_tokens: int = Field(default=4_000_000, ge=1)
     osint_open_default_shodan_credits: int | None = Field(default=None, ge=1)
@@ -249,6 +250,7 @@ class Settings(BaseSettings):
     osint_open_max_downloads: int = Field(default=10_000, ge=1)
     osint_open_max_bridge_turns: int = Field(default=1_000, ge=1)
     osint_open_max_tool_seconds: int = Field(default=86_400, ge=1)
+    # Legacy context maxima remain accepted for environment compatibility, ignored.
     osint_open_max_context_bytes: int = Field(default=128 * 1024 * 1024, ge=1)
     osint_open_max_context_tokens: int = Field(default=32_000_000, ge=1)
     osint_open_max_shodan_credits: int = Field(default=100_000, ge=1)
@@ -628,12 +630,14 @@ class Settings(BaseSettings):
     investigation_max_vt_read_units: int = Field(default=0, ge=0)
     investigation_max_shodan_credits: int = Field(default=0, ge=0)
     investigation_max_tool_seconds: int = Field(default=3600, ge=1)
+    # Legacy G2 context-budget setting; retained for env compatibility, ignored.
     investigation_max_context_bytes: int = Field(default=4_000_000, ge=1)
     investigation_no_progress_limit: int = Field(default=3, ge=1, le=20)
     osint_open_vt_units: int = Field(default=10_000, ge=0)
     osint_open_downloads: int = Field(default=1_000, ge=0)
     osint_open_bridge_turns: int = Field(default=100, ge=0)
     osint_open_tool_seconds: int = Field(default=3_600, ge=1)
+    # Legacy context limits are retained for environment compatibility and ignored by G2 admission.
     osint_open_context_bytes: int = Field(default=16_000_000, ge=1)
     osint_open_context_tokens: int = Field(default=4_000_000, ge=1)
     osint_open_shodan_credits: int | None = Field(default=None, ge=0)

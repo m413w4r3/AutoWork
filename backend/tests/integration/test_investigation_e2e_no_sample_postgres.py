@@ -187,12 +187,10 @@ class _ReservationTransport:
                 for item in envelope.budget.reservations
                 if item.operation_key == invocation.operation_key
             )
-            prompt_bytes = len(kwargs["prompt"].encode("utf-8"))
-            prompt_tokens = max(1, (prompt_bytes + 3) // 4)
-            assert invocation.reserved_budget[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
-            assert invocation.reserved_budget[BudgetDimension.CONTEXT_TOKENS] == prompt_tokens
-            assert reservation.amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
-            assert reservation.amounts[BudgetDimension.CONTEXT_TOKENS] == prompt_tokens
+            assert BudgetDimension.CONTEXT_BYTES not in invocation.reserved_budget
+            assert BudgetDimension.CONTEXT_TOKENS not in invocation.reserved_budget
+            assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
+            assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
         return self._responses.pop(0)
 
 

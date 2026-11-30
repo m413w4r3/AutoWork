@@ -49,6 +49,7 @@ from cti_app.domain.investigation import (
     SampleOrigin,
     SampleQualification,
     TLPLevel,
+    UNBOUNDED_CONTEXT_BUDGET_LIMIT,
 )
 from cti_app.domain.osint_open import (
     OsintCapabilities,
@@ -318,6 +319,30 @@ def test_activation_rejects_values_above_configured_hard_budgets() -> None:
     )  # type: ignore[arg-type]
     with pytest.raises(OsintPolicyError, match="exceeds"):
         service._validate_capabilities(_capabilities(vt_units=51))
+
+
+def test_context_dimensions_are_canonical_unbounded_while_other_hard_caps_remain() -> None:
+    service = OsintOpenPolicyService(
+        lambda: None,
+        _settings(
+            osint_open_max_context_bytes=1,
+            osint_open_max_context_tokens=1,
+            osint_open_max_tool_seconds=100,
+        ),
+    )  # type: ignore[arg-type]
+    capabilities = _capabilities(context_bytes=1, context_tokens=1, tool_seconds=100)
+
+    assert capabilities.budget_limits[BudgetDimension.CONTEXT_BYTES] == (
+        UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
+    assert capabilities.budget_limits[BudgetDimension.CONTEXT_TOKENS] == (
+        UNBOUNDED_CONTEXT_BUDGET_LIMIT
+    )
+    service._validate_capabilities(capabilities)
+    with pytest.raises(OsintPolicyError, match="tool_seconds exceeds"):
+        service._validate_capabilities(
+            _capabilities(context_bytes=1, context_tokens=1, tool_seconds=101)
+        )
 
 
 def test_external_bridge_requires_envelope_and_intersects_source_flags() -> None:

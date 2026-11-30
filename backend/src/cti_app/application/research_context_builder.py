@@ -222,6 +222,7 @@ def current_tool_readiness_block(
         )
         if dimension is None or dimension in {
             BudgetDimension.CONTEXT_BYTES,
+            BudgetDimension.CONTEXT_TOKENS,
             BudgetDimension.TOOL_SECONDS,
         }:
             continue

@@ -89,6 +89,7 @@ export const BOOTSTRAP_LIMIT_SOURCE_LABELS: Record<
   inventory: "Inventaire",
   settings_cap: "Plafond de configuration",
   settings_default: "Valeur par défaut de la configuration",
+  unbounded: "Non borné",
 };
 
 export const EXTERNAL_MODEL_POLICY_SOURCE_LABELS: Record<

@@ -29,8 +29,12 @@ d’état de boucle défini par le lot B.
   humain ; un résultat Bridge ou une acquisition ne vaut pas validation G3.
 - Une version YARA vérifie le SHA-256 de sa source et référence ses motifs et tests.
   Aucune règle universelle de nombre minimal de samples n’est imposée.
-- `InvestigationBudget` réserve, engage et libère des dimensions configurables de
-  façon idempotente. `BudgetExceeded.dimension` nomme le plafond atteint.
+- `InvestigationBudget` réserve, engage et libère les dimensions plafonnées de
+  façon idempotente. `context_bytes` et `context_tokens` restent dans le contrat
+  pour compatibilité, mais sont non bornés : les propositions récentes utilisent
+  `(1 << 53) - 1`, les anciennes limites finies sont ignorées et leur consommation
+  éventuelle reste informative. `BudgetExceeded.dimension` nomme un plafond
+  effectivement appliqué.
   `investigation_budget_from_loop_budget` projette seulement `max_cycles` vers les
   tours Bridge ; `LoopBudget` reste intact.
 

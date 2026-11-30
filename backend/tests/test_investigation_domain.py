@@ -16,6 +16,7 @@ from cti_app.domain.investigation import (
     AgentNextAction,
     BudgetDimension,
     BudgetExceeded,
+    BudgetReservation,
     DetectionCandidateStatus,
     DetectionCandidateVersion,
     EvidenceKind,
@@ -195,6 +196,84 @@ def test_tool_seconds_actual_usage_can_exceed_its_accounting_reservation() -> No
     with pytest.raises(BudgetExceeded) as raised:
         budget.reserve("vt-read", {BudgetDimension.VT_UNITS: 1})
     assert raised.value.dimension is BudgetDimension.VT_UNITS
+
+
+def test_context_dimensions_are_unreserved_and_informational_while_other_caps_hold() -> None:
+    budget = InvestigationBudget(
+        limits={
+            BudgetDimension.CONTEXT_BYTES: 1,
+            BudgetDimension.CONTEXT_TOKENS: 1,
+            BudgetDimension.VT_UNITS: 1,
+            BudgetDimension.DOWNLOADS: 1,
+        }
+    )
+
+    reservation = budget.reserve(
+        "advisor-call",
+        {
+            BudgetDimension.BRIDGE_TURNS: 1,
+            BudgetDimension.CONTEXT_BYTES: 2_000_000,
+            BudgetDimension.CONTEXT_TOKENS: 500_000,
+        },
+    )
+
+    assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
+    assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
+    assert budget.reserved[BudgetDimension.CONTEXT_BYTES] == 0
+    assert budget.remaining[BudgetDimension.CONTEXT_BYTES] is None
+    assert budget.remaining[BudgetDimension.CONTEXT_TOKENS] is None
+    committed = budget.commit(
+        "advisor-call",
+        {
+            BudgetDimension.BRIDGE_TURNS: 1,
+            BudgetDimension.CONTEXT_BYTES: 2_000_000,
+            BudgetDimension.CONTEXT_TOKENS: 500_000,
+        },
+    )
+    assert committed.committed_amounts[BudgetDimension.CONTEXT_BYTES] == 2_000_000
+    assert committed.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == 500_000
+
+    with pytest.raises(BudgetExceeded) as vt_limit:
+        budget.reserve("vt-over-limit", {BudgetDimension.VT_UNITS: 2})
+    with pytest.raises(BudgetExceeded) as downloads_limit:
+        budget.reserve("downloads-over-limit", {BudgetDimension.DOWNLOADS: 2})
+    assert vt_limit.value.dimension is BudgetDimension.VT_UNITS
+    assert downloads_limit.value.dimension is BudgetDimension.DOWNLOADS
+
+
+def test_legacy_context_reservation_replays_without_becoming_an_admission_gate() -> None:
+    budget = InvestigationBudget(
+        limits={
+            BudgetDimension.CONTEXT_BYTES: 1,
+            BudgetDimension.CONTEXT_TOKENS: 1,
+            BudgetDimension.BRIDGE_TURNS: 1,
+        }
+    )
+    legacy = BudgetReservation(
+        operation_key="bridge-in-flight-v1",
+        amounts={
+            BudgetDimension.BRIDGE_TURNS: 1,
+            BudgetDimension.CONTEXT_BYTES: 64,
+            BudgetDimension.CONTEXT_TOKENS: 16,
+        },
+    )
+    budget.restore_reservation(legacy)
+
+    replay = budget.reserve(
+        "bridge-in-flight-v1",
+        {BudgetDimension.BRIDGE_TURNS: 1},
+    )
+    assert replay == legacy
+    committed = budget.commit(
+        "bridge-in-flight-v1",
+        {
+            BudgetDimension.BRIDGE_TURNS: 1,
+            BudgetDimension.CONTEXT_BYTES: 2_000_000,
+            BudgetDimension.CONTEXT_TOKENS: 500_000,
+        },
+    )
+    assert committed.status.value == "committed"
+    assert committed.committed_amounts[BudgetDimension.CONTEXT_BYTES] == 2_000_000
 
 
 def test_revoked_budget_can_restore_and_commit_an_in_flight_reservation() -> None:

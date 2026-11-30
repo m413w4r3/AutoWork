@@ -377,6 +377,9 @@ describe("EnvelopeLifecycleSection", () => {
     expect(
       screen.getByText(/Les invocations d’outils des opérateurs locaux/),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Tokens de contexte|Octets de contexte/),
+    ).not.toBeInTheDocument();
 
     expect(
       screen.getByRole("heading", { name: "Politique héritée" }),
@@ -528,25 +531,23 @@ describe("EnvelopeLifecycleSection", () => {
       vt_units: 10,
       downloads: 2,
       tool_seconds: 120,
-      context_tokens: 20_000,
-      context_bytes: 100_000,
     });
+    expect(body.budget_limits).not.toHaveProperty("context_tokens");
+    expect(body.budget_limits).not.toHaveProperty("context_bytes");
     expect(body).not.toHaveProperty("investigation_id");
   });
 
-  it("met à jour un plafond numérique pendant la saisie du formulaire d’extension", async () => {
+  it("n’affiche ni plafond ni champ d’extension pour le contexte", async () => {
     const user = userEvent.setup();
     renderSection();
 
+    expect(screen.queryByText(/Tokens de contexte|Octets de contexte/)).toBeNull();
     await user.click(
       await screen.findByRole("button", { name: "Étendre l’enveloppe" }),
     );
 
-    const input = screen.getByLabelText("Tokens de contexte");
-    await user.clear(input);
-    await user.type(input, "25000");
-
-    expect(input).toHaveValue(25_000);
+    expect(screen.queryByLabelText("Tokens de contexte")).toBeNull();
+    expect(screen.queryByLabelText("Octets de contexte")).toBeNull();
   });
 
   it("exige une confirmation explicite, gère le focus et Échap, puis n’offre aucune ré-approbation", async () => {

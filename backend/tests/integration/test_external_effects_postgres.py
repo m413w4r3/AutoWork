@@ -1583,8 +1583,6 @@ async def test_osint_open_inherited_advisor_bridge_claim_and_revocation_gate(
     reservation_dimensions = {
         BudgetDimension.BRIDGE_TURNS: 1,
         BudgetDimension.TOOL_SECONDS: 10,
-        BudgetDimension.CONTEXT_BYTES: 128,
-        BudgetDimension.CONTEXT_TOKENS: 32,
     }
     reservation_json = {key.value: value for key, value in reservation_dimensions.items()}
     fake_bridge_adapter = _SyntheticOpenAIBridgeAdapter()

@@ -416,7 +416,7 @@ async def test_revocation_updates_api_view_effective_status_and_preserves_local_
             ):
                 assert current.budget.limits[dimension] == envelope.budget.limits[dimension]
             assert current.budget.reserved[BudgetDimension.TOOL_SECONDS] == 30
-            assert current.budget.reserved[BudgetDimension.CONTEXT_BYTES] == 128
+            assert current.budget.reserved[BudgetDimension.CONTEXT_BYTES] == 0
             assert current.budget.reserved[BudgetDimension.VT_UNITS] == 3
             assert pin is not None and pin.status is OsintInheritanceStatus.REVOKED
             await uow.commit()

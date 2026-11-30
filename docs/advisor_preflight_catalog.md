@@ -30,9 +30,8 @@ licence restrictions, and operational-secret redaction. Restricted evidence is
 excluded automatically when it is unrelated to an explicit target; selecting
 restricted evidence or a finding linked to it is refused. Complete verified
 sample bytes are read and included without a per-sample fragment cap or prompt
-shortening. The exact encoded prompt cost is still reserved against the
-approved investigation context budget, and provider transport has its own
-capabilities.
+shortening. Encoded prompt bytes/tokens may be recorded for accounting, but G2
+does not reserve or cap them. Bridge remains responsible for transport limits.
 
 ## Requirements by consultation type
 
@@ -90,7 +89,7 @@ to pre-fill canonical assertions just to receive a consultative answer.
 | Editorial assertions and targets | No text remains to process, or canonical text/source identity is corrupt | Invalid draft assertions, review units, versions, forms, anchors, and optional proof links are dropped with warnings. A current opinion or valid text target is used when available. |
 | Article claims and explicit proof | Canonical SHA/ID mismatch or an unverifiable required source identity | `article_claim_not_found`, `NEEDS_RETRIEVAL`, `INSUFFICIENT_EVIDENCE`, and `required_canonical_evidence_not_in_payload` are warnings. The dossier names the missing context and suggested local tool/action. |
 | Evidence preflight statuses | `TECHNICAL_BLOCKED` only when required canonical metadata/source verification fails; `POLICY_BLOCKED` for an active disclosure/admission boundary | `READY` means the preflight has no completeness warning. `NEEDS_RETRIEVAL` and `INSUFFICIENT_EVIDENCE` continue to Bridge with available context, dossier omissions, and `next_action_hint`. |
-| Context sizing / reservation | `advisor_context_reservation_mismatch`, budget exhaustion, `advisor_required_input_truncated` | Exact prompt bytes and tokens must match the approved reservation. There is no per-sample fragment cap. |
+| Context accounting / transport | No G2 context-budget refusal or reservation | Prompt byte/token measurements are informational. A genuine required-input truncation remains a completeness issue; transport limits belong to Bridge. There is no per-sample fragment cap. |
 | G2 / external disclosure | `POLICY_DENIED`, `advisor_disclosure_restricted`, `advisor_admission_revoked`, `advisor_admission_recheck_unavailable`, TLP or licence restriction | `do_not_submit` is handled only where its effect contract requires it. Selected restricted samples and operational secrets remain blocked before transport. |
 | Secret preflight | `advisor_secret_field_remaining` | A safe redaction or omission is reported in the dossier and tool warnings; credentials, passwords, and signed URLs never enter the Bridge prompt. |
 | Source/provenance binding | `source_references_required`, malformed canonical identity/SHA, or changed canonical source bytes | `advisor_evidence_reference_mismatch` for an optional source-document link is a warning when the verified article snapshot remains bound and is sent. An unresolved canonical binding remains blocked. |
@@ -123,7 +122,7 @@ effect contracts have not been weakened by this catalog.
 | `assertions_required` | Not a consultation prerequisite. Assertion checks are optional advisory annotations; promotion contracts remain strict. |
 | `source_references_required` | External-effect consume guard for a request with no canonical source references. The dossier now supplies references from assembled content; if none can be resolved, this remains a provenance refusal. |
 | `human_qualification_required` | Qualification/promotion endpoint guard, not a Bridge consultation preflight. |
-| `no_verified_context_bytes` | Research/context-building guard outside `advisor.consult`; it is not an advisor consultation requirement. |
+| `no_verified_context_bytes` | No context-size estimate is available; this is informational and does not block an advisor consultation. |
 | `advisor_input_rejected` | Removed for the known missing/foreign evidence-reference path and for unexpected dossier `KeyError`/`TypeError`/`ValueError`; the first has a specific provenance code and the latter is an actionable canonical-context failure. |
 
 ## Guard coverage limitation

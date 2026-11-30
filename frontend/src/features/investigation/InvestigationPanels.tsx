@@ -95,24 +95,25 @@ const SAMPLE_QUALIFICATION_LABELS: Record<
   uncertain: "Incertain",
 };
 
-const BUDGET_LABELS: Record<BudgetDimension, string> = {
+type DisplayBudgetDimension = Exclude<
+  BudgetDimension,
+  "context_tokens" | "context_bytes"
+>;
+
+const BUDGET_LABELS: Record<DisplayBudgetDimension, string> = {
   bridge_turns: "Tours Bridge",
   vt_units: "Unités VirusTotal",
   shodan_credits: "Crédits Shodan",
   downloads: "Téléchargements",
   tool_seconds: "Temps outils (secondes)",
-  context_tokens: "Contexte (tokens)",
-  context_bytes: "Contexte (octets)",
 };
 
-const BUDGET_ORDER: BudgetDimension[] = [
+const BUDGET_ORDER: DisplayBudgetDimension[] = [
   "bridge_turns",
   "vt_units",
   "shodan_credits",
   "downloads",
   "tool_seconds",
-  "context_tokens",
-  "context_bytes",
 ];
 
 function observationLabel(id: string): string {
@@ -1093,24 +1094,20 @@ function DetectionRate({
   );
 }
 
-const ACTIVITY_BUDGET_ORDER: BudgetDimension[] = [
+const ACTIVITY_BUDGET_ORDER: DisplayBudgetDimension[] = [
   "bridge_turns",
   "vt_units",
   "downloads",
   "tool_seconds",
-  "context_tokens",
-  "context_bytes",
   "shodan_credits",
 ];
 
-const ACTIVITY_BUDGET_LABELS: Record<BudgetDimension, string> = {
+const ACTIVITY_BUDGET_LABELS: Record<DisplayBudgetDimension, string> = {
   bridge_turns: "Tours Bridge",
   vt_units: "Unités VT",
   shodan_credits: "Crédits Shodan",
   downloads: "Téléchargements",
   tool_seconds: "Secondes d’analyse locale",
-  context_tokens: "Tokens de contexte",
-  context_bytes: "Octets de contexte",
 };
 
 const BLOCKER_LABELS: Record<InvestigationActivityBlockerKind, string> = {
