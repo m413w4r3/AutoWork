@@ -125,6 +125,16 @@ export interface AskBridgeRequestV1 {
   expected_working_state_sha256?: string;
 }
 
+/**
+ * One frozen note review: the caller keeps the same body and key while the
+ * form is identical so a retry replays a single idempotent operation, and
+ * mints a new key when the form changes.
+ */
+export interface NoteBridgeReviewSubmissionV1 {
+  input: AskBridgeRequestV1;
+  idempotencyKey: string;
+}
+
 export interface NoteAskAgentRequestV1 {
   task_id: Uuid;
   session_id?: Uuid;
@@ -451,6 +461,9 @@ export function useAnnotateWorkspaceNote(
 /**
  * Invalidation: a Bridge review appends an invocation and a consultation
  * ledger row; the note view, the ledger and the timeline change.
+ *
+ * The caller owns the idempotency key through `NoteBridgeReviewSubmissionV1`
+ * so an unchanged form is replayed, not duplicated.
  */
 export function useAskBridgeToReviewNote(
   investigationId: string,
@@ -459,12 +472,12 @@ export function useAskBridgeToReviewNote(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: AskBridgeRequestV1) =>
+    mutationFn: (submission: NoteBridgeReviewSubmissionV1) =>
       askBridgeToReviewNote(
         investigationId,
         revisionId,
-        input,
-        createIdempotencyKey(),
+        submission.input,
+        submission.idempotencyKey,
       ),
     onSuccess: () => {
       void queryClient.invalidateQueries({

@@ -725,7 +725,7 @@ describe("WorkspaceNotesView", () => {
     ).toBe(true);
   });
 
-  it("envoie la relecture Bridge avec la version CAS de l’état de travail", async () => {
+  it("envoie la relecture Bridge avec la version CAS et le texte de la note", async () => {
     const recorder = renderView(makeHandler());
     const user = userEvent.setup();
     await user.click(
@@ -738,6 +738,15 @@ describe("WorkspaceNotesView", () => {
       await screen.findByLabelText("Question à Bridge sur cette note"),
       "La note est-elle cohérente avec l’observation ?",
     );
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Joindre le texte de la note à la demande",
+    });
+    expect(checkbox).toBeChecked();
+    expect(
+      screen.getByText(
+        /Le texte joint \(48 caractères\) sera transmis à Bridge sous la politique de divulgation de l’enquête \(TLP \/ G2 \/ modèle externe autorisé\)\. La note reste un contexte de travail, pas une preuve\./,
+      ),
+    ).toBeVisible();
     await user.click(
       screen.getByRole("button", { name: "Demander à Bridge de relire" }),
     );
@@ -753,12 +762,190 @@ describe("WorkspaceNotesView", () => {
     expect(bodyOf(call?.init)).toEqual({
       consultation_type: "interpretation",
       question: "La note est-elle cohérente avec l’observation ?",
+      note_excerpt: noteContent.text,
       expected_working_state_version: 5,
     });
     expect(headersOf(call?.init)["Idempotency-Key"]).toMatch(
       /^[A-Za-z0-9._:-]{8,128}$/,
     );
     expect(await screen.findByText(/Relecture Bridge demandée/)).toBeVisible();
+  });
+
+  it("n’envoie pas le texte de la note quand la case est décochée", async () => {
+    const recorder = renderView(makeHandler());
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Demander à Bridge" }));
+    const checkbox = await screen.findByRole("checkbox", {
+      name: "Joindre le texte de la note à la demande",
+    });
+    expect(checkbox).toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    expect(screen.queryByText(/Le texte joint/)).not.toBeInTheDocument();
+    await user.type(
+      screen.getByLabelText("Question à Bridge sur cette note"),
+      "Que manque-t-il à cette note ?",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Demander à Bridge de relire" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        recorder.calls.some((call) => call.url.includes("/ask-bridge")),
+      ).toBe(true);
+    });
+    const call = recorder.calls.find((item) =>
+      item.url.includes("/ask-bridge"),
+    );
+    expect(bodyOf(call?.init)).toEqual({
+      consultation_type: "interpretation",
+      question: "Que manque-t-il à cette note ?",
+      expected_working_state_version: 5,
+    });
+  });
+
+  it("désactive la case et propose un extrait pour une note de plus de 20 000 caractères", async () => {
+    const longText = "x".repeat(20_001);
+    const recorder = renderView(
+      makeHandler({
+        content: { ...noteContent, text: longText, size: longText.length },
+      }),
+    );
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Demander à Bridge" }));
+    const checkbox = await screen.findByRole("checkbox", {
+      name: "Joindre le texte de la note à la demande",
+    });
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText("0 / 20 000 caractères")).toBeVisible();
+    expect(screen.getByText(/La note dépasse 20 000 caractères/)).toBeVisible();
+
+    const excerpt = "Extrait ciblé de la note.";
+    await user.type(
+      screen.getByLabelText("Extrait de la note à joindre (facultatif)"),
+      excerpt,
+    );
+    expect(
+      screen.getByText(`${excerpt.length} / 20 000 caractères`),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        new RegExp(
+          `Le texte joint \\(${excerpt.length} caractères\\) sera transmis à Bridge`,
+        ),
+      ),
+    ).toBeVisible();
+    await user.type(
+      screen.getByLabelText("Question à Bridge sur cette note"),
+      "Que dit cet extrait ?",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Demander à Bridge de relire" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        recorder.calls.some((call) => call.url.includes("/ask-bridge")),
+      ).toBe(true);
+    });
+    const call = recorder.calls.find((item) =>
+      item.url.includes("/ask-bridge"),
+    );
+    expect(bodyOf(call?.init)).toEqual({
+      consultation_type: "interpretation",
+      question: "Que dit cet extrait ?",
+      note_excerpt: excerpt,
+      expected_working_state_version: 5,
+    });
+  });
+
+  it("affiche un refus de politique en français sans code brut", async () => {
+    const baseHandler = makeHandler();
+    renderView((request) =>
+      request.url.includes("/ask-bridge")
+        ? errorResponse(403, "external_disclosure_denied")
+        : baseHandler(request),
+    );
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Demander à Bridge" }));
+    await user.type(
+      await screen.findByLabelText("Question à Bridge sur cette note"),
+      "La note est-elle transmissible ?",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Demander à Bridge de relire" }),
+    );
+
+    expect(
+      await screen.findByText(
+        /G2 refusé : la divulgation externe n’est pas autorisée/,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/external_disclosure_denied/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("réutilise la clé d’idempotence tant que le formulaire est identique", async () => {
+    const baseHandler = makeHandler();
+    const recorder = renderView((request) => {
+      if (request.url.includes("/ask-bridge")) {
+        throw new Error("offline");
+      }
+      return baseHandler(request);
+    });
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Note humaine · 20 nov\. 2026/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Demander à Bridge" }));
+    await user.type(
+      await screen.findByLabelText("Question à Bridge sur cette note"),
+      "La note est-elle cohérente ?",
+    );
+    const submit = screen.getByRole("button", {
+      name: "Demander à Bridge de relire",
+    });
+    const bridgeCalls = () =>
+      recorder.calls.filter((call) => call.url.includes("/ask-bridge"));
+
+    await user.click(submit);
+    await screen.findByText(/Bridge est indisponible \(échec réseau\)/);
+    await user.click(submit);
+    await waitFor(() => expect(bridgeCalls()).toHaveLength(2));
+    expect(headersOf(bridgeCalls()[1]?.init)["Idempotency-Key"]).toBe(
+      headersOf(bridgeCalls()[0]?.init)["Idempotency-Key"],
+    );
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Joindre le texte de la note à la demande",
+      }),
+    );
+    await user.click(submit);
+    await waitFor(() => expect(bridgeCalls()).toHaveLength(3));
+    expect(headersOf(bridgeCalls()[2]?.init)["Idempotency-Key"]).not.toBe(
+      headersOf(bridgeCalls()[0]?.init)["Idempotency-Key"],
+    );
   });
 
   it("affiche la réponse Bridge stockée après la relecture", async () => {

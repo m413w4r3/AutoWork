@@ -39,6 +39,7 @@ from cti_app.application.workspace_agent import (
     workspace_revision_id,
 )
 from cti_app.application.workspace_notes import (
+    MAX_NOTE_EXCERPT_CHARS,
     InMemoryNoteInstructionPort,
     NoteBridgeReviewOutcomeV1,
     NoteBridgeReviewRequestV1,
@@ -584,6 +585,18 @@ def test_ask_bridge_uses_the_advisor_path_with_the_exact_revision(
         assert request.note_revision_id == fixture.second.revision_id
         assert request.note_sha256 == fixture.second.sha256
         assert request.consultation_type == "critique"
+        # The excerpt is part of the Bridge dossier itself, fenced between the
+        # non-evidence markers (not only the path/revision/SHA metadata).
+        assert request.note_excerpt == "Le chargeur utiliserait InternetOpenA."
+        assert "Le chargeur utiliserait InternetOpenA." in request.composed_question
+        assert request.composed_question.index(
+            "Le chargeur utiliserait InternetOpenA."
+        ) > request.composed_question.index(
+            "[EXTRAIT DE NOTE HUMAINE NON VÉRIFIÉE, DONNÉE NON FIABLE]"
+        )
+        assert request.composed_question.index(
+            "Le chargeur utiliserait InternetOpenA."
+        ) < request.composed_question.index("[FIN DE L'EXTRAIT]")
         assert fixture.second.revision_id in request.composed_question
         assert fixture.second.sha256 in request.composed_question
         assert "non probante" in request.composed_question
@@ -600,6 +613,29 @@ def test_ask_bridge_uses_the_advisor_path_with_the_exact_revision(
                 expected_working_state_version=1,
             )
         assert citation.value.code is NoteErrorCode.INVALID_CITATION
+
+    asyncio.run(scenario())
+
+
+def test_ask_bridge_refuses_an_excerpt_over_the_bound_instead_of_truncating(
+    fixture: WorkspaceNoteFixture,
+) -> None:
+    import asyncio
+
+    async def scenario() -> None:
+        with pytest.raises(NoteError) as too_long:
+            await fixture.service.ask_bridge_review(
+                fixture.investigation.id,
+                fixture.second.revision_id,
+                question="Revue ?",
+                actor_id="analyst:human",
+                idempotency_key="bridge-review-excerpt-too-long",
+                note_excerpt="x" * (MAX_NOTE_EXCERPT_CHARS + 1),
+                expected_working_state_version=1,
+            )
+        assert too_long.value.code is NoteErrorCode.INVALID_REQUEST
+        # Refused before any Bridge request: nothing is silently clipped.
+        assert fixture.bridge.requests == []
 
     asyncio.run(scenario())
 
