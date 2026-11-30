@@ -466,6 +466,7 @@ function makeDiff(
     bridge_reply_text: null,
     bridge_failure_code: proposal.bridge_failure_code,
     ...overrides,
+    citation_mappings: overrides.citation_mappings ?? [],
   };
 }
 

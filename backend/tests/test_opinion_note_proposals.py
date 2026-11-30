@@ -1256,6 +1256,40 @@ def test_invalid_citation_blocks_acceptance() -> None:
     _run(scenario())
 
 
+def test_review_diff_resolves_cited_aliases_and_blocks_unresolved_ones() -> None:
+    fixture = _Fixture()
+    observation_id = fixture.harness.observation.id
+
+    async def scenario() -> None:
+        result = await fixture.request(
+            fixture.advisor(text="Faits vérifiés [E715] et [E718]."),
+            observation_refs=(observation_id,),
+        )
+        diff = await fixture.proposal_service.get(fixture.investigation.id, result.proposal.id)
+
+        assert [item.alias for item in diff.citation_mappings] == ["E715", "E718"]
+        resolved, unresolved = diff.citation_mappings
+        assert resolved.resolved is True
+        assert resolved.reference_id == observation_id
+        assert resolved.reference_type == fixture.harness.observation.object_type
+        assert resolved.object_id == fixture.harness.observation.object_id
+        assert resolved.observed_at == fixture.harness.observation.observed_at.isoformat()
+        assert unresolved.resolved is False
+        assert unresolved.reference_id is None
+        assert diff.accept_ready is False
+
+        fixture.proposals._items[result.proposal.id] = replace(
+            result.proposal, cited_observation_refs=()
+        )
+        unselected = await fixture.proposal_service.get(
+            fixture.investigation.id, result.proposal.id
+        )
+        assert unselected.citation_mappings[0].resolved is False
+        assert unselected.accept_ready is False
+
+    _run(scenario())
+
+
 def test_rejected_proposal_is_terminal_and_retry_needs_a_new_key() -> None:
     fixture = _Fixture()
 
@@ -1510,6 +1544,59 @@ def test_api_request_ingest_diff_accept_chain() -> None:
     assert accepted["opinion_version"] == 1
     assert accepted["proposal"]["status"] == "accepted"
     assert accepted["note_id"] == str(note_proposal_note_id(UUID(proposal_id)))
+
+
+def test_api_citations_invalid_lists_failed_aliases_in_french() -> None:
+    fixture = _Fixture()
+    advisor = fixture.advisor(text="Note fondée sur [E715] et [E718].")
+    proposal = _materialised_proposal(
+        fixture,
+        _run(
+            fixture.request(
+                advisor,
+                observation_refs=(fixture.harness.observation.id,),
+            )
+        ),
+    )
+    client, _ = _api(fixture, fixture.advisor())
+    preview = client.get(
+        f"/api/investigations/{fixture.investigation.id}/note-proposals/{proposal.id}"
+    )
+    assert preview.status_code == 200, preview.text
+    mapping = preview.json()["citation_mappings"][0]
+    assert mapping["alias"] == "E715"
+    assert mapping["resolved"] is True
+    assert mapping["reference_kind"] == "observation"
+    assert mapping["reference_id"] == str(fixture.harness.observation.id)
+    assert mapping["reference_type"] == fixture.harness.observation.object_type
+    assert mapping["object_id"] == fixture.harness.observation.object_id
+    assert mapping["observed_at"] == fixture.harness.observation.observed_at.isoformat()
+    unresolved_mapping = preview.json()["citation_mappings"][1]
+    assert unresolved_mapping["alias"] == "E718"
+    assert unresolved_mapping["resolved"] is False
+    observation = fixture.observations.items[fixture.harness.observation.id]
+    fixture.observations.items[observation.id] = replace(
+        observation,
+        source="advisor.consult",
+        object_type="advisor_call",
+    )
+    response = client.post(
+        f"/api/investigations/{fixture.investigation.id}/note-proposals/{proposal.id}/accept",
+        json={
+            "expected_status_version": proposal.status_version,
+            "expected_base_version": None,
+            "expected_base_sha256": None,
+        },
+        headers={"Idempotency-Key": "api-citations-invalid-alias"},
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "citations_invalid"
+    assert detail["details"]["failed_citations"] == ["[E715]", "[E718]"]
+    assert "[E715]" in detail["message"]
+    assert "[E718]" in detail["message"]
+    assert "citations_invalid" not in detail["message"]
 
 
 def test_api_refuses_body_text_and_forged_provenance_fields() -> None:

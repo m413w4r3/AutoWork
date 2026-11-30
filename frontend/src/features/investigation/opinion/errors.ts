@@ -105,19 +105,55 @@ function recordOf(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function failedCitationAliases(error: unknown): string[] {
+  let details: Record<string, unknown> | null = null;
+  if (error instanceof WorkshopApiError) {
+    details = error.details;
+  } else if (error instanceof InvestigationApiError) {
+    const outer = recordOf(error.details);
+    details = recordOf(outer?.["details"]);
+  }
+  const aliases = details?.["failed_citations"];
+  if (!Array.isArray(aliases)) return [];
+  return [...new Set(aliases)].filter(
+    (alias): alias is string =>
+      typeof alias === "string" && /^\[E[1-9][0-9]*\]$/.test(alias),
+  );
+}
+
+function localizedMessage(
+  code: string,
+  error: unknown,
+  fallback: string,
+): string {
+  if (code !== "citations_invalid") return fallback;
+  const aliases = failedCitationAliases(error);
+  return aliases.length === 0
+    ? (MESSAGES.citations_invalid ?? fallback)
+    : `${MESSAGES.citations_invalid} Citations fautives : ${aliases.join(", ")}.`;
+}
+
 export function describeApiError(error: unknown): DescribedApiError {
   if (error instanceof WorkshopApiError) {
     return {
       code: error.code,
       status: error.status,
-      message: MESSAGES[error.code] ?? error.message,
+      message: localizedMessage(
+        error.code,
+        error,
+        MESSAGES[error.code] ?? error.message,
+      ),
     };
   }
   if (error instanceof InvestigationApiError) {
     return {
       code: error.code,
       status: error.status,
-      message: MESSAGES[error.code] ?? error.message,
+      message: localizedMessage(
+        error.code,
+        error,
+        MESSAGES[error.code] ?? error.message,
+      ),
     };
   }
   return {

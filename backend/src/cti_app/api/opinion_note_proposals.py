@@ -361,6 +361,19 @@ class NoteProposalDiffViewV1(BaseModel):
     bridge_reply_status: str
     bridge_reply_text: str | None
     bridge_failure_code: str | None
+    citation_mappings: tuple[NoteProposalCitationMappingViewV1, ...]
+
+
+class NoteProposalCitationMappingViewV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alias: str
+    resolved: bool
+    reference_kind: Literal["finding", "observation"] | None
+    reference_id: UUID | None
+    reference_type: str | None
+    object_id: str | None
+    observed_at: str | None
 
 
 class NoteProposalRequestResponseV1(BaseModel):
@@ -448,7 +461,7 @@ def _proposal_error(exc: NoteProposalError) -> Exception:
     return _http_error(exc.status_code, exc.code.value, str(exc))
 
 
-def _opinion_error(exc: OpinionError) -> Exception:
+def _opinion_error(exc: OpinionError, *, failed_citations: tuple[str, ...] = ()) -> Exception:
     status_code = 422
     if exc.code.value in {"note_proposal_not_found", "opinion_not_found"}:
         status_code = 404
@@ -462,6 +475,14 @@ def _opinion_error(exc: OpinionError) -> Exception:
         "invalid_opinion_state",
     }:
         status_code = 409
+    if exc.code.value == "citations_invalid":
+        suffix = f" : {', '.join(failed_citations)}" if failed_citations else ""
+        return _http_error(
+            status_code,
+            exc.code.value,
+            f"Les citations de la note acceptée ne sont pas vérifiables{suffix}.",
+            details={"failed_citations": list(failed_citations)},
+        )
     return _http_error(status_code, exc.code.value, str(exc))
 
 
@@ -523,6 +544,10 @@ async def get_note_proposal(
         bridge_reply_status=diff.bridge_reply_status,
         bridge_reply_text=diff.bridge_reply_text,
         bridge_failure_code=diff.bridge_failure_code,
+        citation_mappings=tuple(
+            NoteProposalCitationMappingViewV1.model_validate(item.to_payload())
+            for item in diff.citation_mappings
+        ),
     )
 
 
@@ -630,7 +655,24 @@ async def accept_note_proposal(
             idempotency_key=idempotency_key,
         )
     except OpinionError as exc:
-        raise _opinion_error(exc) from exc
+        failed_citations: tuple[str, ...] = ()
+        if exc.code.value == "citations_invalid":
+            try:
+                diff = await _proposal_service(request).get(investigation_id, proposal_id)
+            except NoteProposalError:
+                pass
+            else:
+                failed_reference_ids = {
+                    item.reference_id
+                    for item in exc.citation_violations
+                    if item.reference_id is not None
+                }
+                failed_citations = tuple(
+                    f"[{item.alias}]"
+                    for item in diff.citation_mappings
+                    if not item.resolved or item.reference_id in failed_reference_ids
+                )
+        raise _opinion_error(exc, failed_citations=failed_citations) from exc
     return NoteAcceptanceViewV1(
         proposal=NoteProposalViewV1.from_domain(acceptance.proposal),
         opinion_id=acceptance.opinion.id,

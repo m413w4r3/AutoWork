@@ -232,7 +232,28 @@ export interface NoteProposalDiffViewV1 {
   bridge_reply_status: NoteProposalReplyStatus;
   bridge_reply_text: string | null;
   bridge_failure_code: string | null;
+  citation_mappings: NoteProposalCitationMappingV1[];
 }
+
+export type NoteProposalCitationMappingV1 =
+  | {
+      alias: string;
+      resolved: true;
+      reference_kind: "finding" | "observation";
+      reference_id: Uuid;
+      reference_type: string;
+      object_id: string;
+      observed_at: string;
+    }
+  | {
+      alias: string;
+      resolved: false;
+      reference_kind: "finding" | "observation" | null;
+      reference_id: Uuid | null;
+      reference_type: string | null;
+      object_id: string | null;
+      observed_at: string | null;
+    };
 
 interface NoteProposalRequestBase {
   anchor: string;

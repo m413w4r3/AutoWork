@@ -187,8 +187,12 @@ export function NoteProposalReview({
   if (diff === undefined) return null;
 
   const proposal = diff.proposal;
+  const unresolvedCitationMappings = diff.citation_mappings.filter(
+    (mapping) => !mapping.resolved,
+  );
   const acceptReady =
     diff.accept_ready &&
+    unresolvedCitationMappings.length === 0 &&
     diff.bridge_reply_status !== "no_note_text" &&
     diff.content_blocks_valid &&
     !diff.stale &&
@@ -202,6 +206,7 @@ export function NoteProposalReview({
     proposal.bridge_invocation_id !== null &&
     proposal.bridge_output_sha256 !== null &&
     proposal.bridge_response_observation_id !== null;
+  const acceptError = accept.isError ? describeApiError(accept.error) : null;
   const statusLabel =
     diff.stale || proposal.status === "stale"
       ? "Périmée"
@@ -571,6 +576,50 @@ export function NoteProposalReview({
 
       <section aria-labelledby="opinion-proposal-references">
         <h4 id="opinion-proposal-references">Références citées</h4>
+        <h5>Correspondance des citations [E…] du texte Bridge</h5>
+        {diff.citation_mappings.length === 0 ? (
+          <p>Aucune citation inline [E…] dans le texte reçu.</p>
+        ) : (
+          <ul aria-label="Correspondance des citations">
+            {diff.citation_mappings.map((mapping) => (
+              <li
+                key={mapping.alias}
+                className={mapping.resolved ? undefined : "error-message"}
+              >
+                <strong>[{mapping.alias}]</strong> →{" "}
+                {mapping.resolved ? (
+                  <>
+                    {mapping.reference_kind} {mapping.reference_id.slice(0, 8)}{" "}
+                    · {mapping.reference_type} ·{" "}
+                    {truncate(mapping.object_id, 80)} · {mapping.observed_at}
+                  </>
+                ) : mapping.reference_id !== null ? (
+                  <>
+                    {mapping.reference_kind ?? "Référence"}{" "}
+                    {mapping.reference_id.slice(0, 8)} ·{" "}
+                    {mapping.reference_type ?? "type inconnu"} ·{" "}
+                    {mapping.object_id === null
+                      ? "objet inconnu"
+                      : truncate(mapping.object_id, 80)}{" "}
+                    · {mapping.observed_at ?? "date inconnue"} — non vérifiable
+                  </>
+                ) : (
+                  "Référence non résolue dans le dossier"
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {unresolvedCitationMappings.length === 0 ? null : (
+          <p className="error-message" role="alert">
+            {unresolvedCitationMappings.length} citation
+            {unresolvedCitationMappings.length === 1 ? "" : "s"} non vérifiable
+            {unresolvedCitationMappings.length === 1 ? "" : "s"} :{" "}
+            {unresolvedCitationMappings
+              .map((item) => `[${item.alias}]`)
+              .join(", ")}
+          </p>
+        )}
         {diff.cited_finding_refs.length === 0 &&
         diff.cited_observation_refs.length === 0 ? (
           <p>Aucune référence citée.</p>
@@ -716,12 +765,14 @@ export function NoteProposalReview({
               {reject.isPending ? "Refus…" : "Refuser"}
             </button>
           </div>
-          {accept.isError ? (
+          {acceptError === null ? null : (
             <p className="error-message" role="alert">
-              Acceptation refusée : {describeApiError(accept.error).message} ·
-              code : {describeApiError(accept.error).code}
+              Acceptation refusée : {acceptError.message}
+              {acceptError.code === "citations_invalid"
+                ? ""
+                : ` · code : ${acceptError.code}`}
             </p>
-          ) : null}
+          )}
           {reject.isError ? (
             <p className="error-message" role="alert">
               Refus impossible : {describeApiError(reject.error).message} · code

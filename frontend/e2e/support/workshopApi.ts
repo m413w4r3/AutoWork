@@ -1745,6 +1745,7 @@ function proposalDiff(
     bridge_reply_status: "text_received",
     bridge_reply_text: null,
     bridge_failure_code: null,
+    citation_mappings: [],
   };
 }
 

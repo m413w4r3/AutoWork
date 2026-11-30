@@ -74,6 +74,18 @@ des observations de réponse et d’invocation, avec `no_note_text` pour cet avi
 proposition non exploitable ne peut pas être acceptée, y compris si elle a été
 matérialisée par une ancienne version du code.
 
+Avant acceptation, l’examen affiche chaque alias `[E…]` du texte et sa résolution
+depuis le manifeste persisté de l’appel Bridge : identité courte, type, objet et
+date pour une observation. Une absence, ambiguïté, identité étrangère, empreinte
+différente ou observation consultative est affichée comme non vérifiable et
+bloque l’acceptation. Une référence du manifeste doit aussi faire partie des
+références canoniques sélectionnées pour la proposition. Cette résolution
+réutilise la vérification canonique des références de
+`verify_opinion_citations`; elle n’assouplit pas la garde complète de l’avis.
+Un refus `citations_invalid` renvoie les alias associés aux violations
+canoniques ou non résolues dans `details.failed_citations` et son message
+français, sans code technique dans le texte présenté à l’opérateur.
+
 ## Bridge et outils
 
 `InvestigationContextV1` sépare les vues `full` et `delta`. Le delta ne contient
