@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import sys
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,9 +61,16 @@ from cti_app.application.investigation_persistence import (
     InMemoryInvestigationTaskRepository,
     InMemoryWorkspaceBindingRepository,
 )
+from cti_app.application.investigation_rule_tools import RULE_PROPOSE_SCHEMA, register_rule_tools
 from cti_app.application.investigation_task_events import TaskEventType
 from cti_app.application.investigation_tasks import TaskSessionOutcome, TaskSessionRelease
-from cti_app.application.investigation_tools import ToolEffect
+from cti_app.application.investigation_tools import (
+    ToolConfidentiality,
+    ToolDefinition,
+    ToolEffect,
+    ToolExecutionContext,
+    ToolResult,
+)
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationError
 from cti_app.application.workspace_agent import (
     OriginKind,
@@ -81,6 +89,7 @@ from cti_app.domain.agentic_operator import (
 )
 from cti_app.domain.investigation import (
     BudgetDimension,
+    InvestigationBudget,
     InvestigationExecutionMode,
     ToolInvocation,
     ToolInvocationActorKind,
@@ -871,6 +880,151 @@ async def test_broker_refuses_handoff_for_another_task() -> None:
     assert refused.value.code == "agent_session_binding_mismatch"
 
 
+# ------------------------------------------------------------------ rule tools
+
+
+def _enable_rule_tool_capability(fixture: _Fixture, name: str) -> None:
+    capabilities = frozenset((*fixture.available_capabilities, name))
+    fixture.available_capabilities = capabilities
+    fixture.service._available_capabilities = capabilities
+    fixture.envelope = replace(
+        fixture.envelope,
+        budget=InvestigationBudget(
+            limits={
+                BudgetDimension.BRIDGE_TURNS: 8,
+                BudgetDimension.VT_UNITS: 20,
+                BudgetDimension.TOOL_SECONDS: 300,
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_broker_dispatches_enabled_rule_tool_through_registry() -> None:
+    fixture = _fixture()
+    tool_name = "rule.propose"
+    _enable_rule_tool_capability(fixture, tool_name)
+
+    class RuleAdapter:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def execute(
+            self, arguments: Mapping[str, Any], _context: ToolExecutionContext
+        ) -> ToolResult:
+            self.calls.append(dict(arguments))
+            return ToolResult(
+                status=ToolInvocationStatus.SUCCEEDED,
+                budget_consumed={BudgetDimension.TOOL_SECONDS: 1},
+                output={"candidate_id": str(uuid4()), "status": "proposed"},
+            )
+
+    adapter = RuleAdapter()
+    fixture.registry.register(
+        ToolDefinition(
+            name=tool_name,
+            schema_version="1",
+            input_schema=RULE_PROPOSE_SCHEMA,
+            effect=ToolEffect.LOCAL_COMPUTE,
+            cost_model={BudgetDimension.TOOL_SECONDS: 30},
+            confidentiality=ToolConfidentiality.INTERNAL,
+            limitations=("Offline broker dispatch test.",),
+            capability_key=tool_name,
+        ),
+        adapter,
+    )
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name=tool_name,
+        schema_version="1",
+        arguments={"condition": "all"},
+        client_idempotency_key="rule-propose-active",
+    )
+
+    assert result.status == ToolInvocationStatus.SUCCEEDED.value
+    assert result.invocation_id is not None
+    assert result.error_code is None
+    assert adapter.calls == [{"condition": "all"}]
+    rows = await _invocations(fixture)
+    assert len(rows) == 1
+    assert rows[0].tool_name == tool_name
+    assert rows[0].task_id == task.id
+    assert rows[0].agent_session_id == session_id
+
+
+@pytest.mark.asyncio
+async def test_broker_returns_bounded_unavailable_for_disabled_rule_engine() -> None:
+    fixture = _fixture()
+    tool_name = "rule.propose"
+    _enable_rule_tool_capability(fixture, tool_name)
+    register_rule_tools(
+        fixture.registry,
+        tool_names=(tool_name,),
+        workbench=None,
+        candidates=None,
+        associations=None,
+        corpus_bytes=None,
+        recorder=None,
+    )
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name=tool_name,
+        schema_version="1",
+        arguments={"condition": "all"},
+        client_idempotency_key="rule-propose-unavailable",
+    )
+
+    assert result.status == ToolInvocationStatus.UNAVAILABLE.value
+    assert result.invocation_id is not None
+    assert result.error_code in {"rule_workbench_unavailable", "tool_unavailable"}
+    data = result.output.get("data")
+    assert isinstance(data, Mapping)
+    safe_result = data.get("result")
+    assert isinstance(safe_result, Mapping)
+    assert safe_result == {"error_code": result.error_code}
+    rows = await _invocations(fixture)
+    assert len(rows) == 1
+    assert rows[0].tool_name == tool_name
+    assert rows[0].status is ToolInvocationStatus.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_broker_returns_tool_unavailable_when_rule_workbench_is_not_registered() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="rule.propose",
+        schema_version="1",
+        arguments={"condition": "all"},
+        client_idempotency_key="rule-propose-not-registered",
+    )
+
+    assert result.status == ToolInvocationStatus.UNAVAILABLE.value
+    assert result.error_code == "tool_unavailable"
+    error = result.output.get("error")
+    assert isinstance(error, Mapping)
+    assert error.get("code") == "tool_unavailable"
+    assert "not registered or unavailable" in str(error.get("reason"))
+
+
 # ------------------------------------------------------------------ contract
 
 
@@ -883,8 +1037,19 @@ def test_broker_catalogue_matches_the_host_shim_catalogue() -> None:
     # The shim also exposes the two fixed instruction tools: they are signed
     # relay routes, deliberately not broker tools (INSTRUCTION-DELIVERY §3.6).
     instruction_tools = {"instruction.pending", "instruction.ack"}
+    expected_rule_tools = {
+        "rule.get",
+        "rule.propose",
+        "rule.propose_from_candidates",
+        "rule.propose_bridge",
+        "rule.test",
+        "rule.compare",
+        "rule.revise",
+        "rule.operator_syntax_fix",
+    }
     shim_names = {spec.broker_name for spec in catalog.CATALOGUE}
     assert shim_names == (set(AGENTIC_TOOL_NAMES) | instruction_tools) - {BRIDGE_CONSULT_ALIAS}
+    assert expected_rule_tools <= set(AGENTIC_TOOL_NAMES)
     assert BRIDGE_CONSULT_ALIAS not in shim_names
 
 
@@ -913,6 +1078,50 @@ def test_backend_tool_manifest_matches_broker_and_shim_catalogues() -> None:
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     assert manifest.manifest_sha256 == expected
+
+
+def test_rule_shim_required_fields_match_registered_rule_schemas() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    if str(repository_root) not in sys.path:
+        sys.path.insert(0, str(repository_root))
+    from sidecars.workspace_agent.sessions import catalog
+
+    from cti_app.application.investigation_rule_tools import (
+        RULE_COMPARE_SCHEMA,
+        RULE_GET_SCHEMA,
+        RULE_OPERATOR_SYNTAX_FIX_SCHEMA,
+        RULE_PROPOSE_BRIDGE_SCHEMA,
+        RULE_PROPOSE_SCHEMA,
+        RULE_REVISE_SCHEMA,
+        RULE_TEST_SCHEMA,
+    )
+    from cti_app.application.investigation_signature_bridge_tools import (
+        RULE_PROPOSE_FROM_CANDIDATES_SCHEMA,
+    )
+
+    registered_schemas = {
+        "rule.get": RULE_GET_SCHEMA,
+        "rule.propose": RULE_PROPOSE_SCHEMA,
+        "rule.propose_from_candidates": RULE_PROPOSE_FROM_CANDIDATES_SCHEMA,
+        "rule.propose_bridge": RULE_PROPOSE_BRIDGE_SCHEMA,
+        "rule.test": RULE_TEST_SCHEMA,
+        "rule.compare": RULE_COMPARE_SCHEMA,
+        "rule.revise": RULE_REVISE_SCHEMA,
+        "rule.operator_syntax_fix": RULE_OPERATOR_SYNTAX_FIX_SCHEMA,
+    }
+    catalogue = {spec.broker_name: spec for spec in catalog.CATALOGUE}
+    for name, backend_schema in registered_schemas.items():
+        shim_schema = catalogue[name].input_schema
+        shim_properties = shim_schema.get("properties")
+        assert isinstance(shim_properties, Mapping)
+        backend_properties = backend_schema.get("properties")
+        assert isinstance(backend_properties, Mapping)
+        assert set(shim_properties) - {"investigation_id"} == set(backend_properties)
+        shim_required = shim_schema.get("required")
+        backend_required = backend_schema.get("required")
+        assert isinstance(shim_required, list)
+        assert isinstance(backend_required, list)
+        assert set(shim_required) - {"investigation_id"} == set(backend_required)
 
 
 # ------------------------------------------------------------- signed routes
