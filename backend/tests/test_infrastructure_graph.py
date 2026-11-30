@@ -18,7 +18,7 @@ from cti_app.application.investigation_graph_source import InvestigationGraphSou
 from cti_app.application.publication_augmentation import augment_publication_with_opinion
 from cti_app.domain.discovery import SourceRole
 from cti_app.domain.investigation import EvidenceKind, EvidenceObservation
-from cti_app.domain.investigation_graph import InvestigationGraphNodeKind
+from cti_app.domain.investigation_graph import InvestigationGraph, InvestigationGraphNodeKind
 from cti_app.domain.production import ProductionEvidenceBasis
 from cti_app.domain.publication import ArtifactType
 from cti_app.domain.publication_document import (
@@ -302,6 +302,93 @@ async def test_negative_empty_and_hash_mismatched_observations_do_not_make_edges
 
     assert graph is None
     assert build_investigation_graph_figure(publication, graph) is None
+
+
+@pytest.mark.asyncio
+async def test_self_referencing_relation_is_omitted_counted_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seed_hash = "e" * 64
+    publication = _publication_with_seed_hash(seed_hash)
+    self_observation, self_blob = _observation(
+        observation_id=30,
+        kind=EvidenceKind.VT_RELATIONSHIP,
+        object_type="file",
+        object_id=seed_hash,
+        source="VirusTotal",
+        observed_at=datetime(2026, 10, 17, 13, 0, tzinfo=UTC),
+        payload={
+            "schema": "virustotal-investigation-summary.v1",
+            "relation": "related_files",
+            # Same SHA-256 expressed through another alias: it canonicalizes to
+            # the pivot entity and must not become a self-loop graph edge.
+            "descriptors": [{"type": "file", "identifier": f"sha256:{seed_hash.upper()}"}],
+        },
+    )
+    domain_observation, domain_blob = _observation(
+        observation_id=31,
+        kind=EvidenceKind.VT_RELATIONSHIP,
+        object_type="file",
+        object_id=seed_hash,
+        source="VirusTotal",
+        observed_at=datetime(2026, 10, 17, 13, 5, tzinfo=UTC),
+        payload={
+            "schema": "virustotal-investigation-summary.v1",
+            "relation": "contacted_domains",
+            "descriptors": [{"type": "domain", "identifier": "self-edge.example"}],
+        },
+    )
+    source = InvestigationGraphSource(
+        artifact_reader=_BlobReader({self_blob[0]: self_blob[1], domain_blob[0]: domain_blob[1]})
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cti_app.application.investigation_graph_source"):
+        graph = await source.project(
+            investigation_id=UUID(int=900),
+            publication=publication,
+            observations=(self_observation, domain_observation),
+            findings=(),
+        )
+
+    assert graph is not None
+    assert graph.omitted_self_edges == 1
+    assert graph.omitted_edge_count >= 1
+    assert all(edge.source_node_id != edge.target_node_id for edge in graph.edges)
+    nodes_by_id = {node.node_id: node for node in graph.nodes}
+    assert any(
+        nodes_by_id[edge.source_node_id].value == seed_hash
+        and nodes_by_id[edge.target_node_id].value == "self-edge.example"
+        and edge.relation == "contacted_domains"
+        for edge in graph.edges
+    )
+    omissions = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "investigation_graph_self_edge_omitted"
+    ]
+    assert len(omissions) == 1
+    assert omissions[0].observation_id == str(self_observation.id)
+    assert omissions[0].relation == "related_files"
+    caplog.clear()
+
+    payload = graph.to_payload()
+    assert payload["omitted_self_edges"] == 1
+    assert InvestigationGraph.from_payload(payload) == graph
+    legacy_payload = dict(payload)
+    legacy_payload.pop("omitted_self_edges")
+    assert InvestigationGraph.from_payload(legacy_payload).omitted_self_edges == 0
+
+    only_self_graph = await source.project(
+        investigation_id=UUID(int=900),
+        publication=publication,
+        observations=(self_observation,),
+        findings=(),
+    )
+    assert only_self_graph is None
+    assert any(
+        getattr(record, "event", None) == "investigation_graph_self_edge_omitted"
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

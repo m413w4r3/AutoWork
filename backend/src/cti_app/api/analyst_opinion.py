@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import Any, cast
 from uuid import UUID
 
@@ -58,6 +59,8 @@ from cti_app.domain.analyst_opinion import (
 from cti_app.domain.protocol_model import ProtocolDiagramKind, ProtocolModelV1
 from cti_app.infrastructure.d2_diagram_compiler import D2DiagramCompiler
 from cti_app.logging import get_correlation_id
+
+_logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["analyst-opinion"])
 
@@ -740,6 +743,22 @@ async def preview_opinion_pdf(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": getattr(exc, "code", "opinion_preview_render_failed")},
         ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _logger.exception(
+            "Opinion draft PDF preview failed unexpectedly",
+            extra={"event": "opinion_preview_failed", "opinion_id": str(opinion_id)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "opinion_preview_failed",
+                "message": (
+                    "L'aperçu PDF n'a pas pu être préparé à cause d'une erreur interne du serveur."
+                ),
+            },
+        ) from exc
     return Response(
         content=preview.content,
         media_type="application/pdf",
@@ -753,6 +772,11 @@ async def preview_opinion_pdf(
             "X-Opinion-Content-SHA256": preview.opinion_sha256,
             "X-Base-Publication-SHA256": preview.base_publication_sha256,
             "X-Opinion-Status": "draft-unapproved",
+            "X-Opinion-Preview-Warnings": json.dumps(
+                [warning.to_payload() for warning in preview.warnings],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ),
             "X-PDF-Lineage": json.dumps(
                 preview.lineage_manifest, ensure_ascii=True, separators=(",", ":")
             ),

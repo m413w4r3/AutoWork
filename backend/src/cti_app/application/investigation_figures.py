@@ -327,6 +327,7 @@ def build_investigation_graph_figure(
         "edges": edge_payloads,
         "omitted_count": graph.omitted_count,
         "omitted_edge_count": graph.omitted_edge_count,
+        "omitted_self_edges": graph.omitted_self_edges,
     }
     return figure
 

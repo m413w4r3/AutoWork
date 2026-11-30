@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   AnalystOpinionPreviewError,
   analystOpinionPreviewPdfUrl,
+  describeAnalystOpinionPreviewError,
   fetchAnalystOpinionPreviewPdf,
 } from "../../../api/analystOpinion";
 import type {
@@ -307,7 +308,7 @@ export function OpinionPreview({
           <div className="opinion-pdf-preview__failure">
             <p className="error-message" role="alert">
               {objectUrlError === null
-                ? `Impossible de charger l’aperçu PDF : ${String(previewQuery.error)}`
+                ? describeAnalystOpinionPreviewError(previewQuery.error)
                 : objectUrlError}
             </p>
             {objectUrlError === null ? (

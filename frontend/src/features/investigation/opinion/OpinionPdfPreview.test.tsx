@@ -40,11 +40,17 @@ function makeOpinion(): OpinionVersionV1 {
   };
 }
 
-function pdfResponse(): Response {
+function pdfResponse(extraHeaders: Record<string, string> = {}): Response {
+  const headers: Record<string, string> = {
+    "content-type": "application/pdf",
+    ...extraHeaders,
+  };
   return {
     ok: true,
     status: 200,
-    headers: { get: () => "application/pdf" },
+    headers: {
+      get: (name: string) => headers[name.toLowerCase()] ?? null,
+    },
     blob: () =>
       Promise.resolve(new Blob([PDF_CONTENT], { type: "application/pdf" })),
   } as unknown as Response;
@@ -151,5 +157,76 @@ describe("OpinionPdfPreview", () => {
     expect(open).toHaveClass("button", "button--secondary");
     expect(download).toHaveAttribute("href", PREVIEW_URL);
     expect(download).toHaveAttribute("download", "avis-analyste.pdf");
+  });
+
+  it("shows the server-provided degradation warning next to the PDF", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        pdfResponse({
+          "x-opinion-preview-warnings": JSON.stringify([
+            {
+              code: "infrastructure_graph_projection_failed",
+              message:
+                "Le graphe d’infrastructure n’a pas pu être projeté ; l’aperçu PDF est rendu sans graphe d’infrastructure.",
+            },
+          ]),
+        }),
+      ),
+    );
+    renderPdfPreview();
+
+    expect(
+      await screen.findByText(/rendu sans graphe d’infrastructure/),
+    ).toBeVisible();
+    expect(screen.getByText("PDF prêt")).toBeVisible();
+  });
+
+  it("shows the typed French cause when the server refuses the preview", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue({
+        ok: false,
+        status: 503,
+        headers: { get: () => null },
+        json: () =>
+          Promise.resolve({
+            detail: { code: "typst_compiler_unavailable" },
+          }),
+      } as unknown as Response),
+    );
+    renderPdfPreview();
+
+    expect(
+      await screen.findByText(/Le compilateur Typst n’est pas disponible/),
+    ).toBeVisible();
+    expect(screen.getByText(/code : typst_compiler_unavailable/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Réessayer" })).toBeVisible();
+  });
+
+  it("keeps the server message and code for an unknown typed refusal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue({
+        ok: false,
+        status: 503,
+        headers: { get: () => null },
+        json: () =>
+          Promise.resolve({
+            detail: {
+              code: "opinion_preview_render_failed",
+              message: "Échec synthétique de préparation du PDF.",
+            },
+          }),
+      } as unknown as Response),
+    );
+    renderPdfPreview();
+
+    expect(
+      await screen.findByText(/Échec synthétique de préparation du PDF/),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/code : opinion_preview_render_failed/),
+    ).toBeVisible();
   });
 });
