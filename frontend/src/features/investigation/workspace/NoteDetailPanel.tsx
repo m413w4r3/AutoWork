@@ -1,7 +1,10 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 
 import { useInvestigationSamples } from "../../../api/investigationGovernance";
 import {
+  createIdempotencyKey,
+  isWorkshopApiError,
+  toWorkshopApiError,
   useAgentSessions,
   useAnnotateWorkspaceNote,
   useAskAgentToContinueFromNote,
@@ -10,6 +13,7 @@ import {
   useTasks,
   type AskBridgeRequestV1,
   type NoteAskAgentRequestV1,
+  type NoteBridgeReviewSubmissionV1,
   type NoteContributionMethod,
   type NoteContributionObjectType,
   type NoteIocType,
@@ -54,11 +58,59 @@ function isMethod(value: string): value is NoteContributionMethod {
   return CONTRIBUTION_METHODS.some((candidate) => candidate === value);
 }
 
+/** Mirrors `backend/src/cti_app/application/workspace_notes.py`. */
+const MAX_NOTE_EXCERPT_CHARS = 20_000;
+
+/** Code points, like Python's `len`, so the client never exceeds the server cap. */
+function characterCount(value: string): number {
+  return Array.from(value).length;
+}
+
+interface FrozenBridgeSubmission {
+  formSignature: string;
+  submission: NoteBridgeReviewSubmissionV1;
+}
+
+/** Typed refusals of the note review, in readable French and without raw codes. */
+function noteBridgeErrorText(error: unknown): string {
+  if (!isWorkshopApiError(error)) {
+    return "La relecture Bridge a échoué (erreur réseau).";
+  }
+  switch (error.code) {
+    case "external_disclosure_denied":
+      return "G2 refusé : la divulgation externe n’est pas autorisée pour cette enquête ; la note n’a pas été transmise à Bridge.";
+    case "operator_payload_invalid_or_sensitive":
+      return "La politique de divulgation a refusé le contenu ; la demande n’a pas été transmise à Bridge.";
+    case "bridge_checkpoint_pending":
+      return "Bridge n’a pas encore traité son point de contrôle ; réessayez plus tard.";
+    case "stale_working_state":
+      return "L’état de travail de l’enquête a changé (version obsolète) ; rechargez puis réessayez.";
+    case "operator_mode_required":
+      return "L’enquête n’est pas en mode opérateur ; la demande Bridge est indisponible.";
+    case "investigation_not_started":
+      return "L’enquête n’a pas démarré : aucune consultation ne peut être demandée.";
+    case "invalid_note_request":
+      return "La demande est invalide (question ou extrait) ; aucune relecture n’a été demandée.";
+    case "invalid_note_citation":
+      return "Une référence de preuve ou de finding n’appartient pas à cette enquête ; aucune relecture n’a été demandée.";
+    case "note_not_found":
+      return "La révision de la note est introuvable ; rechargez la note.";
+    case "note_action_unavailable":
+      return "L’action Bridge est indisponible pour cette note.";
+    case "network_error":
+      return "Bridge est indisponible (échec réseau) : l’état de la demande est inconnu.";
+    default:
+      return `La relecture Bridge a été refusée (HTTP ${error.status}).`;
+  }
+}
+
 export function NoteDetailPanel({
   investigationId,
   notePath,
   note,
   file,
+  noteText,
+  noteTextRevisionId,
   canWrite,
   onEdit,
 }: {
@@ -66,6 +118,8 @@ export function NoteDetailPanel({
   notePath: string;
   note: NoteViewResponseV1;
   file: WorkspaceFileViewV1;
+  noteText: string | null;
+  noteTextRevisionId: string | null;
   canWrite: boolean;
   onEdit: () => void;
 }) {
@@ -116,6 +170,12 @@ export function NoteDetailPanel({
     "interpretation" | "critique"
   >("interpretation");
   const [bridgeQuestion, setBridgeQuestion] = useState("");
+  // `null` follows the default (attach a note that fits); a click overrides it.
+  const [attachNoteTextChoice, setAttachNoteTextChoice] = useState<
+    boolean | null
+  >(null);
+  const [bridgeExcerpt, setBridgeExcerpt] = useState("");
+  const frozenBridgeSubmission = useRef<FrozenBridgeSubmission | null>(null);
   const [proposalObjectType, setProposalObjectType] =
     useState<NoteContributionObjectType>("domain");
   const [proposalMethod, setProposalMethod] =
@@ -125,6 +185,35 @@ export function NoteDetailPanel({
   const [activeAction, setActiveAction] = useState<
     "task" | "agent" | "bridge" | "observation" | null
   >(null);
+
+  // The attached text must be exactly the displayed revision's text: the
+  // content read is usable only when it names the same revision as the view.
+  const revisionNoteText =
+    noteText !== null && noteTextRevisionId === note.latest.revision_id
+      ? noteText
+      : null;
+  const revisionNoteTextCount =
+    revisionNoteText === null ? 0 : characterCount(revisionNoteText);
+  const revisionNoteTextTooLong =
+    revisionNoteTextCount > MAX_NOTE_EXCERPT_CHARS;
+  const attachNoteTextChecked =
+    revisionNoteText !== null &&
+    !revisionNoteTextTooLong &&
+    (attachNoteTextChoice ?? true);
+  const bridgeExcerptCount = characterCount(bridgeExcerpt);
+  const bridgeExcerptTooLong = bridgeExcerptCount > MAX_NOTE_EXCERPT_CHARS;
+  const usableBridgeExcerpt =
+    bridgeExcerpt.trim() === "" || bridgeExcerptTooLong ? null : bridgeExcerpt;
+  const attachedNoteText =
+    revisionNoteText === null
+      ? null
+      : revisionNoteTextTooLong
+        ? usableBridgeExcerpt
+        : attachNoteTextChecked
+          ? revisionNoteText
+          : null;
+  const attachedNoteTextCount =
+    attachedNoteText === null ? 0 : characterCount(attachedNoteText);
 
   const agentSession = sessionForTask(
     sessionsQuery.data ?? [],
@@ -189,13 +278,44 @@ export function NoteDetailPanel({
     event.preventDefault();
     const question = bridgeQuestion.trim();
     if (question === "" || workingStateVersion === null) return;
+    if (bridgeExcerptTooLong) return;
     const input: AskBridgeRequestV1 = {
       consultation_type: bridgeConsultationType,
       question,
       expected_working_state_version: workingStateVersion,
     };
-    askBridge.mutate(input, {
-      onSuccess: () => setBridgeQuestion(""),
+    if (attachedNoteText !== null) input.note_excerpt = attachedNoteText;
+    // An identical form keeps the same body and idempotency key so a retry
+    // replays one operation; toggling the checkbox or editing the excerpt
+    // changes the signature and therefore the key.
+    const formSignature = JSON.stringify([
+      bridgeConsultationType,
+      question,
+      attachedNoteText,
+    ]);
+    let frozen = frozenBridgeSubmission.current;
+    if (frozen === null || frozen.formSignature !== formSignature) {
+      frozen = {
+        formSignature,
+        submission: { input, idempotencyKey: createIdempotencyKey() },
+      };
+      frozenBridgeSubmission.current = frozen;
+    }
+    askBridge.mutate(frozen.submission, {
+      onSuccess: () => {
+        frozenBridgeSubmission.current = null;
+        setBridgeQuestion("");
+        setBridgeExcerpt("");
+      },
+      onError: (error) => {
+        const apiError = toWorkshopApiError(error);
+        // A typed refusal proves no invocation ran: the next click refreshes
+        // the CAS version and mints a new key. A network failure keeps the
+        // frozen submission for an idempotent retry.
+        if (apiError.code !== "network_error" && apiError.status !== 0) {
+          frozenBridgeSubmission.current = null;
+        }
+      },
     });
   }
 
@@ -717,6 +837,69 @@ export function NoteDetailPanel({
                 value={bridgeQuestion}
                 onChange={(event) => setBridgeQuestion(event.target.value)}
               />
+              {revisionNoteText === null ? (
+                <p className="workspace-notes__hint" role="note">
+                  Le texte de la révision affichée n’est pas chargé dans
+                  l’interface : il ne peut pas être joint à la demande.
+                </p>
+              ) : (
+                <>
+                  <label htmlFor={`${baseId}-bridge-attach`}>
+                    <input
+                      id={`${baseId}-bridge-attach`}
+                      type="checkbox"
+                      checked={attachNoteTextChecked}
+                      disabled={revisionNoteTextTooLong}
+                      onChange={(event) =>
+                        setAttachNoteTextChoice(event.target.checked)
+                      }
+                    />{" "}
+                    Joindre le texte de la note à la demande
+                  </label>
+                  {revisionNoteTextTooLong ? (
+                    <>
+                      <label htmlFor={`${baseId}-bridge-excerpt`}>
+                        Extrait de la note à joindre (facultatif)
+                      </label>
+                      <textarea
+                        id={`${baseId}-bridge-excerpt`}
+                        value={bridgeExcerpt}
+                        onChange={(event) =>
+                          setBridgeExcerpt(event.target.value)
+                        }
+                      />
+                      <p className="workspace-notes__meta">
+                        {bridgeExcerptCount} / 20 000 caractères
+                      </p>
+                      <p className="workspace-notes__hint" role="note">
+                        La note dépasse 20 000 caractères : son texte complet
+                        n’est pas joint. Collez ou sélectionnez un extrait de 20
+                        000 caractères maximum pour l’envoyer à Bridge.
+                      </p>
+                      {bridgeExcerptTooLong ? (
+                        <p className="error-message" role="alert">
+                          L’extrait dépasse 20 000 caractères ; raccourcissez-le
+                          avant l’envoi.
+                        </p>
+                      ) : null}
+                    </>
+                  ) : (
+                    <p className="workspace-notes__meta">
+                      Le texte courant de la révision affichée (
+                      {revisionNoteTextCount} caractères) sera joint à la
+                      demande.
+                    </p>
+                  )}
+                </>
+              )}
+              {attachedNoteText === null ? null : (
+                <p className="workspace-notes__meta" role="note">
+                  Le texte joint ({attachedNoteTextCount} caractères) sera
+                  transmis à Bridge sous la politique de divulgation de
+                  l’enquête (TLP / G2 / modèle externe autorisé). La note reste
+                  un contexte de travail, pas une preuve.
+                </p>
+              )}
               <p className="workspace-notes__meta">
                 Version CAS envoyée : <code>{workingStateVersion}</code> · la
                 réponse reste consultative et non probante.
@@ -724,7 +907,11 @@ export function NoteDetailPanel({
               <button
                 className="button"
                 type="submit"
-                disabled={askBridge.isPending || bridgeQuestion.trim() === ""}
+                disabled={
+                  askBridge.isPending ||
+                  bridgeQuestion.trim() === "" ||
+                  bridgeExcerptTooLong
+                }
               >
                 {askBridge.isPending
                   ? "Demande Bridge en cours…"
@@ -734,10 +921,7 @@ export function NoteDetailPanel({
           )}
           {askBridge.error !== null ? (
             <p className="error-message" role="alert">
-              {workshopErrorText(
-                askBridge.error,
-                "La relecture Bridge a été refusée.",
-              )}
+              {noteBridgeErrorText(askBridge.error)}
             </p>
           ) : null}
           {askBridge.data === undefined ? null : (

@@ -918,6 +918,8 @@ export function WorkspaceNotesView({
                       notePath={notePath}
                       note={note.data}
                       file={selectedFile}
+                      noteText={selectedContent?.text ?? null}
+                      noteTextRevisionId={selectedContent?.revision_id ?? null}
                       canWrite={
                         canWrite &&
                         selectedFile.policy_class === "human_editable" &&
