@@ -22,6 +22,19 @@ INSTALL_SCRIPT = REPOSITORY_ROOT / "scripts" / "install-workspace-agent.sh"
 DEV_SCRIPT = REPOSITORY_ROOT / "scripts" / "workspace-agent-dev.sh"
 HOST_AGENT_SCRIPT = REPOSITORY_ROOT / "scripts" / "host-agent.sh"
 ENV_EXAMPLE_PATH = REPOSITORY_ROOT / ".env.example"
+BACKEND_MAIN_PATH = REPOSITORY_ROOT / "backend" / "src" / "cti_app" / "api" / "main.py"
+BACKEND_SWEEPER_PATH = (
+    REPOSITORY_ROOT
+    / "backend"
+    / "src"
+    / "cti_app"
+    / "infrastructure"
+    / "agentic"
+    / "session_sweeper.py"
+)
+WORKER_SCHEDULER_PATH = (
+    REPOSITORY_ROOT / "backend" / "src" / "cti_app" / "workers" / "scheduler.py"
+)
 
 SOCKET_MOUNT = "${AUTOWORK_WORKSPACE_SOCKET_DIR:-./var/run/workspace-agent}:/run/workspace-agent:ro"
 SOCKET_MOUNT_TARGET = "/run/workspace-agent"
@@ -123,6 +136,18 @@ def test_backend_receives_the_workspace_agent_endpoints() -> None:
 
     for key, expected in BACKEND_ENVIRONMENT.items():
         assert environment.get(key) == expected
+
+
+def test_investigation_session_sweep_runs_in_the_backend_process() -> None:
+    backend_source = BACKEND_MAIN_PATH.read_text(encoding="utf-8")
+    sweeper_source = BACKEND_SWEEPER_PATH.read_text(encoding="utf-8")
+    worker_scheduler_source = WORKER_SCHEDULER_PATH.read_text(encoding="utf-8")
+
+    assert "_investigation_task_sweep_loop" in backend_source
+    assert "run_investigation_task_sweep(" in backend_source
+    assert "_investigation_task_sweep_tick_lock" in backend_source
+    assert "recover_orphan_agent_sessions(" in sweeper_source
+    assert "sweep_expired_investigation_leases" not in worker_scheduler_source
 
 
 def test_systemd_unit_template_is_hardened() -> None:

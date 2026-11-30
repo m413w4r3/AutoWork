@@ -10,7 +10,7 @@ marker that keeps an unconfirmed effect observable.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
@@ -18,7 +18,12 @@ from uuid import UUID, uuid4
 from cti_app.application.agentic_host_sessions import (
     HostBudgetUsageV1,
     HostCloseResultV1,
+    HostExitV1,
     HostInterruptResultV1,
+    HostLogLineV1,
+    HostLogsPageV1,
+    HostRunExitV1,
+    HostRunV1,
     HostSessionsPort,
     HostSessionStateConflictError,
     HostSessionStatusV1,
@@ -176,12 +181,18 @@ class _Host:
         *,
         close_error: Exception | None = None,
         states: tuple[_HostState, ...] = ("stopped",),
+        status: HostSessionStatusV1 | None = None,
+        logs: tuple[HostLogLineV1, ...] = (),
     ) -> None:
         self.calls: list[tuple[str, str]] = []
         self._close_error = close_error
         self._states = list(states)
+        self._provided_status = status
+        self._logs = logs
 
     def _status(self) -> HostSessionStatusV1:
+        if self._provided_status is not None:
+            return self._provided_status
         state = self._states.pop(0) if len(self._states) > 1 else self._states[0]
         return HostSessionStatusV1(
             state=state,
@@ -211,6 +222,16 @@ class _Host:
         self.calls.append(("status", str(session_id)))
         return self._status()
 
+    async def get_logs(
+        self, session_id: UUID, *, after: int = 0, limit: int = 500
+    ) -> HostLogsPageV1:
+        self.calls.append(("logs", str(session_id)))
+        lines = tuple(line for line in self._logs if line.seq > after)[-limit:]
+        return HostLogsPageV1(
+            lines=lines,
+            next_cursor=max((line.seq for line in lines), default=after),
+        )
+
 
 def _service(
     sessions: InMemoryAgentSessionRepository,
@@ -239,10 +260,66 @@ async def test_release_closes_the_host_with_a_deterministic_key() -> None:
 
     await _service(sessions, host).flush([_release(session), _release(session)])
 
-    assert [name for name, _key in host.calls] == ["close"]
+    assert [name for name, _key in host.calls] == ["close", "status"]
     assert host.calls[0][1] == f"task-release.close.{session.id}"
     stored = await sessions.get(session.id)
     assert stored is not None and stored.reconciliation is None
+
+
+async def test_release_persists_a_bounded_sanitized_cli_termination_summary() -> None:
+    sessions = InMemoryAgentSessionRepository()
+    session = await _closed_session(sessions)
+    ended_at = NOW + timedelta(seconds=42)
+    status = HostSessionStatusV1(
+        state="closed",
+        state_version=3,
+        adapter_kind="codex_cli",
+        runs=(
+            HostRunV1(
+                run=1,
+                state="exited",
+                started_at=NOW,
+                log_start=0,
+                ended_at=ended_at,
+                exit=HostRunExitV1(run=1, code=23, signal=None, at=ended_at),
+            ),
+        ),
+        budgets_used=HostBudgetUsageV1(wall_seconds=42, output_bytes=100, instructions=0),
+        last_activity_at=ended_at,
+        exit=HostExitV1(code=23, signal=None),
+        log_cursor=1,
+    )
+    host = _Host(
+        status=status,
+        logs=(
+            HostLogLineV1(
+                seq=1,
+                stream="stderr",
+                text=(
+                    "CLI failed token=synthetic-secret "
+                    "https://files.example.test/log?sig=synthetic-signature "
+                    + "additional CLI output " * 300
+                ),
+                truncated=False,
+            ),
+        ),
+    )
+
+    await _service(sessions, host).flush([_release(session)])
+
+    stored = await sessions.get(session.id)
+    assert stored is not None
+    assert stored.termination_summary is not None
+    summary = stored.termination_summary
+    assert summary.reason == "submitted"
+    assert summary.exit_code == 23
+    assert summary.duration_seconds == 42
+    assert summary.last_output is not None
+    assert "CLI failed" in summary.last_output
+    assert "<url-redacted>" in summary.last_output
+    assert len(summary.last_output.encode("utf-8")) <= 4096
+    assert "synthetic-secret" not in summary.last_output
+    assert "synthetic-signature" not in summary.last_output
 
 
 async def test_release_interrupts_then_closes_a_run_the_host_refuses_to_close() -> None:
@@ -261,6 +338,7 @@ async def test_release_interrupts_then_closes_a_run_the_host_refuses_to_close() 
         "status",
         "status",
         "close",
+        "status",
     ]
     assert host.calls[1][1] == f"task-release.interrupt.{session.id}"
     stored = await sessions.get(session.id)

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -30,10 +31,12 @@ from pydantic import ValidationError
 
 from cti_app.application.agentic_host_sessions import (
     HOST_RESPONSE_LIMIT,
+    HostBudgetUsageV1,
     HostCapabilityProbeV1,
     HostCapabilityUnavailableError,
     HostCapturedFileV1,
     HostCollectRequestV1,
+    HostExitV1,
     HostHandoffRefV1,
     HostInstructionRequestV1,
     HostLeaseBindingRequestV1,
@@ -44,6 +47,7 @@ from cti_app.application.agentic_host_sessions import (
     HostReasonRequestV1,
     HostReconcileRequestV1,
     HostResumeRequestV1,
+    HostRunExitV1,
     HostRunV1,
     HostSecretHandoffConsumedError,
     HostSecretUnavailableError,
@@ -249,13 +253,62 @@ async def test_reconcile_intent_version_reaches_host_idempotency_key() -> None:
         )
     )
 
-    assert host.calls[-1] == (
+    reconcile_call = (
         "reconcile_session",
         {
             "session_id": SESSION_ID,
             "idempotency_key": host_idempotency_key("reconcile", SESSION_ID, intent_key),
         },
     )
+    assert reconcile_call in host.calls
+    assert host.names().index("reconcile_session") < host.names().index("get_logs")
+
+
+async def test_resume_available_reconciliation_captures_cli_facts_without_teardown() -> None:
+    host = FakeHostSessionsPort(reconcile_outcome="resume_available")
+    ended_at = NOW + timedelta(seconds=42)
+    host.statuses.append(
+        HostSessionStatusV1(
+            state="stopped",
+            state_version=3,
+            adapter_kind="codex_cli",
+            runs=(
+                HostRunV1(
+                    run=1,
+                    state="exited",
+                    started_at=NOW,
+                    log_start=0,
+                    ended_at=ended_at,
+                    exit=HostRunExitV1(run=1, code=11, signal=None, at=ended_at),
+                ),
+            ),
+            budgets_used=HostBudgetUsageV1(wall_seconds=42, output_bytes=100, instructions=0),
+            last_activity_at=ended_at,
+            exit=HostExitV1(code=11, signal=None),
+            log_cursor=1,
+        )
+    )
+    operator = _codex_adapter(host, HostSessionPreparationRegistry())
+    capabilities = await operator.probe_capabilities(
+        ProbeCapabilitiesRequest(
+            adapter_kind=OperatorAdapterKind.CODEX_CLI, executable="/usr/local/bin/codex"
+        )
+    )
+    prepared = await operator.prepare_session(_prepare_request(capabilities.capability_sha256))
+
+    result = await operator.reconcile_session(
+        ReconcileSessionRequest(
+            session_id=SESSION_ID,
+            host_session_ref=prepared.host_session_ref,
+        )
+    )
+
+    assert result.outcome is SessionReconcileOutcome.RESUME_AVAILABLE
+    assert result.termination_summary is not None
+    assert result.termination_summary.exit_code == 11
+    assert result.termination_summary.duration_seconds == 42
+    assert result.termination_summary.last_output == "[stdout] started"
+    assert "close_session" not in host.names()
 
 
 def _standard_wire() -> _Wire:

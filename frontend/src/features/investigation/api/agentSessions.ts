@@ -296,11 +296,21 @@ export interface AgentSessionInstructionWindowView {
   truncated: boolean;
 }
 
+export interface AgentSessionTerminationView {
+  reason: string | null;
+  last_output: string | null;
+  exit_code: number | null;
+  duration_seconds: number | null;
+  captured_at: IsoTimestamp | null;
+  signed_tool_call_count: number;
+}
+
 export interface AgentSessionSummaryView {
   session_id: Uuid;
   operations: AgentSessionOperationWindowView;
   budget: AgentSessionBudgetView;
   broker: AgentSessionBrokerView;
+  termination: AgentSessionTerminationView;
   handoff: AgentSessionHandoffSummaryView | null;
   instructions: AgentSessionInstructionWindowView;
 }

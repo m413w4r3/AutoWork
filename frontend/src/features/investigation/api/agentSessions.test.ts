@@ -54,6 +54,14 @@ describe("agent session reads", () => {
       jsonResponse({
         session_id: "session-2",
         operations: { items: [], total: 0, limit: 100, truncated: false },
+        termination: {
+          reason: "cli_process_exit",
+          last_output: "Done",
+          exit_code: 0,
+          duration_seconds: 12,
+          captured_at: "2026-11-22T10:04:30Z",
+          signed_tool_call_count: 3,
+        },
         instructions: { items: [], total: 0, limit: 20, truncated: false },
       }),
     );
@@ -66,6 +74,8 @@ describe("agent session reads", () => {
     expect(lastRequest(recorder).init?.method).toBe("GET");
     expect(summary.operations.truncated).toBe(false);
     expect(summary.instructions.limit).toBe(20);
+    expect(summary.termination.exit_code).toBe(0);
+    expect(summary.termination.signed_tool_call_count).toBe(3);
   });
 
   it("probes capabilities with the adapter and the executable only", async () => {

@@ -73,6 +73,7 @@ from cti_app.application.agent_session_disclosure import (
     SessionDisclosureUnitOfWork,
     build_session_disclosure_checker,
 )
+from cti_app.application.agentic_host_sessions import HostSessionsPort
 from cti_app.application.blobs import BlobCatalogService
 from cti_app.application.collection_review import CollectionReviewService
 from cti_app.application.diagnostics import DiagnosticsLog
@@ -154,6 +155,7 @@ from cti_app.application.virustotal import VirusTotalCapabilities, VirusTotalRou
 from cti_app.application.virustotal_persistence import VirusTotalObservationService
 from cti_app.application.workspace import SubjectWorkspaceMaterializer
 from cti_app.config import Settings, get_settings
+from cti_app.infrastructure.agentic.session_sweeper import run_investigation_task_sweep
 from cti_app.infrastructure.agentic.wiring import build_session_runtime
 from cti_app.infrastructure.analytic_chart_renderer import AnalyticChartRenderer
 from cti_app.infrastructure.blob_storage.minio import MinioBlobStore
@@ -197,6 +199,7 @@ configure_logging(settings.log_level)
 
 
 logger = logging.getLogger(__name__)
+INVESTIGATION_TASK_SWEEP_LOCK_KEY = "autowork:m24:investigation-task-sweep"
 _AUTH_EXEMPT_PATHS = frozenset(
     {
         "/api/identity/status",
@@ -276,6 +279,60 @@ async def _instruction_drain_loop(
                 extra={"event": "m24.instruction_drain.failed", "error_type": type(exc).__name__},
             )
         await asyncio.sleep(settings.m24_instruction_drain_interval_seconds)
+
+
+@asynccontextmanager
+async def _investigation_task_sweep_tick_lock(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[bool]:
+    """Keep multiple backend replicas from issuing the same host teardown."""
+    engine = session_factory.kw["bind"]
+    statement = text(
+        "SELECT pg_try_advisory_lock(hashtextextended(CAST(:lock_key AS text), 0))"
+    )
+    unlock_statement = text(
+        "SELECT pg_advisory_unlock(hashtextextended(CAST(:lock_key AS text), 0))"
+    )
+    parameters = {"lock_key": INVESTIGATION_TASK_SWEEP_LOCK_KEY}
+    async with engine.connect() as connection:
+        granted = bool(await connection.scalar(statement, parameters))
+        await connection.commit()
+        try:
+            yield granted
+        finally:
+            if granted:
+                try:
+                    await connection.scalar(unlock_statement, parameters)
+                    await connection.commit()
+                except BaseException:
+                    with suppress(Exception):
+                        await connection.invalidate()
+                    raise
+
+
+async def _investigation_task_sweep_loop(
+    session_factory: async_sessionmaker[AsyncSession],
+    host_sessions: HostSessionsPort | None,
+    settings: Settings,
+) -> None:
+    """Run the CAS-protected task/session recovery in the socket-owning backend."""
+    while True:
+        try:
+            async with _investigation_task_sweep_tick_lock(session_factory) as granted:
+                if granted:
+                    await run_investigation_task_sweep(
+                        session_factory,
+                        host=host_sessions,
+                        settings=settings,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "investigation task sweep failed",
+                extra={"event": "m24.task_sweep.failed", "error_type": type(exc).__name__},
+            )
+        await asyncio.sleep(settings.m24_task_sweep_interval_seconds)
 
 
 @asynccontextmanager
@@ -749,7 +806,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             name="m24-instruction-drain",
         )
     app.state.instruction_delivery_service = instruction_delivery
+    investigation_task_sweep_task = asyncio.create_task(
+        _investigation_task_sweep_loop(
+            session_factory,
+            agent_session_runtime.host_sessions,
+            settings,
+        ),
+        name="m24-investigation-task-sweep",
+    )
     yield
+    investigation_task_sweep_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await investigation_task_sweep_task
     if instruction_drain_task is not None:
         instruction_drain_task.cancel()
         with suppress(asyncio.CancelledError):

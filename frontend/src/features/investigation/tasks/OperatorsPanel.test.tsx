@@ -547,6 +547,14 @@ describe("OperatorsPanel", () => {
         needs_review_count: 1,
         reconciliation_required: true,
       },
+      termination: {
+        reason: "cli_process_exit",
+        last_output: "Analysis complete",
+        exit_code: 0,
+        duration_seconds: 32.5,
+        captured_at: "2026-11-22T10:04:30Z",
+        signed_tool_call_count: 2,
+      },
       handoff: {
         handoff_id: HANDOFF_ID,
         version: 2,
@@ -625,6 +633,21 @@ describe("OperatorsPanel", () => {
     expect(screen.getByText("Appels signés").parentElement).toHaveTextContent(
       "2",
     );
+    expect(screen.getByText("Raison de fin").parentElement).toHaveTextContent(
+      "cli_process_exit",
+    );
+    expect(screen.getByText("Dernière sortie CLI").parentElement).toHaveTextContent(
+      "Analysis complete",
+    );
+    expect(screen.getByText("Code de sortie").parentElement).toHaveTextContent(
+      "0",
+    );
+    expect(screen.getByText("Durée CLI").parentElement).toHaveTextContent(
+      "32,5",
+    );
+    expect(
+      screen.getByText("Appels d’outils signés à la fin").parentElement,
+    ).toHaveTextContent("2");
     expect(
       screen.getByText("Revue humaine requise", { selector: "dt" })
         .parentElement,

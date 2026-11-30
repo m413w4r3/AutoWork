@@ -28,6 +28,7 @@ from cti_app.domain.agentic_operator import (
     INSTRUCTION_PENDING_STATES,
     AgentSessionInstructionV1,
     AgentSessionState,
+    AgentSessionTerminationSummaryV1,
     AgentSessionV1,
     InstructionDeliveryMode,
     InstructionState,
@@ -69,6 +70,11 @@ def _session_from_row(row: AgentSessionRow) -> AgentSessionV1:
         checkpoint_sha256=row.checkpoint_sha256,
         reconciliation=row.reconciliation,
         reconciliation_sha256=row.reconciliation_sha256,
+        termination_summary=(
+            None
+            if row.termination_summary is None
+            else AgentSessionTerminationSummaryV1.model_validate(row.termination_summary)
+        ),
         auth_secret_nonce=row.auth_secret_nonce,
         auth_secret_hash=row.auth_secret_hash,
         auth_secret_issued_at=row.auth_secret_issued_at,
@@ -103,6 +109,11 @@ def _session_values(session: AgentSessionV1) -> dict[str, Any]:
             thaw_json(session.reconciliation) if session.reconciliation is not None else None
         ),
         "reconciliation_sha256": session.reconciliation_sha256,
+        "termination_summary": (
+            None
+            if session.termination_summary is None
+            else session.termination_summary.model_dump(mode="json")
+        ),
         "auth_secret_nonce": session.auth_secret_nonce,
         "auth_secret_hash": session.auth_secret_hash,
         "auth_secret_issued_at": session.auth_secret_issued_at,
@@ -134,6 +145,11 @@ def _session_mutable_values(session: AgentSessionV1) -> dict[str, Any]:
             thaw_json(session.reconciliation) if session.reconciliation is not None else None
         ),
         "reconciliation_sha256": session.reconciliation_sha256,
+        "termination_summary": (
+            None
+            if session.termination_summary is None
+            else session.termination_summary.model_dump(mode="json")
+        ),
         "last_activity_at": session.last_activity_at,
         "closed_at": session.closed_at,
         "close_reason": session.close_reason,

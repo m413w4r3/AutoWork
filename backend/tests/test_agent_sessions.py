@@ -86,6 +86,7 @@ from cti_app.domain.agentic_operator import (
     INSTRUCTION_MAX_TEXT_BYTES,
     AgentSessionInstructionV1,
     AgentSessionState,
+    AgentSessionTerminationSummaryV1,
     AgentSessionV1,
     CollectResultsRequest,
     HandoffRequestReceiptV1,
@@ -3243,6 +3244,29 @@ async def test_session_summary_exposes_operations_budget_handoff_instructions() 
         queued_at=NOW + timedelta(seconds=1),
     )
 
+    closed = session.with_state(
+        AgentSessionState.CLOSED,
+        now=NOW + timedelta(seconds=20),
+        close_reason="cli_process_exit",
+    )
+    stored_closed = await harness.sessions.update_state(
+        closed, expected_state_version=session.state_version
+    )
+    assert stored_closed is not None
+    with_summary = stored_closed.with_termination_summary(
+        AgentSessionTerminationSummaryV1(
+            reason="cli_process_exit",
+            last_output="analysis complete",
+            exit_code=0,
+            duration_seconds=20,
+            captured_at=NOW + timedelta(seconds=21),
+        ),
+        now=NOW + timedelta(seconds=21),
+    )
+    assert await harness.sessions.update_state(
+        with_summary, expected_state_version=stored_closed.state_version
+    ) is not None
+
     app = _api_app(harness, LocalIdentityProvider("dev-analyst"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get(
@@ -3252,6 +3276,14 @@ async def test_session_summary_exposes_operations_budget_handoff_instructions() 
     payload = response.json()
 
     assert payload["session_id"] == str(session.id)
+    assert payload["termination"] == {
+        "reason": "cli_process_exit",
+        "last_output": "analysis complete",
+        "exit_code": 0,
+        "duration_seconds": 20,
+        "captured_at": (NOW + timedelta(seconds=21)).isoformat(),
+        "signed_tool_call_count": 2,
+    }
 
     operations = payload["operations"]
     assert operations["total"] == 2
