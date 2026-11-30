@@ -101,7 +101,9 @@ _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _ABSOLUTE_HOST_PATH = re.compile(
     r"(?:^|[^\w])/(?:home|root|tmp|var|usr|etc|opt|mnt|srv|run|proc|sys|dev)/"
     r"|(?:^|[^\w])~[\\/]"
-    r"|[A-Za-z]:[\\/]"
+    # Require a token boundary so the `s:/` in `https://` is not treated as
+    # a Windows drive path, while standalone host paths remain rejected.
+    r"|(?:^|[^\w])[A-Za-z]:[\\/]"
 )
 
 

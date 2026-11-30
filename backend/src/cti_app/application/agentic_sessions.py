@@ -1140,11 +1140,12 @@ class SessionService:
             )
         if handoff is not None and handoff.handoff.investigation_id != str(investigation_id):
             handoff = None
-        termination = (
-            None
-            if session.termination_summary is None
-            else session.termination_summary.model_dump(mode="json")
-        )
+        summary = session.termination_summary
+        if summary is None:
+            termination = None
+        else:
+            termination = summary.model_dump(mode="python")
+            termination["captured_at"] = summary.captured_at.isoformat()
         if termination is None:
             termination = {
                 "reason": (

@@ -31,14 +31,14 @@ from pydantic import ValidationError
 
 from cti_app.application.agentic_host_sessions import (
     HOST_RESPONSE_LIMIT,
+    HostBudgetUsageV1,
     HostCapabilityProbeV1,
     HostCapabilityUnavailableError,
-    HostBudgetUsageV1,
     HostCapturedFileV1,
     HostCollectRequestV1,
+    HostExitV1,
     HostHandoffRefV1,
     HostInstructionRequestV1,
-    HostExitV1,
     HostLeaseBindingRequestV1,
     HostLogLineV1,
     HostLogRangeV1,
@@ -47,8 +47,8 @@ from cti_app.application.agentic_host_sessions import (
     HostReasonRequestV1,
     HostReconcileRequestV1,
     HostResumeRequestV1,
-    HostRunV1,
     HostRunExitV1,
+    HostRunV1,
     HostSecretHandoffConsumedError,
     HostSecretUnavailableError,
     HostSessionResultV1,
@@ -253,13 +253,15 @@ async def test_reconcile_intent_version_reaches_host_idempotency_key() -> None:
         )
     )
 
-    assert host.calls[-1] == (
+    reconcile_call = (
         "reconcile_session",
         {
             "session_id": SESSION_ID,
             "idempotency_key": host_idempotency_key("reconcile", SESSION_ID, intent_key),
         },
     )
+    assert reconcile_call in host.calls
+    assert host.names().index("reconcile_session") < host.names().index("get_logs")
 
 
 async def test_resume_available_reconciliation_captures_cli_facts_without_teardown() -> None:
