@@ -15,6 +15,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from cti_app.api.investigation_plans import _visible_recovery_eligibility
+from cti_app.application.bridge_investigator import make_investigation_conversation_id
 from cti_app.application.investigation_persistence import (
     InMemoryEvidenceObservationRepository,
     InMemoryInvestigationPlanRepository,
@@ -212,6 +214,65 @@ async def _advisor_exchange(
     stored_invocation = await invocations.add_if_absent(invocation)
     stored_observation = await observations.append_if_absent(observation)
     return stored_invocation, stored_observation
+
+
+@pytest.mark.asyncio
+async def test_visible_recovery_ui_eligibility_accepts_production_claim_family() -> None:
+    investigation_id = uuid4()
+    invocation_id = uuid4()
+    model_run_id = uuid4()
+    bridge_turn_id = uuid4()
+    claim = SimpleNamespace(
+        investigation_id=investigation_id,
+        invocation_id=invocation_id,
+        family="advisor.consultation.v1",
+        provider="bridge",
+        model_run_id=model_run_id,
+        bridge_turn_id=bridge_turn_id,
+    )
+    run = SimpleNamespace(
+        id=model_run_id,
+        backend="chatgpt_bridge",
+        status="needs_review",
+        submission_state="external_state_unknown",
+        error_code="transport_outcome_unknown",
+    )
+    turn = SimpleNamespace(
+        id=bridge_turn_id,
+        model_run_id=model_run_id,
+        conversation_id=make_investigation_conversation_id(investigation_id),
+    )
+
+    class _Repository:
+        def __init__(self, item) -> None:
+            self.item = item
+
+        async def get(self, item_id):
+            return self.item if item_id == self.item.id else None
+
+    async def claim_lookup(_investigation_id, _invocation_id):
+        return (claim,)
+
+    consultation = SimpleNamespace(
+        investigation_id=investigation_id,
+        invocation_id=invocation_id,
+        invocation_status=ToolInvocationStatus.NEEDS_REVIEW,
+    )
+    uow = SimpleNamespace(
+        model_runs=_Repository(run),
+        model_conversation_turns=_Repository(turn),
+    )
+
+    recovery_state = await _visible_recovery_eligibility(
+        uow,
+        consultation,
+        claim_lookup=claim_lookup,
+    )
+
+    assert recovery_state == {
+        "visible_recovery_eligible": True,
+        "visible_recovery_disabled_reason": None,
+    }
 
 
 async def test_plan_versions_append_only_and_require_advisor_response() -> None:

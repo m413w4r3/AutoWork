@@ -208,7 +208,7 @@ def make_case(*, status=ToolInvocationStatus.RUNNING, response_id=None, run_stat
     claim = SimpleNamespace(
         investigation_id=investigation_id,
         invocation_id=invocation.id,
-        family="advisor.consult",
+        family="advisor.consultation.v1",
         provider="bridge",
         model_run_id=run.id,
         bridge_turn_id=turn.id,
@@ -324,6 +324,36 @@ async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(run
     assert response_payload["raw_response_sha256"] == digest
     assert response_payload["visible_recovery"]["provenance"] == "visible_recovery"
     assert not hasattr(uow, "findings")
+
+
+@pytest.mark.asyncio
+async def test_visible_recovery_resolves_production_family_for_ambiguous_bridge_run():
+    (
+        investigation_id,
+        invocation,
+        run,
+        turn,
+        _uow,
+        _artifacts,
+        bridge,
+        _gateway,
+        service,
+    ) = make_case(run_status=ModelRunStatus.NEEDS_REVIEW)
+
+    assert run.submission_state is ModelSubmissionState.EXTERNAL_STATE_UNKNOWN
+    assert turn.status == "needs_review"
+
+    result = await service.recover(
+        investigation_id=investigation_id,
+        invocation_id=invocation.id,
+        expected_version=invocation.version,
+        idempotency_key="recovery-production-family",
+        reason="Bridge answer was visible to the operator",
+        actor_id="human:analyst",
+    )
+
+    assert result.bridge_run_id == "bridge-run-1"
+    assert bridge.previews == ["bridge-run-1"]
 
 
 @pytest.mark.asyncio

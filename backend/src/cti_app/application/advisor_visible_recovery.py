@@ -27,6 +27,7 @@ from cti_app.application.investigation_consultations import (
 from cti_app.application.investigation_persistence import VersionConflictError
 from cti_app.application.model_gateway import ModelGateway, ModelRunUnitOfWork
 from cti_app.application.production_artifact_store import ProductionArtifactStore
+from cti_app.domain.external_effects import ADVISOR_CONSULTATION_CLAIM_FAMILIES
 from cti_app.domain.investigation import (
     BudgetReservation,
     BudgetReservationStatus,
@@ -489,7 +490,8 @@ class AdvisorVisibleRecoveryService:
             for claim in claims
             if getattr(claim, "investigation_id", None) == investigation_id
             and getattr(claim, "invocation_id", None) == invocation.id
-            and _value(getattr(claim, "family", None)) == "advisor.consult"
+            and _value(getattr(claim, "family", None))
+            in ADVISOR_CONSULTATION_CLAIM_FAMILIES
             and _value(getattr(claim, "provider", None)) == "bridge"
             and getattr(claim, "model_run_id", None) is not None
             and getattr(claim, "bridge_turn_id", None) is not None
