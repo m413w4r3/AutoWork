@@ -1150,7 +1150,7 @@ async def test_broker_returns_bounded_tool_unavailable_for_static_tool(
         assert "not registered or unavailable" in reason
     data = result.output.get("data")
     assert isinstance(data, Mapping)
-    assert data.get("result") == {"error_code": "tool_unavailable"}
+    assert "result" not in data
 
 
 # ------------------------------------------------------------------ contract

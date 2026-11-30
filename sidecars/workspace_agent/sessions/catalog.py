@@ -577,11 +577,11 @@ def _field_data_broker_schema() -> dict[str, Any]:
     schema["oneOf"] = [
         _object(
             {**common, "field_token": field_token},
-            ("investigation_id", "sample_sha256", "field_token"),
+            ("field_token",),
         ),
         _object(
             {**common, "type_name": type_name, "field_name": field_name},
-            ("investigation_id", "sample_sha256", "type_name", "field_name"),
+            ("type_name", "field_name"),
         ),
     ]
     return schema
