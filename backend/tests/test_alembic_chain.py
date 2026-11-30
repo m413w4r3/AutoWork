@@ -11,6 +11,10 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Connection
 
+from cti_app.infrastructure.database.models.investigation import (
+    InvestigationBudgetReservationAmountRow,
+)
+
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_CHAIN = (
     "0001_baseline",
@@ -44,6 +48,8 @@ EXPECTED_CHAIN = (
     "0028_task_context_consultations",
     "0029_note_anchor_identity",
     "0030_editorial_text_style_operation",
+    "0031_agent_session_termination_summary",
+    "0032_context_budget_commit_constraint",
 )
 
 BAR_CHART_MIGRATION = importlib.import_module(
@@ -234,7 +240,7 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
     revision_ids = [script.revision for script in revisions]
 
     assert scripts.get_heads() == [scripts.get_current_head()]
-    assert scripts.get_current_head() == "0030_editorial_text_style_operation"
+    assert scripts.get_current_head() == "0032_context_budget_commit_constraint"
     assert all(revision_id for revision_id in revision_ids)
     assert {revision_id for revision_id in revision_ids if len(revision_id) > 32} == {
         "0009_acquisition_strategy_attempts",
@@ -242,6 +248,8 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
         "0017_editorial_proposal_bar_chart_operation",
         "0018_editorial_enrichment_element_operations",
         "0030_editorial_text_style_operation",
+        "0031_agent_session_termination_summary",
+        "0032_context_budget_commit_constraint",
     }
     assert len(revision_ids) == len(set(revision_ids)), "duplicate Alembic revision IDs"
     assert set(revision_ids) == set(EXPECTED_CHAIN)
@@ -279,13 +287,90 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
         "0028_task_context_consultations": "0027_instruction_delivery",
         "0029_note_anchor_identity": "0028_task_context_consultations",
         "0030_editorial_text_style_operation": "0029_note_anchor_identity",
+        "0031_agent_session_termination_summary": "0030_editorial_text_style_operation",
+        "0032_context_budget_commit_constraint": "0031_agent_session_termination_summary",
     }
 
 
-def test_expected_chain_ends_with_0030() -> None:
-    """F33 schema oracle: the single head extends the proposal operation check."""
+def test_expected_chain_ends_with_0032() -> None:
+    """The single Alembic head includes the context budget constraint correction."""
     config = Config(BACKEND_ROOT / "alembic.ini")
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_current_head() == "0030_editorial_text_style_operation"
-    assert scripts.get_heads() == ["0030_editorial_text_style_operation"]
+    assert scripts.get_current_head() == "0032_context_budget_commit_constraint"
+    assert scripts.get_heads() == ["0032_context_budget_commit_constraint"]
+
+
+def test_context_budget_constraint_matches_model_and_migration() -> None:
+    expected_expression = (
+        "(reserved_amount IS NULL OR reserved_amount >= 0) AND "
+        "(committed_amount IS NULL OR committed_amount >= 0) AND "
+        "(reserved_amount IS NOT NULL OR committed_amount IS NOT NULL) AND "
+        "(dimension IN ('tool_seconds', 'context_tokens', 'context_bytes') OR "
+        "committed_amount IS NULL OR committed_amount <= coalesce(reserved_amount, 0))"
+    )
+
+    def normalize(expression: str) -> str:
+        return re.sub(r"\s+", "", expression).casefold()
+
+    model_constraint = next(
+        constraint
+        for constraint in InvestigationBudgetReservationAmountRow.__table__.constraints
+        if constraint.name == "ck_budget_reservation_amounts_values"
+    )
+    assert normalize(str(model_constraint.sqltext)) == normalize(expected_expression)
+
+    migration_path = (
+        BACKEND_ROOT / "migrations/versions/0032_context_budget_commit_constraint.py"
+    )
+    assert migration_path.is_file()
+    migration = importlib.import_module(
+        "migrations.versions.0032_context_budget_commit_constraint"
+    )
+    assert normalize(migration._NEW_EXPRESSION) == normalize(expected_expression)
+    assert (
+        "op.create_check_constraint(_CONSTRAINT, _TABLE, _NEW_EXPRESSION)"
+        in migration_path.read_text()
+    )
+
+
+def test_context_budget_migration_preflight_accepts_postgresql_array_rendering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration = importlib.import_module(
+        "migrations.versions.0032_context_budget_commit_constraint"
+    )
+
+    class _Inspector:
+        def has_table(self, table_name: str) -> bool:
+            return table_name == "investigation_budget_reservation_amounts"
+
+        def get_columns(self, table_name: str) -> list[dict[str, str]]:
+            assert table_name == "investigation_budget_reservation_amounts"
+            return [
+                {"name": "dimension"},
+                {"name": "reserved_amount"},
+                {"name": "committed_amount"},
+            ]
+
+        def get_check_constraints(self, table_name: str) -> list[dict[str, str]]:
+            assert table_name == "investigation_budget_reservation_amounts"
+            return [
+                {
+                    "name": "ck_budget_reservation_amounts_values",
+                    "sqltext": (
+                        "(reserved_amount IS NULL OR reserved_amount >= 0) AND "
+                        "(committed_amount IS NULL OR committed_amount >= 0) AND "
+                        "(reserved_amount IS NOT NULL OR committed_amount IS NOT NULL) AND "
+                        "((dimension)::text = ANY ((ARRAY["
+                        "'tool_seconds'::text, 'context_tokens'::text, 'context_bytes'::text"
+                        "])::text[]) OR committed_amount IS NULL OR "
+                        "committed_amount <= coalesce(reserved_amount, 0))"
+                    ),
+                }
+            ]
+
+    monkeypatch.setattr(migration, "inspect", lambda _bind: _Inspector())
+    assert migration._current_expression(cast(Connection, object())) == migration._tokens(
+        migration._NEW_EXPRESSION
+    )
