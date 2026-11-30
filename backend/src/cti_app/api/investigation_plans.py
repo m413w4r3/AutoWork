@@ -27,12 +27,13 @@ from cti_app.api.investigation import (
     _require_verified_human_operator,
     _uow_factory,
 )
-from cti_app.application.identity import IdentityScope
-from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
 from cti_app.application.advisor_visible_recovery import (
     AdvisorVisibleRecoveryError,
     AdvisorVisibleRecoveryService,
 )
+from cti_app.application.bridge_investigator import make_investigation_conversation_id
+from cti_app.application.identity import IdentityScope
+from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
 from cti_app.application.investigation_bootstrap import BOOTSTRAP_SNAPSHOT_OBJECT_TYPE
 from cti_app.application.investigation_consultations import (
     ConsultationResponseError,
@@ -42,6 +43,7 @@ from cti_app.application.investigation_consultations import (
     extract_advisor_consultation,
     read_consultation_response,
 )
+from cti_app.application.investigation_governance import g2_envelope_authorization_state
 from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
     ToolInvocationRepository,
@@ -56,12 +58,11 @@ from cti_app.application.investigation_plan_parser import (
     PlanTextParseStatus,
     parse_investigation_plan_text,
 )
-from cti_app.application.investigation_governance import g2_envelope_authorization_state
-from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_plans import (
     PLAN_CONSULTATION_TYPE,
     InvestigationPlanService,
 )
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_state import InvestigationStateVersionConflict
 from cti_app.application.investigation_task_context import (
     TaskContextError,
@@ -85,7 +86,6 @@ from cti_app.domain.investigation import (
 )
 from cti_app.domain.investigation_plan import InvestigationPlanVersion, PlanParseStatus
 from cti_app.domain.investigation_task import InvestigationTaskV1
-from cti_app.domain.model_conversations import make_investigation_conversation_id
 from cti_app.domain.model_runs import ModelRunStatus, ModelSubmissionState
 
 router = APIRouter(prefix="/api/investigations", tags=["investigation-plans"])
@@ -510,8 +510,7 @@ async def _visible_recovery_eligibility(
         run is None
         or turn is None
         or turn.model_run_id != run.id
-        or turn.conversation_id
-        != make_investigation_conversation_id(consultation.investigation_id)
+        or turn.conversation_id != make_investigation_conversation_id(consultation.investigation_id)
     ):
         return {
             "visible_recovery_eligible": False,
@@ -524,19 +523,21 @@ async def _visible_recovery_eligibility(
         "value",
         getattr(run, "submission_state", None),
     )
-    run_status = getattr(
-        getattr(run, "status", None), "value", getattr(run, "status", None)
-    )
+    run_status = getattr(getattr(run, "status", None), "value", getattr(run, "status", None))
     error_code = str(getattr(run, "error_code", "") or "").casefold()
     is_ambiguous = state in {
         ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value,
         ModelSubmissionState.SUBMISSION_IN_PROGRESS.value,
     }
-    is_timeout = error_code in {
-        "transport_outcome_unknown",
-        "timeout",
-        "bridge_timeout",
-    } or "timeout" in error_code
+    is_timeout = (
+        error_code
+        in {
+            "transport_outcome_unknown",
+            "timeout",
+            "bridge_timeout",
+        }
+        or "timeout" in error_code
+    )
     backend = getattr(getattr(run, "backend", None), "value", getattr(run, "backend", None))
     if backend != "chatgpt_bridge":
         return {
@@ -585,9 +586,7 @@ async def recover_visible_advisor_response(
     invocation_id: UUID,
     payload: VisibleAdvisorRecoveryRequestV1,
     request: Request,
-    idempotency_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
-    ],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
 ) -> VisibleAdvisorRecoveryResponseV1:
     identity = await _require_verified_human_operator(request)
     factory = _composition_factory(request)
@@ -619,9 +618,7 @@ async def recover_visible_advisor_response(
     coordinator = getattr(request.app.state, "external_effect_coordinator", None)
     claim_lookup = getattr(coordinator, "advisor_claims_for_invocation", None)
 
-    async def no_claims(
-        _investigation_id: UUID, _invocation_id: UUID
-    ) -> tuple[Any, ...]:
+    async def no_claims(_investigation_id: UUID, _invocation_id: UUID) -> tuple[Any, ...]:
         return ()
 
     service = AdvisorVisibleRecoveryService(

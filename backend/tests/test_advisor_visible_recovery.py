@@ -12,6 +12,8 @@ from cti_app.application.advisor_visible_recovery import (
     AdvisorVisibleRecoveryError,
     AdvisorVisibleRecoveryService,
 )
+from cti_app.application.bridge_investigator import make_investigation_conversation_id
+from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.domain.investigation import (
     EvidenceKind,
     ToolInvocation,
@@ -19,7 +21,6 @@ from cti_app.domain.investigation import (
     ToolInvocationStatus,
     is_advisory_observation,
 )
-from cti_app.domain.model_conversations import make_investigation_conversation_id
 from cti_app.domain.model_runs import (
     ModelBackend,
     ModelProvider,
@@ -43,7 +44,7 @@ class MemoryArtifacts:
 
     async def put_canonical_json(self, payload, *, bucket: str):
         del bucket
-        content = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        content = ProductionArtifactStore.canonical_json_bytes(payload)
         blob_id = uuid4()
         self.payloads[blob_id] = content
         return blob_id, hashlib.sha256(content).hexdigest()
@@ -241,6 +242,7 @@ def test_model_run_can_adopt_visible_text_while_a_bridge_submission_is_ambiguous
         prompt_template_version="1",
         authorized_input_hash="a" * 64,
         evidence_pack_hash="b" * 64,
+        parameters={},
     )
     run.begin_submission_attempt(bridge_request_id="bridge-idempotency-key")
     run.adopt_recovery(
@@ -304,8 +306,7 @@ async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(run
         "advisor_response_received",
     }
     assert all(
-        item.kind is EvidenceKind.OTHER and is_advisory_observation(item)
-        for item in observations
+        item.kind is EvidenceKind.OTHER and is_advisory_observation(item) for item in observations
     )
     call = next(item for item in observations if item.object_type == "advisor_call")
     call_payload = await artifacts.read_json(call.blob_id)

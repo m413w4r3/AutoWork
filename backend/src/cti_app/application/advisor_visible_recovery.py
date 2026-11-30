@@ -11,10 +11,10 @@ import hashlib
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from cti_app.application.bridge_investigator import make_investigation_conversation_id
 from cti_app.application.evidence_recorder import ProductionEvidenceRecorder
 from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
 from cti_app.application.investigation_consultations import (
@@ -34,7 +34,6 @@ from cti_app.domain.investigation import (
     ToolInvocation,
     ToolInvocationStatus,
 )
-from cti_app.domain.model_conversations import make_investigation_conversation_id
 from cti_app.domain.model_runs import (
     ModelBackend,
     ModelRun,
@@ -113,7 +112,8 @@ class AdvisorVisibleRecoveryService:
             )
         if not actor_id.strip() or not idempotency_key.strip():
             raise AdvisorVisibleRecoveryError(
-                "recovery_request_invalid", "L'acteur et la clé d'idempotence sont obligatoires.",
+                "recovery_request_invalid",
+                "L'acteur et la clé d'idempotence sont obligatoires.",
                 status_code=422,
             )
 
@@ -251,7 +251,8 @@ class AdvisorVisibleRecoveryService:
             observation_repo = getattr(recovery_uow, "evidence_observations", None)
             if invocation_repo is None or observation_repo is None:
                 raise AdvisorVisibleRecoveryError(
-                    "recovery_unavailable", "Le registre consultatif n'est pas disponible.",
+                    "recovery_unavailable",
+                    "Le registre consultatif n'est pas disponible.",
                     status_code=503,
                 )
             current = await invocation_repo.get(invocation_id)
@@ -319,7 +320,7 @@ class AdvisorVisibleRecoveryService:
                 },
             }
             recovery_identity = hashlib.sha256(
-                f"{invocation_id}:{idempotency_key}".encode("utf-8")
+                f"{invocation_id}:{idempotency_key}".encode()
             ).hexdigest()
             recorder = ProductionEvidenceRecorder(
                 self._artifact_store,
@@ -373,8 +374,7 @@ class AdvisorVisibleRecoveryService:
                         copied_budget = replace(
                             envelope.budget,
                             _reservations={
-                                item.operation_key: item
-                                for item in envelope.budget.reservations
+                                item.operation_key: item for item in envelope.budget.reservations
                             },
                         )
                         envelope = replace(envelope, budget=copied_budget)
@@ -394,9 +394,7 @@ class AdvisorVisibleRecoveryService:
                             reservation.status is BudgetReservationStatus.RESERVED
                             and reservation.amounts != expected_reservation.amounts
                         ):
-                            reservation = envelope.budget.restore_reservation(
-                                expected_reservation
-                            )
+                            reservation = envelope.budget.restore_reservation(expected_reservation)
                         if reservation.status is BudgetReservationStatus.RESERVED:
                             envelope.budget.commit(
                                 current.operation_key, dict(current.reserved_budget)
@@ -438,7 +436,8 @@ class AdvisorVisibleRecoveryService:
             raise
         except Exception as exc:
             raise AdvisorVisibleRecoveryError(
-                "already_adopted" if getattr(run, "status", None) is ModelRunStatus.SUCCEEDED
+                "already_adopted"
+                if getattr(run, "status", None) is ModelRunStatus.SUCCEEDED
                 else "recovery_unavailable",
                 "Le résultat visible ne peut pas être adopté dans l'état courant.",
             ) from exc
@@ -462,7 +461,8 @@ class AdvisorVisibleRecoveryService:
                     if replay is not None:
                         return replay
             raise AdvisorVisibleRecoveryError(
-                "recovery_unavailable", "L'adoption consultative n'a pas été persistée.",
+                "recovery_unavailable",
+                "L'adoption consultative n'a pas été persistée.",
                 status_code=503,
             )
         return AdvisorVisibleRecoveryResult(
@@ -475,7 +475,13 @@ class AdvisorVisibleRecoveryService:
             reason=clean_reason,
         )
 
-    async def _resolve_claim(self, uow, investigation_id, invocation, claims):
+    async def _resolve_claim(
+        self,
+        uow: Any,
+        investigation_id: UUID,
+        invocation: ToolInvocation,
+        claims: Any,
+    ) -> tuple[Any, ModelRun, Any]:
         if not isinstance(claims, (tuple, list)):
             claims = ()
         valid = [
@@ -488,10 +494,7 @@ class AdvisorVisibleRecoveryService:
             and getattr(claim, "model_run_id", None) is not None
             and getattr(claim, "bridge_turn_id", None) is not None
         ]
-        unique = {
-            (claim.model_run_id, claim.bridge_turn_id): claim
-            for claim in valid
-        }
+        unique = {(claim.model_run_id, claim.bridge_turn_id): claim for claim in valid}
         if len(unique) != 1:
             raise AdvisorVisibleRecoveryError(
                 "bridge_run_unresolved", "L'identité de la tentative Bridge est introuvable."
@@ -549,8 +552,8 @@ class AdvisorVisibleRecoveryService:
 
     async def _replay_if_same_request(
         self,
-        uow,
-        invocation,
+        uow: Any,
+        invocation: ToolInvocation,
         *,
         expected_version: int,
         idempotency_key: str,
