@@ -813,13 +813,25 @@ class InvestigationTaskService:
         expected_status_version: int,
         idempotency_key: str,
         now: datetime | None = None,
+        compensation: Mapping[str, Any] | None = None,
     ) -> TaskCommandResult:
-        """``assigned -> ready``: the human gives the task back."""
+        """``assigned -> ready``: the human gives the task back.
+
+        ``compensation`` is the optional, deterministic explanation a caller
+        attaches when the release undoes a failed multi-step flow (an
+        assignment whose handoff could not be created).  It is part of the
+        event body identity, so a replay of the same key and explanation
+        returns the recorded event instead of appending a second one.
+        """
         _require_human(actor)
         key = _idempotency_key(idempotency_key)
         timestamp = _now(now)
         task = await self._locked_task(task_id)
-        payload = {"expected_status_version": expected_status_version}
+        payload: dict[str, Any] = {"expected_status_version": expected_status_version}
+        if compensation is not None:
+            if not isinstance(compensation, Mapping):
+                raise TaskCommandError("compensation must be a mapping")
+            payload["compensation"] = dict(compensation)
         replayed = await self._replayed(
             task,
             idempotency_key=key,

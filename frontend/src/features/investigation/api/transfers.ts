@@ -40,6 +40,7 @@ export type TransferErrorCode =
   | "stale_task_version"
   | "transfer_conflict"
   | "transfer_handoff_too_large"
+  | "transfer_handoff_failed"
   | "workspace_sync_incomplete"
   | "workspace_local_unavailable"
   | "workspace_not_found"
