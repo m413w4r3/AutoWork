@@ -177,11 +177,8 @@ describe("ArticleReadingPane", () => {
     expect(onSelectAnchor).toHaveBeenCalledTimes(5);
   });
 
-  it("confirme visiblement la cible sélectionnée", async () => {
-    const user = userEvent.setup();
-    renderPane();
-
-    await user.click(screen.getByRole("button", { name: /Section 1, §2/ }));
+  it("confirme visiblement la cible sélectionnée", () => {
+    renderPane({ selectedAnchor: "section:0:paragraph:0002" });
 
     expect(
       screen.getByText(
