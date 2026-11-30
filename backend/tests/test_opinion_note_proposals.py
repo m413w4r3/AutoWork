@@ -1085,6 +1085,89 @@ def test_revision_request_is_bound_to_the_stored_proposal() -> None:
     _run(scenario())
 
 
+def test_revision_admits_unresolved_source_citations_without_inventing_evidence() -> None:
+    """F16: an unverifiable source alias is admitted, marked, and never promoted."""
+    fixture = _Fixture()
+    observation_id = fixture.harness.observation.id
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Conserver [E715], retirer [E718] et [E735]."),
+                observation_refs=(observation_id,),
+            ),
+        )
+        revision_source = await fixture.proposal_service.load_revision_source(
+            fixture.investigation.id, source.id
+        )
+
+        assert revision_source.observation_refs == (observation_id,)
+        assert revision_source.finding_refs == source.cited_finding_refs
+        assert [item["old_alias"] for item in revision_source.references] == [
+            "E715",
+            "E718",
+            "E735",
+        ]
+        resolved, unresolved, other_unresolved = revision_source.references
+        assert resolved["kind"] == "observation"
+        assert resolved["id"] == str(observation_id)
+        assert unresolved == {"old_alias": "E718", "resolved": False}
+        assert other_unresolved == {"old_alias": "E735", "resolved": False}
+
+        correction = fixture.advisor(text="Version corrigée sans citation non vérifiée.")
+        result = await fixture.request(
+            correction,
+            question=(
+                "Supprime les citations non résolues et la phrase de méta-production, "
+                "ne change rien d'autre."
+            ),
+            revision_source_proposal_id=source.id,
+        )
+
+        assert result.proposal.materialised is True
+        assert result.proposal.id != source.id
+        request = correction.requests[0]
+        assert request.revision_source_proposal_id == source.id
+        assert request.evidence_refs == (observation_id,)
+        assert request.finding_refs == source.cited_finding_refs
+
+    _run(scenario())
+
+
+def test_revision_response_reintroducing_unresolved_citation_fails_acceptance() -> None:
+    """F16: acceptance still refuses a corrected text with an unresolved alias."""
+    fixture = _Fixture()
+    observation_id = fixture.harness.observation.id
+
+    async def scenario() -> None:
+        source = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Conserver [E715], retirer [E718]."),
+                observation_refs=(observation_id,),
+            ),
+        )
+        revision = _materialised_proposal(
+            fixture,
+            await fixture.request(
+                fixture.advisor(text="Version corrigée mais [E718] reste cité."),
+                question="Supprime les citations non résolues.",
+                revision_source_proposal_id=source.id,
+            ),
+        )
+        detail = await fixture.proposal_service.get(fixture.investigation.id, revision.id)
+        assert [item.alias for item in detail.citation_mappings] == ["E718"]
+        assert detail.citation_mappings[0].resolved is False
+        assert detail.accept_ready is False
+
+        with pytest.raises(OpinionError) as refused:
+            await fixture.accept(revision)
+        assert refused.value.code is OpinionErrorCode.CITATIONS_INVALID
+
+    _run(scenario())
+
+
 def test_revision_request_refuses_source_text_over_twenty_thousand_characters() -> None:
     """Revision never silently truncates the Bridge text being corrected."""
     fixture = _Fixture()
@@ -1595,6 +1678,45 @@ def test_api_citations_invalid_lists_failed_aliases_in_french() -> None:
     assert detail["code"] == "citations_invalid"
     assert detail["details"]["failed_citations"] == ["[E715]", "[E718]"]
     assert "[E715]" in detail["message"]
+    assert "[E718]" in detail["message"]
+    assert "citations_invalid" not in detail["message"]
+
+
+def test_api_accept_refuses_reintroduced_unresolved_alias_without_raw_code() -> None:
+    """F16: the acceptance guard names the unresolved alias in French."""
+    fixture = _Fixture()
+    advisor = fixture.advisor(text="Note qui réintroduit [E718].")
+    client, _ = _api(fixture, advisor)
+    path = f"/api/investigations/{fixture.investigation.id}/note-proposals"
+    created = client.post(
+        path,
+        json=_request_body(observation_refs=[str(fixture.harness.observation.id)]),
+        headers={"Idempotency-Key": "api-unresolved-alias-request"},
+    )
+    assert created.status_code == 200, created.text
+    proposal_id = created.json()["proposal"]["id"]
+
+    preview = client.get(f"{path}/{proposal_id}")
+    assert preview.status_code == 200, preview.text
+    mappings = preview.json()["citation_mappings"]
+    assert [item["alias"] for item in mappings] == ["E718"]
+    assert mappings[0]["resolved"] is False
+    assert preview.json()["accept_ready"] is False
+
+    response = client.post(
+        f"{path}/{proposal_id}/accept",
+        json={
+            "expected_status_version": created.json()["proposal"]["status_version"],
+            "expected_base_version": None,
+            "expected_base_sha256": None,
+        },
+        headers={"Idempotency-Key": "api-unresolved-alias-accept"},
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "citations_invalid"
+    assert detail["details"]["failed_citations"] == ["[E718]"]
     assert "[E718]" in detail["message"]
     assert "citations_invalid" not in detail["message"]
 

@@ -21,7 +21,7 @@ const MESSAGES: Record<string, string> = {
   note_revision_text_too_long:
     "Le texte de la proposition dépasse la limite de 20 000 caractères pour une révision.",
   note_revision_reference_unresolved:
-    "Une référence de la proposition source ne peut pas être résolue dans son dossier.",
+    "La correction n’a pas pu être préparée : une référence de la proposition source reste invérifiable dans le nouveau dossier. Demandez une nouvelle proposition Bridge.",
   bridge_provenance_invalid:
     "La provenance Bridge de cette proposition est invalide.",
   bridge_authorship_required:

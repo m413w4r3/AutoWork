@@ -9750,6 +9750,13 @@ def _missing_revision_aliases(prompt_data: Mapping[str, Any], dossier: AdvisorDo
         canonical_id = reference.get("id")
         if not isinstance(old_alias, str):
             continue
+        if reference.get("resolved") is False:
+            # The source dossier could not resolve this alias. It stays in the
+            # correction table as explicitly non-verifiable; no current-dossier
+            # identity exists to require.
+            continue
+        if canonical_kind not in {"finding", "observation"} or not isinstance(canonical_id, str):
+            continue
         if not any(
             item.get("kind") == canonical_kind and item.get("id") == canonical_id
             for item in dossier.manifest

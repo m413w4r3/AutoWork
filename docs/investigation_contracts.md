@@ -63,9 +63,14 @@ persisté du dossier source et résout chaque alias cité vers son identité
 canonique (kind, ID et SHA-256). Ces références sont sélectionnées explicitement
 dans le nouveau dossier après la porte de divulgation existante. Bridge reçoit
 la correspondance entre l’ancien alias — par exemple `[E715]` — et l’alias du
-dossier courant ; les citations non résolues ou absentes du nouveau dossier
-font échouer la demande avant transport. Le texte source ne participe pas au
-classement de pertinence du dossier.
+dossier courant. Un alias que le manifeste source ne résout pas est admis et
+marqué explicitement « non vérifiable — à retirer ou à remplacer par une
+référence vérifiée; ne pas la réutiliser » : il n’est jamais promu en preuve et
+aucune observation n’est inventée pour lui. Le dossier d’invite rappelle que
+ces références ne doivent pas rester dans le texte corrigé. Une référence
+canonique résolue mais absente du nouveau dossier continue de faire échouer la
+demande avant transport. Le texte source ne participe pas au classement de
+pertinence du dossier.
 
 Une réponse sans bloc `analyst_note` ancré exploitable, ou dont le texte contient
 un marqueur déterministe de demande d’information/refus (« merci de fournir »,
@@ -82,10 +87,13 @@ Avant acceptation, l’examen affiche chaque alias `[E…]` du texte et sa réso
 depuis le manifeste persisté de l’appel Bridge : identité courte, type, objet et
 date pour une observation. Une absence, ambiguïté, identité étrangère, empreinte
 différente ou observation consultative est affichée comme non vérifiable et
-bloque l’acceptation. Une référence du manifeste doit aussi faire partie des
-références canoniques sélectionnées pour la proposition. Cette résolution
-réutilise la vérification canonique des références de
-`verify_opinion_citations`; elle n’assouplit pas la garde complète de l’avis.
+bloque l’acceptation. L’acceptation serveur applique la même résolution et
+refuse avec `citations_invalid` un texte de brouillon qui réintroduit un alias
+non résolu, même lorsqu’un appel API contourne l’interface. Une référence du
+manifeste doit aussi faire partie des références canoniques sélectionnées pour
+la proposition. Cette résolution réutilise la vérification canonique des
+références de `verify_opinion_citations`; elle n’assouplit pas la garde
+complète de l’avis.
 Un refus `citations_invalid` renvoie les alias associés aux violations
 canoniques ou non résolues dans `details.failed_citations` et son message
 français, sans code technique dans le texte présenté à l’opérateur.
