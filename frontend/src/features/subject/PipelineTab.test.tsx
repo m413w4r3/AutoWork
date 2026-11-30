@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -74,6 +74,33 @@ function renderPipeline() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("PipelineTab manual source content", () => {
+  it("accepts a selected source file without reading a cleared currentTarget", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return Promise.resolve(
+          Response.json(url.includes("/workbench") ? workbench : production),
+        );
+      }),
+    );
+    renderPipeline();
+
+    const input = await screen.findByLabelText("Fichier à déposer");
+    const file = new File(["source contents"], "report.txt", {
+      type: "text/plain",
+    });
+
+    expect(() =>
+      fireEvent.change(input, { target: { files: [file] } }),
+    ).not.toThrow();
+  });
+
   it("place les sources bloquantes avant l’état de production et relie le blocage", async () => {
     const routedProduction = {
       ...production,

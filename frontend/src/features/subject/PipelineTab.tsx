@@ -236,12 +236,13 @@ function SourceContentPanel({
                   id={fileInputId}
                   type="file"
                   accept=".html,.htm,.txt,.md,.pdf,.json"
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0] ?? null;
                     setFiles((current) => ({
                       ...current,
-                      [source.id]: event.currentTarget.files?.[0] ?? null,
-                    }))
-                  }
+                      [source.id]: file,
+                    }));
+                  }}
                 />
                 <label htmlFor={contentInputId}>Ou coller le contenu</label>
                 <textarea

@@ -816,12 +816,13 @@ function ExtensionForm({
                 step={1}
                 value={limits[dimension]}
                 disabled={currentLimit === null}
-                onChange={(event) =>
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
                   setLimits((current) => ({
                     ...current,
-                    [dimension]: event.currentTarget.value,
-                  }))
-                }
+                    [dimension]: value,
+                  }));
+                }}
               />
               {currentLimit === null
                 ? " (illimité : une extension ne peut pas le plafonner)"
