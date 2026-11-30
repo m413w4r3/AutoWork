@@ -184,6 +184,7 @@ class OpinionObservationEdit(BaseModel):
     bridge_review_ref: BridgeReviewReferencePayload | None = None
     citation_projection: dict[str, Any] | None = None
     bridge_modified_by_operator: bool | None = None
+    anchor_review_required: bool = False
 
     @field_validator("citation_projection", mode="before")
     @classmethod
@@ -247,6 +248,7 @@ class OpinionObservationEdit(BaseModel):
                 if self.citation_projection is not None
                 else None
             ),
+            anchor_review_required=self.anchor_review_required,
         )
 
 
@@ -270,6 +272,13 @@ class RebaseOpinionPayload(BaseModel):
     expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     base_publication_artifact_id: UUID
     expected_base_publication_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RebaseCurrentOpinionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1)
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class OpinionReviewPayload(BaseModel):
@@ -383,6 +392,8 @@ def _raise_opinion_error(exc: OpinionError) -> None:
         OpinionErrorCode.VERSION_HASH_MISMATCH: status.HTTP_409_CONFLICT,
         OpinionErrorCode.STALE_BASE: status.HTTP_409_CONFLICT,
         OpinionErrorCode.REBASE_BASE_INVALID: status.HTTP_409_CONFLICT,
+        OpinionErrorCode.REBASE_CURRENT_BASE_INVALID: status.HTTP_409_CONFLICT,
+        OpinionErrorCode.REBASE_SOURCE_BASE_INVALID: status.HTTP_409_CONFLICT,
         OpinionErrorCode.BASE_INVALID: status.HTTP_409_CONFLICT,
         OpinionErrorCode.BASE_IDENTITY_MISMATCH: status.HTTP_409_CONFLICT,
         OpinionErrorCode.SYNTHESIS_IDENTITY_MISMATCH: status.HTTP_409_CONFLICT,
@@ -517,6 +528,7 @@ def _opinion_payload(opinion: AnalystOpinionV1 | None) -> dict[str, Any] | None:
                     if observation.citation_projection is not None
                     else None
                 ),
+                "anchor_review_required": observation.anchor_review_required,
                 "bridge_modified_by_operator": (
                     observation.bridge_draft_ref.operator_modified
                     and observation.citation_projection is None
@@ -725,6 +737,35 @@ async def rebase_opinion(
         "draft": _opinion_payload(result.opinion),
         "rebase": {
             "corrected_anchor": result.corrected_anchor,
+            "analyst_observation_ids_requiring_review": [
+                str(item) for item in result.analyst_observation_ids_requiring_review
+            ],
+            "human_review_required": True,
+        },
+    }
+
+
+@router.post("/opinions/{opinion_id}/rebase-current-publication")
+async def rebase_opinion_to_current_publication(
+    opinion_id: UUID,
+    request: Request,
+    payload: RebaseCurrentOpinionPayload,
+) -> dict[str, Any]:
+    try:
+        result = await _opinion_service(request).rebase_current_publication(
+            opinion_id,
+            payload.expected_version,
+            payload.expected_sha256,
+            await _actor_id(request),
+        )
+    except ProductionReuseStorageUnavailableError as exc:
+        _raise_opinion_storage_unavailable(exc)
+    except OpinionError as exc:
+        _raise_opinion_error(exc)
+    return {
+        "draft": _opinion_payload(result.opinion),
+        "rebase": {
+            "corrected_anchor": None,
             "analyst_observation_ids_requiring_review": [
                 str(item) for item in result.analyst_observation_ids_requiring_review
             ],

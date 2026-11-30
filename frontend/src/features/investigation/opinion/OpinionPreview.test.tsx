@@ -138,6 +138,30 @@ afterEach(() => {
 });
 
 describe("OpinionPreview PDF", () => {
+  it("offers a current-publication rebase when the base is rejected as stale", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          response(
+            JSON.stringify({ detail: { code: "stale_base" } }),
+            "application/json",
+            409,
+          ),
+        ),
+    );
+
+    renderPreview();
+
+    await expectStatus("Obsolète");
+    expect(
+      screen.getByRole("button", {
+        name: "Actualiser l’Avis sur la publication courante",
+      }),
+    ).toBeVisible();
+  });
+
   it("renders accepted Note citations from canonical observation references", () => {
     const noteId = "55555555-5555-4555-8555-555555555555";
     const observation: InvestigationObservation = {
@@ -179,9 +203,9 @@ describe("OpinionPreview PDF", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockResolvedValue(
-        response(PDF_CONTENT, "application/pdf"),
-      ),
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(response(PDF_CONTENT, "application/pdf")),
     );
 
     renderPreview(opinion, [], [observation]);

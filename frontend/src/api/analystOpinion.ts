@@ -170,6 +170,18 @@ export interface OpinionDraftMutationResponse {
   draft: AnalystOpinionVersion;
 }
 
+export interface RebaseCurrentPublicationResponse {
+  draft: Pick<
+    AnalystOpinionVersion,
+    "id" | "version" | "status" | "content_sha256"
+  >;
+  rebase: {
+    corrected_anchor: null;
+    analyst_observation_ids_requiring_review: string[];
+    human_review_required: true;
+  };
+}
+
 export interface ApproveOpinionResponse {
   approved: AnalystOpinionVersion;
   reviewed_version: number;
@@ -432,6 +444,16 @@ export function reviseAnalystOpinion(
   );
 }
 
+export function rebaseAnalystOpinionToCurrentPublication(
+  opinionId: string,
+  input: { expected_version: number; expected_sha256: string },
+): Promise<RebaseCurrentPublicationResponse> {
+  return postJson(
+    `/api/opinions/${encodeURIComponent(opinionId)}/rebase-current-publication`,
+    input,
+  );
+}
+
 export function approveAnalystOpinion(
   opinionId: string,
   input: ReviewOpinionInput,
@@ -505,6 +527,23 @@ export function useReviseAnalystOpinion(investigationId: string) {
         unresolved_points: input.unresolved_points,
         protocol_model_blob_id: input.protocol_model_blob_id,
         protocol_views: input.protocol_views,
+      }),
+    investigationId,
+  );
+}
+
+export function useRebaseAnalystOpinionToCurrentPublication(
+  investigationId: string,
+) {
+  return useOpinionMutation(
+    (input: {
+      opinionId: string;
+      expected_version: number;
+      expected_sha256: string;
+    }) =>
+      rebaseAnalystOpinionToCurrentPublication(input.opinionId, {
+        expected_version: input.expected_version,
+        expected_sha256: input.expected_sha256,
       }),
     investigationId,
   );

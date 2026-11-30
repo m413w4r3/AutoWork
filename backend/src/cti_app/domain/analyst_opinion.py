@@ -771,6 +771,7 @@ class AnalystObservationV1:
     bridge_review_ref: BridgeReviewReferenceV1 | None = None
     content_blocks: tuple[NoteContentBlockV1, ...] = ()
     citation_projection: NoteCitationProjectionV1 | None = None
+    anchor_review_required: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, UUID):
@@ -785,6 +786,8 @@ class AnalystObservationV1:
             raise TypeError("Analyst observation relation must use AnalystObservationRelation")
         if not isinstance(self.bridge_authored, bool):
             raise TypeError("Bridge authorship marker must be boolean")
+        if not isinstance(self.anchor_review_required, bool):
+            raise TypeError("Anchor review marker must be boolean")
         if self.bridge_block_type is not None and (
             not isinstance(self.bridge_block_type, OpinionBlockType)
             or self.bridge_block_type
@@ -882,6 +885,8 @@ class AnalystObservationV1:
             payload["content_blocks"] = note_content_blocks_to_payload(self.content_blocks)
         if self.citation_projection is not None:
             payload["citation_projection"] = self.citation_projection.to_payload()
+        if self.anchor_review_required:
+            payload["anchor_review_required"] = True
         return payload
 
     @classmethod
@@ -901,6 +906,7 @@ class AnalystObservationV1:
             "bridge_draft_ref",
             "bridge_review_ref",
         }
+        review_marker = {"anchor_review_required"}
         if not isinstance(value, Mapping) or frozenset(value) not in {
             frozenset(legacy_expected),
             frozenset(expected),
@@ -910,6 +916,14 @@ class AnalystObservationV1:
             frozenset(expected | {"citation_projection"}),
             frozenset(legacy_expected | {"content_blocks", "citation_projection"}),
             frozenset(expected | {"content_blocks", "citation_projection"}),
+            frozenset(legacy_expected | review_marker),
+            frozenset(expected | review_marker),
+            frozenset(legacy_expected | {"content_blocks"} | review_marker),
+            frozenset(expected | {"content_blocks"} | review_marker),
+            frozenset(legacy_expected | {"citation_projection"} | review_marker),
+            frozenset(expected | {"citation_projection"} | review_marker),
+            frozenset(legacy_expected | {"content_blocks", "citation_projection"} | review_marker),
+            frozenset(expected | {"content_blocks", "citation_projection"} | review_marker),
         }:
             raise ValueError("Analyst observation payload has missing or unknown fields")
         if any(
@@ -925,6 +939,9 @@ class AnalystObservationV1:
         if any(not isinstance(item, str) for item in (*finding_refs, *evidence_refs)):
             raise ValueError("Analyst observation reference IDs must be strings")
         bridge_authored = value.get("bridge_authored", False)
+        anchor_review_required = value.get("anchor_review_required", False)
+        if not isinstance(anchor_review_required, bool):
+            raise ValueError("Analyst observation anchor review marker is invalid")
         raw_draft_ref = value.get("bridge_draft_ref")
         raw_review_ref = value.get("bridge_review_ref")
         raw_content_blocks = value.get("content_blocks", [])
@@ -950,6 +967,7 @@ class AnalystObservationV1:
                 if value.get("citation_projection") is not None
                 else None
             ),
+            anchor_review_required=anchor_review_required,
         )
 
 
@@ -1373,6 +1391,7 @@ class AnalystOpinionV1:
                 "analyst-observations.v1",
                 "analyst-observations.v2",
                 "analyst-observations.v3",
+                "analyst-observations.v4",
             }
             or not isinstance(payload["items"], list)
         ):
@@ -1394,6 +1413,16 @@ class AnalystOpinionV1:
         ):
             raise ValueError(
                 "A v3 analyst-observation projection requires content and citation blocks"
+            )
+        elif schema == "analyst-observations.v4" and any(
+            not isinstance(item, Mapping)
+            or "content_blocks" not in item
+            or "citation_projection" not in item
+            or "anchor_review_required" not in item
+            for item in raw_items
+        ):
+            raise ValueError(
+                "A v4 analyst-observation projection requires content, citation, and review fields"
             )
         result = tuple(AnalystObservationV1.from_payload(item) for item in raw_items)
         if len({item.id for item in result}) != len(result):
@@ -1459,10 +1488,32 @@ def validate_analyst_opinion_rebase(previous: AnalystOpinionV1, rebased: Analyst
         )
     if previous.base_publication_artifact_id == rebased.base_publication_artifact_id:
         raise ValueError("Opinion rebase requires a new base publication artifact")
+    previous_notes = previous.observations
+    rebased_notes = rebased.observations
+    if tuple(note.id for note in previous_notes) != tuple(
+        note.id for note in rebased_notes
+    ):
+        raise ValueError("Opinion rebase must preserve analyst note identities")
+    previous_notes_without_review = tuple(
+        replace(note, anchor_review_required=False) for note in previous_notes
+    )
+    rebased_notes_without_review = tuple(
+        replace(note, anchor_review_required=False) for note in rebased_notes
+    )
+    previous_blocks_without_review = opinion_blocks_with_observations(
+        previous.blocks, previous_notes_without_review
+    )
+    rebased_blocks_without_review = opinion_blocks_with_observations(
+        rebased.blocks, rebased_notes_without_review
+    )
     if (
         rebased.status is not AnalystOpinionStatus.DRAFT
         or rebased.reviewer_id is not None
-        or previous.blocks != rebased.blocks
+        or previous_blocks_without_review != rebased_blocks_without_review
+        or any(
+            before.anchor_review_required and not after.anchor_review_required
+            for before, after in zip(previous_notes, rebased_notes, strict=True)
+        )
         or previous.unresolved_points != rebased.unresolved_points
         or previous.protocol_figures != rebased.protocol_figures
         or previous.bridge_drafting_gap_acknowledged != rebased.bridge_drafting_gap_acknowledged
@@ -1692,20 +1743,26 @@ def opinion_blocks_with_observations(
         return (*ordinary_blocks, *material_blocks)
     carries_blocks = any(note.content_blocks for note in notes)
     carries_citations = any(note.citation_projection is not None for note in notes)
+    carries_review_markers = any(note.anchor_review_required for note in notes)
     item_payloads = [item.to_payload() for item in notes]
-    if carries_blocks or carries_citations:
+    if carries_blocks or carries_citations or carries_review_markers:
         # Schema v2 carries ``content_blocks`` on every note, including the
         # empty list, so a v2 reader never has to guess. Schema v3 adds the
-        # versioned citation projection to every note. Older block-less
-        # opinions keep writing v1 so historical bytes and hashes are unchanged.
+        # versioned citation projection; v4 adds the persistent anchor review
+        # marker. Older opinions keep their historical schema and hashes.
         for item_payload in item_payloads:
             item_payload.setdefault("content_blocks", [])
-    if carries_citations:
+    if carries_citations or carries_review_markers:
         for item_payload in item_payloads:
             item_payload.setdefault("citation_projection", None)
+    if carries_review_markers:
+        for item_payload in item_payloads:
+            item_payload.setdefault("anchor_review_required", False)
     payload = {
         "schema": (
-            "analyst-observations.v3"
+            "analyst-observations.v4"
+            if carries_review_markers
+            else "analyst-observations.v3"
             if carries_citations
             else "analyst-observations.v2"
             if carries_blocks

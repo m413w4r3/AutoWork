@@ -152,3 +152,46 @@ def test_rebase_preserves_notes_materials_figures_citations_and_bridge_hashes() 
         rebased.implant_materials_section.bridge_draft_ref.source_text_sha256
         == materials_section.bridge_draft_ref.source_text_sha256
     )
+
+
+def test_rebase_allows_only_the_persistent_anchor_review_marker_to_change() -> None:
+    note = AnalystObservationV1(
+        id=UUID(int=201),
+        anchor="section:0:paragraph:0001",
+        text="Analyst note remains tied to its source paragraph.",
+        state=AnalystObservationState.UNRESOLVED,
+        relation=AnalystObservationRelation.UNRESOLVED,
+    )
+    source = AnalystOpinionV1(
+        id=UUID(int=202),
+        version=1,
+        investigation_id=UUID(int=203),
+        synthesis_artifact_id=UUID(int=204),
+        synthesis_sha256="1" * 64,
+        base_publication_artifact_id=UUID(int=205),
+        base_publication_sha256="2" * 64,
+        blocks=opinion_blocks_with_observations((), (note,)),
+        author_id="analyst:author",
+    )
+    review_required_note = replace(note, anchor_review_required=True)
+    rebased = replace(
+        source,
+        version=source.version + 1,
+        base_publication_artifact_id=UUID(int=206),
+        base_publication_sha256="3" * 64,
+        blocks=opinion_blocks_with_observations((), (review_required_note,)),
+        author_id="editor:rebaser",
+        status=AnalystOpinionStatus.DRAFT,
+        content_sha256="",
+    )
+
+    validate_analyst_opinion_rebase(source, rebased)
+
+    changed_note = replace(review_required_note, text="A different note.")
+    changed_rebase = replace(
+        rebased,
+        blocks=opinion_blocks_with_observations((), (changed_note,)),
+        content_sha256="",
+    )
+    with pytest.raises(ValueError, match="preserve content"):
+        validate_analyst_opinion_rebase(source, changed_rebase)

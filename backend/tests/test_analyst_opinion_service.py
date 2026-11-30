@@ -52,6 +52,7 @@ from cti_app.domain.analyst_opinion import (
     OpinionBlockType,
     OpinionClaimQualification,
     OpinionProtocolFigureV1,
+    opinion_blocks_with_observations,
 )
 from cti_app.domain.editorial import AnalystDecision
 from cti_app.domain.investigation import (
@@ -88,9 +89,18 @@ from cti_app.domain.protocol_model import (
     ProtocolModelV1,
     ProtocolValidationStatus,
 )
+from cti_app.domain.publication import PublicationParagraphV1, PublicationSectionV1
 from cti_app.domain.publication_document import (
+    PublicationDocumentV5,
+    publication_document_text_anchors,
     publication_document_v5_from_json,
+    publication_note_body_anchors,
     serialize_publication_document,
+)
+from cti_app.domain.semantic_annotation import (
+    SemanticParagraphV1,
+    SemanticRole,
+    SemanticTextSpanV1,
 )
 from tests.test_publication_builder_v4 import _canonical_inputs
 from tests.test_publication_document_v6 import _base_v5
@@ -466,6 +476,52 @@ def make_opinion_harness(*, tlp: TLPLevel = TLPLevel.CLEAR) -> OpinionHarness:
     return harness
 
 
+def _publication_document_with_body(
+    source_document: PublicationDocumentV5,
+    *,
+    lead: tuple[PublicationParagraphV1, ...],
+    sections: tuple[PublicationSectionV1, ...],
+) -> PublicationDocumentV5:
+    document_base = replace(source_document.document, lead=lead, sections=sections)
+    text_by_anchor = publication_document_text_anchors(
+        document_base,
+        references=source_document.references,
+    )
+    previous_by_anchor = {
+        paragraph.anchor: paragraph for paragraph in source_document.semantic_text.paragraphs
+    }
+    semantic_paragraphs: list[SemanticParagraphV1] = []
+    for anchor, text in text_by_anchor.items():
+        previous = previous_by_anchor.get(anchor)
+        if previous is not None and previous.text == text:
+            semantic_paragraphs.append(previous)
+        elif previous is not None and text.startswith(previous.text):
+            semantic_paragraphs.append(
+                replace(
+                    previous,
+                    spans=(
+                        *previous.spans,
+                        SemanticTextSpanV1(SemanticRole.TEXT, text[len(previous.text) :]),
+                    ),
+                )
+            )
+        else:
+            semantic_paragraphs.append(
+                SemanticParagraphV1(
+                    anchor,
+                    (SemanticTextSpanV1(SemanticRole.TEXT, text),),
+                )
+            )
+    return replace(
+        source_document,
+        document=document_base,
+        semantic_text=replace(
+            source_document.semantic_text,
+            paragraphs=tuple(semantic_paragraphs),
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_rebase_appends_draft_and_rehashes_without_changing_citations() -> None:
     harness = make_opinion_harness()
@@ -549,6 +605,195 @@ async def test_rebase_appends_draft_and_rehashes_without_changing_citations() ->
     assert result.corrected_anchor == "section:0:paragraph:0001"
     assert result.analyst_observation_ids_requiring_review == ()
     assert await harness.uow.analyst_opinions.get(approved.id, version=approved.version) == approved
+
+
+@pytest.mark.asyncio
+async def test_rebase_to_current_publication_marks_changed_or_missing_note_anchors() -> None:
+    harness = make_opinion_harness()
+    source_document = publication_document_v5_from_json(json.loads(harness.base_bytes))
+    original_lead = source_document.document.lead
+    assert original_lead
+    source_document = _publication_document_with_body(
+        source_document,
+        lead=(
+            *original_lead,
+            replace(original_lead[0], text="A stable paragraph for anchor comparison."),
+            replace(original_lead[0], text="A paragraph whose text changes."),
+            replace(original_lead[0], text="A paragraph removed from the current article."),
+        ),
+        sections=source_document.document.sections,
+    )
+    expanded_base_bytes = ProductionArtifactStore.canonical_json_bytes(
+        serialize_publication_document(source_document)
+    )
+    base_blob_id = harness.base_artifact.canonical_blob_id
+    assert base_blob_id is not None
+    harness.store.blobs[base_blob_id] = expanded_base_bytes
+    harness.base_bytes = expanded_base_bytes
+    harness.base_artifact = replace(
+        harness.base_artifact,
+        input_hash=hashlib.sha256(expanded_base_bytes).hexdigest(),
+    )
+    harness.artifacts.items[0] = harness.base_artifact
+    source = await harness.service.compose_from_findings(harness.investigation.id)
+    source_anchors = publication_note_body_anchors(source_document)
+    lead_anchors = tuple(anchor for anchor in source_anchors if anchor.startswith("lead:"))
+    assert len(lead_anchors) >= 4
+    unchanged_anchor, changed_anchor, removed_anchor = lead_anchors[1:4]
+    notes = tuple(
+        AnalystObservationV1(
+            id=uuid4(),
+            anchor=anchor,
+            text=f"Note ancrée {index}.",
+            state=AnalystObservationState.UNRESOLVED,
+            relation=AnalystObservationRelation.UNRESOLVED,
+        )
+        for index, anchor in enumerate(
+            (unchanged_anchor, changed_anchor, removed_anchor), start=1
+        )
+    )
+    source = replace(
+        source,
+        blocks=opinion_blocks_with_observations(source.blocks, notes),
+        content_sha256="",
+    )
+    harness.uow.analyst_opinions.items[source.id] = [source]
+
+    lead = list(source_document.document.lead)
+    sections = list(source_document.document.sections)
+
+    def update_text(anchor: str, *, remove: bool) -> None:
+        parts = anchor.split(":")
+        if parts[0] == "lead":
+            paragraph_index = int(parts[1]) - 1
+            if remove:
+                lead.pop(paragraph_index)
+            else:
+                paragraph = lead[paragraph_index]
+                lead[paragraph_index] = replace(
+                    paragraph,
+                    text=paragraph.text + " (édition révisée)",
+                )
+            return
+        section_index = int(parts[1])
+        paragraph_index = int(parts[3]) - 1
+        section = sections[section_index]
+        paragraphs = list(section.paragraphs)
+        if remove:
+            paragraphs.pop(paragraph_index)
+        else:
+            paragraph = paragraphs[paragraph_index]
+            paragraphs[paragraph_index] = replace(
+                paragraph,
+                text=paragraph.text + " (édition révisée)",
+            )
+        sections[section_index] = replace(section, paragraphs=tuple(paragraphs))
+
+    update_text(changed_anchor, remove=False)
+    update_text(removed_anchor, remove=True)
+    current_document = _publication_document_with_body(
+        source_document,
+        lead=tuple(lead),
+        sections=tuple(sections),
+    )
+    current_bytes = ProductionArtifactStore.canonical_json_bytes(
+        serialize_publication_document(current_document)
+    )
+    current_sha256 = hashlib.sha256(current_bytes).hexdigest()
+    current_blob_id = uuid4()
+    harness.store.blobs[current_blob_id] = current_bytes
+    current_artifact = ProductionArtifact(
+        id=uuid4(),
+        production_run_id=harness.base_artifact.production_run_id,
+        subject_id=harness.base_artifact.subject_id,
+        stage=ProductionArtifactStage.PUBLICATION,
+        version=harness.base_artifact.version + 1,
+        input_hash=current_sha256,
+        canonical_blob_id=current_blob_id,
+        status=ProductionArtifactStatus.VERIFIED,
+    )
+    harness.artifacts.items[0] = replace(
+        harness.base_artifact,
+        status=ProductionArtifactStatus.STALE,
+    )
+    harness.artifacts.items.append(current_artifact)
+
+    result = await harness.service.rebase_current_publication(
+        source.id,
+        source.version,
+        source.content_sha256,
+        "editor:current-rebaser",
+    )
+
+    rebased = result.opinion
+    assert rebased.version == source.version + 1
+    assert rebased.status is AnalystOpinionStatus.DRAFT
+    assert rebased.reviewer_id is None
+    assert rebased.base_publication_artifact_id == current_artifact.id
+    assert rebased.base_publication_sha256 == current_sha256
+    assert rebased.content_sha256 != source.content_sha256
+    assert tuple(note.anchor for note in rebased.observations) == tuple(
+        note.anchor for note in notes
+    )
+    assert [note.anchor_review_required for note in rebased.observations] == [False, True, True]
+    rebased_notes = {note.id: note for note in rebased.observations}
+    assert rebased_notes[notes[0].id].text == notes[0].text
+    assert set(result.analyst_observation_ids_requiring_review) == {
+        notes[1].id,
+        notes[2].id,
+    }
+    roundtripped = AnalystOpinionV1.from_payload(rebased.to_payload())
+    assert roundtripped.observations == rebased.observations
+
+    replay = await harness.service.rebase_current_publication(
+        source.id,
+        source.version,
+        source.content_sha256,
+        "editor:current-rebaser",
+    )
+    assert replay.opinion == rebased
+    assert len(harness.uow.analyst_opinions.items[source.id]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "foreign_run", "foreign_subject"),
+    [
+        (ProductionArtifactStatus.STALE, False, False),
+        (ProductionArtifactStatus.NEEDS_REVIEW, False, False),
+        (ProductionArtifactStatus.VERIFIED, True, False),
+        (ProductionArtifactStatus.VERIFIED, False, True),
+    ],
+)
+async def test_rebase_to_current_publication_refuses_an_ineligible_base(
+    status: ProductionArtifactStatus,
+    foreign_run: bool,
+    foreign_subject: bool,
+) -> None:
+    harness = make_opinion_harness()
+    source = await harness.service.compose_from_findings(harness.investigation.id)
+    current_artifact = ProductionArtifact(
+        id=uuid4(),
+        production_run_id=(uuid4() if foreign_run else harness.investigation.production_run_id),
+        subject_id=(uuid4() if foreign_subject else harness.investigation.subject_id),
+        stage=ProductionArtifactStage.PUBLICATION,
+        version=harness.base_artifact.version + 1,
+        input_hash=hashlib.sha256(harness.base_bytes).hexdigest(),
+        canonical_blob_id=harness.base_artifact.canonical_blob_id,
+        status=status,
+    )
+    harness.artifacts.items.append(current_artifact)
+
+    with pytest.raises(OpinionError) as raised:
+        await harness.service.rebase_current_publication(
+            source.id,
+            source.version,
+            source.content_sha256,
+            "editor:current-rebaser",
+        )
+
+    assert raised.value.code is OpinionErrorCode.REBASE_CURRENT_BASE_INVALID
+    assert len(harness.uow.analyst_opinions.items[source.id]) == 1
 
 
 @pytest.mark.asyncio

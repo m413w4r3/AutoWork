@@ -60,6 +60,7 @@ export interface AnalystNoteV1 {
   bridge_review_ref?: BridgeReviewReferenceV1 | null;
   bridge_modified_by_operator?: boolean;
   citation_projection?: NoteCitationProjectionV1 | null;
+  anchor_review_required?: boolean;
 }
 
 export interface OpinionProvenanceV1 {
