@@ -42,6 +42,7 @@ from cti_app.application.agentic_note_tools import (
 )
 from cti_app.application.agentic_tool_broker import (
     AGENTIC_CONTRIBUTION_TOOL,
+    AGENTIC_REGISTRY_TOOLS,
     AGENTIC_TOOL_NAMES,
     BRIDGE_CONSULT_ALIAS,
     AgenticArgumentsInvalidError,
@@ -959,6 +960,70 @@ async def test_broker_dispatches_enabled_rule_tool_through_registry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_broker_dispatches_evidence_get_through_registry() -> None:
+    fixture = _fixture()
+    observation_id = uuid4()
+    capability = "investigation.local_read"
+    fixture.available_capabilities = frozenset((*fixture.available_capabilities, capability))
+    fixture.service._available_capabilities = fixture.available_capabilities
+
+    class EvidenceAdapter:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def execute(
+            self, arguments: Mapping[str, Any], _context: ToolExecutionContext
+        ) -> ToolResult:
+            self.calls.append(dict(arguments))
+            return ToolResult(
+                status=ToolInvocationStatus.SUCCEEDED,
+                output={"observation_id": str(observation_id)},
+            )
+
+    adapter = EvidenceAdapter()
+    fixture.registry.register(
+        ToolDefinition(
+            name="evidence.get",
+            schema_version="1",
+            input_schema={
+                "type": "object",
+                "properties": {"observation_id": {"type": "string", "format": "uuid"}},
+                "required": ["observation_id"],
+                "additionalProperties": False,
+            },
+            effect=ToolEffect.LOCAL_READ,
+            cost_model={},
+            confidentiality=ToolConfidentiality.INTERNAL,
+            limitations=("Offline static registry dispatch test.",),
+            capability_key=capability,
+        ),
+        adapter,
+    )
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="evidence.get",
+        schema_version="1",
+        arguments={"observation_id": str(observation_id)},
+        client_idempotency_key="evidence-get-static",
+    )
+
+    assert result.status == ToolInvocationStatus.SUCCEEDED.value
+    assert result.error_code is None
+    assert adapter.calls == [{"observation_id": str(observation_id)}]
+    rows = await _invocations(fixture)
+    assert len(rows) == 1
+    assert rows[0].tool_name == "evidence.get"
+    assert rows[0].task_id == task.id
+    assert rows[0].agent_session_id == session_id
+
+
+@pytest.mark.asyncio
 async def test_broker_returns_bounded_unavailable_for_disabled_rule_engine() -> None:
     fixture = _fixture()
     tool_name = "rule.propose"
@@ -1025,6 +1090,69 @@ async def test_broker_returns_tool_unavailable_when_rule_workbench_is_not_regist
     assert "not registered or unavailable" in str(error.get("reason"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("register_without_capability", [False, True])
+async def test_broker_returns_bounded_tool_unavailable_for_static_tool(
+    register_without_capability: bool,
+) -> None:
+    fixture = _fixture()
+    if register_without_capability:
+        class UnavailableAdapter:
+            async def execute(
+                self, _arguments: Mapping[str, Any], _context: ToolExecutionContext
+            ) -> ToolResult:
+                raise AssertionError("an unavailable capability must not dispatch")
+
+        fixture.registry.register(
+            ToolDefinition(
+                name="evidence.get",
+                schema_version="1",
+                input_schema={
+                    "type": "object",
+                    "properties": {"observation_id": {"type": "string", "format": "uuid"}},
+                    "required": ["observation_id"],
+                    "additionalProperties": False,
+                },
+                effect=ToolEffect.LOCAL_READ,
+                cost_model={},
+                confidentiality=ToolConfidentiality.INTERNAL,
+                limitations=("Offline capability refusal test.",),
+                capability_key="investigation.local_read",
+            ),
+            UnavailableAdapter(),
+        )
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="evidence.get",
+        schema_version="1",
+        arguments={"observation_id": str(uuid4())},
+        client_idempotency_key="evidence-get-unavailable",
+    )
+
+    assert result.status == ToolInvocationStatus.UNAVAILABLE.value
+    assert result.error_code == "tool_unavailable"
+    error = result.output.get("error")
+    assert isinstance(error, Mapping)
+    assert error.get("code") == "tool_unavailable"
+    reason = error.get("reason")
+    assert isinstance(reason, str)
+    assert len(reason) <= 256
+    if register_without_capability:
+        assert "investigation.local_read" in reason
+        assert "capability" in reason
+    else:
+        assert "not registered or unavailable" in reason
+    data = result.output.get("data")
+    assert isinstance(data, Mapping)
+    assert "result" not in data
+
+
 # ------------------------------------------------------------------ contract
 
 
@@ -1066,12 +1194,81 @@ def test_backend_tool_manifest_matches_broker_and_shim_catalogues() -> None:
     manifest = agent_session_tool_manifest()
     names = {tool.broker_name for tool in manifest.tools}
     assert names == set(AGENTIC_TOOL_NAMES)
+    static_names = {
+        "evidence.get",
+        "strings.list",
+        "methods.list",
+        "references.imports",
+        "resources.list",
+        "types.list",
+        "field.data.read",
+        "sample.get_feature_pack",
+        "sample.extract_obfuscated_strings",
+        "features.common",
+        "features.explain",
+        "samples.compare",
+        "signatures.candidates",
+        "article.get_claims",
+        "assembly.inspect",
+        "method.decompile",
+        "ghidra.list_imports",
+        "ghidra.list_functions",
+        "ghidra.search",
+        "ghidra.xrefs",
+        "ghidra.decompile_function",
+    }
+    assert static_names <= AGENTIC_REGISTRY_TOOLS
+    assert static_names <= names
     specs = {spec.broker_name: spec for spec in catalog.CATALOGUE}
     assert names <= set(specs)
     for tool in manifest.tools:
         spec = specs[tool.broker_name]
         assert tool.mcp_name == spec.mcp_name
         assert tool.schema_version == spec.schema_version
+    expected_static_effect_costs = {
+        **{
+            name: ("local_read", "none")
+            for name in (
+                "evidence.get",
+                "sample.get_feature_pack",
+                "article.get_claims",
+            )
+        },
+        **{
+            name: ("local_read", "worker")
+            for name in (
+                "strings.list",
+                "methods.list",
+                "references.imports",
+                "resources.list",
+                "types.list",
+                "field.data.read",
+                "assembly.inspect",
+                "method.decompile",
+                "ghidra.list_imports",
+                "ghidra.list_functions",
+                "ghidra.search",
+                "ghidra.xrefs",
+                "ghidra.decompile_function",
+            )
+        },
+        **{
+            name: ("local_read", "compute")
+            for name in (
+                "features.common",
+                "features.explain",
+                "samples.compare",
+                "signatures.candidates",
+            )
+        },
+        "sample.extract_obfuscated_strings": ("local_compute", "worker"),
+    }
+    manifest_metadata = {
+        tool.broker_name: (tool.effect, tool.cost)
+        for tool in manifest.tools
+        if tool.broker_name in expected_static_effect_costs
+    }
+    assert manifest_metadata == expected_static_effect_costs
     # The supervisor only accepts the digest it recomputes over this payload.
     payload = {"tools": [tool.model_dump(mode="json") for tool in manifest.tools]}
     expected = hashlib.sha256(
@@ -1122,6 +1319,139 @@ def test_rule_shim_required_fields_match_registered_rule_schemas() -> None:
         assert isinstance(shim_required, list)
         assert isinstance(backend_required, list)
         assert set(shim_required) - {"investigation_id"} == set(backend_required)
+
+
+def test_static_shim_required_fields_and_bounds_match_registered_schemas() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    if str(repository_root) not in sys.path:
+        sys.path.insert(0, str(repository_root))
+    from sidecars.workspace_agent.sessions import catalog
+
+    from cti_app.application.investigation_dotnet_tools import _tool_schemas as dotnet_schemas
+    from cti_app.application.investigation_extraction_tools import _SAMPLE_SCHEMA
+    from cti_app.application.investigation_local_tools import (
+        GHIDRA_DECOMPILE_FUNCTION_SCHEMA,
+        GHIDRA_LIST_FUNCTIONS_SCHEMA,
+        GHIDRA_LIST_IMPORTS_SCHEMA,
+        GHIDRA_SEARCH_SCHEMA,
+        GHIDRA_XREFS_SCHEMA,
+    )
+    from cti_app.application.investigation_similarity_tools import (
+        FEATURES_COMMON_SCHEMA,
+        FEATURES_EXPLAIN_SCHEMA,
+        SAMPLES_COMPARE_SCHEMA,
+        SIGNATURES_CANDIDATES_SCHEMA,
+    )
+    from cti_app.application.investigation_tools import InMemoryToolRegistry
+    from cti_app.application.research_context_builder import ResearchContextBuilder
+
+    context_registry = InMemoryToolRegistry()
+    context_builder = ResearchContextBuilder(
+        article_snapshots=cast(Any, None),
+        observations=cast(Any, None),
+        findings=cast(Any, None),
+    )
+    context_builder.register_local_tools(context_registry, cast(Any, None))
+    requested_context_tools = {
+        "evidence.get",
+        "article.get_claims",
+        "sample.get_feature_pack",
+    }
+    context_schemas = {
+        definition.name: definition.input_schema
+        for definition in context_registry.list_registered()
+        if definition.name in requested_context_tools
+    }
+    registered_schemas = {
+        **context_schemas,
+        **dotnet_schemas(),
+        "sample.extract_obfuscated_strings": _SAMPLE_SCHEMA,
+        "features.common": FEATURES_COMMON_SCHEMA,
+        "features.explain": FEATURES_EXPLAIN_SCHEMA,
+        "samples.compare": SAMPLES_COMPARE_SCHEMA,
+        "signatures.candidates": SIGNATURES_CANDIDATES_SCHEMA,
+        "ghidra.list_imports": GHIDRA_LIST_IMPORTS_SCHEMA,
+        "ghidra.list_functions": GHIDRA_LIST_FUNCTIONS_SCHEMA,
+        "ghidra.search": GHIDRA_SEARCH_SCHEMA,
+        "ghidra.xrefs": GHIDRA_XREFS_SCHEMA,
+        "ghidra.decompile_function": GHIDRA_DECOMPILE_FUNCTION_SCHEMA,
+    }
+    static_names = set(registered_schemas)
+    assert static_names == {
+        "evidence.get",
+        "strings.list",
+        "methods.list",
+        "references.imports",
+        "resources.list",
+        "types.list",
+        "field.data.read",
+        "sample.get_feature_pack",
+        "sample.extract_obfuscated_strings",
+        "features.common",
+        "features.explain",
+        "samples.compare",
+        "signatures.candidates",
+        "article.get_claims",
+        "assembly.inspect",
+        "method.decompile",
+        "ghidra.list_imports",
+        "ghidra.list_functions",
+        "ghidra.search",
+        "ghidra.xrefs",
+        "ghidra.decompile_function",
+    }
+    catalogue = {spec.broker_name: spec for spec in catalog.CATALOGUE}
+
+    def assert_bounds_within_registry(
+        shim_schema: Mapping[str, Any], registry_schema: Mapping[str, Any]
+    ) -> None:
+        if "type" in registry_schema:
+            assert shim_schema.get("type") == registry_schema["type"]
+        if "enum" in registry_schema:
+            assert set(shim_schema.get("enum", ())) <= set(registry_schema["enum"])
+        if "pattern" in registry_schema:
+            assert "pattern" in shim_schema
+        for keyword, tighter in (
+            ("maxLength", lambda shim, registry: shim <= registry),
+            ("maxItems", lambda shim, registry: shim <= registry),
+            ("maximum", lambda shim, registry: shim <= registry),
+            ("minLength", lambda shim, registry: shim >= registry),
+            ("minItems", lambda shim, registry: shim >= registry),
+            ("minimum", lambda shim, registry: shim >= registry),
+        ):
+            if keyword in registry_schema:
+                assert keyword in shim_schema
+                assert tighter(shim_schema[keyword], registry_schema[keyword]), keyword
+        if "items" in registry_schema:
+            assert "items" in shim_schema
+            assert_bounds_within_registry(shim_schema["items"], registry_schema["items"])
+
+    for name, backend_schema in registered_schemas.items():
+        shim_schema = catalogue[name].input_schema
+        shim_properties = shim_schema.get("properties")
+        backend_properties = backend_schema.get("properties")
+        assert isinstance(shim_properties, Mapping)
+        assert isinstance(backend_properties, Mapping)
+        assert set(shim_properties) - {"investigation_id"} == set(backend_properties), name
+        assert set(shim_schema.get("required", ())) - {"investigation_id"} == set(
+            backend_schema.get("required", ())
+        ), name
+        for field_name, backend_field_schema in backend_properties.items():
+            assert_bounds_within_registry(
+                shim_properties[field_name], backend_field_schema
+            )
+        if name == "field.data.read":
+            shim_branches = shim_schema["oneOf"]
+            backend_branches = backend_schema["oneOf"]
+            assert len(shim_branches) == len(backend_branches) == 2
+            for shim_branch, backend_branch in zip(shim_branches, backend_branches):
+                assert set(shim_branch["properties"]) - {"investigation_id"} == set(
+                    backend_branch["properties"]
+                )
+                assert set(shim_branch["required"]) - {"investigation_id"} == set(
+                    backend_branch["required"]
+                )
+            assert shim_properties["length"]["maximum"] == 4_096
 
 
 # ------------------------------------------------------------- signed routes
