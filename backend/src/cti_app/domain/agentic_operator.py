@@ -22,6 +22,7 @@ nonce and the secret hash out of ``repr`` and out of :meth:`to_payload`.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -49,6 +50,39 @@ RESULT_MAX_TEXT_BYTES = 64 * 1024
 RESULT_MAX_SUMMARY_CHARS = 4096
 
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_TERMINATION_URL = re.compile(r"(?i)\bhttps?://[^\s<>\"']+")
+_TERMINATION_CREDENTIAL = re.compile(
+    r"(?i)([\"']?[a-z0-9_.-]*(?:token|secret|password|api[_-]?key|authorization|signature|sig)"
+    r"[a-z0-9_.-]*[\"']?)\s*[\"']?\s*[:=]\s*[\"']?([^\s,;\"']+)"
+)
+_TERMINATION_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+_TERMINATION_JWT = re.compile(
+    r"\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+)
+_TERMINATION_OPAQUE = re.compile(r"\b[A-Za-z0-9_-]{40,}\b")
+_TERMINATION_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def sanitize_agent_session_text(value: str, maximum_bytes: int) -> str:
+    """Bound host-provided text and remove credentials and signed URLs."""
+    text = "".join(
+        character
+        for character in value[: maximum_bytes * 4]
+        if character >= " " or character in "\t\n"
+    )
+    text = _TERMINATION_URL.sub("<url-redacted>", text)
+    text = _TERMINATION_CREDENTIAL.sub(r"\1=<credential-redacted>", text)
+    text = _TERMINATION_BEARER.sub("Bearer <credential-redacted>", text)
+    text = _TERMINATION_JWT.sub("<token-redacted>", text)
+    text = _TERMINATION_OPAQUE.sub("<token-redacted>", text)
+    text = _TERMINATION_PRIVATE_KEY.sub("<private-key-redacted>", text)
+    encoded = text.encode("utf-8")
+    if len(encoded) > maximum_bytes:
+        encoded = encoded[:maximum_bytes]
+    return encoded.decode("utf-8", errors="ignore").strip()
 
 
 class AgenticOperatorError(DomainError):
@@ -600,6 +634,34 @@ class SessionProcessStatusV1(_WireModel):
         return None if value is None else _aware(value, "last_activity_at")
 
 
+class AgentSessionTerminationSummaryV1(_WireModel):
+    """Bounded, credential-filtered host facts captured when a session ends."""
+
+    reason: str = Field(min_length=1, max_length=512)
+    last_output: str | None = Field(default=None, max_length=4096)
+    exit_code: int | None = Field(default=None, ge=0)
+    duration_seconds: float | None = Field(default=None, ge=0, le=31_536_000)
+    captured_at: datetime
+
+    @field_validator("captured_at")
+    @classmethod
+    def _validate_captured_at(cls, value: datetime) -> datetime:
+        return _aware(value, "captured_at")
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _sanitize_reason(cls, value: str) -> str:
+        return sanitize_agent_session_text(value, 512)
+
+    @field_validator("last_output", mode="before")
+    @classmethod
+    def _sanitize_last_output(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        sanitized = sanitize_agent_session_text(value, 4096)
+        return sanitized or None
+
+
 class SendInstructionRequest(_WireModel):
     session_id: UUID
     host_session_ref: str = Field(min_length=1, max_length=1024)
@@ -773,6 +835,7 @@ class SessionReconciliationV1(_WireModel):
     checkpoint_ref: str | None = Field(default=None, max_length=1024)
     checkpoint_sha256: str | None = None
     detail: str | None = Field(default=None, max_length=4096)
+    termination_summary: AgentSessionTerminationSummaryV1 | None = None
     observed_at: datetime
     reconciliation_sha256: str = ""
 
@@ -806,7 +869,10 @@ class SessionReconciliationV1(_WireModel):
         return self
 
     def payload(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"reconciliation_sha256"})
+        excluded = {"reconciliation_sha256"}
+        if self.termination_summary is None:
+            excluded.add("termination_summary")
+        return self.model_dump(mode="json", exclude=excluded)
 
     def expected_reconciliation_sha256(self) -> str:
         return hashlib.sha256(canonical_json_bytes(self.payload())).hexdigest()
@@ -918,6 +984,7 @@ class AgentSessionV1:
     checkpoint_sha256: str | None = None
     reconciliation: Mapping[str, Any] | None = None
     reconciliation_sha256: str | None = None
+    termination_summary: AgentSessionTerminationSummaryV1 | None = None
     last_activity_at: datetime | None = None
     closed_at: datetime | None = None
     close_reason: str | None = None
@@ -997,6 +1064,15 @@ class AgentSessionV1:
         )
         if self.reconciliation_sha256 is not None:
             _sha256_hex(self.reconciliation_sha256, "reconciliation_sha256")
+        if self.termination_summary is not None:
+            if not isinstance(self.termination_summary, AgentSessionTerminationSummaryV1):
+                raise TypeError("termination_summary must use AgentSessionTerminationSummaryV1")
+            if self.state not in (
+                AgentSessionState.CLOSED,
+                AgentSessionState.FAILED,
+                AgentSessionState.LOST,
+            ):
+                raise AgentSessionStateError("termination_summary requires a closed or lost session")
         if self.last_activity_at is not None:
             _aware(self.last_activity_at, "last_activity_at")
         if (self.state in CLOSED_AT_REQUIRED_SESSION_STATES) != (self.closed_at is not None):
@@ -1048,6 +1124,12 @@ class AgentSessionV1:
             state=state,
             state_version=self.state_version + 1,
             close_reason=close_reason,
+            termination_summary=(
+                self.termination_summary
+                if state
+                in (AgentSessionState.CLOSED, AgentSessionState.FAILED, AgentSessionState.LOST)
+                else None
+            ),
             closed_at=timestamp if state in CLOSED_AT_REQUIRED_SESSION_STATES else None,
             last_activity_at=timestamp,
             updated_at=timestamp,
@@ -1111,6 +1193,30 @@ class AgentSessionV1:
             updated_at=now,
         )
 
+    def with_termination_summary(
+        self,
+        summary: AgentSessionTerminationSummaryV1,
+        *,
+        now: datetime,
+    ) -> AgentSessionV1:
+        if self.state not in (
+            AgentSessionState.CLOSED,
+            AgentSessionState.FAILED,
+            AgentSessionState.LOST,
+        ):
+            raise AgentSessionStateError("termination_summary requires a closed or lost session")
+        if self.termination_summary is not None:
+            raise AgentSessionStateError("termination_summary is immutable once captured")
+        if not isinstance(summary, AgentSessionTerminationSummaryV1):
+            raise TypeError("summary must use AgentSessionTerminationSummaryV1")
+        return replace(
+            self,
+            termination_summary=summary,
+            state_version=self.state_version + 1,
+            last_activity_at=_aware(now, "now"),
+            updated_at=now,
+        )
+
     def with_last_activity(self, *, now: datetime) -> AgentSessionV1:
         return replace(
             self,
@@ -1140,6 +1246,11 @@ class AgentSessionV1:
                 thaw_json(self.reconciliation) if self.reconciliation is not None else None
             ),
             "reconciliation_sha256": self.reconciliation_sha256,
+            "termination_summary": (
+                None
+                if self.termination_summary is None
+                else self.termination_summary.model_dump(mode="json")
+            ),
             "last_activity_at": (
                 self.last_activity_at.isoformat() if self.last_activity_at is not None else None
             ),
@@ -1511,6 +1622,7 @@ __all__ = [
     "AgentSessionInstructionV1",
     "AgentSessionState",
     "AgentSessionStateError",
+    "AgentSessionTerminationSummaryV1",
     "AgentSessionV1",
     "AgenticOperatorError",
     "AgenticOperatorPort",
@@ -1542,6 +1654,7 @@ __all__ = [
     "SessionTransitionError",
     "StartSessionRequest",
     "instruction_text_sha256",
+    "sanitize_agent_session_text",
     "validate_instruction_transition",
     "validate_session_transition",
 ]

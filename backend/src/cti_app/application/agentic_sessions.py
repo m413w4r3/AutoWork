@@ -95,6 +95,7 @@ from cti_app.domain.agentic_operator import (
     AgenticOperatorPort,
     AgentSessionInstructionV1,
     AgentSessionState,
+    AgentSessionTerminationSummaryV1,
     AgentSessionV1,
     CollectResultsRequest,
     InstructionState,
@@ -110,6 +111,7 @@ from cti_app.domain.agentic_operator import (
     SessionReconciliationV1,
     StartSessionRequest,
     instruction_text_sha256,
+    sanitize_agent_session_text,
 )
 from cti_app.domain.investigation import (
     BudgetDimension,
@@ -281,6 +283,8 @@ MAX_CANCEL_REASON_CHARS = 4096
 # only; both windows are explicit in the payload so a truncated view is visible.
 MAX_SUMMARY_INSTRUCTIONS = 20
 MAX_SUMMARY_OPERATIONS = 100
+MAX_TERMINATION_REASON_BYTES = 512
+MAX_TERMINATION_OUTPUT_BYTES = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,18 +594,129 @@ class HostSessionReleaseService:
     async def _release(self, release: TaskSessionRelease) -> None:
         async with self._uow_factory() as uow:
             session = await uow.agent_sessions.get(release.session_id)
-        if session is None or session.host_session_ref is None:
+        if session is None:
+            return
+        if session.host_session_ref is None:
             # No host object was ever prepared for this row: nothing to stop.
+            await self._persist_termination_summary(session, release.reason, None)
             return
         host = self._host
         if host is None:
+            await self._persist_termination_summary(session, release.reason, None)
             await self._mark_unconfirmed(session, "host runtime is not wired")
             return
         unconfirmed = await self._close_host(host, session, release.reason)
         if unconfirmed is not None:
+            await self._persist_termination_summary(session, release.reason, None)
             await self._mark_unconfirmed(session, unconfirmed)
             return
+        await self._persist_termination_summary(
+            session,
+            release.reason,
+            await self._read_termination_facts(host, session),
+        )
         await self._mark_released(session)
+
+    async def _read_termination_facts(
+        self, host: HostSessionsPort, session: AgentSessionV1
+    ) -> tuple[int | None, float | None, str | None]:
+        """Read only the final host status and log line; failures keep the reason."""
+        try:
+            status = await host.get_session_status(session.id)
+        except Exception as exc:
+            logger.warning(
+                "agent session termination status unavailable",
+                extra={
+                    "event": "agent_session.termination_status_unavailable",
+                    "session_id": str(session.id),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return None, None, None
+
+        exit_code = status.exit.code if status.exit is not None else None
+        if exit_code is None and status.runs:
+            last_exit = status.runs[-1].exit
+            exit_code = None if last_exit is None else last_exit.code
+
+        duration_seconds = 0.0
+        has_duration = False
+        for run in status.runs:
+            end = run.ended_at or status.last_activity_at
+            elapsed = max(0.0, (end - run.started_at).total_seconds())
+            duration_seconds += elapsed
+            has_duration = True
+        bounded_duration = min(duration_seconds, 31_536_000) if has_duration else None
+
+        last_output: str | None = None
+        if status.log_cursor > 0:
+            try:
+                page = await host.get_logs(
+                    session.id,
+                    after=max(0, status.log_cursor - 1),
+                    limit=1,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "agent session termination output unavailable",
+                    extra={
+                        "event": "agent_session.termination_output_unavailable",
+                        "session_id": str(session.id),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                page = None
+            if page is not None and page.lines:
+                line = max(page.lines, key=lambda item: item.seq)
+                last_output = sanitize_agent_session_text(
+                    f"[{line.stream}] {line.text}", MAX_TERMINATION_OUTPUT_BYTES
+                )
+        return exit_code, bounded_duration, last_output
+
+    async def _persist_termination_summary(
+        self,
+        session: AgentSessionV1,
+        reason: str,
+        facts: tuple[int | None, float | None, str | None] | None,
+    ) -> None:
+        if session.state not in (
+            AgentSessionState.CLOSED,
+            AgentSessionState.FAILED,
+            AgentSessionState.LOST,
+        ):
+            return
+        async with self._uow_factory() as uow:
+            current = await uow.agent_sessions.get(session.id)
+            if (
+                current is None
+                or current.state not in (
+                    AgentSessionState.CLOSED,
+                    AgentSessionState.FAILED,
+                    AgentSessionState.LOST,
+                )
+                or current.termination_summary is not None
+            ):
+                return
+            exit_code, duration_seconds, last_output = facts or (None, None, None)
+            safe_reason = sanitize_agent_session_text(
+                current.close_reason or reason or current.state.value,
+                MAX_TERMINATION_REASON_BYTES,
+            )
+            if not safe_reason:
+                safe_reason = current.state.value
+            summary = AgentSessionTerminationSummaryV1(
+                reason=safe_reason,
+                last_output=last_output,
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                captured_at=self._clock(),
+            )
+            updated = current.with_termination_summary(summary, now=self._clock())
+            stored = await uow.agent_sessions.update_state(
+                updated, expected_state_version=current.state_version
+            )
+            if stored is not None:
+                await uow.commit()
 
     async def _close_host(
         self, host: HostSessionsPort, session: AgentSessionV1, reason: str
@@ -1025,6 +1140,30 @@ class SessionService:
             )
         if handoff is not None and handoff.handoff.investigation_id != str(investigation_id):
             handoff = None
+        termination = (
+            None
+            if session.termination_summary is None
+            else session.termination_summary.model_dump(mode="json")
+        )
+        if termination is None:
+            termination = {
+                "reason": (
+                    None
+                    if session.close_reason is None
+                    else sanitize_agent_session_text(
+                        session.close_reason, MAX_TERMINATION_REASON_BYTES
+                    )
+                ),
+                "last_output": None,
+                "exit_code": None,
+                "duration_seconds": None,
+                "captured_at": None,
+            }
+        termination["signed_tool_call_count"] = sum(
+            1
+            for invocation in invocations
+            if invocation.actor_kind is ToolInvocationActorKind.OPERATOR
+        )
         freshness: dict[str, Any] | None = None
         if handoff is not None:
             try:
@@ -1044,6 +1183,7 @@ class SessionService:
             "operations": _summary_operations(invocations),
             "budget": _summary_budget(invocations, envelope),
             "broker": _summary_broker(invocations),
+            "termination": termination,
             "handoff": (
                 None
                 if handoff is None
@@ -1677,8 +1817,20 @@ class SessionService:
                     intent.prior_state, task, preserve_prior=False
                 )
                 current = await self._persist(uow, current.with_state(restored, now=timestamp))
+            if (
+                current.state
+                in (AgentSessionState.CLOSED, AgentSessionState.LOST)
+                and result.termination_summary is not None
+            ):
+                current = await self._persist(
+                    uow,
+                    current.with_termination_summary(
+                        result.termination_summary,
+                        now=timestamp,
+                    ),
+                )
             await uow.commit()
-            return current
+        return current
 
     async def collect(
         self,

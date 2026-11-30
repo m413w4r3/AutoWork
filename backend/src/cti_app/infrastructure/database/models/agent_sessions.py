@@ -191,6 +191,9 @@ class AgentSessionRow(Base):
         JSONB(none_as_null=True), nullable=True
     )
     reconciliation_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    termination_summary: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     auth_secret_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     auth_secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     auth_secret_issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

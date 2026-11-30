@@ -479,6 +479,36 @@ function SessionSummary({
         <summary>Détails techniques</summary>
         <dl className="m24-metadata">
           <div>
+            <dt>Raison de fin</dt>
+            <dd>{data?.termination.reason ?? "Non disponible"}</dd>
+          </div>
+          <div>
+            <dt>Dernière sortie CLI</dt>
+            <dd>
+              {data === undefined || data.termination.last_output === null
+                ? "Aucune sortie enregistrée"
+                : <pre>{data.termination.last_output}</pre>}
+            </dd>
+          </div>
+          <div>
+            <dt>Code de sortie</dt>
+            <dd>{data?.termination.exit_code ?? "Inconnu"}</dd>
+          </div>
+          <div>
+            <dt>Durée CLI</dt>
+            <dd>
+              {data === undefined || data.termination.duration_seconds === null
+                ? "Inconnue"
+                : `${new Intl.NumberFormat("fr-FR", {
+                    maximumFractionDigits: 1,
+                  }).format(data.termination.duration_seconds)} s`}
+            </dd>
+          </div>
+          <div>
+            <dt>Appels d’outils signés à la fin</dt>
+            <dd>{data?.termination.signed_tool_call_count ?? "Inconnu"}</dd>
+          </div>
+          <div>
             <dt>Identifiant de session</dt>
             <dd>
               <code>{session.id}</code>

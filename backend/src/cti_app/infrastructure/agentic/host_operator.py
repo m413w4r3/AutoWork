@@ -52,6 +52,7 @@ from cti_app.application.agentic_host_sessions import (
 )
 from cti_app.application.agentic_tool_broker import AGENTIC_TOOL_NAMES
 from cti_app.domain.agentic_operator import (
+    AgentSessionTerminationSummaryV1,
     CollectResultsRequest,
     HandoffRequestReceiptV1,
     InstructionDeliveryOutcome,
@@ -596,6 +597,7 @@ class HostOperatorAdapter:
         outcome = _RECONCILE_OUTCOMES[result.outcome]
         checkpoint_ref: str | None = None
         checkpoint_sha256: str | None = None
+        status = None
         detail: str | None = f"host outcome {result.outcome}"
         if outcome is SessionReconcileOutcome.LOST_WITH_HANDOFF:
             status = await self._host.get_session_status(request.session_id)
@@ -606,6 +608,54 @@ class HostOperatorAdapter:
             else:
                 checkpoint_ref = f"host-session:{request.session_id}"
                 checkpoint_sha256 = status.checkpoint_sha256
+        termination_summary = None
+        if outcome is not SessionReconcileOutcome.SESSION_ALIVE:
+            if status is None:
+                try:
+                    status = await self._host.get_session_status(request.session_id)
+                except Exception:
+                    status = None
+            exit_code = None
+            duration_seconds = None
+            last_output = None
+            if status is not None:
+                exit_code = status.exit.code if status.exit is not None else None
+                if exit_code is None and status.runs:
+                    last_exit = status.runs[-1].exit
+                    exit_code = None if last_exit is None else last_exit.code
+                if status.runs:
+                    duration_seconds = min(
+                        31_536_000,
+                        sum(
+                            max(
+                                0.0,
+                                (
+                                    (run.ended_at or status.last_activity_at)
+                                    - run.started_at
+                                ).total_seconds(),
+                            )
+                            for run in status.runs
+                        ),
+                    )
+                if status.log_cursor > 0:
+                    try:
+                        page = await self._host.get_logs(
+                            request.session_id,
+                            after=max(0, status.log_cursor - 1),
+                            limit=1,
+                        )
+                    except Exception:
+                        page = None
+                    if page is not None and page.lines:
+                        line = max(page.lines, key=lambda item: item.seq)
+                        last_output = f"[{line.stream}] {line.text}"
+            termination_summary = AgentSessionTerminationSummaryV1(
+                reason=outcome.value,
+                last_output=last_output,
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                captured_at=observed_at,
+            )
         return SessionReconciliationV1(
             session_id=request.session_id,
             outcome=outcome,
@@ -617,6 +667,7 @@ class HostOperatorAdapter:
             checkpoint_ref=checkpoint_ref,
             checkpoint_sha256=checkpoint_sha256,
             detail=detail,
+            termination_summary=termination_summary,
             observed_at=observed_at,
         )
 
