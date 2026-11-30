@@ -27,6 +27,8 @@ from cti_app.application.agentic_host_sessions import (
     HostInstructionRequestV1,
     HostInstructionResultV1,
     HostInterruptResultV1,
+    HostLeaseBindingAcceptedV1,
+    HostLeaseBindingRequestV1,
     HostLogsPageV1,
     HostPreparedSessionV1,
     HostPrepareSessionRequestV1,
@@ -134,6 +136,20 @@ class HttpHostSessionsClient(HostSessionsPort):
             request.model_dump(mode="json", exclude_none=True),
             idempotency_key=idempotency_key,
             response_model=HostStartedSessionV1,
+        )
+
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        request: HostLeaseBindingRequestV1,
+        *,
+        idempotency_key: str,
+    ) -> HostLeaseBindingAcceptedV1:
+        return await self._post(
+            f"/v1/sessions/{_session(session_id)}/lease",
+            request.model_dump(mode="json"),
+            idempotency_key=idempotency_key,
+            response_model=HostLeaseBindingAcceptedV1,
         )
 
     async def get_session_status(self, session_id: UUID) -> HostSessionStatusV1:

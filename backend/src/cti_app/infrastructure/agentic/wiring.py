@@ -112,6 +112,23 @@ class DispatchingOperatorPort:
         self._sessions[request.session_id] = request.adapter_kind
         return await self._adapter(request.adapter_kind).start_session(request)
 
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        *,
+        host_session_ref: str,
+        lease_fence: int,
+        task_status_version: int,
+        lease_seconds: int,
+    ) -> None:
+        await (await self._adapter_for(session_id)).bind_session_lease(
+            session_id,
+            host_session_ref=host_session_ref,
+            lease_fence=lease_fence,
+            task_status_version=task_status_version,
+            lease_seconds=lease_seconds,
+        )
+
     async def get_session_status(self, request: SessionStatusRequest) -> SessionProcessStatusV1:
         return await (await self._adapter_for(request.session_id)).get_session_status(request)
 

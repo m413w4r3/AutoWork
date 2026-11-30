@@ -284,6 +284,7 @@ class _FakeOperator:
         self.collected: list[CollectResultsRequest] = []
         self.reconciled: list[ReconcileSessionRequest] = []
         self.manifests: list[tuple[UUID, str, str]] = []
+        self.lease_bindings: list[tuple[UUID, str, int, int, int]] = []
         self.manifest_error: Exception | None = None
         self.instruction_outcome = InstructionDeliveryOutcome.ACCEPTED
         self.reconcile_outcome = SessionReconcileOutcome.SESSION_ALIVE
@@ -322,6 +323,20 @@ class _FakeOperator:
             alive=True,
             last_activity_at=NOW,
             observed_at=NOW,
+        )
+
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        *,
+        host_session_ref: str,
+        lease_fence: int,
+        task_status_version: int,
+        lease_seconds: int,
+    ) -> None:
+        self._observe("lease")
+        self.lease_bindings.append(
+            (session_id, host_session_ref, lease_fence, task_status_version, lease_seconds)
         )
 
     async def set_tool_manifest(
@@ -898,6 +913,32 @@ async def test_open_session_delivers_the_secret_before_the_adapter_start() -> No
     assert harness.order == ["secret", "manifest", "start"]
 
 
+async def test_open_session_binds_the_active_lease_identity_to_the_host() -> None:
+    """M25-F7a: the host learns the post-transition fence/version it renews."""
+    harness = _Harness()
+    task = await harness.seed_task(status_version=2)
+    prepared = await harness.open(task=task)
+
+    assert len(harness.operator.lease_bindings) == 1
+    (
+        session_id,
+        host_session_ref,
+        lease_fence,
+        task_status_version,
+        lease_seconds,
+    ) = harness.operator.lease_bindings[0]
+    running_task = await harness.tasks.get(task.id)
+    assert running_task is not None
+    assert session_id == prepared.session.id
+    assert host_session_ref == prepared.session.host_session_ref
+    # The bound pair is the committed ``assigned -> running`` lease, not the
+    # prepare-time fence/version the prompt recorded.
+    assert lease_fence == running_task.lease_fence == 1
+    assert task_status_version == running_task.status_version == 3
+    assert lease_seconds == harness.service._task_limits.lease_seconds
+    assert harness.host_calls[-1] == ("lease", 0), "binding must run outside every transaction"
+
+
 async def test_session_locks_are_advisory_then_row_and_host_calls_run_outside() -> None:
     """B3: no row lock before the investigation advisory, no host call under one."""
     harness = _Harness()
@@ -920,6 +961,7 @@ async def test_session_locks_are_advisory_then_row_and_host_calls_run_outside() 
         "secret",
         "manifest",
         "start",
+        "lease",
     ]
     assert all(depth == 0 for _name, depth in harness.host_calls)
 
@@ -940,7 +982,7 @@ async def test_session_start_validates_under_lock_then_starts_the_host_unlocked(
     harness.host_calls.clear()
     harness.lock_transactions.clear()
     await harness.service.start(harness.investigation_id, prepared.session.id, actor=HUMAN_ACTOR)
-    assert [name for name, _depth in harness.host_calls] == ["manifest", "start"]
+    assert [name for name, _depth in harness.host_calls] == ["manifest", "start", "lease"]
     assert harness.host_calls[0][1] == 0
     locked = [tx for tx in harness.lock_transactions if tx]
     assert locked[0][0] == "advisory"

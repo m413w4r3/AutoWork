@@ -837,6 +837,23 @@ class AgenticOperatorPort(Protocol):
 
     async def start_session(self, request: StartSessionRequest) -> SessionProcessStatusV1: ...
 
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        *,
+        host_session_ref: str,
+        lease_fence: int,
+        task_status_version: int,
+        lease_seconds: int,
+    ) -> None:
+        """Hand the active task-lease identity to the host supervisor (M25-F7a).
+
+        The host renews the lease with the same signed ``task.heartbeat`` the
+        model uses; this call only tells it which fence and status version are
+        current after the backend's ``assigned -> running`` transition.
+        """
+        ...
+
     async def get_session_status(self, request: SessionStatusRequest) -> SessionProcessStatusV1: ...
 
     async def send_instruction(self, request: SendInstructionRequest) -> InstructionReceiptV1: ...

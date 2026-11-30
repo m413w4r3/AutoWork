@@ -27,6 +27,8 @@ from cti_app.application.agentic_host_sessions import (
     HostInstructionRequestV1,
     HostInstructionResultV1,
     HostInterruptResultV1,
+    HostLeaseBindingAcceptedV1,
+    HostLeaseBindingRequestV1,
     HostLogLineV1,
     HostLogRangeV1,
     HostLogsPageV1,
@@ -208,6 +210,7 @@ class FakeHostSessionsPort:
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.prepare_requests: list[HostPrepareSessionRequestV1] = []
         self.manifest_requests: list[HostToolManifestRequestV1] = []
+        self.lease_bindings: list[HostLeaseBindingRequestV1] = []
         #: Set to answer a manifest digest other than the request's own.
         self.manifest_sha256_override: str | None = None
 
@@ -246,6 +249,32 @@ class FakeHostSessionsPort:
             state_version=2,
             run=1,
             log_cursor=3,
+        )
+
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        request: HostLeaseBindingRequestV1,
+        *,
+        idempotency_key: str,
+    ) -> HostLeaseBindingAcceptedV1:
+        self.calls.append(
+            (
+                "bind_session_lease",
+                {
+                    "session_id": session_id,
+                    "lease_fence": request.lease_fence,
+                    "task_status_version": request.task_status_version,
+                    "lease_seconds": request.lease_seconds,
+                    "idempotency_key": idempotency_key,
+                },
+            )
+        )
+        self.lease_bindings.append(request)
+        return HostLeaseBindingAcceptedV1(
+            accepted=True,
+            lease_fence=request.lease_fence,
+            task_status_version=request.task_status_version,
         )
 
     async def get_session_status(self, session_id: UUID) -> HostSessionStatusV1:

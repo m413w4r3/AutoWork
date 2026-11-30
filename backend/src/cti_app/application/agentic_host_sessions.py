@@ -67,6 +67,10 @@ HOST_MAX_REASON_CHARS = 256
 HOST_MAX_MANIFEST_TOOLS = 512
 HOST_MAX_SKILLS = 32
 HOST_MAX_ALLOWED_PATHS = 64
+# M25-F7a: the task lease TTL range the host supervisor may renew against
+# (ADR-0011 D3: M24_TASK_LEASE_SECONDS is 30-3600; TaskLimits enforces it).
+HOST_MIN_LEASE_SECONDS = 30
+HOST_MAX_LEASE_SECONDS = 3600
 HOST_MAX_TEXT_CHARS = 8192
 HOST_SECRET_BYTES = 32
 # M25-F6: the prepare request carries the exact canonical handoff bytes plus a
@@ -444,6 +448,26 @@ class HostStartedSessionV1(_HostResponseModel):
     state_version: int = Field(ge=1)
     run: int = Field(ge=1)
     log_cursor: int = Field(ge=0)
+
+
+class HostLeaseBindingRequestV1(_HostWireModel):
+    """``POST /v1/sessions/{id}/lease`` — the active lease the host may renew.
+
+    The host is prepared before the task transition acquires the lease, so the
+    prepare-time fence/status version are stale.  This request is metadata
+    only: the host still presents every renewal as a signed ``task.heartbeat``
+    and the backend applies its normal session, fence and lease checks.
+    """
+
+    lease_fence: int = Field(ge=0)
+    task_status_version: int = Field(ge=1)
+    lease_seconds: int = Field(ge=HOST_MIN_LEASE_SECONDS, le=HOST_MAX_LEASE_SECONDS)
+
+
+class HostLeaseBindingAcceptedV1(_HostResponseModel):
+    accepted: bool
+    lease_fence: int = Field(ge=0)
+    task_status_version: int = Field(ge=1)
 
 
 class HostExitV1(_HostResponseModel):
@@ -831,6 +855,16 @@ class HostSessionsPort(Protocol):
         idempotency_key: str,
     ) -> HostStartedSessionV1: ...
 
+    async def bind_session_lease(
+        self,
+        session_id: UUID,
+        request: HostLeaseBindingRequestV1,
+        *,
+        idempotency_key: str,
+    ) -> HostLeaseBindingAcceptedV1:
+        """Tell the host supervisor which active lease it may renew."""
+        ...
+
     async def get_session_status(self, session_id: UUID) -> HostSessionStatusV1: ...
 
     async def get_events(
@@ -897,11 +931,13 @@ __all__ = [
     "HOST_MAX_HANDOFF_CONTENT_BYTES",
     "HOST_MAX_INSTRUCTION_BLOCK_BYTES",
     "HOST_MAX_INSTRUCTION_BYTES",
+    "HOST_MAX_LEASE_SECONDS",
     "HOST_MAX_MANIFEST_TOOLS",
     "HOST_MAX_PAGE_SIZE",
     "HOST_MAX_REASON_CHARS",
     "HOST_MAX_RUN_PROMPT_BYTES",
     "HOST_MAX_SKILLS",
+    "HOST_MIN_LEASE_SECONDS",
     "HOST_RESPONSE_LIMIT",
     "HOST_SESSIONS_PROTOCOL",
     "HOST_TOOL_MANIFEST_BODY_LIMIT",
@@ -924,6 +960,8 @@ __all__ = [
     "HostInstructionResultV1",
     "HostInterruptResultV1",
     "HostInvalidRequestError",
+    "HostLeaseBindingAcceptedV1",
+    "HostLeaseBindingRequestV1",
     "HostLogLineV1",
     "HostLogRangeV1",
     "HostLogsPageV1",

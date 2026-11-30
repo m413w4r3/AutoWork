@@ -36,6 +36,7 @@ from cti_app.application.agentic_host_sessions import (
     HostCollectRequestV1,
     HostHandoffRefV1,
     HostInstructionRequestV1,
+    HostLeaseBindingRequestV1,
     HostLogLineV1,
     HostLogRangeV1,
     HostLogsPageV1,
@@ -358,6 +359,11 @@ def _standard_wire() -> _Wire:
         f"/v1/sessions/{SESSION_ID}/tool-manifest",
         {"accepted": True, "manifest_sha256": "c" * 64},
     )
+    wire.route(
+        "POST",
+        f"/v1/sessions/{SESSION_ID}/lease",
+        {"accepted": True, "lease_fence": 5, "task_status_version": 4},
+    )
     wire.route("POST", f"/v1/sessions/{SESSION_ID}/close", {"state": "closed"})
     return wire
 
@@ -376,6 +382,14 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
             idempotency_key=host_idempotency_key("start", SESSION_ID),
         )
         assert started.run == 1
+        bound = await client.bind_session_lease(
+            SESSION_ID,
+            HostLeaseBindingRequestV1(lease_fence=5, task_status_version=4, lease_seconds=180),
+            idempotency_key=host_idempotency_key("lease", SESSION_ID, "5:4:180"),
+        )
+        assert bound.accepted is True
+        assert bound.lease_fence == 5
+        assert bound.task_status_version == 4
         status = await client.get_session_status(SESSION_ID)
         assert status.state == "running"
         events = await client.get_events(SESSION_ID, after=0, limit=10)
@@ -448,6 +462,7 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
         ("GET", "/v1/sessions/capabilities"),
         ("POST", "/v1/sessions"),
         ("POST", f"/v1/sessions/{SESSION_ID}/start"),
+        ("POST", f"/v1/sessions/{SESSION_ID}/lease"),
         ("GET", f"/v1/sessions/{SESSION_ID}"),
         ("GET", f"/v1/sessions/{SESSION_ID}/events"),
         ("GET", f"/v1/sessions/{SESSION_ID}/logs"),
@@ -492,6 +507,8 @@ async def test_port_maps_one_to_one_to_session_wire(tmp_path: Path) -> None:
         hashlib.sha256(prepare_body["handoff_content"].encode("utf-8")).hexdigest()
         == prepare_body["handoff"]["sha256"]
     )
+    lease_body = json.loads(wire.requests[3].content)
+    assert lease_body == {"lease_fence": 5, "task_status_version": 4, "lease_seconds": 180}
 
 
 async def test_wire_rejects_unknown_fields_absolute_paths_and_oversized_bodies(
@@ -1201,6 +1218,15 @@ async def _real_contract_flow(ports: AgenticOperatorPorts, running: RunningSessi
             )
         )
         assert started.alive is True
+        # M25-F7a: the backend hands the supervisor the post-transition lease
+        # identity over the real UDS client; an accepted echo proves the route.
+        await operator.bind_session_lease(
+            SESSION_ID,
+            host_session_ref=prepared.host_session_ref,
+            lease_fence=8,
+            task_status_version=4,
+            lease_seconds=180,
+        )
         # The fake process writes its declared scratch files, then hangs.  Wait
         # for them before interrupting so collect has real captured files.
         scratch = running.session_dir() / "scratch"
