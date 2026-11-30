@@ -11,7 +11,12 @@ x-metaharness-model-endpoints: &metaharness-model-endpoints
 
 services:
   backend:
-    environment: *metaharness-model-endpoints
+    environment:
+      <<: *metaharness-model-endpoints
+      # The YARA rule workbench ships enabled by default (compose.yaml and
+      # cti_app.config both default to true). Pin it here so a local .env
+      # override cannot silently disable detection work for this stack.
+      RULE_WORKBENCH_ENABLED: "true"
     networks:
       - default
       - model-providers
