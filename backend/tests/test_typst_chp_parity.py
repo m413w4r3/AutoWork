@@ -2168,7 +2168,9 @@ def test_real_typst_c8_preview_has_anchored_notes_sourced_ioc_lists_and_navigabl
     assert "D" * 64 not in normalized_text
     assert "OBSERVED_CONTACT" not in normalized_text
     assert "CONTACT OBSERVÉ" not in normalized_text
-    assert normalized_text.count("NOTE DE L'ANALYSTE") == 3
+    assert normalized_text.count("NOTE DE L'ANALYSTE") == 1
+    assert normalized_text.count("OBSERVATION DE L'ANALYSTE") == 1
+    assert normalized_text.count("INFÉRENCE DE L'ANALYSTE") == 1
     assert "SHA-256 DU PASSAGE" not in normalized_text
 
     assert "RÉFÉRENCES" in normalized_text
@@ -3442,7 +3444,7 @@ async def test_real_typst_keeps_v57_analyst_note_with_literal_cti_text(
 
     normalized_pdf = re.sub(r"\s+", " ", pdf_text).casefold()
     note_page = next(page for page in pages if compact(v57_note[:72]) in compact(page))
-    assert compact("Note de l'analyste") in compact(note_page)
+    assert compact("Observation de l'analyste") in compact(note_page)
     assert compact(v57_note) in compact(note_page)
     for expected in (
         literal_note,

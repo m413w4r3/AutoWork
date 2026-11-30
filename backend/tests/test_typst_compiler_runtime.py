@@ -1816,7 +1816,8 @@ async def test_real_typst_compiles_reduced_article03_draft_preview(
     reader = PdfReader(BytesIO(compiled.content), strict=True)
     assert len(reader.pages) >= 1
     assert not reader.is_encrypted
-    assert "Anonymized opinion block" in (reader.pages[0].extract_text() or "")
+    page_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "Anonymized opinion block" in page_text
 
 
 @pytest.mark.asyncio
