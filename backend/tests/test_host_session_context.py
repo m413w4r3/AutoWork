@@ -32,11 +32,15 @@ from cti_app.application.investigation_persistence import (
     InMemoryInvestigationEnvelopeRepository,
     InMemoryInvestigationHandoffRepository,
     InMemoryInvestigationTaskRepository,
+    InMemorySampleAssociationRepository,
     InMemoryWorkspaceBindingRepository,
     InMemoryWorkspaceFileRevisionRepository,
     InMemoryWorkspaceNoteAnnotationRepository,
 )
 from cti_app.application.session_context_pack import (
+    SESSION_CONTEXT_MAX_INVENTORY_BYTES,
+    SESSION_CONTEXT_MAX_INVENTORY_OBSERVATIONS,
+    SESSION_CONTEXT_MAX_INVENTORY_SAMPLES,
     SESSION_CONTEXT_MAX_NOTE_BYTES,
 )
 from cti_app.application.workspace_agent import (
@@ -46,6 +50,10 @@ from cti_app.application.workspace_agent import (
 )
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import OperatorAdapterKind
+from cti_app.domain.blobs import BlobDescriptor, BlobRecord
+from cti_app.domain.classification import TLP
+from cti_app.domain.entities import Sample, SampleState
+from cti_app.domain.entities import SampleOrigin as EntitySampleOrigin
 from cti_app.domain.investigation import (
     BudgetDimension,
     DisclosureBounds,
@@ -53,8 +61,11 @@ from cti_app.domain.investigation import (
     EvidenceObservation,
     InvestigationBudget,
     InvestigationEnvelope,
+    SampleAssociation,
+    SampleQualification,
     TLPLevel,
 )
+from cti_app.domain.investigation import SampleOrigin as InvestigationSampleOrigin
 from cti_app.domain.investigation_handoff import (
     HandoffActor,
     HandoffActorKind,
@@ -133,6 +144,26 @@ class _FakeArtifactReader:
         return payload
 
 
+class _FakeSampleRepository:
+    """The canonical sample rows of one subject, metadata only."""
+
+    def __init__(self) -> None:
+        self.items: list[Sample] = []
+
+    async def list_for_subject(self, subject_id: UUID) -> tuple[Sample, ...]:
+        return tuple(item for item in self.items if item.subject_id == subject_id)
+
+
+class _FakeBlobRepository:
+    """The canonical blob descriptors; this fake never holds bytes."""
+
+    def __init__(self) -> None:
+        self.records: dict[UUID, BlobRecord] = {}
+
+    async def get(self, blob_id: UUID) -> BlobRecord | None:
+        return self.records.get(blob_id)
+
+
 class _FakeUnitOfWork:
     def __init__(self, harness: _Harness) -> None:
         self.analyst_investigations = harness.investigations
@@ -143,6 +174,9 @@ class _FakeUnitOfWork:
         self.workspace_file_revisions = harness.revisions
         self.workspace_note_annotations = harness.annotations
         self.evidence_observations = harness.observations
+        self.sample_associations = harness.sample_associations
+        self.samples = harness.samples
+        self.blobs = harness.blobs
 
     async def __aenter__(self) -> _FakeUnitOfWork:
         return self
@@ -161,6 +195,10 @@ class _Harness:
         self.revisions = InMemoryWorkspaceFileRevisionRepository()
         self.annotations = InMemoryWorkspaceNoteAnnotationRepository()
         self.observations = InMemoryEvidenceObservationRepository()
+        self.sample_associations = InMemorySampleAssociationRepository()
+        self.samples = _FakeSampleRepository()
+        self.blobs = _FakeBlobRepository()
+        self.subject_id = uuid4()
         self.workspace_content = _FakeWorkspaceContent()
         self.artifact_reader = _FakeArtifactReader()
         self.uow = _FakeUnitOfWork(self)
@@ -269,6 +307,8 @@ class _Harness:
         kind: EvidenceKind = EvidenceKind.VT_FILE_REPORT,
         object_type: str = "file",
         object_id: str = "a" * 64,
+        source: str = "VirusTotal",
+        source_version: str = "vt-api.v3",
         limitations: tuple[str, ...] = ("The report is a dated observation.",),
     ) -> EvidenceObservation:
         observation = EvidenceObservation(
@@ -277,8 +317,8 @@ class _Harness:
             kind=kind,
             blob_id=uuid4(),
             sha256=sha256,
-            source="VirusTotal",
-            source_version="vt-api.v3",
+            source=source,
+            source_version=source_version,
             observed_at=NOW,
             object_type=object_type,
             object_id=object_id,
@@ -288,6 +328,61 @@ class _Harness:
         self.artifact_reader.payloads[observation.blob_id] = payload
         return observation
 
+    async def add_sample(
+        self,
+        *,
+        sha256: str,
+        state: SampleState = SampleState.QUARANTINED,
+        byte_size: int = 4567,
+        mime_type: str = "application/x-dosexec",
+        logical_bucket: str = "samples-quarantine",
+        with_blob: bool = True,
+        source_service: str = "virustotal",
+    ) -> Sample:
+        """Seed one canonical subject sample and, optionally, its blob descriptor."""
+        sample = Sample(
+            subject_id=self.subject_id,
+            blob_id=uuid4(),
+            original_name="stage2.exe",
+            origin="unit-test",
+            acquired_at=NOW,
+            license_restriction=None,
+            tlp=TLP.AMBER,
+            do_not_submit=False,
+            external_llm_allowed=True,
+            expected_hash=sha256,
+            state=state,
+            source_service=source_service,
+            origin_kind=EntitySampleOrigin.VT_SEED,
+        )
+        self.samples.items.append(sample)
+        if with_blob:
+            self.blobs.records[sample.blob_id] = BlobRecord(
+                descriptor=BlobDescriptor(
+                    sha256=sha256,
+                    size=byte_size,
+                    mime_type=mime_type,
+                    logical_bucket=logical_bucket,
+                )
+            )
+        return sample
+
+    async def add_sample_association(
+        self,
+        *,
+        sha256: str,
+        origin: InvestigationSampleOrigin = InvestigationSampleOrigin.SEED,
+        qualification: SampleQualification = SampleQualification.CANDIDATE,
+    ) -> SampleAssociation:
+        association = SampleAssociation(
+            investigation_id=INVESTIGATION_ID,
+            sample_sha256=sha256,
+            origin=origin,
+            qualification=qualification,
+        )
+        stored = await self.sample_associations.append_version(association, expected_version=0)
+        return stored
+
     async def bind_workspace(self) -> None:
         from cti_app.application.workspace_agent import WorkspaceBindingV1
 
@@ -295,7 +390,7 @@ class _Harness:
             WorkspaceBindingV1(
                 workspace_id=WORKSPACE_ID,
                 investigation_id=INVESTIGATION_ID,
-                subject_id=uuid4(),
+                subject_id=self.subject_id,
                 delivery_code="IR202611",
                 article_slug="loader-article",
                 synthesis_sha256="e" * 64,
@@ -303,7 +398,13 @@ class _Harness:
             )
         )
 
-    async def add_handoff(self, task: InvestigationTaskV1) -> InvestigationHandoffV1:
+    async def add_handoff(
+        self,
+        task: InvestigationTaskV1,
+        *,
+        observation_id: UUID = OBSERVATION_ID,
+        observation_sha256: str = OBSERVATION_SHA256,
+    ) -> InvestigationHandoffV1:
         handoff = InvestigationHandoffV1(
             handoff_id=str(HANDOFF_ID),
             investigation_id=str(INVESTIGATION_ID),
@@ -327,15 +428,15 @@ class _Harness:
             ),
             refs=HandoffRefs(
                 observations=(
-                    HandoffObservationRef(id=str(OBSERVATION_ID), sha256=OBSERVATION_SHA256),
+                    HandoffObservationRef(id=str(observation_id), sha256=observation_sha256),
                 )
             ),
             next_action="Confirm the gate against the captured configuration.",
             freshness_refs=(
                 HandoffFreshnessRef(
                     kind=HandoffFreshnessKind.OBSERVATION,
-                    id=str(OBSERVATION_ID),
-                    sha256=OBSERVATION_SHA256,
+                    id=str(observation_id),
+                    sha256=observation_sha256,
                 ),
             ),
         )
@@ -744,3 +845,213 @@ async def test_context_pack_bounds_the_note_count_and_lists_overflow() -> None:
         item for item in context.context_pack.files if item.path == "INDEX.md"
     )
     assert "over_note_limit" in index_document.content
+
+
+async def _inventory_harness(*, missing_observation_id: UUID | None = None) -> _Harness:
+    """A ready session whose handoff cites nothing resolvable (M25-F15 repro)."""
+    harness = _Harness()
+    task = await harness.seed_task(evidence_refs=("IOC-1", "IOC-2", "IOC-3"))
+    await harness.bind_workspace()
+    await harness.add_handoff(
+        task, observation_id=missing_observation_id or uuid4()
+    )
+    await harness.approve_envelope()
+    return harness
+
+
+def _inventory_document(context: Any) -> str:
+    """The inventory is appended to ``evidence/index.md`` (wire-path compat)."""
+    assert context.context_pack is not None
+    by_path = {item.path: item for item in context.context_pack.files}
+    assert "evidence/index.md" in by_path
+    content = by_path["evidence/index.md"].content
+    marker = "## Investigation inventory"
+    assert marker in content
+    return content[content.index(marker) :]
+
+
+async def test_context_pack_inventory_lists_uncited_observations_samples_and_md5_table() -> None:
+    """M25-F15: a handoff with no resolved citation still leaves usable ids.
+
+    The investigation inventory must expose the canonical VT observation UUIDs
+    (usable as ``evidence_refs``), the known sample SHA-256 with availability
+    metadata, and the MD5 -> SHA-256 mapping a file report establishes.  Only
+    metadata is copied: a marker planted in the raw payload never appears.
+    Advisory Bridge rows and non-VT local rows stay out of the evidence
+    inventory.
+    """
+    harness = await _inventory_harness()
+    sample_sha = "c" * 64
+    md5 = "d" * 32
+    report = await harness.add_observation(
+        observation_id=uuid4(),
+        payload={
+            "schema": "virustotal-file-report.v3",
+            "attributes": {"sha256": sample_sha, "md5": md5, "size": 4567},
+            "payload_only_marker_7f3": "RAW-PAYLOAD-MUST-NOT-APPEAR",
+        },
+        object_id=md5,
+    )
+    sha_report = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("stage2.exe", malicious=37),
+        object_id=sample_sha,
+    )
+    relationship = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("relationship", malicious=1),
+        kind=EvidenceKind.VT_RELATIONSHIP,
+        object_id=sample_sha,
+    )
+    behaviour = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("behaviour", malicious=2),
+        kind=EvidenceKind.VT_BEHAVIOUR,
+        object_id=sample_sha,
+    )
+    domain_relationship = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("dns", malicious=0),
+        kind=EvidenceKind.VT_RELATIONSHIP,
+        object_type="domain",
+        object_id="update.example.com",
+    )
+    download = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("download", malicious=3),
+        kind=EvidenceKind.OTHER,
+        object_type="sample",
+        object_id=sample_sha,
+        source="virustotal.sample_download",
+        source_version="sample-acquisition.v1",
+    )
+    advisory = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("advice", malicious=0),
+        kind=EvidenceKind.OTHER,
+        object_type="advisor_call",
+        object_id="advice-1",
+        source="advisor.consult",
+    )
+    local = await harness.add_observation(
+        observation_id=uuid4(),
+        payload=_vt_payload("local", malicious=0),
+        kind=EvidenceKind.BINARY_ANALYSIS,
+        object_type="sample",
+        object_id=sample_sha,
+        source="analysis.local",
+    )
+    await harness.add_sample(sha256=sample_sha, byte_size=4567)
+    association = await harness.add_sample_association(
+        sha256=sample_sha, origin=InvestigationSampleOrigin.VT_PIVOT
+    )
+
+    context = await harness.context()
+    inventory = _inventory_document(context)
+
+    assert "working context" in inventory
+    assert "not canonical evidence" in inventory
+    assert "`evidence_refs`" in inventory
+    for observation in (
+        report,
+        sha_report,
+        relationship,
+        behaviour,
+        domain_relationship,
+        download,
+    ):
+        assert f"`{observation.id}`" in inventory
+    assert f"`{advisory.id}`" not in inventory
+    assert f"`{local.id}`" not in inventory
+    assert "`vt.file_report`" in inventory
+    assert "`vt.relationship`" in inventory
+    assert "`vt.behaviour`" in inventory
+    assert "`vt.download_sample`" in inventory
+    assert f"sha256:{sample_sha}" in inventory
+    assert f"association `{association.id}`" in inventory
+    assert "origin `vt_pivot`" in inventory
+    assert "state `quarantined`" in inventory
+    assert "bytes `available`" in inventory
+    assert "size `4567`" in inventory
+    assert "type `application/x-dosexec`" in inventory
+    assert f"`md5:{md5}` -> `sha256:{sample_sha}`" in inventory
+    assert f"`{report.id}`" in inventory
+    assert "RAW-PAYLOAD-MUST-NOT-APPEAR" not in inventory
+    assert all(
+        "RAW-PAYLOAD-MUST-NOT-APPEAR" not in document.content
+        for document in context.context_pack.files
+    )
+
+    assert context.context_pack is not None
+    by_path = {item.path: item for item in context.context_pack.files}
+    index = by_path["INDEX.md"].content
+    assert "Inventory: 6 VirusTotal observation(s) and 1 known sample(s)" in index
+    assert by_path["evidence/index.md"].sha256 in index
+    assert _wire_pack_digest(context.context_pack.files) == context.context_pack.pack_sha256
+    # The only payload read is the uncited MD5-keyed file report: the cited set
+    # is empty and the sample/metadata rows need no blob read.
+    assert harness.artifact_reader.calls == 1
+
+
+async def test_context_pack_inventory_is_deterministic_across_row_order() -> None:
+    """The inventory order never depends on repository insertion order."""
+    observation_ids = [uuid4() for _ in range(6)]
+    hashes = [hashlib.sha256(str(index).encode()).hexdigest() for index in range(6)]
+    missing = uuid4()
+
+    async def inventory_for(order: list[int]) -> str:
+        harness = await _inventory_harness(missing_observation_id=missing)
+        for index in order:
+            await harness.add_observation(
+                observation_id=observation_ids[index],
+                payload=_vt_payload("item", malicious=1),
+                object_id=hashes[index],
+            )
+        return _inventory_document(await harness.context())
+
+    first = await inventory_for(list(range(6)))
+    second = await inventory_for(list(reversed(range(6))))
+    assert first == second
+
+
+async def test_context_pack_inventory_truncates_observations_explicitly() -> None:
+    """Overflow beyond a bound is stated, with the next object to target."""
+    harness = await _inventory_harness()
+    for index in range(SESSION_CONTEXT_MAX_INVENTORY_OBSERVATIONS + 20):
+        await harness.add_observation(
+            observation_id=UUID(int=index + 1),
+            payload=_vt_payload("bulk", malicious=1),
+            object_id="a" * 64,
+        )
+    context = await harness.context()
+    inventory = _inventory_document(context)
+
+    assert len(inventory.encode("utf-8")) <= SESSION_CONTEXT_MAX_INVENTORY_BYTES
+    rows = [
+        line
+        for line in inventory.splitlines()
+        if line.startswith("- `") and "observation_sha256 `" in line
+    ]
+    assert 0 < len(rows) <= SESSION_CONTEXT_MAX_INVENTORY_OBSERVATIONS
+    assert "Truncated:" in inventory
+    assert "further VirusTotal observation(s) are omitted" in inventory
+    assert "summarized above in this file" in inventory
+    assert "VT tools" in inventory
+
+
+async def test_context_pack_inventory_bounds_the_sample_rows() -> None:
+    harness = await _inventory_harness()
+    for index in range(SESSION_CONTEXT_MAX_INVENTORY_SAMPLES + 6):
+        await harness.add_sample_association(
+            sha256=hashlib.sha256(f"sample-{index}".encode()).hexdigest()
+        )
+    context = await harness.context()
+    inventory = _inventory_document(context)
+
+    assert len(inventory.encode("utf-8")) <= SESSION_CONTEXT_MAX_INVENTORY_BYTES
+    sample_rows = [
+        line for line in inventory.splitlines() if line.startswith("- `sha256:")
+    ]
+    assert 0 < len(sample_rows) <= SESSION_CONTEXT_MAX_INVENTORY_SAMPLES
+    assert "further sample" in inventory
+    assert "bytes `not acquired`" in inventory

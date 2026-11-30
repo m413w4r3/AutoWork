@@ -31,7 +31,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Protocol, Self, cast
 from uuid import UUID
 
 from cti_app.application.agentic_host_sessions import (
@@ -50,14 +50,21 @@ from cti_app.application.investigation_persistence import (
     InvestigationEnvelopeRepository,
     InvestigationHandoffRepository,
     InvestigationTaskRepository,
+    SampleAssociationRepository,
     WorkspaceBindingRepository,
     WorkspaceFileRevisionRepository,
     WorkspaceNoteAnnotationRepository,
 )
-from cti_app.application.persistence import AnalystInvestigationRepository
+from cti_app.application.persistence import (
+    AnalystInvestigationRepository,
+    BlobRepository,
+    SampleRepository,
+)
 from cti_app.application.session_context_pack import (
+    SESSION_CONTEXT_MAX_INVENTORY_SAMPLES,
     SESSION_CONTEXT_MAX_OBSERVATIONS,
     ContextObservationOmission,
+    ContextSampleInventoryRow,
     ObservationPayloadReader,
     SessionContextPack,
     WorkspaceContentReader,
@@ -67,10 +74,12 @@ from cti_app.application.session_context_pack import (
 )
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import OperatorAdapterKind
+from cti_app.domain.entities import Sample
 from cti_app.domain.investigation import (
     BudgetDimension,
     EvidenceObservation,
     InvestigationEnvelope,
+    SampleQualification,
     TLPLevel,
 )
 from cti_app.domain.investigation_task import TaskActorKind, TaskStatus
@@ -81,9 +90,19 @@ DEFAULT_MAX_INSTRUCTIONS = 64
 MAX_HOST_OUTPUT_BYTES = 256 * 1024 * 1024
 _SKILL_NAME_PATTERN = re.compile(r"^autowork-[a-z0-9][a-z0-9-]{0,63}$")
 _MODEL_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+_SAMPLE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _ACTIVE_SESSION_TASK_STATUSES = frozenset(
     {TaskStatus.ASSIGNED, TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT}
 )
+_SAMPLE_QUARANTINE_BUCKETS = frozenset({"samples-quarantine", "network-captures-quarantine"})
+_GENERIC_MIME_TYPES = frozenset({"application/octet-stream", "binary/octet-stream"})
+_SAMPLE_QUALIFICATION_ORDER: dict[SampleQualification, int] = {
+    SampleQualification.CONFIRMED: 0,
+    SampleQualification.RELATED: 1,
+    SampleQualification.CANDIDATE: 2,
+    SampleQualification.UNCERTAIN: 3,
+    SampleQualification.REJECTED: 4,
+}
 
 
 class HostSessionContextError(SessionError):
@@ -117,6 +136,13 @@ class HostSessionContextUnitOfWork(Protocol):
     workspace_file_revisions: WorkspaceFileRevisionRepository
     workspace_note_annotations: WorkspaceNoteAnnotationRepository
     evidence_observations: EvidenceObservationRepository
+    # M25-F15: the bounded investigation inventory reads canonical sample
+    # associations and blob descriptors (never sample bytes).  A unit of work
+    # without these attributes still prepares; the inventory states that the
+    # sample section is unavailable instead of failing closed.
+    sample_associations: SampleAssociationRepository
+    samples: SampleRepository
+    blobs: BlobRepository
 
     async def __aenter__(self) -> Self: ...
 
@@ -219,6 +245,15 @@ class CanonicalHostSessionContextProvider:
             observations, observation_omissions = await _resolve_citations(
                 uow, citations, investigation_id
             )
+            # M25-F15: an inventory of the investigation itself, independent of
+            # what the handoff happened to cite.  Only canonical metadata rows
+            # and blob descriptors are read here; byte content is never copied.
+            inventory_observations = list(
+                await uow.evidence_observations.list_for_investigation(investigation_id)
+            )
+            sample_inventory, sample_inventory_note = await _resolve_sample_inventory(
+                uow, investigation_id=investigation_id, subject_id=binding.subject_id
+            )
             workspace_id = binding.workspace_id
             handoff_domain = handoff.handoff
             handoff_content = handoff_domain.canonical_bytes.decode("utf-8")
@@ -236,6 +271,9 @@ class CanonicalHostSessionContextProvider:
                 citations=citations,
                 observations=observations,
                 observation_omissions=observation_omissions,
+                inventory_observations=inventory_observations,
+                sample_inventory=sample_inventory,
+                sample_inventory_note=sample_inventory_note,
                 workspace_content=self._workspace_content,
                 artifact_reader=self._artifact_reader,
             )
@@ -316,6 +354,113 @@ async def _resolve_citations(
         observations.append(observation)
         seen.add(observation_id)
     return observations, omissions
+
+
+async def _resolve_sample_inventory(
+    uow: HostSessionContextUnitOfWork,
+    *,
+    investigation_id: UUID,
+    subject_id: UUID,
+) -> tuple[list[ContextSampleInventoryRow], str | None]:
+    """Known samples of the investigation: metadata and availability only.
+
+    Associates the investigation's canonical ``sample_associations`` rows with
+    the subject's ``samples`` rows and their blob descriptors.  No sample byte
+    is read: a descriptor only says whether the quarantine object exists and
+    matches the association SHA-256.  A unit of work that does not expose the
+    sample stores still prepares; the inventory then states the omission
+    instead of failing the session.
+    """
+    association_repository = cast(
+        SampleAssociationRepository | None, getattr(uow, "sample_associations", None)
+    )
+    sample_repository = cast(SampleRepository | None, getattr(uow, "samples", None))
+    blob_repository = cast(BlobRepository | None, getattr(uow, "blobs", None))
+    if association_repository is None or sample_repository is None:
+        return [], (
+            "Sample inventory unavailable: this context unit of work does not expose "
+            "the canonical sample stores."
+        )
+    associations = await association_repository.list_for_investigation(investigation_id)
+    if not associations:
+        return [], None
+    ordered = sorted(
+        associations,
+        key=lambda association: (
+            _SAMPLE_QUALIFICATION_ORDER.get(association.qualification, 9),
+            association.sample_sha256,
+            str(association.id),
+        ),
+    )
+    samples_by_sha: dict[str, list[Sample]] = {}
+    for sample in await sample_repository.list_for_subject(subject_id):
+        for candidate in (sample.expected_hash, sample.source_object_id):
+            if candidate is None:
+                continue
+            key = candidate.casefold()
+            if _SAMPLE_SHA256.fullmatch(key) is None:
+                continue
+            bucket = samples_by_sha.setdefault(key, [])
+            if sample not in bucket:
+                bucket.append(sample)
+    for bucket in samples_by_sha.values():
+        bucket.sort(key=lambda item: str(item.id))
+    rows: list[ContextSampleInventoryRow] = []
+    for association in ordered[:SESSION_CONTEXT_MAX_INVENTORY_SAMPLES]:
+        sha256 = association.sample_sha256
+        matching = samples_by_sha.get(sha256, [])
+        state = _enum_value(matching[0].state) if matching else None
+        source = (
+            (matching[0].source_service or _enum_value(matching[0].origin_kind))
+            if matching
+            else None
+        )
+        bytes_state = "not acquired"
+        byte_size: int | None = None
+        mime_type: str | None = None
+        if matching:
+            if blob_repository is None:
+                bytes_state = "unconfirmed"
+            else:
+                bytes_state = "not confirmed"
+                for sample in matching:
+                    record = await blob_repository.get(sample.blob_id)
+                    if record is None:
+                        continue
+                    descriptor = record.descriptor
+                    if descriptor.sha256 != sha256:
+                        continue
+                    if descriptor.logical_bucket not in _SAMPLE_QUARANTINE_BUCKETS:
+                        continue
+                    bytes_state = "available"
+                    byte_size = descriptor.size
+                    if descriptor.mime_type.casefold() not in _GENERIC_MIME_TYPES:
+                        mime_type = descriptor.mime_type
+                    break
+        rows.append(
+            ContextSampleInventoryRow(
+                sha256=sha256,
+                association_id=str(association.id),
+                origin=association.origin.value,
+                qualification=association.qualification.value,
+                state=state,
+                bytes_state=bytes_state,
+                byte_size=byte_size,
+                mime_type=mime_type,
+                source=source,
+            )
+        )
+    note = None
+    if len(ordered) > len(rows):
+        note = (
+            f"{len(ordered) - len(rows)} further sample association(s) are omitted by the "
+            f"sample bound ({SESSION_CONTEXT_MAX_INVENTORY_SAMPLES})."
+        )
+    return rows, note
+
+
+def _enum_value(value: object) -> str:
+    return str(getattr(value, "value", value))
 
 
 def _wire_context_pack(pack: SessionContextPack) -> HostContextPackV1:
