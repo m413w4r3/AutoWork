@@ -534,6 +534,21 @@ describe("EnvelopeLifecycleSection", () => {
     expect(body).not.toHaveProperty("investigation_id");
   });
 
+  it("met à jour un plafond numérique pendant la saisie du formulaire d’extension", async () => {
+    const user = userEvent.setup();
+    renderSection();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Étendre l’enveloppe" }),
+    );
+
+    const input = screen.getByLabelText("Tokens de contexte");
+    await user.clear(input);
+    await user.type(input, "25000");
+
+    expect(input).toHaveValue(25_000);
+  });
+
   it("exige une confirmation explicite, gère le focus et Échap, puis n’offre aucune ré-approbation", async () => {
     const user = userEvent.setup();
     const { requests } = renderSection();
