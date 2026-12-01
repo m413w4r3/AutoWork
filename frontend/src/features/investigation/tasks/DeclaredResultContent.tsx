@@ -18,6 +18,28 @@ interface ResolvedRevision {
   current: boolean;
 }
 
+interface DeclaredFileReference {
+  kind: "file";
+  revisionId: string | null;
+  path: string | null;
+  sha256: string | null;
+}
+
+function normalizeFileReference(reference: JsonObject): DeclaredFileReference {
+  const revisionId =
+    typeof reference.revision_id === "string" && reference.revision_id.length > 0
+      ? reference.revision_id
+      : typeof reference.id === "string" && reference.id.length > 0
+        ? reference.id
+        : null;
+  return {
+    kind: "file",
+    revisionId,
+    path: typeof reference.path === "string" ? reference.path : null,
+    sha256: typeof reference.sha256 === "string" ? reference.sha256 : null,
+  };
+}
+
 function resolveRevision(
   files: readonly WorkspaceFileViewV1[],
   revisionId: string,
@@ -45,31 +67,84 @@ function resolveRevision(
   return null;
 }
 
+function UnavailableFileReference({
+  reference,
+  syncing,
+  onSync,
+}: {
+  reference: DeclaredFileReference;
+  syncing: boolean;
+  onSync: () => void;
+}) {
+  return (
+    <section aria-label="Fichier de résultat déclaré">
+      <p role="status">
+        {syncing ? (
+          "Synchronisation du résultat déclaré…"
+        ) : (
+          <>
+            Résultat soumis mais pas encore synchronisé.{" "}
+            {reference.revisionId ? <code>{reference.revisionId}</code> : null}
+            {reference.path ? <> — <code>{reference.path}</code></> : null}
+            {reference.sha256 ? <> — SHA-256 : <code>{reference.sha256}</code></> : null}
+          </>
+        )}
+      </p>
+      {!syncing ? (
+        <button type="button" onClick={onSync}>
+          Actualiser
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
 function DeclaredFileResult({
   investigationId,
+  reference,
   revision,
 }: {
   investigationId: string;
+  reference: DeclaredFileReference;
   revision: ResolvedRevision;
 }) {
+  const hasShaMismatch =
+    reference.sha256 !== null && reference.sha256 !== revision.sha256;
   const content = useWorkspaceFileContent(
     investigationId,
     revision.path,
     revision.sha256,
-    { enabled: revision.current },
+    { enabled: revision.current && !hasShaMismatch },
   );
 
   return (
     <section aria-label="Fichier de résultat déclaré">
       <h6>Contenu du résultat déclaré</h6>
       <p>
-        Fichier : <code>{revision.path}</code>
+        Fichier : <code>{reference.path ?? revision.path}</code>
+        {reference.path && reference.path !== revision.path ? (
+          <>
+            <br />
+            Fichier dans l’espace de travail : <code>{revision.path}</code>
+          </>
+        ) : null}
         <br />
         Révision : <code>{revision.revisionId}</code>
         <br />
         SHA-256 : <code>{revision.sha256}</code>
+        {reference.sha256 ? (
+          <>
+            <br />
+            SHA-256 déclaré : <code>{reference.sha256}</code>
+          </>
+        ) : null}
       </p>
-      {!revision.current ? (
+      {hasShaMismatch ? (
+        <p role="alert" className="error-message">
+          Empreinte différente : le SHA-256 déclaré ne correspond pas à la
+          révision chargée. Le contenu n’est pas rendu.
+        </p>
+      ) : !revision.current ? (
         <p role="status">
           Le fichier a changé depuis la soumission ; le contenu de cette
           ancienne révision n’est pas disponible.
@@ -111,6 +186,10 @@ function DeclaredFileResult({
   );
 }
 
+function rawReferenceLabel(reference: JsonObject): string {
+  return JSON.stringify(reference);
+}
+
 export function DeclaredResultContent({
   investigationId,
   resultRefs,
@@ -118,10 +197,11 @@ export function DeclaredResultContent({
   investigationId: string;
   resultRefs: readonly JsonObject[];
 }) {
-  const fileRevisionIds = resultRefs.flatMap((reference) =>
-    reference.kind === "file" && typeof reference.id === "string"
-      ? [reference.id]
-      : [],
+  const fileReferences = resultRefs
+    .filter((reference) => reference.kind === "file")
+    .map(normalizeFileReference);
+  const fileRevisionIds = fileReferences.flatMap((reference) =>
+    reference.revisionId === null ? [] : [reference.revisionId],
   );
   const files = useWorkspaceFiles(
     investigationId,
@@ -152,8 +232,8 @@ export function DeclaredResultContent({
     syncWorkspace();
   }, [files.isSuccess, fileRevisionKey, hasMissingRevision, syncWorkspace]);
 
-  if (fileRevisionIds.length === 0) return null;
-  if (files.isPending) {
+  if (resultRefs.length === 0) return null;
+  if (fileRevisionIds.length > 0 && files.isPending) {
     return <p role="status">Chargement des fichiers de résultat déclarés…</p>;
   }
   if (files.isError) {
@@ -166,25 +246,46 @@ export function DeclaredResultContent({
 
   return (
     <div className="m24-declared-result">
-      {fileRevisionIds.map((revisionId, index) => {
-        const revision = resolveRevision(files.data.files, revisionId);
-        return revision === null ? (
-          <p key={`${revisionId}-${index}`} role="status">
-            {isSyncPending || isAutoSyncPending ? (
-              "Synchronisation du résultat déclaré…"
-            ) : (
-              <>
-                Résultat soumis mais pas encore synchronisé.{" "}
-                <button type="button" onClick={() => syncWorkspace()}>
-                  Actualiser
-                </button>
-              </>
-            )}
-          </p>
-        ) : (
+      {resultRefs.map((reference, index) => {
+        if (reference.kind !== "file") {
+          return (
+            <p key={`other-${index}`} role="status">
+              {typeof reference.kind === "string"
+                ? reference.kind
+                : "Référence"} : non rendu — <code>{rawReferenceLabel(reference)}</code>
+            </p>
+          );
+        }
+
+        const fileReference = normalizeFileReference(reference);
+        if (fileReference.revisionId === null) {
+          return (
+            <p key={`missing-${index}`} role="status">
+              Référence sans révision : <code>{rawReferenceLabel(reference)}</code>
+            </p>
+          );
+        }
+
+        const revision =
+          files.data === undefined || files.isError
+            ? null
+            : resolveRevision(files.data.files, fileReference.revisionId);
+        if (revision === null) {
+          return (
+            <UnavailableFileReference
+              key={`${fileReference.revisionId}-${index}`}
+              reference={fileReference}
+              syncing={isSyncPending || isAutoSyncPending}
+              onSync={() => syncWorkspace()}
+            />
+          );
+        }
+
+        return (
           <DeclaredFileResult
-            key={`${revisionId}-${index}`}
+            key={`${fileReference.revisionId}-${index}`}
             investigationId={investigationId}
+            reference={fileReference}
             revision={revision}
           />
         );
