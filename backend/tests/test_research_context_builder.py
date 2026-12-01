@@ -69,7 +69,6 @@ from cti_app.application.research_context_builder import (
     MAX_CONTEXT_SOURCE_PAGE,
     ArticleSnapshot,
     CanonicalEvidenceSummaryPort,
-    ResearchContextInventoryUnavailable,
     RepositoryInvestigationGraphReadPort,
     ResearchContextBuilder,
     current_tool_readiness_block,
@@ -1786,6 +1785,16 @@ async def test_context_indexes_acquired_samples_and_recent_tool_results() -> Non
         invocations=invocations,
         evidence_summaries=SampleSummaries(),
     )
+    budget = InvestigationBudget()
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=budget,
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
 
     context = await builder.build(
         investigation_id=investigation_id,
@@ -1793,8 +1802,8 @@ async def test_context_indexes_acquired_samples_and_recent_tool_results() -> Non
         state=_state(investigation_id),
         tool_context=ToolExecutionContext(
             investigation_id=investigation_id,
-            envelope=None,
-            budget=InvestigationBudget(),
+            envelope=envelope,
+            budget=budget,
             idempotency_key="sample-context",
         ),
         budget_remaining={"bridge_turns": 2},
@@ -2281,15 +2290,44 @@ async def test_restricted_sample_aliases_are_scrubbed_from_article_and_notes() -
 
 
 @pytest.mark.asyncio
-async def test_sample_inventory_reader_failure_is_typed_and_fail_closed() -> None:
+async def test_unreadable_sample_inventory_omits_sample_content_without_raising() -> None:
     class BrokenInventory:
         async def sample_inventory(self, _investigation_id):
             raise RuntimeError("synthetic reader failure")
 
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    sample_hash = "f" * 64
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.BINARY_ANALYSIS,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="autowork.analysis_worker.static",
+        source_version="synthetic.v1",
+        observed_at=datetime.now(UTC),
+        object_type="sample",
+        object_id=sample_hash,
+    )
+    observations = InMemoryEvidenceObservationRepository()
+    await observations.append_if_absent(observation)
+    invocations = InMemoryToolInvocationRepository()
+    await invocations.add_if_absent(
+        ToolInvocation(
+            investigation_id=investigation_id,
+            operation_key="unreadable-sample-analysis",
+            tool_name="sample.analyze",
+            schema_version="1",
+            normalized_parameters={"sample_sha256": sample_hash},
+            purpose="Synthetic sample analysis for the unreadable inventory test.",
+            status=ToolInvocationStatus.SUCCEEDED,
+            response_refs=(observation.id,),
+        )
+    )
     snapshot = ArticleSnapshot(
         subject_id=uuid4(),
         production_run_id=uuid4(),
-        synthesis_artifact_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
         synthesis_sha256="1" * 64,
         article=ArticleContextV1(
             short_summary="Synthetic article.",
@@ -2299,30 +2337,76 @@ async def test_sample_inventory_reader_failure_is_typed_and_fail_closed() -> Non
             open_questions=(),
         ),
     )
-    investigation_id = uuid4()
     builder = ResearchContextBuilder(
         article_snapshots=_SnapshotPort(snapshot),
-        observations=InMemoryEvidenceObservationRepository(),
+        observations=observations,
         findings=InMemoryFindingRepository(),
+        invocations=invocations,
         evidence_summaries=BrokenInventory(),
     )
 
-    with pytest.raises(ResearchContextInventoryUnavailable):
-        await builder._sample_index(investigation_id, (), (), envelope=None)
+    # The previous design asserted a typed raise here, which made tool status
+    # and prompt construction fail outside Bridge submission.
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=None,
+            budget=InvestigationBudget(),
+            idempotency_key="unreadable-sample-inventory",
+        ),
+        budget_remaining={},
+    )
+
+    prompt = render_investigation_prompt(context)
+    assert context.restricted_sample_inventory_complete is False
+    assert context.investigation.new_evidence == ()
+    assert context.investigation.latest_tool_results == ()
+    assert sample_hash not in prompt
+    assert str(observation.id) not in prompt
+    assert context.investigation.sample_deltas == (
+        {"policy_omitted": True, "summary": "Des échantillons ont été omis par politique."},
+    )
 
 
 @pytest.mark.asyncio
-async def test_unknown_sample_tlp_fails_closed_with_actionable_message() -> None:
+@pytest.mark.parametrize("unverified_reason", ("unknown_tlp", "missing_policy_flag"))
+async def test_unverified_sample_policy_omits_every_sample_without_raising(
+    unverified_reason: str,
+) -> None:
+    unknown_hash = "a" * 64
+    known_hash = "b" * 64
+    unknown_association = uuid4()
+    unknown_sample = uuid4()
+
     class UnknownTlpInventory:
         async def sample_inventory(self, _investigation_id):
+            unverified_row = {
+                "association_id": str(unknown_association),
+                "sample_id": str(unknown_sample),
+                "sha256": unknown_hash,
+                "provenance": "vt_download",
+                "qualification": "candidate",
+                "tlp": "PURPLE" if unverified_reason == "unknown_tlp" else "GREEN",
+                "approved_tlp": "GREEN",
+                "external_llm_allowed": True,
+                "license_restriction": None,
+                "policy_available": True,
+                "context_available": True,
+            }
+            if unverified_reason == "missing_policy_flag":
+                unverified_row.pop("external_llm_allowed")
             return (
+                unverified_row,
                 {
                     "association_id": str(uuid4()),
                     "sample_id": str(uuid4()),
-                    "sha256": "a" * 64,
+                    "sha256": known_hash,
                     "provenance": "vt_download",
                     "qualification": "candidate",
-                    "tlp": "PURPLE",
+                    "tlp": "GREEN",
                     "approved_tlp": "GREEN",
                     "external_llm_allowed": True,
                     "license_restriction": None,
@@ -2331,12 +2415,23 @@ async def test_unknown_sample_tlp_fails_closed_with_actionable_message() -> None
                 },
             )
 
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
     builder = ResearchContextBuilder(
         article_snapshots=_SnapshotPort(
             ArticleSnapshot(
                 subject_id=uuid4(),
                 production_run_id=uuid4(),
-                synthesis_artifact_id=uuid4(),
+                synthesis_artifact_id=synthesis_artifact_id,
                 synthesis_sha256="1" * 64,
                 article=ArticleContextV1(
                     short_summary="Synthetic article.",
@@ -2352,10 +2447,29 @@ async def test_unknown_sample_tlp_fails_closed_with_actionable_message() -> None
         evidence_summaries=UnknownTlpInventory(),
     )
 
-    with pytest.raises(ResearchContextInventoryUnavailable) as failure:
-        await builder._sample_index(uuid4(), (), (), envelope=None)
-    assert failure.value.reason == "unknown_tlp"
-    assert "Complete the sample classification" in str(failure.value)
+    # The previous design made an unknown sample TLP abort local context reads.
+    # Missing policy flags had the same unverified effect; all samples now stay
+    # out of local context while unrelated projections continue.
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key=f"unverified-sample-policy:{unverified_reason}",
+        ),
+        budget_remaining={},
+    )
+
+    prompt = render_investigation_prompt(context)
+    assert context.restricted_sample_inventory_complete is True
+    assert context.investigation.sample_deltas == (
+        {"policy_omitted": True, "summary": "Des échantillons ont été omis par politique."},
+    )
+    assert unknown_hash not in prompt
+    assert known_hash not in prompt
 
 
 @pytest.mark.asyncio
@@ -2409,14 +2523,24 @@ async def test_context_indexes_canonical_operator_imports_before_analysis() -> N
         findings=InMemoryFindingRepository(),
         evidence_summaries=CanonicalSamples(),
     )
+    budget = InvestigationBudget()
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=budget,
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
     context = await builder.build(
         investigation_id=investigation_id,
         synthesis_artifact_id=synthesis_artifact_id,
         state=_state(investigation_id),
         tool_context=ToolExecutionContext(
             investigation_id=investigation_id,
-            envelope=None,
-            budget=InvestigationBudget(),
+            envelope=envelope,
+            budget=budget,
             idempotency_key="operator-import-context",
         ),
         budget_remaining={},
@@ -3198,20 +3322,20 @@ async def test_full_context_repeats_the_freshest_observations_within_the_evidenc
             source="autowork.static_analysis",
             source_version="1",
             observed_at=started + timedelta(seconds=index),
-            object_type="sample",
+            object_type="analysis_result",
             object_id=f"backlog-{index}",
         )
         await observations.append_if_absent(item)
         backlog.append(item)
     fresh = EvidenceObservation(
         investigation_id=investigation_id,
-        kind=EvidenceKind.BINARY_ANALYSIS,
+        kind=EvidenceKind.OTHER,
         blob_id=uuid4(),
         sha256="f" * 64,
         source="sample_similarity",
         source_version="1",
         observed_at=started + timedelta(minutes=30),
-        object_type="sample",
+        object_type="analysis_result",
         object_id="fresh-tool-result",
     )
     await observations.append_if_absent(fresh)

@@ -137,6 +137,36 @@ async def test_main_bridge_fails_closed_when_external_effect_authority_is_missin
 
 
 @pytest.mark.asyncio
+async def test_bridge_refuses_incomplete_sample_alias_inventory_before_transport() -> None:
+    investigation_id = uuid4()
+    context = _context(investigation_id).model_copy(
+        update={"restricted_sample_inventory_complete": False}
+    )
+    transport = ScriptedTurnTransport(["unused incomplete-inventory response"])
+
+    result = await BridgeInvestigator(
+        transport,
+        minimum_submission_interval_seconds=0,
+        submission_jitter_fraction=0,
+    ).turn(
+        investigation_id=investigation_id,
+        subject_id=context.source.subject_id,
+        turn_index=0,
+        context=context,
+        external_llm_allowed=True,
+    )
+
+    assert result.status is TurnSubmissionStatus.BLOCKED
+    assert result.failure_stage == "restricted_sample_inventory_gate"
+    assert result.failure_reason == "alias_set_incomplete"
+    assert "complete the sample classification and envelope review" in result.detail.casefold()
+    assert "retry" in result.detail.casefold()
+    assert result.submissions_made == 0
+    assert transport.attempt_count == 0
+    assert transport.prompts == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("builder_mode", "authority_context", "expected_reason"),
     [

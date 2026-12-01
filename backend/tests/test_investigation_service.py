@@ -2003,7 +2003,7 @@ def _compose_fixture_service(fixture: _Fixture) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_sample_inventory_reader_failure_keeps_bridge_run_open_without_submission() -> None:
+async def test_sample_inventory_reader_failure_builds_context_but_refuses_bridge_send() -> None:
     fixture = _Fixture(responses=[], tools=())
     state = await fixture.start()
     service = _compose_fixture_service(fixture)
@@ -2018,14 +2018,22 @@ async def test_sample_inventory_reader_failure_keeps_bridge_run_open_without_sub
 
     assert result.stop_reason is None
     assert fixture.bridge_transport.submission_count == 0
+    # The previous design returned before context construction. The unreadable
+    # alias set now reaches the final Bridge gate, which records an actionable
+    # refusal while leaving the investigation open.
     assert any(
-        action.startswith("bridge_sample_inventory_unavailable:reader_failed:")
-        and "Restore the canonical inventory reader" in action
+        action.startswith("bridge_sample_alias_set_incomplete:")
+        and "complete sample classification and envelope review" in action
+        and "retry after the canonical inventory is readable" in action
         for action in result.recent_actions
     )
     envelope = await fixture.envelopes.get(state.investigation_id)
     assert envelope is not None
-    assert envelope.budget.reservations == ()
+    assert envelope.budget.reservations
+    assert all(
+        reservation.status is BudgetReservationStatus.RELEASED
+        for reservation in envelope.budget.reservations
+    )
 
 
 def _tool_call(name, query, purpose):

@@ -159,6 +159,16 @@ USER_REQUEST_ACTION_PREFIX = "user-request:"
 MAX_OPERATOR_REQUESTS = 8
 MAX_OPERATOR_REQUEST_BYTES = 32_768
 _POLICY_OMITTED_SAMPLE_NOTICE = "Des échantillons ont été omis par politique."
+
+
+@dataclass(frozen=True, slots=True)
+class _SampleIndexResult:
+    samples: tuple[dict[str, Any], ...]
+    truncated: bool
+    total: int
+    policy_omitted: tuple[dict[str, Any], ...]
+    inventory_complete: bool
+    all_samples_unverified: bool
 _POLICY_OMITTED_SAMPLE_PLACEHOLDER = "[échantillon omis par politique]"
 
 
@@ -1272,17 +1282,16 @@ class ResearchContextBuilder:
             if invocation_source_page is not None
             else ()
         )
-        (
-            sample_deltas,
-            sample_deltas_truncated,
-            sample_deltas_total,
-            policy_omitted_samples,
-        ) = await self._sample_index(
+        sample_index = await self._sample_index(
             investigation_id,
             tool_invocations,
             observations,
             envelope=tool_context.envelope,
         )
+        sample_deltas = sample_index.samples
+        sample_deltas_truncated = sample_index.truncated
+        sample_deltas_total = sample_index.total
+        policy_omitted_samples = sample_index.policy_omitted
         restricted_sample_references = {
             value.casefold()
             for sample in policy_omitted_samples
@@ -1301,14 +1310,62 @@ class ResearchContextBuilder:
         restricted_sample_hashes: set[str] = set()
         restricted_observation_ids: set[UUID] = set()
         restricted_invocation_ids: set[UUID] = set()
-        if policy_omitted_samples:
+        if (
+            policy_omitted_samples
+            or sample_index.all_samples_unverified
+            or not sample_index.inventory_complete
+        ):
+            if not sample_index.inventory_complete:
+                # With no readable canonical inventory, hide every sample-shaped
+                # observation and every tool result that names a sample. The
+                # final Bridge gate also refuses because aliases may be missing.
+                restricted_observation_ids.update(
+                    item.id
+                    for item in observations
+                    if item.object_type.casefold() == "sample"
+                    or item.kind is EvidenceKind.BINARY_ANALYSIS
+                )
+                for invocation in tool_invocations:
+                    parameters = thaw_json(invocation.normalized_parameters)
+                    named_sample = (
+                        invocation.tool_name in {"vt.download_sample", "sample.analyze"}
+                        or invocation.tool_name.startswith(("ghidra.", "local."))
+                        or (
+                            isinstance(parameters, Mapping)
+                            and any(
+                                name in parameters
+                                for name in ("sample_id", "association_id", "sample_sha256")
+                            )
+                        )
+                    )
+                    if not named_sample:
+                        continue
+                    restricted_invocation_ids.add(invocation.id)
+                    restricted_observation_ids.update(invocation.response_refs)
+                    if isinstance(parameters, Mapping):
+                        for name in (
+                            "sample_id",
+                            "association_id",
+                            "sample_sha256",
+                            "sha256",
+                            "sha1",
+                            "md5",
+                            "filename",
+                            "original_name",
+                        ):
+                            value = parameters.get(name)
+                            if isinstance(value, str) and value:
+                                restricted_sample_references.add(value.casefold())
             (
-                restricted_observation_ids,
-                restricted_invocation_ids,
-                restricted_sample_references,
+                discovered_observation_ids,
+                discovered_invocation_ids,
+                discovered_references,
             ) = await self._restricted_sample_source_ids(
                 observations, tool_invocations, restricted_sample_references
             )
+            restricted_observation_ids.update(discovered_observation_ids)
+            restricted_invocation_ids.update(discovered_invocation_ids)
+            restricted_sample_references.update(discovered_references)
             restricted_sample_hashes = {
                 reference
                 for reference in restricted_sample_references
@@ -1824,6 +1881,7 @@ class ResearchContextBuilder:
             ),
             current_opinion=self._current_opinion_context(current_opinion),
             restricted_sample_identifiers=restricted_prompt_identifiers,
+            restricted_sample_inventory_complete=sample_index.inventory_complete,
         )
         context = self._attach_materialized_omission_manifest(
             context,
@@ -1840,6 +1898,7 @@ class ResearchContextBuilder:
             update={
                 "current_opinion": context.current_opinion,
                 "restricted_sample_identifiers": context.restricted_sample_identifiers,
+                "restricted_sample_inventory_complete": context.restricted_sample_inventory_complete,
             }
         )
 
@@ -2637,14 +2696,20 @@ class ResearchContextBuilder:
                 if self._invocations is not None
                 else ()
             )
-            sample_rows, _truncated, sample_total, _policy_omitted = await self._sample_index(
+            sample_index = await self._sample_index(
                 investigation_id,
                 sample_invocations,
                 observations,
                 offset=offset,
                 limit=limit,
             )
-            return sample_total, sample_rows
+            sample_rows = sample_index.samples
+            if sample_index.all_samples_unverified or not sample_index.inventory_complete:
+                sample_rows = (
+                    *sample_rows,
+                    {"policy_omitted": True, "summary": _POLICY_OMITTED_SAMPLE_NOTICE},
+                )
+            return sample_index.total, sample_rows
         if section == "hypotheses":
             all_finding_values = tuple(
                 await self._findings.list_for_investigation(investigation_id)
@@ -3585,41 +3650,46 @@ class ResearchContextBuilder:
                 break
         return hidden_observation_ids, hidden_invocation_ids, references
 
-    async def current_restricted_sample_identifiers(
+    async def current_restricted_sample_state(
         self,
         investigation_id: UUID,
         *,
         envelope: object | None,
-    ) -> tuple[str, ...]:
-        """Refresh non-serialized prompt-gate aliases for a replayed context snapshot."""
-        _, _, _, policy_omitted = await self._sample_index(
+    ) -> tuple[tuple[str, ...], bool]:
+        """Refresh prompt-gate aliases and inventory completeness for a saved context."""
+        sample_index = await self._sample_index(
             investigation_id, (), (), envelope=envelope
         )
-        if not policy_omitted:
-            return ()
-        identifiers = set(restricted_sample_identifiers(policy_omitted))
-        observation_page = await self._page_source(
-            self._observations,
-            investigation_id=investigation_id,
-            section="evidence_observations",
-            cursor=None,
-            limit=MAX_CONTEXT_SOURCE_PAGE,
-            descending=True,
-            position=lambda item: (item.observed_at, item.id),
-        )
-        invocation_page = (
-            await self._page_source(
-                self._invocations,
+        identifiers = set(restricted_sample_identifiers(sample_index.policy_omitted))
+        if not sample_index.inventory_complete:
+            return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value))), False
+        if not sample_index.policy_omitted:
+            return (), True
+        try:
+            observation_page = await self._page_source(
+                self._observations,
                 investigation_id=investigation_id,
-                section="tool_coverage",
+                section="evidence_observations",
                 cursor=None,
                 limit=MAX_CONTEXT_SOURCE_PAGE,
                 descending=True,
-                position=lambda item: (item.created_at, item.id),
+                position=lambda item: (item.observed_at, item.id),
             )
-            if self._invocations is not None
-            else None
-        )
+            invocation_page = (
+                await self._page_source(
+                    self._invocations,
+                    investigation_id=investigation_id,
+                    section="tool_coverage",
+                    cursor=None,
+                    limit=MAX_CONTEXT_SOURCE_PAGE,
+                    descending=True,
+                    position=lambda item: (item.created_at, item.id),
+                )
+                if self._invocations is not None
+                else None
+            )
+        except Exception:
+            return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value))), False
         observations = tuple(reversed(observation_page.items))
         invocations = tuple(reversed(invocation_page.items)) if invocation_page is not None else ()
         _, _, references = await self._restricted_sample_source_ids(
@@ -3630,7 +3700,18 @@ class ResearchContextBuilder:
                 {"restricted": True, "identifiers": tuple(references)}
             )
         )
-        return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value)))
+        return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value))), True
+
+    async def current_restricted_sample_identifiers(
+        self,
+        investigation_id: UUID,
+        *,
+        envelope: object | None,
+    ) -> tuple[str, ...]:
+        identifiers, _inventory_complete = await self.current_restricted_sample_state(
+            investigation_id, envelope=envelope
+        )
+        return identifiers
 
     async def _sample_index(
         self,
@@ -3641,52 +3722,71 @@ class ResearchContextBuilder:
         envelope: object | None = None,
         offset: int = 0,
         limit: int = MAX_CONTEXT_ACQUIRED_SAMPLES,
-    ) -> tuple[tuple[dict[str, Any], ...], bool, int, tuple[dict[str, str], ...]]:
+    ) -> _SampleIndexResult:
         observation_by_id = {item.id: item for item in observations}
         rows: dict[str, dict[str, Any]] = {}
-        policy_omitted: dict[str, dict[str, str]] = {}
+        policy_omitted: dict[str, dict[str, Any]] = {}
+        inventory_rows: dict[str, Mapping[str, Any]] = {}
+        inventory_complete = True
+        all_samples_unverified = False
+        disclosure = getattr(envelope, "disclosure", None) if envelope is not None else None
+        approved_tlp = getattr(disclosure, "tlp", None)
+        approved_tlp_value = getattr(approved_tlp, "value", approved_tlp)
+        if isinstance(approved_tlp_value, str):
+            approved_tlp_value = approved_tlp_value.strip().casefold()
+            if approved_tlp_value.startswith("tlp:"):
+                approved_tlp_value = approved_tlp_value[4:].strip()
+        known_tlp_values = {item.value for item in TLPLevel} | {"amber+strict"}
+        if approved_tlp_value not in known_tlp_values:
+            all_samples_unverified = True
         inventory_reader = getattr(self._evidence_summaries, "sample_inventory", None)
         if callable(inventory_reader):
             try:
                 inventory = await inventory_reader(investigation_id)
-            except ResearchContextInventoryUnavailable:
-                raise
-            except Exception as exc:
-                raise ResearchContextInventoryUnavailable("reader_failed") from exc
+            except Exception:
+                inventory = None
+                inventory_complete = False
+                all_samples_unverified = True
             if not isinstance(inventory, Sequence) or isinstance(inventory, str | bytes):
-                raise ResearchContextInventoryUnavailable("invalid_inventory")
-            for item in inventory:
+                inventory = ()
+                inventory_complete = False
+                all_samples_unverified = True
+            for index, item in enumerate(inventory):
                 if not isinstance(item, Mapping):
-                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                    inventory_complete = False
+                    all_samples_unverified = True
+                    continue
                 association_id = _safe_uuid_string(item.get("association_id"))
                 sample_id = _safe_uuid_string(item.get("sample_id"))
                 sample_sha256 = item.get("sha256")
                 provenance = item.get("provenance")
                 qualification = item.get("qualification")
                 if association_id is None:
-                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                    inventory_complete = False
+                    all_samples_unverified = True
+                    association_id = f"invalid:{index}"
                 sample_sha256_valid = _is_sample_hash(sample_sha256)
                 sample_sha256 = sample_sha256.lower() if sample_sha256_valid else ""
+                inventory_rows[association_id] = item
                 sample_aliases = {
                     name: item[name].casefold()
                     for name in ("sha1", "md5")
                     if _is_sample_hash_alias(item.get(name))
                 }
-                policy_fields_available = all(
-                    key in item
-                    for key in ("tlp", "external_llm_allowed", "license_restriction")
+                policy_fields_available = (
+                    "tlp" in item
+                    and isinstance(item.get("external_llm_allowed"), bool)
+                    and "license_restriction" in item
                 )
+                if item.get("policy_available") is not True or not policy_fields_available:
+                    all_samples_unverified = True
                 restrictions = sample_disclosure_restriction_sources(
                     item,
                     envelope,
                     approved_tlp=item.get("approved_tlp"),
                 )
-                if (
-                    "tlp_unrecognized" in restrictions
-                    and item.get("policy_available") is True
-                    and policy_fields_available
-                ):
-                    raise ResearchContextInventoryUnavailable("unknown_tlp")
+                if "tlp_unrecognized" in restrictions:
+                    all_samples_unverified = True
                 if (
                     not sample_sha256_valid
                     or item.get("policy_available") is not True
@@ -3702,6 +3802,8 @@ class ResearchContextBuilder:
                         policy_row["sha256"] = sample_sha256
                     if sample_id is not None:
                         policy_row["sample_id"] = sample_id
+                    policy_row["sha256"] = sample_sha256
+                    policy_row["restricted"] = True
                     for name in (
                         "filename",
                         "original_name",
@@ -3724,7 +3826,16 @@ class ResearchContextBuilder:
                     policy_omitted[association_id] = policy_row
                     continue
                 if sample_id is None or not sample_sha256_valid:
-                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                    inventory_complete = False
+                    all_samples_unverified = True
+                    policy_omitted[association_id] = {
+                        **item,
+                        "association_id": association_id,
+                        "sample_id": sample_id,
+                        "sha256": sample_sha256,
+                        "restricted": True,
+                    }
+                    continue
                 if provenance not in {"vt_download", "operator_import"}:
                     continue
                 rows[association_id] = {
@@ -3749,6 +3860,61 @@ class ResearchContextBuilder:
                         "truncated_observation_ids": 0,
                     },
                 }
+            if all_samples_unverified:
+                for association_id, row in rows.items():
+                    policy_omitted.setdefault(
+                        association_id,
+                        {
+                            **inventory_rows.get(association_id, {}),
+                            **row,
+                            "restricted": True,
+                        },
+                    )
+                rows.clear()
+        for observation in observations:
+            if not (
+                observation.object_type.casefold() == "sample"
+                or observation.kind is EvidenceKind.BINARY_ANALYSIS
+            ):
+                continue
+            object_id = observation.object_id
+            object_id_folded = object_id.casefold()
+            known_sample = any(
+                reference
+                and reference.casefold() in object_id_folded
+                for item in (*rows.values(), *policy_omitted.values())
+                for reference in (
+                    str(item.get("sha256", "")),
+                    str(item.get("sample_id", "")),
+                    str(item.get("sha1", "")),
+                    str(item.get("md5", "")),
+                )
+            )
+            if not all_samples_unverified and inventory_complete and known_sample:
+                continue
+            all_samples_unverified = True
+            if callable(inventory_reader) and inventory_complete and not known_sample:
+                inventory_complete = False
+            policy_omitted[f"observation:{observation.id}"] = {
+                "association_id": object_id,
+                "sample_id": object_id,
+                "sha256": object_id.casefold() if _is_sample_hash(object_id) else "",
+                "restricted": True,
+            }
+
+        if not inventory_complete:
+            for observation in observations:
+                if (
+                    observation.object_type.casefold() == "sample"
+                    or observation.kind is EvidenceKind.BINARY_ANALYSIS
+                ):
+                    object_id = observation.object_id
+                    policy_omitted[f"observation:{observation.id}"] = {
+                        "association_id": object_id,
+                        "sample_id": object_id,
+                        "sha256": object_id.casefold() if _is_sample_hash(object_id) else "",
+                        "restricted": True,
+                    }
         completed = {
             ToolInvocationStatus.SUCCEEDED,
             ToolInvocationStatus.PARTIAL,
@@ -4062,11 +4228,13 @@ class ResearchContextBuilder:
             }
 
         ordered = sorted(rows.values(), key=lambda item: (item["sha256"], item["association_id"]))
-        return (
-            tuple(ordered[offset : offset + limit]),
-            len(ordered) > MAX_CONTEXT_ACQUIRED_SAMPLES,
-            len(ordered),
-            tuple(policy_omitted[key] for key in sorted(policy_omitted)),
+        return _SampleIndexResult(
+            samples=tuple(ordered[offset : offset + limit]),
+            truncated=len(ordered) > MAX_CONTEXT_ACQUIRED_SAMPLES,
+            total=len(ordered),
+            policy_omitted=tuple(policy_omitted[key] for key in sorted(policy_omitted)),
+            inventory_complete=inventory_complete,
+            all_samples_unverified=all_samples_unverified,
         )
 
     async def _latest_tool_results(

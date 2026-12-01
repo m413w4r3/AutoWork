@@ -1748,6 +1748,31 @@ class BridgeInvestigator:
                 idempotency_key,
                 detail="External model submission is not permitted.",
             )
+        if not context.restricted_sample_inventory_complete:
+            context_sha256 = hashlib.sha256(context.canonical_bytes()).hexdigest()
+            idempotency_key = make_investigation_turn_idempotency_key(
+                investigation_id=investigation_id,
+                turn_index=turn_index,
+                context_sha256=context_sha256,
+                attempt=attempt,
+            )
+            return BridgeTurnResult(
+                TurnSubmissionStatus.BLOCKED,
+                None,
+                context_sha256,
+                idempotency_key,
+                detail=(
+                    "Bridge submission was skipped because the sample alias inventory could "
+                    "not be read, so its alias set is incomplete. Complete the sample "
+                    "classification and envelope review or retry after the canonical "
+                    "inventory is readable."
+                ),
+                submissions_made=0,
+                attempts_made=0,
+                submission_state="pre_submission",
+                failure_stage="restricted_sample_inventory_gate",
+                failure_reason="alias_set_incomplete",
+            )
         active_context = context
         validation_errors: list[str] = []
         submissions_made = 0

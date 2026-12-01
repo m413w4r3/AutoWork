@@ -1160,16 +1160,20 @@ class InvestigationService:
                     return await self.conclude(investigation_id, StopReason.SUBMISSION_NEEDS_REVIEW)
                 context = parse_investigation_context(pending_json)
                 try:
-                    current_restricted_identifiers = (
-                        await self._context_builder.current_restricted_sample_identifiers(
-                            investigation_id,
-                            envelope=envelope,
-                        )
+                    (
+                        current_restricted_identifiers,
+                        inventory_complete,
+                    ) = await self._context_builder.current_restricted_sample_state(
+                        investigation_id,
+                        envelope=envelope,
                     )
                 except ResearchContextInventoryUnavailable as exc:
                     return await self._record_sample_inventory_refusal(investigation_id, exc)
                 context = context.model_copy(
-                    update={"restricted_sample_identifiers": current_restricted_identifiers}
+                    update={
+                        "restricted_sample_identifiers": current_restricted_identifiers,
+                        "restricted_sample_inventory_complete": inventory_complete,
+                    }
                 )
             else:
                 try:
@@ -1208,9 +1212,30 @@ class InvestigationService:
                     state = updated
                 return await self.conclude(investigation_id, StopReason.MODEL_UNAVAILABLE)
 
+            inventory_gate_refused = False
+
             async def before_bridge_submission(
                 approved_envelope: InvestigationEnvelope | None = envelope,
             ) -> bool:
+                nonlocal inventory_gate_refused
+                try:
+                    current_identifiers, inventory_complete = (
+                        await self._context_builder.current_restricted_sample_state(
+                            investigation_id,
+                            envelope=approved_envelope,
+                        )
+                    )
+                except Exception:
+                    current_identifiers = ()
+                    inventory_complete = False
+                rendered_aliases = {
+                    item.casefold() for item in context.restricted_sample_identifiers
+                }
+                if not inventory_complete or not {
+                    item.casefold() for item in current_identifiers
+                }.issubset(rendered_aliases):
+                    inventory_gate_refused = True
+                    return False
                 return await self._bridge_submission_allowed(investigation_id, approved_envelope)
 
             context_size_bytes = len(context_bytes)
@@ -1347,6 +1372,23 @@ class InvestigationService:
                 await self._commit_current_uow()
                 return await self.conclude(investigation_id, StopReason.MODEL_UNAVAILABLE)
             try:
+                (
+                    current_restricted_identifiers,
+                    inventory_complete,
+                ) = await self._context_builder.current_restricted_sample_state(
+                    investigation_id,
+                    envelope=envelope,
+                )
+            except Exception:
+                current_restricted_identifiers = context.restricted_sample_identifiers
+                inventory_complete = False
+            context = context.model_copy(
+                update={
+                    "restricted_sample_identifiers": current_restricted_identifiers,
+                    "restricted_sample_inventory_complete": inventory_complete,
+                }
+            )
+            try:
                 turn = await self._bridge.turn(
                     investigation_id=investigation_id,
                     subject_id=investigation.subject_id,
@@ -1406,6 +1448,24 @@ class InvestigationService:
             if turn.failure_stage == "restricted_sample_prompt_gate":
                 action = (
                     "bridge_prompt_gate_refused:review_source_text_after_redaction_then_retry"
+                )
+                if action not in state.recent_actions:
+                    updated = replace(
+                        state,
+                        version=state.version + 1,
+                        recent_actions=(*state.recent_actions, action)[-_RECENT_ACTIONS_LIMIT:],
+                    )
+                    await self._save_state(state, updated)
+                    await self._commit_current_uow()
+                    state = updated
+                return state
+            if (
+                turn.failure_stage == "restricted_sample_inventory_gate"
+                or inventory_gate_refused
+            ):
+                action = (
+                    "bridge_sample_alias_set_incomplete:complete sample classification and "
+                    "envelope review or retry after the canonical inventory is readable"
                 )
                 if action not in state.recent_actions:
                     updated = replace(

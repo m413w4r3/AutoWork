@@ -23,7 +23,7 @@ applies the D3 matrix, the lease and the CAS and appends the task event.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
@@ -353,10 +353,16 @@ class _VerifiedSessionPort:
 
 
 def _task_service(
-    uow: UnitOfWork, request: Request
+    uow: UnitOfWork,
+    request: Request,
+    *,
+    result_refs: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[InvestigationTaskService, list[TaskSessionRelease]]:
     """The per-request engine plus the host releases its commit must flush."""
     releases: list[TaskSessionRelease] = []
+    has_file_refs = any(
+        isinstance(item, Mapping) and item.get("kind") == "file" for item in result_refs
+    )
     service = InvestigationTaskService(
         tasks=uow.investigation_tasks,
         decisions=uow.analyst_decisions,
@@ -364,9 +370,11 @@ def _task_service(
             _verified_session(request), getattr(uow, "agent_sessions", None), releases
         ),
         limits=_settings(request).task_limits(),
-        workspace_bindings=uow.workspace_bindings,
-        workspace_file_revisions=uow.workspace_file_revisions,
-        handoffs=uow.investigation_handoffs,
+        workspace_bindings=(getattr(uow, "workspace_bindings", None) if has_file_refs else None),
+        workspace_file_revisions=(
+            getattr(uow, "workspace_file_revisions", None) if has_file_refs else None
+        ),
+        handoffs=getattr(uow, "investigation_handoffs", None),
         tool_invocations=uow.tool_invocations,
     )
     return service, releases
@@ -751,7 +759,11 @@ async def run_task_command(
     async with _uow_factory(request)() as uow:
         await _require_investigation(uow, investigation_id)
         task = await _require_task(uow.investigation_tasks, investigation_id, task_id)
-        service, releases = _task_service(uow, request)
+        service, releases = _task_service(
+            uow,
+            request,
+            result_refs=(payload.result_refs if payload.command == "submit" else ()),
+        )
         try:
             result = await _run_command(
                 service,

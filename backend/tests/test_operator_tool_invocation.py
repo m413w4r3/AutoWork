@@ -1590,7 +1590,26 @@ async def test_advisor_recommendations_record_acceptance_refusal_and_empirical_o
             )
         )
 
-    summaries = CanonicalEvidenceSummaryPort(artifacts)
+    class ReadableSampleEvidenceSummaries(CanonicalEvidenceSummaryPort):
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(uuid4()),
+                    "sample_id": str(uuid4()),
+                    "sha256": "a" * 64,
+                    "provenance": "operator_import",
+                    "qualification": "candidate",
+                    "tlp": "GREEN",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                },
+            )
+
+    summaries = ReadableSampleEvidenceSummaries(artifacts)
+    fixture.context_builder._evidence_summaries = summaries
 
     class StrictBridge:
         def __init__(self):

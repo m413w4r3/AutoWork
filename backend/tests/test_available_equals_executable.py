@@ -225,6 +225,13 @@ async def _seeded_fixture() -> tuple[
             "detected_type": "application/octet-stream",
             "provenance": "vt_download",
             "qualification": "candidate",
+            # Policy metadata the canonical inventory always emits; absence
+            # is treated as unverified (fail closed) by the Bridge context.
+            "policy_available": True,
+            "context_available": True,
+            "tlp": "GREEN",
+            "external_llm_allowed": True,
+            "license_restriction": None,
         }
         for index in range(1, 16)
     )
@@ -1771,6 +1778,12 @@ async def test_vt_pivots_are_blocked_before_call_without_current_g2() -> None:
     fixture, state, registry, _summaries, service, tools, _identifiers = await _seeded_fixture()
     context = await _build_context(fixture, state, registry, envelope=None)
 
+    # A missing G2 ceiling hides every sample while keeping tool availability usable.
+    assert context.investigation.sample_deltas == (
+        {"policy_omitted": True, "summary": "Des échantillons ont été omis par politique."},
+    )
+    assert context.restricted_sample_inventory_complete is True
+    assert context.available_tools
     vt_pivots = [item for item in context.available_pivots if item.tool_name.startswith("vt.")]
     assert vt_pivots
     assert all(item.execution_state == "blocked" for item in vt_pivots)

@@ -348,6 +348,7 @@ class InvestigationContextV1(_StrictContract):
     restricted_sample_identifiers: tuple[str, ...] = Field(
         default=(), max_length=4_096, exclude=True
     )
+    restricted_sample_inventory_complete: bool = Field(default=True, exclude=True)
 
     @model_validator(mode="after")
     def validate_view_shape(self) -> InvestigationContextV1:
