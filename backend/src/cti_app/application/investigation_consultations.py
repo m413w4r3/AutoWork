@@ -125,6 +125,7 @@ class InvestigationConsultationV1(BaseModel):
     contributions: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
     reconciliation_state: ConsultationReconciliationState
+    irrecoverable_declared: bool = False
     created_at: datetime
     updated_at: datetime
     response_observed_at: datetime | None = None
@@ -423,7 +424,11 @@ def _reconciliation_state(
             else ConsultationReconciliationState.REQUIRED
         )
     if invocation.status is ToolInvocationStatus.FAILED:
-        return ConsultationReconciliationState.TERMINAL
+        return (
+            ConsultationReconciliationState.RECORDED
+            if invocation.id in reconciled_ids
+            else ConsultationReconciliationState.TERMINAL
+        )
     return ConsultationReconciliationState.NOT_REQUIRED
 
 
@@ -621,7 +626,9 @@ class InvestigationConsultationLedger:
         if not invocations:
             return ()
         observations = await self._observations.list_for_investigation(investigation_id)
-        reconciled_ids = await self._reconciled_invocation_ids(investigation_id)
+        reconciled_ids, irrecoverable_ids = await self._invocation_decision_ids(
+            investigation_id
+        )
         entries: list[InvestigationConsultationV1] = []
         for invocation in invocations:
             extract = await extract_advisor_consultation(
@@ -653,6 +660,7 @@ class InvestigationConsultationLedger:
                     contributions=extract.contributions,
                     limitations=extract.limitations,
                     reconciliation_state=_reconciliation_state(invocation, reconciled_ids),
+                    irrecoverable_declared=invocation.id in irrecoverable_ids,
                     created_at=invocation.created_at,
                     updated_at=invocation.updated_at,
                     response_observed_at=extract.response_observed_at,
@@ -660,16 +668,25 @@ class InvestigationConsultationLedger:
             )
         return tuple(entries)
 
-    async def _reconciled_invocation_ids(self, investigation_id: UUID) -> frozenset[UUID]:
+    async def _invocation_decision_ids(
+        self, investigation_id: UUID
+    ) -> tuple[frozenset[UUID], frozenset[UUID]]:
         if self._decisions is None:
-            return frozenset()
+            return frozenset(), frozenset()
         decisions = await self._decisions.list_for_investigation(investigation_id)
-        return frozenset(
-            decision.target_id
+        reconciliation_decisions = tuple(
+            decision
             for decision in decisions
             if decision.target_type is AnalystDecisionTargetType.TOOL
             and decision.correlation_id.startswith("reconcile:")
         )
+        reconciled_ids = frozenset(decision.target_id for decision in reconciliation_decisions)
+        irrecoverable_ids = frozenset(
+            decision.target_id
+            for decision in reconciliation_decisions
+            if decision.details.get("decision_action") == "declare_irrecoverable"
+        )
+        return reconciled_ids, irrecoverable_ids
 
 
 def consultation_ledger(

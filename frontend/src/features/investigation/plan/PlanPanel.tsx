@@ -27,6 +27,7 @@ import {
   usePlan,
   usePlans,
   useRequestPlan,
+  type InvestigationConsultationV1,
   type InvestigationLeadV1,
   type PlanParseStatus,
   type PlanRequestInput,
@@ -103,6 +104,26 @@ const NO_ANSWER_INVOCATION_STATUSES: ReadonlySet<string> = new Set([
 
 function invocationProducedNoAnswer(status: string): boolean {
   return NO_ANSWER_INVOCATION_STATUSES.has(status);
+}
+
+function consultationOutcomeLabel(
+  consultation: InvestigationConsultationV1,
+): string {
+  if (consultation.invocation_status === "needs_review") {
+    return consultation.visible_recovery_eligible
+      ? "Récupération à tenter"
+      : "Récupération indisponible";
+  }
+  if (
+    consultation.invocation_status === "failed" &&
+    consultation.irrecoverable_declared
+  ) {
+    return "Décision humaine : consultation irrécupérable";
+  }
+  return invocationProducedNoAnswer(consultation.invocation_status) &&
+    !consultation.readable
+    ? "Échec avant réponse"
+    : parseStatusLabel(consultation.parse_status);
 }
 
 function leadFieldValue(
@@ -770,12 +791,15 @@ export function PlanPanel({ investigationId }: { investigationId: string }) {
                     )}
                   </strong>{" "}
                   · {INVOCATION_STATUS_LABELS[consultation.invocation_status]} ·{" "}
-                  {invocationProducedNoAnswer(consultation.invocation_status) &&
-                  !consultation.readable
-                    ? "Échec avant réponse"
-                    : parseStatusLabel(consultation.parse_status)}{" "}
+                  {consultationOutcomeLabel(consultation)}{" "}
                   · {formatTimestamp(consultation.created_at)}
                 </p>
+                {consultation.call_observation_id === null ? null : (
+                  <p className="m24-muted">
+                    Archive de la question :{" "}
+                    <code>{consultation.call_observation_id}</code>
+                  </p>
+                )}
                 <p className="m24-muted">
                   {consultation.advisory_only
                     ? "Avis Bridge — non probant"

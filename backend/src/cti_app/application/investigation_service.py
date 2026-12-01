@@ -3922,6 +3922,7 @@ class InvestigationService:
         expected_version: int | None = None,
         idempotency_key: str | None = None,
         actor_provenance: Literal["operator_client"] | None = None,
+        decision_action: Literal["declare_irrecoverable"] | None = None,
     ) -> ToolInvocation:
         if not actor.strip() or not reason.strip():
             raise ValueError("Invocation reconciliation requires an actor and reason")
@@ -3930,6 +3931,12 @@ class InvestigationService:
         invocation = await self._invocations.get(invocation_id)
         if invocation is None or invocation.investigation_id != investigation_id:
             raise LookupError("Tool invocation does not belong to the investigation")
+        if decision_action is not None and (
+            decision_action != "declare_irrecoverable"
+            or outcome is not InvocationReconciliationOutcome.ABANDON
+            or invocation.tool_name != "advisor.consult"
+        ):
+            raise ValueError("Irrecoverable decisions are limited to abandoned advisor calls")
         passive_vt_read = invocation.tool_name in VT_PASSIVE_RETRY_TOOL_NAMES
         if actor_provenance is not None and invocation.tool_name not in VT_PASSIVE_RETRY_TOOL_NAMES:
             raise ValueError("Operator-client reconciliation is limited to passive VT reads")
@@ -3985,6 +3992,9 @@ class InvestigationService:
             "operation_key": invocation.operation_key,
             "response_refs": [str(item) for item in refs],
         }
+        if decision_action is not None:
+            details["decision_action"] = decision_action
+            details["expected_version"] = expected_version
         if passive_vt_read and outcome in _VT_RECONCILIATION_WITHOUT_RESULT:
             details["finding_created"] = False
             details["negative_evidence_created"] = False
@@ -4113,6 +4123,28 @@ class InvestigationService:
                 ),
             )
         return resolved
+
+    async def declare_irrecoverable_invocation(
+        self,
+        investigation_id: UUID,
+        invocation_id: UUID,
+        *,
+        actor: str,
+        reason: str,
+        expected_version: int,
+        idempotency_key: str,
+    ) -> ToolInvocation:
+        """Record a human closure decision without asserting Bridge's outcome."""
+        return await self.reconcile_invocation(
+            investigation_id,
+            invocation_id,
+            outcome=InvocationReconciliationOutcome.ABANDON,
+            actor=actor,
+            reason=reason,
+            expected_version=expected_version,
+            idempotency_key=idempotency_key,
+            decision_action="declare_irrecoverable",
+        )
 
     def _alternative_tools(
         self,

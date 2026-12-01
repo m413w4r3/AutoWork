@@ -8,8 +8,13 @@ from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
 import pytest
+from fastapi import FastAPI, HTTPException, Request
 
-from cti_app.api.investigation import InvestigationOperatorStatusResponse
+from cti_app.api.investigation import (
+    InvestigationOperatorStatusResponse,
+    InvocationReconciliationRequest,
+    reconcile_investigation_invocation,
+)
 from cti_app.application.analyst_handoff import AnalystHandoffPolicy
 from cti_app.application.blob_storage import BlobReadLimitExceededError
 from cti_app.application.bridge_investigator import (
@@ -50,6 +55,8 @@ from cti_app.application.investigation_service import (
     _envelope_reduced_since,
     bridge_budget_operation_key,
 )
+from cti_app.application.identity import LocalIdentityProvider
+from cti_app.application.investigation_consultations import InvestigationConsultationLedger
 from cti_app.application.investigation_state import (
     InMemoryInvestigationContextSnapshotRepository,
     InMemoryInvestigationStateRepository,
@@ -1220,6 +1227,114 @@ async def test_human_abandon_keeps_existing_response_refs_for_audit() -> None:
     assert replay == resolved
     assert len(fixture.analyst_decisions.items) == 1
 
+
+@pytest.mark.asyncio
+async def test_declare_irrecoverable_is_audited_idempotent_and_versioned() -> None:
+    fixture = _Fixture(responses=[], tools=())
+    existing_response_ref = uuid4()
+    invocation = ToolInvocation(
+        investigation_id=fixture.investigation_id,
+        operation_key=f"advisor-irrecoverable-{uuid4()}",
+        tool_name="advisor.consult",
+        schema_version=ADVISOR_SCHEMA_VERSION,
+        normalized_parameters={"question": "Synthetic question for the archive."},
+        purpose="Review an ambiguous advisor consultation.",
+        status=ToolInvocationStatus.NEEDS_REVIEW,
+        response_refs=(existing_response_ref,),
+        version=5,
+    )
+    await fixture.invocations.add_if_absent(invocation)
+
+    class _UnitOfWork:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def commit(self):
+            return None
+
+    class _CompositionFactory:
+        def build(self, _uow, _investigation_id):
+            return SimpleNamespace(service=fixture.service)
+
+    app = FastAPI()
+    app.state.uow_factory = _UnitOfWork
+    app.state.investigation_composition_factory = _CompositionFactory()
+    app.state.identity_provider = LocalIdentityProvider("analyst:test")
+    request = Request({"type": "http", "app": app, "headers": []})
+    payload = InvocationReconciliationRequest(
+        expected_version=invocation.version,
+        outcome="declare_irrecoverable",
+        reason="Bridge n'a pas fourni de réponse récupérable.",
+    )
+
+    with pytest.raises(HTTPException) as empty_reason:
+        await reconcile_investigation_invocation(
+            fixture.investigation_id,
+            invocation.id,
+            payload.model_copy(update={"reason": "   "}),
+            request,
+            "irrecoverable-empty-reason",
+        )
+    assert empty_reason.value.status_code == 422
+
+    with pytest.raises(HTTPException) as stale_version:
+        await reconcile_investigation_invocation(
+            fixture.investigation_id,
+            invocation.id,
+            payload.model_copy(update={"expected_version": invocation.version - 1}),
+            request,
+            "irrecoverable-stale-version",
+        )
+    assert stale_version.value.status_code == 409
+    assert fixture.analyst_decisions.items == []
+
+    first = await reconcile_investigation_invocation(
+        fixture.investigation_id,
+        invocation.id,
+        payload,
+        request,
+        "irrecoverable-once",
+    )
+    replay = await reconcile_investigation_invocation(
+        fixture.investigation_id,
+        invocation.id,
+        payload,
+        request,
+        "irrecoverable-once",
+    )
+
+    assert first.outcome == "declare_irrecoverable"
+    assert first.status is ToolInvocationStatus.FAILED
+    assert first.version == invocation.version + 1
+    assert replay == first
+    assert replay.response_refs == invocation.response_refs
+    assert fixture.tools == {}
+    assert fixture.bridge_transport.submission_count == 0
+    assert len(fixture.analyst_decisions.items) == 1
+    decision = fixture.analyst_decisions.items[0]
+    assert decision.target_id == invocation.id
+    assert decision.target_type.value == "tool"
+    assert decision.actor_id == "analyst:test"
+    assert decision.reason == payload.reason
+    assert decision.details["expected_version"] == invocation.version
+    assert decision.details["decision_action"] == "declare_irrecoverable"
+
+    class _AdvisorPayloadStore:
+        async def read_json(self, _blob_id, *, max_bytes=None):
+            return {}
+
+    ledger = InvestigationConsultationLedger(
+        invocations=fixture.invocations,
+        observations=fixture.observations,
+        artifact_store=_AdvisorPayloadStore(),
+        decisions=fixture.analyst_decisions,
+    )
+    row = (await ledger.list_for_investigation(fixture.investigation_id))[0]
+    assert row.irrecoverable_declared is True
+    assert row.reconciliation_state.value == "recorded"
 
 @pytest.mark.asyncio
 async def test_passive_vt_execution_with_result_requires_recoverable_observations() -> None:
