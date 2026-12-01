@@ -65,7 +65,11 @@ from cti_app.application.investigation_handoffs import (
 )
 from cti_app.application.investigation_persistence import (
     AgentSessionRepository,
+    InvestigationHandoffRepository,
     InvestigationTaskRepository,
+    ToolInvocationRepository,
+    WorkspaceBindingRepository,
+    WorkspaceFileRevisionRepository,
 )
 from cti_app.application.investigation_state import InvestigationStateRepository
 from cti_app.application.investigation_task_events import (
@@ -95,7 +99,10 @@ from cti_app.domain.investigation import (
     FindingAssessment,
     FindingKind,
     NoveltyClass,
+    ToolInvocation,
     ToolInvocationActorKind,
+    ToolInvocationStatus,
+    thaw_json,
 )
 from cti_app.domain.investigation_handoff import HandoffActor, HandoffActorKind
 from cti_app.domain.investigation_task import (
@@ -398,6 +405,10 @@ class AgenticBrokerUnitOfWork(Protocol):
     investigation_states: InvestigationStateRepository
     analyst_decisions: AnalystDecisionRepository
     agent_sessions: AgentSessionRepository
+    tool_invocations: ToolInvocationRepository
+    workspace_bindings: WorkspaceBindingRepository
+    workspace_file_revisions: WorkspaceFileRevisionRepository
+    investigation_handoffs: InvestigationHandoffRepository
 
     async def commit(self) -> None: ...
 
@@ -750,9 +761,7 @@ class AgenticToolBroker:
     # ------------------------------------------------------------- task path
 
     @staticmethod
-    def _task_get(
-        *, session: VerifiedAgentSession, task: InvestigationTaskV1
-    ) -> AgenticToolResult:
+    def _task_get(*, session: VerifiedAgentSession, task: InvestigationTaskV1) -> AgenticToolResult:
         """Return the active lease snapshot for the authenticated session's task."""
         if task.lease_session_id is None or task.lease_expires_at is None:
             raise AgenticLeaseRefusedError("the task lease is missing")
@@ -793,6 +802,10 @@ class AgenticToolBroker:
             decisions=self._uow.analyst_decisions,
             sessions=_BoundSessionPort(session, self._uow.agent_sessions, self._releases),
             limits=self._task_limits,
+            workspace_bindings=self._uow.workspace_bindings,
+            workspace_file_revisions=self._uow.workspace_file_revisions,
+            handoffs=self._uow.investigation_handoffs,
+            tool_invocations=self._uow.tool_invocations,
         )
         actor = TaskActor(kind=TaskActorKind.OPERATOR, actor_id=operator_id)
         if tool_name == "task.heartbeat":
@@ -843,6 +856,7 @@ class AgenticToolBroker:
                     "status_version": command.task.status_version,
                     "lease_fence": command.task.lease_fence,
                     "result_verification_status": (command.task.result_verification_status.value),
+                    "result_refs": [thaw_json(item) for item in command.task.result_refs],
                     "event_sequence": command.task.event_sequence,
                 },
                 "event_id": str(command.event.id) if command.event is not None else None,
@@ -1069,6 +1083,58 @@ class AgenticToolBroker:
             raise AgenticNoteCaptureRefusedError(
                 str(exc), code=exc.code, status_code=exc.http_status
             ) from exc
+        captured_at = self._clock()
+        prior_captures = tuple(
+            invocation
+            for invocation in await self._uow.tool_invocations.list_for_investigation(
+                self._investigation_id
+            )
+            if invocation.tool_name == NOTE_CAPTURE_TOOL
+            and invocation.status is ToolInvocationStatus.SUCCEEDED
+            and invocation.normalized_parameters.get("revision_id") == result.revision_id
+        )
+        first_capture = min(
+            prior_captures,
+            key=lambda invocation: (invocation.created_at, invocation.id.hex),
+            default=None,
+        )
+        produced_by_this_session = (
+            first_capture.agent_session_id == session.session_id
+            if first_capture is not None
+            else result.created and not result.already_present
+        )
+        original_session_id = (
+            first_capture.agent_session_id
+            if first_capture is not None
+            else session.session_id if produced_by_this_session else None
+        )
+        provenance_status = (
+            "produced_by_this_session" if produced_by_this_session else "adopted_implicitly"
+        )
+        if produced_by_this_session:
+            capture_record = ToolInvocation(
+                investigation_id=self._investigation_id,
+                operation_key=_bound_effect_key("note.capture", idempotency_key),
+                tool_name=NOTE_CAPTURE_TOOL,
+                schema_version="1",
+                normalized_parameters={
+                    "target": result.target,
+                    "path": result.path,
+                    "revision_id": result.revision_id,
+                    "sha256": result.sha256,
+                },
+                purpose="record the workspace revision returned by note.capture",
+                status=ToolInvocationStatus.SUCCEEDED,
+                task_id=task.id,
+                agent_session_id=session.session_id,
+                actor_kind=ToolInvocationActorKind.OPERATOR,
+                actor_id=task.assigned_actor_id,
+                created_at=captured_at,
+                updated_at=captured_at,
+            )
+            await self._uow.tool_invocations.add_if_absent(capture_record)
+        if self._commit is not None:
+            await self._commit()
         return AgenticToolResult(
             investigation_id=self._investigation_id,
             session_id=session.session_id,
@@ -1084,6 +1150,13 @@ class AgenticToolBroker:
                 "size": result.size,
                 "created": result.created,
                 "already_present": result.already_present,
+                "produced_by_this_session": produced_by_this_session,
+                "requires_adoption": False,
+                "adopted_implicitly": not produced_by_this_session,
+                "provenance_status": provenance_status,
+                "original_producing_session_id": (
+                    str(original_session_id) if original_session_id is not None else None
+                ),
                 "evidence": False,
             },
         )

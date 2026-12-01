@@ -60,12 +60,16 @@ from cti_app.application.investigation_handoffs import InvestigationHandoffServi
 from cti_app.application.investigation_persistence import (
     InMemoryAgentSessionRepository,
     InMemoryInvestigationTaskRepository,
+    InMemoryToolInvocationRepository,
     InMemoryWorkspaceBindingRepository,
+    InMemoryWorkspaceFileEventRepository,
+    InMemoryWorkspaceSyncCursorRepository,
 )
 from cti_app.application.investigation_rule_tools import RULE_PROPOSE_SCHEMA, register_rule_tools
 from cti_app.application.investigation_task_events import TaskEventType
 from cti_app.application.investigation_tasks import (
     StaleTaskVersionError,
+    TaskCommandError,
     TaskSessionOutcome,
     TaskSessionRelease,
 )
@@ -78,6 +82,8 @@ from cti_app.application.investigation_tools import (
 )
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationError
 from cti_app.application.workspace_agent import (
+    FilesPageV1,
+    FileStateV1,
     OriginKind,
     RevisionV1,
     WorkspaceBindingV1,
@@ -148,6 +154,7 @@ def _running_task(
     fence: int = 1,
     expires_at: datetime | None = None,
     heartbeat_at: datetime | None = None,
+    handoff_ref: UUID | None = None,
 ) -> InvestigationTaskV1:
     return InvestigationTaskV1(
         investigation_id=investigation_id,
@@ -167,6 +174,7 @@ def _running_task(
         lease_id=uuid4(),
         lease_session_id=session_id,
         lease_fence=fence,
+        handoff_ref=handoff_ref,
         # Lease creation and broker/database revalidation share one injected
         # clock, so test behavior does not depend on when pytest runs this file.
         lease_expires_at=expires_at or NOW + timedelta(seconds=180),
@@ -256,6 +264,7 @@ async def _seed_agent_session(
     fence: int = 1,
     expires_at: datetime | None = None,
     heartbeat_at: datetime | None = None,
+    handoff_ref: UUID | None = None,
 ) -> tuple[InvestigationTaskV1, UUID, bytes]:
     """A running leased task plus its active session row and secret."""
     session_id = uuid4()
@@ -265,6 +274,7 @@ async def _seed_agent_session(
         fence=fence,
         expires_at=expires_at,
         heartbeat_at=heartbeat_at,
+        handoff_ref=handoff_ref,
     )
     await tasks.add(task)
     row, secret = _session_row(fixture.investigation_id, task, session_id=session_id)
@@ -286,6 +296,10 @@ class _BrokerUnitOfWork:
         self.analyst_decisions = fixture.analyst_decisions
         self.agent_sessions = sessions
         self.analyst_investigations = fixture.investigations
+        self.workspace_bindings = InMemoryWorkspaceBindingRepository()
+        self.workspace_file_revisions = _MemoryWorkspaceRevisionRepository()
+        self.investigation_handoffs = _MemoryHandoffRepository()
+        self.tool_invocations = InMemoryToolInvocationRepository()
         self.commit_count = 0
 
     async def __aenter__(self) -> _BrokerUnitOfWork:
@@ -296,6 +310,30 @@ class _BrokerUnitOfWork:
 
     async def commit(self) -> None:
         self.commit_count += 1
+
+
+class _MemoryWorkspaceRevisionRepository:
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str], Any] = {}
+
+    async def get(self, workspace_id: str, revision_id: str) -> Any | None:
+        return self.items.get((workspace_id, revision_id))
+
+    async def append_if_absent(self, revision: Any) -> tuple[Any, bool]:
+        key = (revision.workspace_id, revision.revision_id)
+        existing = self.items.get(key)
+        if existing is not None:
+            return existing, False
+        self.items[key] = revision
+        return revision, True
+
+
+class _MemoryHandoffRepository:
+    def __init__(self) -> None:
+        self.items: dict[UUID, Any] = {}
+
+    async def get(self, handoff_id: UUID) -> Any | None:
+        return self.items.get(handoff_id)
 
 
 def _broker(
@@ -722,9 +760,7 @@ async def test_broker_task_get_returns_current_lease_snapshot() -> None:
     await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
     tasks = _task_repository()
     sessions = InMemoryAgentSessionRepository()
-    task, session_id, _secret = await _seed_agent_session(
-        fixture, tasks, sessions, fence=7
-    )
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions, fence=7)
     # Status can advance after acquisition while this session retains its lease.
     current = _replace_task(task, status_version=task.status_version + 2)
     tasks._tasks[task.id] = current
@@ -823,7 +859,9 @@ async def test_broker_task_get_refuses_invalid_lease_or_session_authority() -> N
 
 
 @pytest.mark.asyncio
-async def test_broker_task_get_allows_awaiting_input_but_refuses_interrupt_requested_session() -> None:
+async def test_broker_task_get_allows_awaiting_input_but_refuses_interrupt_requested_session() -> (
+    None
+):
     fixture = _fixture()
     await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
     tasks = _task_repository()
@@ -924,6 +962,639 @@ async def test_broker_maps_task_commands_to_the_engine() -> None:
     closed = await sessions.get(session_id)
     assert closed is not None
     assert closed.state is AgentSessionState.CLOSED
+
+
+async def _workspace_binding(uow: _BrokerUnitOfWork, investigation_id: UUID) -> str:
+    workspace_id = "ws-" + uuid4().hex
+    await uow.workspace_bindings.add_if_absent(
+        WorkspaceBindingV1(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+            subject_id=uuid4(),
+            delivery_code="IR202611",
+            article_slug="bluemoon-cn",
+            synthesis_sha256="d" * 64,
+            created_at=NOW,
+        )
+    )
+    return workspace_id
+
+
+def _file_revision(
+    *,
+    workspace_id: str,
+    revision_id: str,
+    path: str,
+    sha256: str,
+    task_id: UUID | None,
+) -> Any:
+    return SimpleNamespace(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=task_id,
+    )
+
+
+async def _record_note_capture(
+    uow: _BrokerUnitOfWork,
+    *,
+    investigation_id: UUID,
+    task_id: UUID,
+    session_id: UUID,
+    path: str,
+    revision_id: str,
+    sha256: str,
+) -> None:
+    invocation = ToolInvocation(
+        investigation_id=investigation_id,
+        operation_key=f"note-capture:{uuid4()}",
+        tool_name="note.capture",
+        schema_version="1",
+        normalized_parameters={
+            "target": "result",
+            "path": path,
+            "revision_id": revision_id,
+            "sha256": sha256,
+        },
+        purpose="record the workspace revision returned by note.capture",
+        status=ToolInvocationStatus.SUCCEEDED,
+        task_id=task_id,
+        agent_session_id=session_id,
+        actor_kind=ToolInvocationActorKind.OPERATOR,
+        actor_id=OPERATOR_ID,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    await uow.tool_invocations.add_if_absent(invocation)
+
+
+def _record_handoff_file(
+    uow: _BrokerUnitOfWork,
+    *,
+    handoff_id: UUID,
+    investigation_id: UUID,
+    task_id: UUID,
+    revision_id: str,
+    path: str,
+    sha256: str,
+) -> None:
+    uow.investigation_handoffs.items[handoff_id] = SimpleNamespace(
+        handoff=SimpleNamespace(
+            investigation_id=str(investigation_id),
+            task_id=str(task_id),
+            files=(
+                SimpleNamespace(
+                    workspace_revision_id=revision_id,
+                    file_relpath=path,
+                    file_sha256=sha256,
+                ),
+            ),
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_broker_implicitly_adopts_existing_handoff_file() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    handoff_id = uuid4()
+    task, session_id, _secret = await _seed_agent_session(
+        fixture, tasks, sessions, handoff_ref=handoff_id
+    )
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "a" * 32
+    sha256 = "a" * 64
+    path = "results/previous.md"
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=uuid4(),
+    )
+    _record_handoff_file(
+        uow,
+        handoff_id=handoff_id,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+    )
+    fresh_revision_id = "rev-" + "b" * 32
+    fresh_sha256 = "b" * 64
+    fresh_path = "results/current.md"
+    uow.workspace_file_revisions.items[(workspace_id, fresh_revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=fresh_revision_id,
+        path=fresh_path,
+        sha256=fresh_sha256,
+        task_id=task.id,
+    )
+    await _record_note_capture(
+        uow,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        session_id=session_id,
+        path=fresh_path,
+        revision_id=fresh_revision_id,
+        sha256=fresh_sha256,
+    )
+
+    submitted = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="task.submit_result",
+        schema_version="1",
+        arguments={
+            "expected_status_version": 3,
+            "lease_fence": 1,
+            "result_refs": [
+                {"kind": "file", "revision_id": fresh_revision_id},
+                {"kind": "file", "id": revision_id},
+            ],
+        },
+        client_idempotency_key="submit-implicit-handoff",
+    )
+
+    assert submitted.status == TaskStatus.AWAITING_REVIEW.value
+    projected_ref = submitted.output["task"]["result_refs"][1]
+    assert projected_ref["provenance_status"] == "adopted_implicitly"
+    assert projected_ref["adopted_implicitly"] is True
+    assert projected_ref["original_producing_session_id"] is None
+    assert projected_ref["revision_id"] == revision_id
+    assert projected_ref["legacy_id"] == revision_id
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.status is TaskStatus.AWAITING_REVIEW
+    assert stored.lease_session_id is None and stored.lease_fence == 2
+    active_session = await sessions.get(session_id)
+    assert active_session is not None and active_session.state is AgentSessionState.CLOSED
+    assert await uow.workspace_file_revisions.get(workspace_id, fresh_revision_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_broker_accepts_an_explicitly_adopted_handoff_file() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    handoff_id = uuid4()
+    task, session_id, _secret = await _seed_agent_session(
+        fixture, tasks, sessions, handoff_ref=handoff_id
+    )
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "b" * 32
+    sha256 = "b" * 64
+    path = "results/adopted.md"
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=uuid4(),
+    )
+    _record_handoff_file(
+        uow,
+        handoff_id=handoff_id,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+    )
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="task.submit_result",
+        schema_version="1",
+        arguments={
+            "expected_status_version": 3,
+            "lease_fence": 1,
+            "result_refs": [
+                {
+                    "kind": "file",
+                    "revision_id": revision_id,
+                    "path": path,
+                    "sha256": sha256,
+                    "adopted": True,
+                }
+            ],
+        },
+        client_idempotency_key="submit-adopted-handoff",
+    )
+
+    assert result.status == TaskStatus.AWAITING_REVIEW.value
+    projected_ref = result.output["task"]["result_refs"][0]
+    assert projected_ref["adopted"] is True
+    assert projected_ref["provenance_status"] == "adopted_explicitly"
+
+
+@pytest.mark.asyncio
+async def test_broker_accepts_a_file_revision_captured_by_submitting_session() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "c" * 32
+    sha256 = "c" * 64
+    path = "results/fresh.md"
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=task.id,
+    )
+    await _record_note_capture(
+        uow,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        session_id=session_id,
+        path=path,
+        revision_id=revision_id,
+        sha256=sha256,
+    )
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="task.submit_result",
+        schema_version="1",
+        arguments={
+            "expected_status_version": 3,
+            "lease_fence": 1,
+            "result_refs": [
+                {
+                    "kind": "file",
+                    "revision_id": revision_id,
+                    "path": path,
+                    "sha256": sha256,
+                }
+            ],
+        },
+        client_idempotency_key="submit-current-capture",
+    )
+
+    assert result.status == TaskStatus.AWAITING_REVIEW.value
+
+
+@pytest.mark.asyncio
+async def test_broker_note_capture_preserves_anchor_and_implicitly_adopts_existing_revision() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    handoff_id = uuid4()
+    task, session_id, _secret = await _seed_agent_session(
+        fixture, tasks, sessions, handoff_ref=handoff_id
+    )
+    broker_uow = _BrokerUnitOfWork(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(broker_uow, fixture.investigation_id)
+    prior_session_id = uuid4()
+    path = f"notes/agents/{task.id}/report.md"
+    content = "# Report\n"
+    sha256 = hashlib.sha256(content.encode()).hexdigest()
+    revision = _write_result(workspace_id, path, content.encode(), "agent", str(task.id)).revision
+    agent = _RecordingWorkspaceAgent()
+    agent.revisions.append(revision)
+    await _record_note_capture(
+        broker_uow,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        session_id=prior_session_id,
+        path=path,
+        revision_id=revision.revision_id,
+        sha256=sha256,
+    )
+    _record_handoff_file(
+        broker_uow,
+        handoff_id=handoff_id,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        revision_id=revision.revision_id,
+        path=path,
+        sha256=sha256,
+    )
+    notes = AgenticNoteCaptureService(
+        uow_factory=lambda: _NoteUnitOfWork(
+            broker_uow.workspace_bindings, broker_uow.workspace_file_revisions
+        ),
+        workspace_agent=agent,
+    )
+    broker = AgenticToolBroker(
+        investigation_id=fixture.investigation_id,
+        prose_authority=ProseAuthority.BRIDGE_ONLY,
+        uow=broker_uow,
+        invocations=_service(fixture),
+        handoffs=None,
+        notes=notes,
+        task_limits=TASK_LIMIT_DEFAULTS,
+        clock=_test_clock,
+        commit=broker_uow.commit,
+    )
+    session = _verified(session_id, fixture.investigation_id, task)
+
+    captured = await broker.invoke(
+        session=session,
+        tool_name="note.capture",
+        schema_version="1",
+        arguments={"relpath": "report.md", "text": content},
+        client_idempotency_key="note-existing-revision",
+    )
+
+    assert captured.output["revision_id"] == revision.revision_id
+    assert captured.output["produced_by_this_session"] is False
+    assert captured.output["requires_adoption"] is False
+    assert captured.output["adopted_implicitly"] is True
+    assert captured.output["provenance_status"] == "adopted_implicitly"
+    assert captured.output["original_producing_session_id"] == str(prior_session_id)
+    captures = tuple(
+        invocation
+        for invocation in await broker_uow.tool_invocations.list_for_investigation(
+            fixture.investigation_id
+        )
+        if invocation.tool_name == "note.capture"
+        and invocation.normalized_parameters.get("revision_id") == revision.revision_id
+    )
+    assert [invocation.agent_session_id for invocation in captures] == [prior_session_id]
+
+    untracked_path = f"notes/agents/{task.id}/untracked.md"
+    untracked_content = "# Existing without backend provenance\n"
+    untracked_sha256 = hashlib.sha256(untracked_content.encode()).hexdigest()
+    untracked_revision = _write_result(
+        workspace_id,
+        untracked_path,
+        untracked_content.encode(),
+        "agent",
+        str(task.id),
+    ).revision
+    agent.revisions.append(untracked_revision)
+    untracked = await broker.invoke(
+        session=session,
+        tool_name="note.capture",
+        schema_version="1",
+        arguments={"relpath": "untracked.md", "text": untracked_content},
+        client_idempotency_key="note-existing-without-provenance",
+    )
+    assert untracked.output["created"] is False
+    assert untracked.output["already_present"] is True
+    assert untracked.output["produced_by_this_session"] is False
+    assert untracked.output["requires_adoption"] is False
+    assert untracked.output["adopted_implicitly"] is True
+    assert untracked.output["original_producing_session_id"] is None
+    assert not any(
+        invocation.tool_name == "note.capture"
+        and invocation.normalized_parameters.get("revision_id") == untracked_revision.revision_id
+        for invocation in await broker_uow.tool_invocations.list_for_investigation(
+            fixture.investigation_id
+        )
+    )
+
+    submitted = await broker.invoke(
+        session=session,
+        tool_name="task.submit_result",
+        schema_version="1",
+        arguments={
+            "expected_status_version": 3,
+            "lease_fence": 1,
+            "result_refs": [
+                {
+                    "kind": "file",
+                    "revision_id": captured.output["revision_id"],
+                    "path": captured.output["path"],
+                    "sha256": captured.output["sha256"],
+                    "adopted": False,
+                },
+                {
+                    "kind": "file",
+                    "revision_id": untracked.output["revision_id"],
+                    "path": untracked.output["path"],
+                    "sha256": untracked.output["sha256"],
+                },
+            ],
+        },
+        client_idempotency_key="submit-existing-revision-unadopted",
+    )
+    assert submitted.status == TaskStatus.AWAITING_REVIEW.value
+    projected_ref = submitted.output["task"]["result_refs"][0]
+    assert projected_ref["provenance_status"] == "adopted_implicitly"
+    assert projected_ref["adopted_implicitly"] is True
+    assert projected_ref["original_producing_session_id"] == str(prior_session_id)
+    assert projected_ref["adopted"] is False
+    untracked_projection = submitted.output["task"]["result_refs"][1]
+    assert untracked_projection["provenance_status"] == "adopted_implicitly"
+    assert untracked_projection["original_producing_session_id"] is None
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.status is TaskStatus.AWAITING_REVIEW
+    assert stored.result_refs[0]["original_producing_session_id"] == str(prior_session_id)
+
+
+@pytest.mark.asyncio
+async def test_broker_normalizes_conflicting_file_reference_identifiers_with_warning() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "c" * 32
+    path = "results/current.md"
+    sha256 = "c" * 64
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=task.id,
+    )
+    await _record_note_capture(
+        uow,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        session_id=session_id,
+        path=path,
+        revision_id=revision_id,
+        sha256=sha256,
+    )
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="task.submit_result",
+        schema_version="1",
+        arguments={
+            "expected_status_version": 3,
+            "lease_fence": 1,
+            "result_refs": [
+                {
+                    "kind": "file",
+                    "revision_id": revision_id,
+                    "id": "rev-" + "d" * 32,
+                    "path": path,
+                    "sha256": sha256,
+                }
+            ],
+        },
+        client_idempotency_key="submit-conflicting-ref-identifiers",
+    )
+
+    assert result.status == TaskStatus.AWAITING_REVIEW.value
+    normalized_ref = result.output["task"]["result_refs"][0]
+    assert normalized_ref["revision_id"] == revision_id
+    assert normalized_ref["legacy_id"] == "rev-" + "d" * 32
+    assert "id" not in normalized_ref
+    assert normalized_ref["normalization_warnings"] == [
+        {
+            "code": "legacy_id_conflict",
+            "message": "revision_id was authoritative; legacy id was retained",
+        }
+    ]
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.result_refs[0]["legacy_id"] == "rev-" + "d" * 32
+
+
+@pytest.mark.asyncio
+async def test_broker_refuses_a_file_ref_with_a_mismatched_path() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "e" * 32
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path="results/canonical.md",
+        sha256="e" * 64,
+        task_id=task.id,
+    )
+
+    with pytest.raises(TaskCommandError) as refused:
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="task.submit_result",
+            schema_version="1",
+            arguments={
+                "expected_status_version": 3,
+                "lease_fence": 1,
+                "result_refs": [
+                    {
+                        "kind": "file",
+                        "revision_id": revision_id,
+                        "path": "results/incorrect.md",
+                    }
+                ],
+            },
+            client_idempotency_key="submit-mismatched-file-path",
+        )
+
+    assert refused.value.code == "task_result_file_ref_invalid"
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.status is TaskStatus.RUNNING
+    assert stored.lease_session_id == session_id and stored.lease_fence == 1
+
+
+@pytest.mark.asyncio
+async def test_broker_refuses_a_file_ref_with_a_mismatched_sha256() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    revision_id = "rev-" + "d" * 32
+    path = "results/fresh.md"
+    actual_sha256 = "d" * 64
+    uow.workspace_file_revisions.items[(workspace_id, revision_id)] = _file_revision(
+        workspace_id=workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=actual_sha256,
+        task_id=task.id,
+    )
+    await _record_note_capture(
+        uow,
+        investigation_id=fixture.investigation_id,
+        task_id=task.id,
+        session_id=session_id,
+        path=path,
+        revision_id=revision_id,
+        sha256=actual_sha256,
+    )
+
+    with pytest.raises(TaskCommandError) as refused:
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="task.submit_result",
+            schema_version="1",
+            arguments={
+                "expected_status_version": 3,
+                "lease_fence": 1,
+                "result_refs": [{"kind": "file", "revision_id": revision_id, "sha256": "e" * 64}],
+            },
+            client_idempotency_key="submit-wrong-sha",
+        )
+
+    assert refused.value.code == "task_result_file_ref_invalid"
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.status is TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_broker_refuses_a_revision_from_another_investigation_workspace() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    local_workspace_id = await _workspace_binding(uow, fixture.investigation_id)
+    foreign_workspace_id = "ws-" + uuid4().hex
+    revision_id = "rev-" + "f" * 32
+    sha256 = "f" * 64
+    path = "results/foreign.md"
+    uow.workspace_file_revisions.items[(foreign_workspace_id, revision_id)] = _file_revision(
+        workspace_id=foreign_workspace_id,
+        revision_id=revision_id,
+        path=path,
+        sha256=sha256,
+        task_id=task.id,
+    )
+
+    with pytest.raises(TaskCommandError) as refused:
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="task.submit_result",
+            schema_version="1",
+            arguments={
+                "expected_status_version": 3,
+                "lease_fence": 1,
+                "result_refs": [
+                    {
+                        "kind": "file",
+                        "revision_id": revision_id,
+                        "path": path,
+                        "sha256": sha256,
+                    }
+                ],
+            },
+            client_idempotency_key="submit-foreign-workspace",
+        )
+
+    assert refused.value.code == "task_result_file_ref_invalid"
+    assert await uow.workspace_file_revisions.get(local_workspace_id, revision_id) is None
+    stored = await tasks.get(task.id)
+    assert stored is not None and stored.status is TaskStatus.RUNNING
 
 
 @pytest.mark.asyncio
@@ -1267,6 +1938,7 @@ async def test_broker_returns_bounded_tool_unavailable_for_static_tool(
 ) -> None:
     fixture = _fixture()
     if register_without_capability:
+
         class UnavailableAdapter:
             async def execute(
                 self, _arguments: Mapping[str, Any], _context: ToolExecutionContext
@@ -1607,14 +2279,12 @@ def test_static_shim_required_fields_and_bounds_match_registered_schemas() -> No
             backend_schema.get("required", ())
         ), name
         for field_name, backend_field_schema in backend_properties.items():
-            assert_bounds_within_registry(
-                shim_properties[field_name], backend_field_schema
-            )
+            assert_bounds_within_registry(shim_properties[field_name], backend_field_schema)
         if name == "field.data.read":
             shim_branches = shim_schema["oneOf"]
             backend_branches = backend_schema["oneOf"]
             assert len(shim_branches) == len(backend_branches) == 2
-            for shim_branch, backend_branch in zip(shim_branches, backend_branches):
+            for shim_branch, backend_branch in zip(shim_branches, backend_branches, strict=True):
                 assert set(shim_branch["properties"]) - {"investigation_id"} == set(
                     backend_branch["properties"]
                 )
@@ -1850,8 +2520,16 @@ class _ContributionBrokerUnitOfWork:
 
 
 class _NoteUnitOfWork:
-    def __init__(self, bindings: InMemoryWorkspaceBindingRepository) -> None:
+    def __init__(
+        self,
+        bindings: InMemoryWorkspaceBindingRepository,
+        revisions: _MemoryWorkspaceRevisionRepository | None = None,
+    ) -> None:
         self.workspace_bindings = bindings
+        self.workspace_file_revisions = revisions or _MemoryWorkspaceRevisionRepository()
+        self.workspace_file_events = InMemoryWorkspaceFileEventRepository()
+        self.workspace_sync_cursors = InMemoryWorkspaceSyncCursorRepository()
+        self.commit_count = 0
 
     async def __aenter__(self) -> _NoteUnitOfWork:
         return self
@@ -1859,10 +2537,14 @@ class _NoteUnitOfWork:
     async def __aexit__(self, *_args: object) -> None:
         return None
 
+    async def commit(self) -> None:
+        self.commit_count += 1
+
 
 class _RecordingWorkspaceAgent:
     def __init__(self) -> None:
         self.puts: list[dict[str, Any]] = []
+        self.revisions: list[RevisionV1] = []
 
     async def put_file(
         self,
@@ -1887,7 +2569,9 @@ class _RecordingWorkspaceAgent:
                 "idempotency_key": idempotency_key,
             }
         )
-        return _write_result(workspace_id, path, content, origin, task_id)
+        result = self._write_result(workspace_id, path, content, origin, task_id)
+        self.revisions.append(result.revision)
+        return result
 
     async def put_generated(
         self,
@@ -1914,7 +2598,57 @@ class _RecordingWorkspaceAgent:
                 "idempotency_key": idempotency_key,
             }
         )
-        return _write_result(workspace_id, path, content, "system", task_id)
+        result = self._write_result(workspace_id, path, content, "system", task_id)
+        self.revisions.append(result.revision)
+        return result
+
+    def _write_result(
+        self,
+        workspace_id: str,
+        path: str,
+        content: bytes,
+        origin: OriginKind,
+        task_id: str | None,
+    ) -> WriteResultV1:
+        result = _write_result(workspace_id, path, content, origin, task_id)
+        already_present = any(
+            item.revision_id == result.revision.revision_id for item in self.revisions
+        )
+        return WriteResultV1(
+            revision=result.revision,
+            created=not already_present,
+            already_present=already_present,
+            conflict=False,
+        )
+
+    async def list_files(
+        self,
+        workspace_id: str,
+        *,
+        prefix: str | None = None,
+        page_token: str | None = None,
+        limit: int = 500,
+    ) -> FilesPageV1:
+        del page_token
+        states = [
+            FileStateV1(
+                path=revision.path,
+                revision_id=revision.revision_id,
+                sha256=revision.sha256,
+                size=revision.size,
+                mode="0440" if revision.origin == "system" else "0600",
+                mtime_ns=1,
+                origin=revision.origin,
+                observed_at=revision.observed_at,
+                policy_class=(
+                    "generated_immutable" if revision.origin == "system" else "agent_owned"
+                ),
+                task_id=revision.task_id,
+            )
+            for revision in self.revisions
+            if prefix is None or revision.path.startswith(prefix)
+        ][:limit]
+        return FilesPageV1(generation=1, files=states, next_page_token=None)
 
 
 def _write_result(
@@ -1959,6 +2693,11 @@ def test_shim_run_script_schema_matches_the_backend_tool_definition() -> None:
         build_run_script_tool_definition(Settings(_env_file=None)).input_schema["properties"]
     )
     assert shim_properties == backend_properties
+    submit_description = catalog.by_mcp_name()["autowork_task_submit_result"].description
+    assert "`revision_id`, `path`, and `sha256`" in submit_description
+    assert "`adopted_implicitly`" in submit_description
+    assert "`adopted` field is optional" in submit_description
+    assert "`revision_id` is authoritative" in submit_description
 
 
 @pytest.mark.asyncio
@@ -2092,11 +2831,11 @@ async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> 
         )
     )
     agent = _RecordingWorkspaceAgent()
+    uow = _BrokerUnitOfWork(fixture, tasks, sessions)
     notes = AgenticNoteCaptureService(
-        uow_factory=lambda: _NoteUnitOfWork(bindings),
+        uow_factory=lambda: _NoteUnitOfWork(bindings, uow.workspace_file_revisions),
         workspace_agent=agent,
     )
-    uow = _BrokerUnitOfWork(fixture, tasks, sessions)
     broker = AgenticToolBroker(
         investigation_id=fixture.investigation_id,
         prose_authority=ProseAuthority.BRIDGE_ONLY,
@@ -2140,6 +2879,12 @@ async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> 
     assert files_call["path"] == f"notes/agents/{task.id}/analyse/first.md"
     assert generated_call["generated_by"] == f"session:{session_id}"
     assert generated_call["source_sha256"] == hashlib.sha256(b"# Resultat\n").hexdigest()
+    synced_revision = await uow.workspace_file_revisions.get(
+        workspace_id, str(note.output["revision_id"])
+    )
+    assert synced_revision is not None
+    assert synced_revision.path == note.output["path"]
+    assert synced_revision.sha256 == note.output["sha256"]
 
     with pytest.raises(AgenticNoteCaptureRefusedError) as refused:
         await broker.invoke(
@@ -2167,6 +2912,35 @@ async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> 
     )
     assert duplicate.output["path"] == f"notes/agents/{task.id}/intake.md"
     assert agent.puts[2]["path"] == f"notes/agents/{task.id}/intake.md"
+    capture_records = tuple(
+        invocation
+        for invocation in await uow.tool_invocations.list_for_investigation(
+            fixture.investigation_id
+        )
+        if invocation.tool_name == "note.capture"
+    )
+    assert len(capture_records) == 3
+    assert all(
+        invocation.task_id == task.id and invocation.agent_session_id == session_id
+        for invocation in capture_records
+    )
+    assert any(
+        invocation.normalized_parameters["revision_id"] == note.output["revision_id"]
+        and invocation.normalized_parameters["path"] == note.output["path"]
+        and invocation.normalized_parameters["sha256"] == note.output["sha256"]
+        for invocation in capture_records
+    )
+
+    repeated_note = await broker.invoke(
+        session=session,
+        tool_name="note.capture",
+        schema_version="1",
+        arguments={"relpath": "analyse/first.md", "text": "# Note agent\n"},
+        client_idempotency_key="note-1-same-session-recapture",
+    )
+    assert repeated_note.output["revision_id"] == note.output["revision_id"]
+    assert repeated_note.output["produced_by_this_session"] is True
+    assert repeated_note.output["requires_adoption"] is False
 
 
 @pytest.mark.asyncio

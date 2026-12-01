@@ -701,6 +701,82 @@ def test_task_event_idempotency_is_scoped_per_task() -> None:
     asyncio.run(scenario())
 
 
+def test_submit_refuses_unverifiable_file_ref_without_releasing_lease() -> None:
+    async def scenario() -> None:
+        now = datetime.now(UTC)
+        repository = InMemoryInvestigationTaskRepository(clock=lambda: now)
+        sessions = _SessionRecorder()
+        session_id = uuid4()
+        seeded = await _running_operator_task(repository, session_id=session_id, now=now)
+        service = _task_service(repository, sessions=sessions)
+
+        with pytest.raises(TaskCommandError) as refused:
+            await service.submit(
+                task_id=seeded.id,
+                actor=OPERATOR,
+                expected_status_version=2,
+                idempotency_key="submit-unverified-file",
+                lease_fence=1,
+                result_refs=(
+                    {
+                        "kind": "file",
+                        "revision_id": "rev-" + "a" * 32,
+                        "path": "results/summary.md",
+                        "sha256": "a" * 64,
+                    },
+                ),
+                now=now,
+            )
+
+        assert getattr(refused.value, "code", None) == "task_result_file_ref_invalid"
+        stored = await repository.get(seeded.id)
+        assert stored is not None
+        assert stored.status is TaskStatus.RUNNING
+        assert stored.lease_session_id == session_id
+        assert stored.lease_fence == 1
+        assert sessions.closed == []
+
+    asyncio.run(scenario())
+
+
+def test_identical_submit_replay_does_not_append_or_close_twice() -> None:
+    async def scenario() -> None:
+        now = datetime.now(UTC)
+        repository = InMemoryInvestigationTaskRepository(clock=lambda: now)
+        sessions = _SessionRecorder()
+        session_id = uuid4()
+        seeded = await _running_operator_task(repository, session_id=session_id, now=now)
+        service = _task_service(repository, sessions=sessions)
+        ref = {"kind": "observation", "id": str(uuid4())}
+
+        first = await service.submit(
+            task_id=seeded.id,
+            actor=OPERATOR,
+            expected_status_version=2,
+            idempotency_key="submit-file-replay",
+            lease_fence=1,
+            result_refs=(ref,),
+            now=now,
+        )
+        replay = await service.submit(
+            task_id=seeded.id,
+            actor=OPERATOR,
+            expected_status_version=2,
+            idempotency_key="submit-file-replay",
+            lease_fence=1,
+            result_refs=(ref,),
+            now=now + timedelta(seconds=1),
+        )
+
+        assert replay.replayed is True
+        assert replay.event == first.event
+        assert sessions.closed == [(session_id, seeded.id, TaskSessionOutcome.CLOSED, "submitted")]
+        events = await repository.list_events(seeded.id)
+        assert sum(event.event_type.value == "result_submitted" for event in events) == 1
+
+    asyncio.run(scenario())
+
+
 async def _complete_human_task(
     service: InvestigationTaskService,
     task: InvestigationTaskV1,

@@ -364,6 +364,10 @@ def _task_service(
             _verified_session(request), getattr(uow, "agent_sessions", None), releases
         ),
         limits=_settings(request).task_limits(),
+        workspace_bindings=uow.workspace_bindings,
+        workspace_file_revisions=uow.workspace_file_revisions,
+        handoffs=uow.investigation_handoffs,
+        tool_invocations=uow.tool_invocations,
     )
     return service, releases
 
