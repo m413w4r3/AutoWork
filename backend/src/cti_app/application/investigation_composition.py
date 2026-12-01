@@ -1306,6 +1306,7 @@ def build_investigation_composition(
         findings=uow.investigation_findings,
         registry=registry,
         evidence_summaries=evidence_summaries,
+        sample_associations=uow.sample_associations,
         invocations=uow.tool_invocations,
         opinions=uow.analyst_opinions,
         rule_corpus_inventory=(

@@ -21,6 +21,7 @@ from cti_app.api import editorial_workspace as editorial_workspace_api
 from cti_app.application import editorial_discussion_context as discussion_context_module
 from cti_app.application.diagnostics import DiagnosticsLog
 from cti_app.application.editorial_bridge_gate import EditorialBridgeGate
+from cti_app.application.editorial_thread_types import EditorialThreadApplicationError
 from cti_app.application.editorial_conversation_turns import (
     MAX_EDITORIAL_HISTORY_CHARS,
     MAX_EDITORIAL_HISTORY_MESSAGES,
@@ -2952,6 +2953,34 @@ async def test_message_policy_denial_appends_refused_without_gateway_call() -> N
 
 
 @pytest.mark.asyncio
+async def test_missing_sample_inventory_refuses_editorial_turn_and_keeps_instruction_recoverable() -> None:
+    failure = EditorialThreadApplicationError("restricted_sample_inventory_unavailable")
+    worker, repository, store, model_conversations, message = make_worker_runtime(failure=failure)
+    job_id = next(iter(repository.jobs))
+
+    await worker.process(job_id)
+
+    assert model_conversations.add_calls == 1
+    assert model_conversations.gateway_calls == 0
+    assert repository.jobs[job_id].state is EditorialThreadJobState.COMPLETE
+    assert repository.record.thread.bridge_status is EditorialBridgeStatus.REFUSED
+    refused = next(
+        event
+        for event in repository.record.events
+        if event.kind is EditorialThreadEventKind.REFUSED
+    )
+    refusal_message = store.payloads[refused.payload_blob_ref].decode().casefold()
+    assert "sample classification" in refusal_message
+    assert "envelope review" in refusal_message
+    assert "retry" in refusal_message
+    assert any(
+        event.kind is EditorialThreadEventKind.USER_MESSAGE
+        and message in store.payloads[event.payload_blob_ref].decode()
+        for event in repository.record.events
+    )
+
+
+@pytest.mark.asyncio
 async def test_message_rechecks_revocation_immediately_before_submission() -> None:
     worker, repository, _store, model_conversations, _message = make_worker_runtime(
         revoke_external_after_first_read=True
@@ -3341,7 +3370,8 @@ async def test_editorial_model_conversation_submits_typed_non_evidence_context(
         web_search=False,
         idempotency_key="editorial-synthetic-message-key",
         correlation_id="editorial-synthetic-correlation",
-        context_subject_id=subject_id,
+        # Pure article editing has no sample subject to inventory.
+        context_subject_id=None,
         _editorial_thread_id=thread_id,
         editorial_objective=EditorialDiscussionObjective.MESSAGE,
         editorial_context=context,
@@ -3362,6 +3392,83 @@ async def test_editorial_model_conversation_submits_typed_non_evidence_context(
     assert "Synthetic admitted fact." in request.text
     assert turn.model_run_id in state.model_runs
     assert turn.id in state.turns
+
+
+@pytest.mark.asyncio
+async def test_editorial_turn_with_subject_refuses_missing_sample_reader_before_gateway(
+    tmp_path: Path,
+) -> None:
+    subject_id, thread_id, conversation_id = uuid4(), uuid4(), uuid4()
+    origin = EditorialThreadBinding(
+        subject_id=subject_id,
+        production_run_id=uuid4(),
+        occurrence_id=uuid4(),
+        artifact_id=uuid4(),
+        artifact_version=1,
+        canonical_sha256="a" * 64,
+    )
+    thread = EditorialThread(
+        id=thread_id,
+        origin=origin,
+        model_conversation_id=conversation_id,
+        bridge_status=EditorialBridgeStatus.READY,
+        next_sequence=1,
+        version=1,
+    )
+    thread_repository = SimpleNamespace(
+        get=lambda requested_id: _async_value(
+            EditorialThreadRecord(thread, ()) if requested_id == thread_id else None
+        )
+    )
+    adapter = _ScriptedBridgeAdapter("This must not reach Bridge.")
+    service, state = _build_service(adapter, tmp_path, known_subject_ids={subject_id})
+    state.conversations[conversation_id] = ModelConversation(
+        id=conversation_id,
+        provider=ModelProvider.OPENAI,
+        transport=ConversationTransport.CHATGPT_BRIDGE,
+        purpose=ConversationPurpose.EDITORIAL_DISCUSSION,
+        title="Synthetic editorial discussion",
+        subject_id=subject_id,
+    )
+
+    def editorial_uow_factory():
+        uow = state()
+        uow.editorial_threads = thread_repository
+        # This UOW deliberately has no sample reader.
+        uow.samples = SimpleNamespace()
+        return uow
+
+    service._uow_factory = editorial_uow_factory
+    context = EditorialDiscussionContext(
+        section_title="Synthetic section",
+        block_text="Synthetic target block.",
+        adjacent_paragraphs=(),
+        admitted_evidence=(),
+        history=(),
+        evidence_pack_hash="b" * 64,
+        context_sha256="c" * 64,
+        effective_tlp=TLP.CLEAR,
+    )
+
+    with pytest.raises(EditorialThreadApplicationError) as error:
+        await service.add_turn(
+            conversation_id,
+            message="Clarify the synthetic target.",
+            mode=ConversationMode.FRESH,
+            external_llm_allowed=True,
+            web_search=False,
+            idempotency_key="editorial-missing-sample-reader-key",
+            correlation_id="editorial-missing-sample-reader-correlation",
+            context_subject_id=subject_id,
+            _editorial_thread_id=thread_id,
+            editorial_objective=EditorialDiscussionObjective.MESSAGE,
+            editorial_context=context,
+        )
+
+    assert error.value.code == "restricted_sample_inventory_unavailable"
+    assert adapter.calls == []
+    assert not state.turns
+    assert not state.model_runs
 
 
 def test_editorial_prompt_encodes_all_untrusted_fields_inside_nonce_envelope() -> None:

@@ -6707,6 +6707,8 @@ class InvestigationAdvisorTool:
         if not callable(association_list) or not callable(sample_list):
             return []
         associations = await self._list_sample_associations(investigation_id)
+        if not associations:
+            return []
         samples = await self._list_subject_samples(investigation.subject_id)
         current = self._consultation_context(investigation_id)
         sample_index = await self._ensure_sample_reference_index() if current is not None else {}
@@ -7874,6 +7876,15 @@ class InvestigationAdvisorTool:
         """
         sample_list = getattr(self._samples, "list_for_subject", None)
         if not callable(sample_list):
+            association_list = getattr(self._sample_associations, "list_for_investigation", None)
+            if not callable(association_list):
+                raise RestrictedSampleInventoryUnavailable("reader_failed")
+            try:
+                associations = await self._list_sample_associations(investigation_id)
+            except Exception as exc:
+                raise RestrictedSampleInventoryUnavailable("reader_failed") from exc
+            if associations:
+                raise RestrictedSampleInventoryUnavailable("reader_failed")
             return set()
         try:
             associations = await self._list_sample_associations(investigation_id)
@@ -8091,9 +8102,13 @@ class InvestigationAdvisorTool:
             return []
         association_list = getattr(self._sample_associations, "list_for_investigation", None)
         sample_list = getattr(self._samples, "list_for_subject", None)
-        if not callable(association_list) or not callable(sample_list):
-            return []
+        if not callable(association_list):
+            raise RestrictedSampleInventoryUnavailable("reader_failed")
         associations = await self._list_sample_associations(investigation_id)
+        if not callable(sample_list):
+            if associations:
+                raise RestrictedSampleInventoryUnavailable("reader_failed")
+            return []
         samples = await self._list_subject_samples(investigation.subject_id)
         rows: list[dict[str, object]] = []
         for sample_hash in sorted(restricted_hashes):

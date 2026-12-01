@@ -604,6 +604,7 @@ class _Fixture:
         self.proof_artifacts = _MemoryProofArtifactStore()
         self.findings = InMemoryFindingRepository()
         self.invocations = InMemoryToolInvocationRepository()
+        self.sample_associations = InMemorySampleAssociationRepository()
         self.analyst_decisions = _DecisionRepository()
         self.commit_count = 0
         self.committed_running_keys = set()
@@ -670,6 +671,7 @@ class _Fixture:
             article_snapshots=_ArticlePort(self.snapshot),
             observations=self.observations,
             findings=self.findings,
+            sample_associations=self.sample_associations,
             invocations=self.invocations,
             opinions=self.opinions,
         )
@@ -684,6 +686,7 @@ class _Fixture:
             registry=self.registry,
             dispatcher=RegistryToolDispatcher(self.registry),
             invocations=self.invocations,
+            sample_associations=self.sample_associations,
             observations=self.observations,
             findings=self.findings,
             opinions=self.opinions,
@@ -1946,6 +1949,7 @@ async def test_osint_vt_search_allows_cited_unassociated_vt_observation() -> Non
 
 def _compose_fixture_service(fixture: _Fixture) -> Any:
     sample_associations = InMemorySampleAssociationRepository()
+    fixture.sample_associations = sample_associations
     class _UowContext:
         def __init__(self, value):
             self.value = value
@@ -2034,6 +2038,48 @@ async def test_sample_inventory_reader_failure_builds_context_but_refuses_bridge
         reservation.status is BudgetReservationStatus.RELEASED
         for reservation in envelope.budget.reservations
     )
+
+
+@pytest.mark.asyncio
+async def test_missing_sample_inventory_reader_with_association_refuses_bridge_send() -> None:
+    fixture = _Fixture(responses=[], tools=())
+    state = await fixture.start()
+    service = _compose_fixture_service(fixture)
+    service._context_builder._evidence_summaries = SimpleNamespace()
+    association = SimpleNamespace(
+        id=uuid4(),
+        version=1,
+        investigation_id=state.investigation_id,
+        sample_sha256="f" * 64,
+        origin=None,
+    )
+    await fixture.sample_associations.append_version(association, expected_version=0)
+
+    result = await service.run(state.investigation_id)
+
+    assert result.stop_reason is None
+    assert fixture.bridge_transport.submission_count == 0
+    assert any(
+        action.startswith("bridge_sample_alias_set_incomplete:")
+        and "complete sample classification and envelope review" in action
+        and "retry after the canonical inventory is readable" in action
+        for action in result.recent_actions
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_sample_inventory_reader_with_known_empty_associations_can_send() -> None:
+    fixture = _Fixture(
+        responses=[_decision(goal="finish without samples", next_action="finish")],
+        tools=(),
+    )
+    state = await fixture.start()
+    service = _compose_fixture_service(fixture)
+    service._context_builder._evidence_summaries = SimpleNamespace()
+
+    await service.run(state.investigation_id)
+
+    assert fixture.bridge_transport.submission_count == 1
 
 
 def _tool_call(name, query, purpose):

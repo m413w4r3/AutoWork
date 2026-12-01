@@ -155,6 +155,7 @@ class InMemoryConversationUnitOfWork:
         )
         self.subjects = _KnownIdRepository(factory.known_subject_ids)
         self.editions = _KnownIdRepository(factory.known_edition_ids)
+        self.samples = factory.samples
 
     async def __aenter__(self) -> Self:
         return self
@@ -188,6 +189,12 @@ class InMemoryConversationUnitOfWorkFactory:
         self.investigation_states: dict[UUID, InvestigationWorkingState] = {}
         self.known_subject_ids = known_subject_ids or set()
         self.known_edition_ids = known_edition_ids or set()
+        self.samples = _EmptySamples()
 
     def __call__(self) -> InMemoryConversationUnitOfWork:
         return InMemoryConversationUnitOfWork(self)
+
+
+class _EmptySamples:
+    async def list_for_subject(self, _subject_id: UUID) -> tuple[object, ...]:
+        return ()

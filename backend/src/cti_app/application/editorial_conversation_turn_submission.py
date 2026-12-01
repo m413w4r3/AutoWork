@@ -141,6 +141,8 @@ async def submit_editorial_turn(
             context_subject_id,
             approved_tlp=editorial_context.effective_tlp,
         )
+        if loaded_identifiers is None:
+            raise EditorialThreadApplicationError("restricted_sample_inventory_unavailable")
         inventory_available = loaded_identifiers is not None
         restricted_prompt_identifiers = loaded_identifiers or ()
         turn_input_text, redaction_count = redact_restricted_prompt(

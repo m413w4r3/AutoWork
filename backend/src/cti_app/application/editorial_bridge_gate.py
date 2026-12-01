@@ -310,6 +310,53 @@ class EditorialBridgeGate:
             await uow.commit()
             return resolution
 
+    async def finish_pre_submission_refusal(
+        self,
+        lease: EditorialBridgeGenerationLease,
+    ) -> EditorialBridgeSubmissionResolution:
+        """Release a lease for a typed refusal raised before a durable model turn exists.
+
+        Callers use this only for local preflight errors that occur before the
+        model gateway. Any persisted turn means the ordinary durable proof path
+        must decide whether submission occurred.
+        """
+        async with self._uow_factory() as uow:
+            job = await uow.editorial_threads.get_job_for_update(lease.job_id)
+            if (
+                job is None
+                or job.thread_id != lease.thread_id
+                or not await uow.editorial_threads.is_current_worker_lease(
+                    job_id=lease.job_id,
+                    thread_id=lease.thread_id,
+                    lease_token=lease.worker_lease_token,
+                )
+            ):
+                return EditorialBridgeSubmissionResolution.UNKNOWN
+            turn = await uow.model_conversation_turns.get_by_idempotency_key(
+                lease.turn_idempotency_key
+            )
+            if turn is not None:
+                await uow.bridge_generation_slots.mark_unknown(
+                    lease_token=lease.lease_token,
+                    thread_id=lease.thread_id,
+                    job_id=lease.job_id,
+                    turn_id=turn.id,
+                )
+                await uow.commit()
+                return EditorialBridgeSubmissionResolution.UNKNOWN
+            released = await uow.bridge_generation_slots.release_after_terminal(
+                lease_token=lease.lease_token,
+                thread_id=lease.thread_id,
+                job_id=lease.job_id,
+                turn_id=None,
+            )
+            await uow.commit()
+            return (
+                EditorialBridgeSubmissionResolution.NOT_SUBMITTED
+                if released
+                else EditorialBridgeSubmissionResolution.UNKNOWN
+            )
+
     async def _previous_outcome(
         self, slot: BridgeGenerationSlot
     ) -> BridgeGenerationPreviousOutcome:

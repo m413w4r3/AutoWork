@@ -217,8 +217,9 @@ async def test_production_composition_builds_osint_policy_advisor_binding_offlin
 
 def test_composition_keeps_built_in_local_capability_without_optional_ports() -> None:
     investigation_id = uuid4()
+    uow = _uow()
     composition = build_investigation_composition(
-        _uow(),
+        uow,
         uow_factory=lambda: None,
         artifact_store=SimpleNamespace(),
         model_conversations=SimpleNamespace(),
@@ -247,6 +248,8 @@ def test_composition_keeps_built_in_local_capability_without_optional_ports() ->
         "sample.set_qualification",
     }
     assert "sample.analyze" in composition.unavailable_tools
+    assert callable(composition.service._context_builder._evidence_summaries.sample_inventory)
+    assert composition.service._context_builder._sample_associations is uow.sample_associations
     assert composition.available_capabilities == frozenset(
         {
             "investigation.local_read",

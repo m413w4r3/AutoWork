@@ -1023,6 +1023,7 @@ async def test_real_investigation_loop_continues_after_ghidra_unavailable() -> N
             article_snapshots=_ArticlePort(snapshot),
             observations=evidence,
             findings=findings,
+            invocations=invocations,
         ),
         bridge=BridgeInvestigator(transport),
         registry=registry,
@@ -1066,6 +1067,7 @@ async def test_real_investigation_loop_continues_after_ghidra_unavailable() -> N
         transport.submission_count,
     )
     assert transport.submission_count == 3
+    assert all(_SAMPLE_SHA256 not in prompt for prompt in transport.prompts[1:])
     assert len(runner.calls) == 1
     unavailable_key = tool_operation_key(
         investigation_id=investigation.id,

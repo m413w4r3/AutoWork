@@ -167,6 +167,63 @@ async def test_bridge_refuses_incomplete_sample_alias_inventory_before_transport
 
 
 @pytest.mark.asyncio
+async def test_bridge_final_prompt_redacts_only_restricted_sample_aliases() -> None:
+    investigation_id = uuid4()
+    allowed_sample_hash = "a" * 64
+    restricted_sample_hash = "b" * 64
+    restricted_sample_md5 = "c" * 32
+    context = _context(investigation_id).model_copy(
+        update={
+            "investigation": _context(investigation_id).investigation.model_copy(
+                update={
+                    "agenda": (
+                        f"Review allowed sample {allowed_sample_hash}.",
+                        f"Review restricted sample {restricted_sample_hash} ({restricted_sample_md5}).",
+                    )
+                }
+            ),
+            "restricted_sample_identifiers": (
+                restricted_sample_hash,
+                restricted_sample_md5,
+            ),
+            "restricted_sample_inventory_complete": True,
+        }
+    )
+    transport = ScriptedTurnTransport(
+        [
+            {
+                "reasoning_summary": "The allowed sample remains available.",
+                "goal": "Finish the investigation.",
+                "hypothesis_refs": [],
+                "proposed_tool_calls": [],
+                "finding_proposals": [],
+                "opinion_delta": None,
+                "next_action": AgentNextAction.FINISH.value,
+            }
+        ]
+    )
+
+    result = await BridgeInvestigator(
+        transport,
+        minimum_submission_interval_seconds=0,
+        submission_jitter_fraction=0,
+    ).turn(
+        investigation_id=investigation_id,
+        subject_id=context.source.subject_id,
+        turn_index=0,
+        context=context,
+        external_llm_allowed=True,
+    )
+
+    assert result.status is TurnSubmissionStatus.SUCCEEDED
+    prompt = transport.prompts[0]
+    assert allowed_sample_hash in prompt
+    assert restricted_sample_hash not in prompt
+    assert restricted_sample_md5 not in prompt
+    assert "[restricted sample reference redacted]" in prompt
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("builder_mode", "authority_context", "expected_reason"),
     [

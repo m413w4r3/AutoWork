@@ -137,6 +137,88 @@ def test_restricted_sample_identifier_inventory_includes_all_aliases() -> None:
     assert "DistinctiveMutexPath" in identifiers
 
 
+@pytest.mark.asyncio
+async def test_consume_source_restrictions_are_sample_local() -> None:
+    allowed_sample_id = uuid4()
+    restricted_sample_id = uuid4()
+    sample_hashes = {
+        allowed_sample_id: "a" * 64,
+        restricted_sample_id: "b" * 64,
+    }
+
+    store = SqlAlchemyExternalEffectClaimStore(lambda: None)  # type: ignore[arg-type]
+    authority = _authority()
+    binding = ExternalEffectFamilyBinding(
+        provider="bridge",
+        provider_scopes=frozenset({"bridge.responses"}),
+        normalizer_versions=frozenset({"1"}),
+        invocation_tool_binding=None,
+        model_submission=True,
+    )
+
+    for sample_id, expected_reason in (
+        (allowed_sample_id, None),
+        (restricted_sample_id, "sample_source_restricted"),
+    ):
+        sample_hash = sample_hashes[sample_id]
+        association = SimpleNamespace(
+            id=uuid4(),
+            investigation_id=authority.investigation_id,
+            sample_id=sample_id,
+            sample_sha256=sample_hash,
+        )
+        sample = SimpleNamespace(
+            id=sample_id,
+            subject_id=authority.pinned_subject_id,
+            tlp="GREEN",
+            external_llm_allowed=expected_reason is None,
+            do_not_submit=False,
+            license_restriction=None,
+        )
+        reference = EvidenceReference(
+            "sample_hash",
+            sample_hash,
+            "sample-hash.v1",
+            sample_hash,
+        )
+        prepared = PreparedExternalRequest.build(
+            family="advisor.consultation.v1",
+            provider="bridge",
+            provider_scope="bridge.responses",
+            normalizer_version="1",
+            canonical_request={"sample": str(sample_id)},
+            application_request=_wire(target=b"/v1/responses", body=b"{}"),
+            evidence_refs=(reference,),
+        )
+
+        class _ConsumeSession:
+            def __init__(self) -> None:
+                self.read_count = 0
+
+            async def scalars(self, *_args, **_kwargs):
+                self.read_count += 1
+                return [association] if self.read_count == 1 else [sample]
+
+        arguments = (
+            _ConsumeSession(),
+            authority,
+            prepared,
+            authority.pinned_subject_id,
+            binding,
+        )
+        if expected_reason is None:
+            await store._check_source_restrictions(  # type: ignore[arg-type]
+                *arguments,
+                approved_tlp="GREEN",
+            )
+        else:
+            with pytest.raises(_ConsumeDenied, match=expected_reason):
+                await store._check_source_restrictions(  # type: ignore[arg-type]
+                    *arguments,
+                    approved_tlp="GREEN",
+                )
+
+
 def test_restricted_sample_identifier_inventory_collects_nested_archive_member_names() -> None:
     archive_members = [
         ["nested/loader_with_distinctive_name.dll", "archive/config/long_unique_name.json"],

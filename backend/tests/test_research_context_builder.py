@@ -1100,6 +1100,7 @@ async def test_repeated_vt_download_route_refusals_block_only_downloads_in_conte
         article_snapshots=_SnapshotPort(snapshot),
         observations=observations,
         findings=InMemoryFindingRepository(),
+        sample_associations=InMemorySampleAssociationRepository(),
         invocations=invocations,
     )
     registry = InMemoryToolRegistry()
@@ -2373,13 +2374,19 @@ async def test_unreadable_sample_inventory_omits_sample_content_without_raising(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unverified_reason", ("unknown_tlp", "missing_policy_flag"))
-async def test_unverified_sample_policy_omits_every_sample_without_raising(
+async def test_unverified_sample_policy_omits_only_that_sample_without_raising(
     unverified_reason: str,
 ) -> None:
     unknown_hash = "a" * 64
+    unknown_sha1 = "c" * 40
+    unknown_md5 = "d" * 32
     known_hash = "b" * 64
+    known_sha1 = "e" * 40
+    known_md5 = "f" * 32
     unknown_association = uuid4()
     unknown_sample = uuid4()
+    known_association = uuid4()
+    known_sample = uuid4()
 
     class UnknownTlpInventory:
         async def sample_inventory(self, _investigation_id):
@@ -2387,6 +2394,8 @@ async def test_unverified_sample_policy_omits_every_sample_without_raising(
                 "association_id": str(unknown_association),
                 "sample_id": str(unknown_sample),
                 "sha256": unknown_hash,
+                "sha1": unknown_sha1,
+                "md5": unknown_md5,
                 "provenance": "vt_download",
                 "qualification": "candidate",
                 "tlp": "PURPLE" if unverified_reason == "unknown_tlp" else "GREEN",
@@ -2401,9 +2410,11 @@ async def test_unverified_sample_policy_omits_every_sample_without_raising(
             return (
                 unverified_row,
                 {
-                    "association_id": str(uuid4()),
-                    "sample_id": str(uuid4()),
+                    "association_id": str(known_association),
+                    "sample_id": str(known_sample),
                     "sha256": known_hash,
+                    "sha1": known_sha1,
+                    "md5": known_md5,
                     "provenance": "vt_download",
                     "qualification": "candidate",
                     "tlp": "GREEN",
@@ -2438,7 +2449,10 @@ async def test_unverified_sample_policy_omits_every_sample_without_raising(
                     claims=(),
                     documented_samples=(),
                     known_chain=(),
-                    open_questions=(),
+                    open_questions=(
+                        f"Known aliases: {known_hash} {known_sha1} {known_md5}; "
+                        f"unverified aliases: {unknown_hash} {unknown_sha1} {unknown_md5}.",
+                    ),
                 ),
             )
         ),
@@ -2447,9 +2461,8 @@ async def test_unverified_sample_policy_omits_every_sample_without_raising(
         evidence_summaries=UnknownTlpInventory(),
     )
 
-    # The previous design made an unknown sample TLP abort local context reads.
-    # Missing policy flags had the same unverified effect; all samples now stay
-    # out of local context while unrelated projections continue.
+    # This replaces the old whole-inventory omission: an unknown policy on B
+    # omits B alone, while the independently verified A remains available.
     context = await builder.build(
         investigation_id=investigation_id,
         synthesis_artifact_id=synthesis_artifact_id,
@@ -2465,11 +2478,241 @@ async def test_unverified_sample_policy_omits_every_sample_without_raising(
 
     prompt = render_investigation_prompt(context)
     assert context.restricted_sample_inventory_complete is True
+    sample_deltas = repr(context.investigation.sample_deltas)
+    assert known_hash in sample_deltas
+    assert unknown_hash not in sample_deltas
+    assert unknown_hash not in prompt
+    assert unknown_sha1 not in prompt
+    assert unknown_md5 not in prompt
+    assert known_hash in prompt
+    assert known_sha1 in prompt
+    assert known_md5 in prompt
+    assert unknown_hash in context.restricted_sample_identifiers
+    assert unknown_sha1 in context.restricted_sample_identifiers
+    assert unknown_md5 in context.restricted_sample_identifiers
+    assert known_hash not in context.restricted_sample_identifiers
+    assert "e" * 40 not in context.restricted_sample_identifiers
+    assert "f" * 32 not in context.restricted_sample_identifiers
+
+
+@pytest.mark.asyncio
+async def test_missing_sample_inventory_reader_is_incomplete_when_associations_exist() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    association_id = uuid4()
+    sample_hash = "c" * 64
+
+    class Associations:
+        async def list_for_investigation(self, requested_investigation_id):
+            assert requested_investigation_id == investigation_id
+            return (SimpleNamespace(id=association_id, sample_sha256=sample_hash),)
+
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(
+            ArticleSnapshot(
+                subject_id=uuid4(),
+                production_run_id=uuid4(),
+                synthesis_artifact_id=synthesis_artifact_id,
+                synthesis_sha256="1" * 64,
+                article=ArticleContextV1(
+                    short_summary="Synthetic article.",
+                    claims=(),
+                    documented_samples=(),
+                    known_chain=(),
+                    open_questions=(),
+                ),
+            )
+        ),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SimpleNamespace(),
+        sample_associations=Associations(),
+    )
+
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=None,
+            budget=InvestigationBudget(),
+            idempotency_key="missing-sample-inventory-reader",
+        ),
+        budget_remaining={},
+    )
+
+    assert context.restricted_sample_inventory_complete is False
     assert context.investigation.sample_deltas == (
         {"policy_omitted": True, "summary": "Des échantillons ont été omis par politique."},
     )
-    assert unknown_hash not in prompt
-    assert known_hash not in prompt
+    assert sample_hash in context.restricted_sample_identifiers
+    assert str(association_id) in context.restricted_sample_identifiers
+    assert sample_hash not in render_investigation_prompt(context)
+
+
+@pytest.mark.asyncio
+async def test_missing_all_sample_inventory_sources_omits_local_data_and_redacts_aliases() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    sample_hash = "c" * 64
+    sample_id = uuid4()
+    sample_observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.BINARY_ANALYSIS,
+        blob_id=uuid4(),
+        sha256="d" * 64,
+        source="ghidra.decompile_function",
+        source_version="ghidra-v1",
+        observed_at=datetime.now(UTC),
+        object_type="sample",
+        object_id=sample_hash,
+    )
+    result_observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="AutoWork InvestigationToolDispatcher",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="tool_result",
+        object_id="ghidra.decompile_function",
+    )
+    observations = InMemoryEvidenceObservationRepository()
+    await observations.append_if_absent(sample_observation)
+    await observations.append_if_absent(result_observation)
+    invocations = InMemoryToolInvocationRepository()
+    await invocations.add_if_absent(
+        ToolInvocation(
+            investigation_id=investigation_id,
+            operation_key="ghidra-sample-operation",
+            tool_name="ghidra.decompile_function",
+            schema_version="1",
+            normalized_parameters={
+                "sample_sha256": sample_hash,
+                "sample_id": str(sample_id),
+                "address": "0x401000",
+            },
+            purpose="Inspect a synthetic sample locally.",
+            status=ToolInvocationStatus.SUCCEEDED,
+            response_refs=(sample_observation.id, result_observation.id),
+        )
+    )
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
+        synthesis_sha256="1" * 64,
+        article=ArticleContextV1(
+            short_summary="Synthetic article.",
+            claims=(),
+            documented_samples=(sample_hash,),
+            known_chain=(),
+            open_questions=(f"Review sample {sample_id} locally.",),
+        ),
+    )
+    budget = InvestigationBudget()
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=budget,
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=observations,
+        findings=InMemoryFindingRepository(),
+        invocations=invocations,
+    )
+
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=budget,
+            idempotency_key="missing-all-sample-inventory-sources",
+        ),
+        budget_remaining={},
+    )
+
+    prompt = render_investigation_prompt(context)
+    serialized = canonical_json_bytes(context.model_dump(mode="json")).decode()
+    # This replaces the stricter missing-source rule: local sample data is omitted,
+    # while extractable aliases remain redacted and the Bridge turn stays sendable.
+    assert context.restricted_sample_inventory_complete is True
+    assert sample_hash in context.restricted_sample_identifiers
+    assert str(sample_id) in context.restricted_sample_identifiers
+    assert sample_hash not in prompt
+    assert str(sample_id) not in prompt
+    assert sample_observation.id.hex not in serialized
+    assert result_observation.id.hex not in serialized
+    assert not context.investigation.latest_tool_results
+    assert not context.investigation.tool_coverage
+
+
+@pytest.mark.asyncio
+async def test_missing_sample_inventory_reader_allows_known_empty_associations() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+
+    class Associations:
+        async def list_for_investigation(self, requested_investigation_id):
+            assert requested_investigation_id == investigation_id
+            return ()
+
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(
+            ArticleSnapshot(
+                subject_id=uuid4(),
+                production_run_id=uuid4(),
+                synthesis_artifact_id=synthesis_artifact_id,
+                synthesis_sha256="1" * 64,
+                article=ArticleContextV1(
+                    short_summary="Synthetic article.",
+                    claims=(),
+                    documented_samples=(),
+                    known_chain=(),
+                    open_questions=(),
+                ),
+            )
+        ),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SimpleNamespace(),
+        sample_associations=Associations(),
+    )
+
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="missing-reader-no-sample-associations",
+        ),
+        budget_remaining={},
+    )
+
+    assert context.restricted_sample_inventory_complete is True
+    assert context.investigation.sample_deltas == ()
 
 
 @pytest.mark.asyncio

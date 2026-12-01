@@ -629,8 +629,8 @@ def make_tool(
         findings=FindingRepository(),
         investigation_states=SimpleNamespace(get=async_get(working_state)),
         opinions=SimpleNamespace(),
-        sample_associations=SimpleNamespace(),
-        samples=SimpleNamespace(),
+        sample_associations=_SampleAssociations(()),
+        samples=_Samples(()),
         blobs=blobs,
         article_snapshots=SimpleNamespace(resolve=lambda _id: snapshot),
         artifact_store=ArtifactStore({observation.blob_id: raw} if observation else {}),
@@ -4112,6 +4112,31 @@ async def test_nested_sample_hash_with_license_restriction_refuses_before_bridge
 
 
 @pytest.mark.asyncio
+async def test_missing_sample_reader_with_association_refuses_before_bridge() -> None:
+    investigation_id = uuid4()
+    tool, transport, observation, _sample_id, _association_id, _blob_id, _sample_hash = (
+        _make_downloaded_sample_fixture(investigation_id, b"synthetic sample")
+    )
+    tool._samples = SimpleNamespace()
+
+    result = await tool.execute(
+        {
+            "consultation_type": "plan_investigation",
+            "question": "Review the associated sample evidence.",
+            "evidence_refs": [str(observation.id)],
+        },
+        make_context(investigation_id, key="operator:advisor:missing-sample-reader"),
+    )
+
+    assert transport.calls == []
+    assert result.output["advisor_status"] == "context_unavailable"
+    assert result.output["failure_stage"] == "sample_inventory"
+    assert result.output["failure_reason"] == "reader_failed"
+    assert "sample inventory could not be read" in result.output["next_action"].casefold()
+    assert "retry" in result.output["next_action"].casefold()
+
+
+@pytest.mark.asyncio
 async def test_unrestricted_sample_measurement_is_omitted_without_targeted_range() -> None:
     investigation_id = uuid4()
     sample_hash = "c" * 64
@@ -6071,9 +6096,11 @@ async def test_do_not_submit_sample_inventory_allows_linked_finding_for_bridge()
                 tlp=TLP.GREEN,
                 do_not_submit=True,
                 external_llm_allowed=True,
+                license_restriction=None,
             )
         ]
     )
+    tool._sample_associations = _SampleAssociations([sample_hash])
 
     result = await tool.execute(
         {

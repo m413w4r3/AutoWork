@@ -251,10 +251,15 @@ class EditorialThreadWorker:
             )
         except EditorialThreadApplicationError as error:
             if bridge_lease is not None and turn_idempotency_key is not None:
-                resolution = await self._bridge_gate.finish_failed_attempt(
-                    bridge_lease,
-                    turn_idempotency_key=turn_idempotency_key,
-                )
+                if error.code == "restricted_sample_inventory_unavailable":
+                    resolution = await self._bridge_gate.finish_pre_submission_refusal(
+                        bridge_lease
+                    )
+                else:
+                    resolution = await self._bridge_gate.finish_failed_attempt(
+                        bridge_lease,
+                        turn_idempotency_key=turn_idempotency_key,
+                    )
                 if resolution is EditorialBridgeSubmissionResolution.UNKNOWN:
                     await self._close_reconciliation(job_id, record.thread.id, lease_token)
                     return None
@@ -445,6 +450,14 @@ class EditorialThreadWorker:
                 message=(
                     "Une référence d’échantillon restait dans le prompt après anonymisation. "
                     "Retirez-la ou reformulez le passage, puis réessayez."
+                ),
+            )
+        elif error.code == "restricted_sample_inventory_unavailable":
+            outcome = EditorialThreadRefusalOutcome(
+                reason_code=error.code,
+                message=(
+                    "Complete sample classification and envelope review, then retry. "
+                    "The editorial thread remains open and the instruction is preserved."
                 ),
             )
         else:
