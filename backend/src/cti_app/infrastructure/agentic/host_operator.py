@@ -187,6 +187,7 @@ _AGENT_SESSION_TOOL_ROWS: tuple[tuple[str, str, str, str, str], ...] = (
         "external_read",
         "provider",
     ),
+    ("autowork_task_get", "task.get", "1", "local_read", "none"),
     ("autowork_task_heartbeat", "task.heartbeat", "1", "write", "none"),
     ("autowork_task_submit_result", "task.submit_result", "1", "write", "none"),
     ("autowork_handoff_submit", "handoff.submit", "investigation-handoff.v1", "write", "none"),
@@ -413,10 +414,11 @@ class HostOperatorAdapter:
     ) -> None:
         """Post the session's closed tool manifest; start stays refuse-without-it.
 
-        Idempotent by derivation: the same session always sends the same
-        manifest and key, so a resume replays the accepted response instead of
-        storing a second one.  A refusal or a digest mismatch is a contract
-        error, so an activation can never proceed to ``start`` without it.
+        The manifest digest is part of the idempotency key: an unchanged
+        manifest replays its accepted response, while a changed manifest uses
+        a fresh key so a resumed session can replace an older accepted body.
+        A refusal or a digest mismatch is a contract error, so an activation
+        can never proceed to ``start`` without it.
         """
         self._require_ref(session_id, host_session_ref)
         self._require_facts(capability_sha256)
@@ -424,7 +426,9 @@ class HostOperatorAdapter:
         accepted = await self._host.set_tool_manifest(
             session_id,
             request,
-            idempotency_key=host_idempotency_key("manifest", session_id),
+            idempotency_key=host_idempotency_key(
+                "manifest", session_id, request.manifest_sha256
+            ),
         )
         if not accepted.accepted or accepted.manifest_sha256 != request.manifest_sha256:
             raise HostSessionContractError(

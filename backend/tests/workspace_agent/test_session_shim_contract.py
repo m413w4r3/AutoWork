@@ -661,8 +661,26 @@ def test_tools_list_is_the_closed_catalogue() -> None:
     assert names == [spec.mcp_name for spec in catalog.CATALOGUE]
     assert len(names) == len(set(names))
     assert "autowork_bridge_consult" in names
+    assert "autowork_task_get" in names
     assert "autowork_instruction_pending" in names
     assert "autowork_instruction_ack" in names
+    task_get = catalog.by_mcp_name()["autowork_task_get"]
+    assert set(task_get.input_schema["properties"]) == {"investigation_id"}
+    assert "task_id" in task_get.description
+    assert "`id` in task.heartbeat/task.submit_result results" in task_get.description
+    assert "task.heartbeat" in task_get.description
+    assert "task.submit_result" in task_get.description
+    assert "status_version" in task_get.description
+    assert "lease_fence" in task_get.description
+    assert "do not increment status_version" in task_get.description
+    assert "deterministic key" in task_get.description
+    assert "without renewing the lease" in task_get.description
+    assert "fresh nonce" in task_get.description
+    heartbeat = catalog.by_mcp_name()["autowork_task_heartbeat"]
+    assert "Call autowork_task_get first" in heartbeat.description
+    assert "identical arguments" in heartbeat.description
+    assert "fresh nonce" in heartbeat.description
+    assert task_get.timeout_seconds == heartbeat.timeout_seconds == catalog._COMMAND_TIMEOUT_SECONDS
     for tool in tools:
         assert tool["inputSchema"]["type"] == "object"
         assert tool["inputSchema"]["additionalProperties"] is False

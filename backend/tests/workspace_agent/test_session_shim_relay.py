@@ -51,6 +51,7 @@ HEARTBEAT = {
     "expected_status_version": 2,
     "lease_fence": 3,
 }
+TASK_GET_ARGUMENTS = {"investigation_id": support.INVESTIGATION_ID}
 NOTE_ARGUMENTS = {
     "investigation_id": support.INVESTIGATION_ID,
     "relpath": "analyse/synthetic.md",
@@ -521,6 +522,30 @@ def test_ambiguous_registry_tool_is_not_advertised_as_replayable(
     assert envelope["outcome"] == "outcome_unknown"
     assert envelope["idempotent_replay_allowed"] is False
     assert backend.count == 1
+
+
+def test_ambiguous_task_get_is_advertised_as_replayable(
+    relay_dir: Path, relays: list[relay.BrokerRelay]
+) -> None:
+    backend = CountingBackend(error=relay.BackendOutcomeUnknown())
+    state = FakeSessionState(tools=(*MANIFEST_TOOLS, "task.get"))
+    server = _start_relay(relay_dir, relays, backend, state)
+
+    with _relay_harness(server.socket_path) as shim_process:
+        shim_process.initialize()
+        envelope, is_error = _envelope(
+            shim_process.call_tool("autowork_task_get", TASK_GET_ARGUMENTS)
+        )
+
+    assert is_error is True
+    assert envelope["error"] == "backend_outcome_unknown"
+    assert envelope["outcome"] == "outcome_unknown"
+    assert envelope["idempotent_replay_allowed"] is True
+    assert backend.count == 1
+    call = backend.calls[0]
+    assert call.headers["Idempotency-Key"] == support.expected_client_key(
+        support.SESSION_ID, "task.get", TASK_GET_ARGUMENTS
+    )
 
 
 def test_shim_reports_not_sent_when_the_relay_is_unreachable(relay_dir: Path) -> None:

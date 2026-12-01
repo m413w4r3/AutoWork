@@ -64,7 +64,11 @@ from cti_app.application.investigation_persistence import (
 )
 from cti_app.application.investigation_rule_tools import RULE_PROPOSE_SCHEMA, register_rule_tools
 from cti_app.application.investigation_task_events import TaskEventType
-from cti_app.application.investigation_tasks import TaskSessionOutcome, TaskSessionRelease
+from cti_app.application.investigation_tasks import (
+    StaleTaskVersionError,
+    TaskSessionOutcome,
+    TaskSessionRelease,
+)
 from cti_app.application.investigation_tools import (
     ToolConfidentiality,
     ToolDefinition,
@@ -713,6 +717,170 @@ async def test_broker_refuses_a_lease_expiring_exactly_at_the_check() -> None:
 
 
 @pytest.mark.asyncio
+async def test_broker_task_get_returns_current_lease_snapshot() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(
+        fixture, tasks, sessions, fence=7
+    )
+    # Status can advance after acquisition while this session retains its lease.
+    current = _replace_task(task, status_version=task.status_version + 2)
+    tasks._tasks[task.id] = current
+    broker, uow = _broker(fixture, tasks, sessions)
+    events_before = await tasks.list_events(current.id)
+
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, current),
+        tool_name="task.get",
+        schema_version="1",
+        arguments={},
+        client_idempotency_key="task-get-current",
+    )
+
+    assert result.status == current.status.value
+    assert result.output["task"] == {
+        "task_id": str(current.id),
+        "status": current.status.value,
+        "status_version": current.status_version,
+        "lease_fence": current.lease_fence,
+        "lease_session_id": str(session_id),
+        "lease_expires_at": current.lease_expires_at.isoformat(),
+    }
+    assert await tasks.get(current.id) == current
+    assert await tasks.list_events(current.id) == events_before
+    assert await _invocations(fixture) == ()
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_broker_task_get_refuses_invalid_lease_or_session_authority() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    verified = _verified(session_id, fixture.investigation_id, task)
+    events_before = await tasks.list_events(task.id)
+
+    async def attempt(
+        key: str,
+        expected_error: type[Exception],
+        *,
+        arguments: Mapping[str, object] | None = None,
+    ) -> None:
+        with pytest.raises(expected_error):
+            await broker.invoke(
+                session=verified,
+                tool_name="task.get",
+                schema_version="1",
+                arguments=arguments or {},
+                client_idempotency_key=key,
+            )
+
+    tasks._tasks[task.id] = _replace_task(task, lease_fence=task.lease_fence + 1)
+    await attempt("task-get-stale", AgenticLeaseRefusedError)
+    tasks._tasks[task.id] = _replace_task(task, lease_session_id=uuid4())
+    await attempt("task-get-other-session", AgenticLeaseRefusedError)
+    tasks._tasks[task.id] = _replace_task(
+        task,
+        lease_session_id=uuid4(),
+        lease_fence=task.lease_fence + 1,
+    )
+    await attempt("task-get-replaced-session", AgenticLeaseRefusedError)
+    tasks._tasks[task.id] = _replace_task(
+        task,
+        heartbeat_at=NOW - timedelta(seconds=400),
+        lease_expires_at=NOW - timedelta(seconds=1),
+    )
+    await attempt("task-get-expired", AgenticLeaseRefusedError)
+    tasks._tasks[task.id] = _replace_task(
+        task,
+        status=TaskStatus.READY,
+        lease_id=None,
+        lease_session_id=None,
+        lease_expires_at=None,
+        heartbeat_at=None,
+    )
+    await attempt("task-get-released", AgenticLeaseRefusedError)
+    tasks._tasks[task.id] = task
+    await attempt(
+        "task-get-foreign-task",
+        AgenticBindingRefusedError,
+        arguments={"task_id": str(uuid4())},
+    )
+
+    row = await sessions.get(session_id)
+    assert row is not None
+    sessions._sessions[session_id] = row.with_state(AgentSessionState.CLOSED, now=NOW)
+    await attempt("task-get-inactive", AgenticSessionInactiveError)
+    assert await tasks.get(task.id) == task
+    assert await tasks.list_events(task.id) == events_before
+    assert await _invocations(fixture) == ()
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_broker_task_get_allows_awaiting_input_but_refuses_interrupt_requested_session() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    verified = _verified(session_id, fixture.investigation_id, task)
+
+    awaiting_input = _replace_task(task, status=TaskStatus.AWAITING_INPUT)
+    tasks._tasks[task.id] = awaiting_input
+    result = await broker.invoke(
+        session=verified,
+        tool_name="task.get",
+        schema_version="1",
+        arguments={},
+        client_idempotency_key="task-get-awaiting-input",
+    )
+    assert result.status == TaskStatus.AWAITING_INPUT.value
+
+    tasks._tasks[task.id] = task
+    row = await sessions.get(session_id)
+    assert row is not None
+    sessions._sessions[session_id] = row.with_state(AgentSessionState.INTERRUPT_REQUESTED, now=NOW)
+    with pytest.raises(AgenticSessionInactiveError):
+        await broker.invoke(
+            session=verified,
+            tool_name="task.get",
+            schema_version="1",
+            arguments={},
+            client_idempotency_key="task-get-interrupt-requested",
+        )
+    assert await tasks.get(task.id) == task
+    assert await tasks.list_events(task.id) == ()
+    assert await _invocations(fixture) == ()
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_broker_task_heartbeat_keeps_stale_status_cas_refusal() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+
+    with pytest.raises(StaleTaskVersionError):
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="task.heartbeat",
+            schema_version="1",
+            arguments={"expected_status_version": task.status_version - 1, "lease_fence": 1},
+            client_idempotency_key="heartbeat-stale-status",
+        )
+
+
+@pytest.mark.asyncio
 async def test_broker_maps_task_commands_to_the_engine() -> None:
     fixture = _fixture()
     await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
@@ -730,6 +898,7 @@ async def test_broker_maps_task_commands_to_the_engine() -> None:
         client_idempotency_key="heartbeat-1",
     )
     assert heartbeat.status == TaskStatus.RUNNING.value
+    assert heartbeat.output["task"]["lease_fence"] == 1
     stored = await tasks.get(task.id)
     assert stored is not None
     assert stored.heartbeat_at is not None
@@ -749,6 +918,7 @@ async def test_broker_maps_task_commands_to_the_engine() -> None:
     assert submitted.status == TaskStatus.AWAITING_REVIEW.value
     stored = await tasks.get(task.id)
     assert stored is not None
+    assert submitted.output["task"]["lease_fence"] == stored.lease_fence
     assert stored.status is TaskStatus.AWAITING_REVIEW
     assert stored.lease_id is None
     closed = await sessions.get(session_id)
