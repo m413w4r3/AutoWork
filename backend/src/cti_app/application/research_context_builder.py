@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any, Literal, Protocol, TypeGuard, cast
 from uuid import UUID
 
@@ -1239,6 +1241,7 @@ class ResearchContextBuilder:
         budget_remaining: Mapping[str, int | None],
         registry: ToolRegistry | None = None,
         blocked_capabilities: tuple[str, ...] = (),
+        transaction_checkpoint: Callable[[], Awaitable[None]] | None = None,
     ) -> InvestigationContextV1:
         if (
             state.investigation_id != investigation_id
@@ -1291,6 +1294,8 @@ class ResearchContextBuilder:
             observations,
             envelope=tool_context.envelope,
         )
+        if transaction_checkpoint is not None:
+            await transaction_checkpoint()
         sample_deltas = sample_index.samples
         sample_deltas_truncated = sample_index.truncated
         sample_deltas_total = sample_index.total
@@ -1379,6 +1384,14 @@ class ResearchContextBuilder:
             restricted_observation_ids.update(discovered_observation_ids)
             restricted_invocation_ids.update(discovered_invocation_ids)
             restricted_sample_references.update(discovered_references)
+        restricted_reference_search = _compiled_casefolded_sample_reference_search(
+            tuple(sorted(restricted_sample_references))
+        )
+        if (
+            policy_omitted_samples
+            or sample_index.all_samples_unverified
+            or not sample_index.inventory_complete
+        ):
             restricted_sample_hashes = {
                 reference
                 for reference in restricted_sample_references
@@ -1394,14 +1407,14 @@ class ResearchContextBuilder:
                 item
                 for item in findings
                 if not set(item.observation_refs).intersection(restricted_observation_ids)
-                and not any(
-                    reference in item.statement.casefold()
-                    for reference in restricted_sample_references
+                and not _contains_casefolded_sample_reference(
+                    item.statement, restricted_reference_search
                 )
                 and not any(
-                    reference in claim_ref.casefold()
+                    _contains_casefolded_sample_reference(
+                        claim_ref, restricted_reference_search
+                    )
                     for claim_ref in item.claim_refs
-                    for reference in restricted_sample_references
                 )
             )
             sample_deltas = (
@@ -1426,6 +1439,31 @@ class ResearchContextBuilder:
         restricted_sample_references.update(
             item.casefold() for item in restricted_prompt_identifiers
         )
+        restricted_reference_search = _compiled_casefolded_sample_reference_search(
+            tuple(sorted(restricted_sample_references))
+        )
+        # Built after the final reference set: prompt identifiers must be redacted too.
+        sample_reference_redactor = _SampleReferenceRedactor(restricted_sample_references)
+        # Aliases expanded late (e.g. compact UUIDs) must also filter findings.
+        if (
+            policy_omitted_samples
+            or sample_index.all_samples_unverified
+            or not sample_index.inventory_complete
+        ):
+            findings = tuple(
+                item
+                for item in findings
+                if not _contains_casefolded_sample_reference(
+                    item.statement, restricted_reference_search
+                )
+                and not any(
+                    _contains_casefolded_sample_reference(claim_ref, restricted_reference_search)
+                    for claim_ref in item.claim_refs
+                )
+            )
+            superseded_finding_count = sum(
+                max(0, getattr(item, "version", 1) - 1) for item in findings
+            )
         observation_manifest_page = observation_source_page.model_copy(
             update={
                 "items": tuple(
@@ -1494,6 +1532,8 @@ class ResearchContextBuilder:
             if self._opinions is not None
             else None
         )
+        if transaction_checkpoint is not None:
+            await transaction_checkpoint()
         opinion_notes, opinion_notes_truncated = self._opinion_note_index(
             current_opinion,
             finding_ids=all_finding_ids,
@@ -1503,10 +1543,14 @@ class ResearchContextBuilder:
         if restricted_sample_references:
             opinion_notes = tuple(
                 item.model_copy(
-                    update={"text": _replace_sample_references(item.text, restricted_sample_references)}
+                    update={
+                        "text": sample_reference_redactor.replace(item.text)
+                    }
                 )
                 for item in opinion_notes
-                if not any(reference in item.anchor.casefold() for reference in restricted_sample_references)
+                if not _contains_casefolded_sample_reference(
+                    item.anchor, restricted_reference_search
+                )
             )
         rule_corpus_deltas = await self._rule_corpus_inventory_context(
             investigation_id, observations
@@ -1515,9 +1559,9 @@ class ResearchContextBuilder:
             rule_corpus_deltas = tuple(
                 item
                 for item in rule_corpus_deltas
-                if not any(
-                    reference in canonical_json_bytes(item).decode("utf-8").casefold()
-                    for reference in restricted_sample_references
+                if not _contains_casefolded_sample_reference(
+                    canonical_json_bytes(item).decode("utf-8"),
+                    restricted_reference_search,
                 )
             )
         availability_context = replace(tool_context, blocked_capabilities=all_blocked)
@@ -1625,9 +1669,8 @@ class ResearchContextBuilder:
         visible_hypotheses = tuple(
             item
             for item in state.hypotheses
-            if not any(
-                reference in item.statement.casefold()
-                for reference in restricted_sample_references
+            if not _contains_casefolded_sample_reference(
+                item.statement, restricted_reference_search
             )
         )
         hypothesis_payload = tuple(
@@ -1645,12 +1688,9 @@ class ResearchContextBuilder:
                     "items": tuple(
                         item
                         for item in indicator_inventory.items
-                        if not any(
-                            reference
-                            in canonical_json_bytes(item.model_dump(mode="json"))
-                            .decode("utf-8")
-                            .casefold()
-                            for reference in restricted_sample_references
+                        if not _contains_casefolded_sample_reference(
+                            canonical_json_bytes(item.model_dump(mode="json")).decode("utf-8"),
+                            restricted_reference_search,
                         )
                     )
                 }
@@ -1686,17 +1726,18 @@ class ResearchContextBuilder:
             available_pivots = tuple(
                 item
                 for item in available_pivots
-                if not any(
-                    reference
-                    in canonical_json_bytes(item.model_dump(mode="json")).decode("utf-8").casefold()
-                    for reference in restricted_sample_references
+                if not _contains_casefolded_sample_reference(
+                    canonical_json_bytes(item.model_dump(mode="json")).decode("utf-8"),
+                    restricted_reference_search,
                 )
             )
         available_pivots_truncated = pivots_truncated or pivot_observations_truncated
         visible_recent_actions = tuple(
             action
             for action in state.recent_actions
-            if not any(reference in action.casefold() for reference in restricted_sample_references)
+            if not _contains_casefolded_sample_reference(
+                action, restricted_reference_search
+            )
         )
         user_requests = self._user_requests_from_actions(visible_recent_actions)
         all_previous_actions = tuple(
@@ -1708,7 +1749,9 @@ class ResearchContextBuilder:
         filtered_article = snapshot.article
         if restricted_sample_references:
             filtered_article = _scrub_article_sample_references(
-                filtered_article, restricted_sample_references
+                filtered_article,
+                restricted_sample_references,
+                redactor=sample_reference_redactor,
             )
         full_article = self._full_article(snapshot, article=filtered_article)
         truncation_counts: dict[str, int] = {}
@@ -1723,9 +1766,8 @@ class ResearchContextBuilder:
         opinion_note_count = (
             sum(
                 not set(note.evidence_refs).intersection(restricted_observation_ids)
-                and not any(
-                    reference in note.anchor.casefold()
-                    for reference in restricted_sample_references
+                and not _contains_casefolded_sample_reference(
+                    note.anchor, restricted_reference_search
                 )
                 for note in current_opinion.observations
             )
@@ -3549,6 +3591,33 @@ class ResearchContextBuilder:
 
         references = {item.casefold() for item in restricted_references}
 
+        transitions: list[dict[str, int]] = [{}]
+        terminal = [False]
+
+        def insert_reference(normalized: str) -> None:
+            state = 0
+            if not normalized:
+                terminal[0] = True
+                return
+            for character in normalized:
+                next_state = transitions[state].get(character)
+                if next_state is None:
+                    next_state = len(transitions)
+                    transitions[state][character] = next_state
+                    transitions.append({})
+                    terminal.append(False)
+                state = next_state
+            terminal[state] = True
+
+        for reference in references:
+            insert_reference(reference)
+
+        def add_reference(value: str) -> None:
+            normalized = value.casefold()
+            if normalized not in references:
+                references.add(normalized)
+                insert_reference(normalized)
+
         def contains_reference(value: object) -> bool:
             if isinstance(value, Mapping):
                 return any(contains_reference(item) for item in value.values())
@@ -3556,7 +3625,23 @@ class ResearchContextBuilder:
                 return any(contains_reference(item) for item in value)
             if isinstance(value, str):
                 normalized = value.casefold()
-                return any(reference in normalized for reference in references)
+                if terminal[0]:
+                    return True
+                for start, character in enumerate(normalized):
+                    state = transitions[0].get(character)
+                    if state is None:
+                        continue
+                    if terminal[state]:
+                        return True
+                    for end in range(start + 1, len(normalized)):
+                        next_character = normalized[end]
+                        next_state = transitions[state].get(next_character)
+                        if next_state is None:
+                            break
+                        state = next_state
+                        if terminal[state]:
+                            return True
+                return False
             return False
 
         def collect_aliases(value: object) -> None:
@@ -3564,7 +3649,7 @@ class ResearchContextBuilder:
                 for raw_name, item in value.items():
                     name = str(raw_name).casefold().replace("-", "_")
                     if name in {"sample_id", "association_id"} and isinstance(item, str):
-                        references.add(item.casefold())
+                        add_reference(item)
                     is_hash_field = name in {
                         "hash",
                         "md5",
@@ -3576,7 +3661,7 @@ class ResearchContextBuilder:
                         "sample_sha256",
                     } or name.endswith(("_md5", "_sha1", "_sha256"))
                     if is_hash_field and _is_sample_hash_alias(item):
-                        references.add(item.casefold())
+                        add_reference(item)
                     if name in {
                         "filename",
                         "original_name",
@@ -3592,7 +3677,7 @@ class ResearchContextBuilder:
                         "string_values",
                         "path",
                     } and isinstance(item, str):
-                        references.add(item.casefold())
+                        add_reference(item)
                     if name in {
                         "strings",
                         "wide_strings",
@@ -3601,12 +3686,10 @@ class ResearchContextBuilder:
                         "decoded_values",
                         "configuration_values",
                     }:
-                        references.update(
-                            alias.casefold()
-                            for alias in restricted_sample_identifiers(
-                                {"restricted": True, "strings": item}
-                            )
-                        )
+                        for alias in restricted_sample_identifiers(
+                            {"restricted": True, "strings": item}
+                        ):
+                            add_reference(alias)
                     collect_aliases(item)
             elif isinstance(value, (tuple, list)):
                 for item in value:
@@ -4832,60 +4915,293 @@ def _is_sample_hash_alias(value: Any) -> TypeGuard[str]:
     ) is not None
 
 
+@dataclass(frozen=True)
+class _CasefoldedSampleReferenceMatcher:
+    transitions: tuple[dict[str, int], ...]
+    failures: tuple[int, ...]
+    terminal: tuple[bool, ...]
+    outputs: tuple[tuple[tuple[int, int], ...], ...]
+
+    def contains(self, value: str) -> bool:
+        if self.terminal[0]:
+            return True
+        state = 0
+        for character in value.casefold():
+            while state and character not in self.transitions[state]:
+                state = self.failures[state]
+            state = self.transitions[state].get(character, 0)
+            if self.terminal[state]:
+                return True
+        return False
+
+    def matches_by_priority(
+        self, value: str
+    ) -> dict[int, list[tuple[int, int]]]:
+        matches: dict[int, list[tuple[int, int]]] = {}
+        state = 0
+        normalized_value = _regex_casefold_text(value)
+        if normalized_value is None:
+            return matches
+        for end, character in enumerate(normalized_value):
+            while state and character not in self.transitions[state]:
+                state = self.failures[state]
+            state = self.transitions[state].get(character, 0)
+            for priority, length in self.outputs[state]:
+                matches.setdefault(priority, []).append((end - length + 1, end + 1))
+        return matches
+
+
+@lru_cache(maxsize=8)
+def _compiled_casefolded_sample_reference_search(
+    ordered_references: tuple[str, ...],
+) -> _CasefoldedSampleReferenceMatcher | None:
+    """Build a cached Aho-Corasick matcher for case-folded substring checks."""
+    if not ordered_references:
+        return None
+    transitions: list[dict[str, int]] = [{}]
+    failures = [0]
+    terminal = [False]
+    outputs: list[list[tuple[int, int]]] = [[]]
+    for priority, reference in enumerate(ordered_references):
+        state = 0
+        normalized = reference.casefold()
+        if not normalized:
+            terminal[0] = True
+            outputs[0].append((priority, 0))
+            continue
+        for character in normalized:
+            next_state = transitions[state].get(character)
+            if next_state is None:
+                next_state = len(transitions)
+                transitions[state][character] = next_state
+                transitions.append({})
+                failures.append(0)
+                terminal.append(False)
+                outputs.append([])
+            state = next_state
+        terminal[state] = True
+        outputs[state].append((priority, len(normalized)))
+
+    queue = deque(transitions[0].values())
+    while queue:
+        state = queue.popleft()
+        for character, next_state in transitions[state].items():
+            queue.append(next_state)
+            fallback = failures[state]
+            while fallback and character not in transitions[fallback]:
+                fallback = failures[fallback]
+            failures[next_state] = transitions[fallback].get(character, 0)
+            terminal[next_state] = terminal[next_state] or terminal[failures[next_state]]
+            outputs[next_state].extend(outputs[failures[next_state]])
+
+    return _CasefoldedSampleReferenceMatcher(
+        tuple(transitions),
+        tuple(failures),
+        tuple(terminal),
+        tuple(tuple(items) for items in outputs),
+    )
+
+
+def _contains_casefolded_sample_reference(
+    value: str, matcher: _CasefoldedSampleReferenceMatcher | None
+) -> bool:
+    return matcher is not None and matcher.contains(value)
+
+
+def _regex_casefold_character(value: str) -> str | None:
+    # These are the four Unicode code points that Python re.IGNORECASE adds to
+    # ASCII letter equivalence. Full casefold expansion is not re.IGNORECASE
+    # behavior, so strings with multi-character folds use the legacy path.
+    if value in {"I", "i", "İ", "ı"}:
+        return "i"
+    if value in {"S", "s", "ſ"}:
+        return "s"
+    if value in {"K", "k", "K"}:
+        return "k"
+    folded = value.casefold()
+    return folded if len(folded) == 1 else None
+
+
+def _regex_casefold_text(value: str) -> str | None:
+    characters: list[str] = []
+    for character in value:
+        normalized = _regex_casefold_character(character)
+        if normalized is None:
+            return None
+        characters.append(normalized)
+    return "".join(characters)
+
+
+@lru_cache(maxsize=2)
+def _regex_casefold_references(
+    ordered_references: tuple[str, ...],
+) -> tuple[str, ...] | None:
+    normalized_references: list[str] = []
+    for reference in ordered_references:
+        normalized = _regex_casefold_text(reference)
+        if normalized is None:
+            return None
+        normalized_references.append(normalized)
+    return tuple(normalized_references)
+
+
+@lru_cache(maxsize=2)
+def _ordered_sample_reference_patterns(
+    set_iteration_order: tuple[str, ...],
+) -> tuple[str, ...]:
+    return tuple(sorted(set_iteration_order, key=len, reverse=True))
+
+
+@lru_cache(maxsize=2)
+def _compiled_sample_reference_patterns(
+    ordered_references: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    """Keep the existing sequential redaction semantics without regex-cache churn."""
+    return tuple(
+        re.compile(re.escape(reference), flags=re.IGNORECASE)
+        for reference in ordered_references
+    )
+
+
 def _replace_sample_references(value: str, references: set[str]) -> str:
-    result = value
-    for reference in sorted(references, key=len, reverse=True):
-        result = re.sub(
-            re.escape(reference),
-            _POLICY_OMITTED_SAMPLE_PLACEHOLDER,
-            result,
-            flags=re.IGNORECASE,
-        )
-    return result
+    return _SampleReferenceRedactor(references).replace(value)
 
 
-def _scrub_sample_references(value: Any, references: set[str]) -> Any:
+class _SampleReferenceRedactor:
+    def __init__(self, references: set[str]) -> None:
+        self.ordered_references = _ordered_sample_reference_patterns(tuple(references))
+        self.normalized_references = _regex_casefold_references(self.ordered_references)
+        self.patterns: tuple[re.Pattern[str], ...] | None = None
+        self.fast_matcher: _CasefoldedSampleReferenceMatcher | None = None
+        if (
+            self.normalized_references is not None
+            and self.ordered_references
+            and _sample_references_are_placeholder_safe(self.normalized_references)
+        ):
+            unique_references: list[str] = []
+            seen_references: set[str] = set()
+            for normalized in self.normalized_references:
+                if normalized not in seen_references:
+                    unique_references.append(normalized)
+                    seen_references.add(normalized)
+            self.fast_matcher = _compiled_casefolded_sample_reference_search(
+                tuple(unique_references)
+            )
+
+    def replace(self, value: str) -> str:
+        normalized_value = _regex_casefold_text(value)
+        if self.fast_matcher is not None and normalized_value is not None:
+            matches = self.fast_matcher.matches_by_priority(normalized_value)
+            occupied = bytearray(len(value))
+            selected: list[tuple[int, int]] = []
+            for priority in sorted(matches):
+                last_end = -1
+                for start, end in matches[priority]:
+                    if start < last_end or any(occupied[start:end]):
+                        continue
+                    selected.append((start, end))
+                    occupied[start:end] = b"\x01" * (end - start)
+                    last_end = end
+            if not selected:
+                return value
+            pieces: list[str] = []
+            cursor = 0
+            for start, end in sorted(selected):
+                pieces.extend((value[cursor:start], _POLICY_OMITTED_SAMPLE_PLACEHOLDER))
+                cursor = end
+            pieces.append(value[cursor:])
+            return "".join(pieces)
+
+        result = value
+        if self.patterns is None:
+            self.patterns = _compiled_sample_reference_patterns(self.ordered_references)
+        for pattern in self.patterns:
+            result = pattern.sub(_POLICY_OMITTED_SAMPLE_PLACEHOLDER, result)
+        return result
+
+
+@lru_cache(maxsize=2)
+def _sample_references_are_placeholder_safe(
+    ordered_references: tuple[str, ...],
+) -> bool:
+    placeholder = _regex_casefold_text(_POLICY_OMITTED_SAMPLE_PLACEHOLDER)
+    if placeholder is None:
+        return False
+    for reference in ordered_references:
+        normalized = reference
+        if not normalized or normalized in placeholder or placeholder in normalized:
+            return False
+        max_overlap = min(len(normalized), len(placeholder))
+        if any(
+            normalized.endswith(placeholder[:overlap])
+            or normalized.startswith(placeholder[-overlap:])
+            for overlap in range(1, max_overlap + 1)
+        ):
+            return False
+    return True
+
+
+def _scrub_sample_references(
+    value: Any,
+    references: set[str],
+    *,
+    redactor: _SampleReferenceRedactor | None = None,
+) -> Any:
+    selected_redactor = redactor or _SampleReferenceRedactor(references)
     if isinstance(value, str):
-        return _replace_sample_references(value, references)
+        return selected_redactor.replace(value)
     if isinstance(value, Mapping):
         return {
-            _replace_sample_references(str(key), references): _scrub_sample_references(
-                item, references
+            selected_redactor.replace(str(key)): _scrub_sample_references(
+                item, references, redactor=selected_redactor
             )
             for key, item in value.items()
         }
     if isinstance(value, tuple):
-        return tuple(_scrub_sample_references(item, references) for item in value)
+        return tuple(
+            _scrub_sample_references(item, references, redactor=selected_redactor)
+            for item in value
+        )
     if isinstance(value, list):
-        return [_scrub_sample_references(item, references) for item in value]
+        return [
+            _scrub_sample_references(item, references, redactor=selected_redactor)
+            for item in value
+        ]
     return value
 
 
 def _scrub_article_sample_references(
-    article: ArticleContextV1, references: set[str]
+    article: ArticleContextV1,
+    references: set[str],
+    *,
+    redactor: _SampleReferenceRedactor | None = None,
 ) -> ArticleContextV1:
+    selected_redactor = redactor or _SampleReferenceRedactor(references)
+    reference_search = _compiled_casefolded_sample_reference_search(
+        tuple(sorted(references))
+    )
     documented_samples = tuple(
         sample
         for sample in article.documented_samples
-        if not any(reference in sample.casefold() for reference in references)
+        if not _contains_casefolded_sample_reference(sample, reference_search)
     )
     publication_anchors = tuple(
         anchor.model_copy(
-            update={"excerpt": _replace_sample_references(anchor.excerpt, references)}
+            update={"excerpt": selected_redactor.replace(anchor.excerpt)}
         )
         for anchor in article.publication_anchors
-        if not any(reference in anchor.anchor.casefold() for reference in references)
+        if not _contains_casefolded_sample_reference(anchor.anchor, reference_search)
     )
     return article.model_copy(
         update={
-            "short_summary": _replace_sample_references(article.short_summary, references),
+            "short_summary": selected_redactor.replace(article.short_summary),
             "claims": tuple(
                 claim.model_copy(
                     update={
-                        "id": _replace_sample_references(claim.id, references),
-                        "statement": _replace_sample_references(claim.statement, references),
+                        "id": selected_redactor.replace(claim.id),
+                        "statement": selected_redactor.replace(claim.statement),
                         "source_refs": tuple(
-                            _replace_sample_references(reference, references)
+                            selected_redactor.replace(reference)
                             for reference in claim.source_refs
                         ),
                     }
@@ -4898,10 +5214,13 @@ def _scrub_article_sample_references(
                 or len(documented_samples) != len(article.documented_samples)
             ),
             "known_chain": tuple(
-                _scrub_sample_references(item, references) for item in article.known_chain
+                _scrub_sample_references(
+                    item, references, redactor=selected_redactor
+                )
+                for item in article.known_chain
             ),
             "open_questions": tuple(
-                _replace_sample_references(item, references) for item in article.open_questions
+                selected_redactor.replace(item) for item in article.open_questions
             ),
             "publication_anchors": publication_anchors,
             "publication_anchors_truncated": (

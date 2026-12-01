@@ -1559,6 +1559,7 @@ async def get_investigation_operator_context(
                 operator_context = await composition.operator_tool_invocations.get_context(
                     expected_version=expected_version,
                     expected_sha256=expected_sha256,
+                    transaction_checkpoint=getattr(uow, "commit", None),
                 )
                 state = await uow.investigation_states.get(investigation_id)
                 if state is None:
@@ -1584,6 +1585,7 @@ async def get_investigation_operator_context(
             return await composition.operator_tool_invocations.get_context(
                 expected_version=expected_version,
                 expected_sha256=expected_sha256,
+                transaction_checkpoint=getattr(uow, "commit", None),
             )
         except OperatorToolInvocationError as exc:
             if exc.code == "operator_context_too_large":

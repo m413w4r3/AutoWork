@@ -89,7 +89,7 @@ from cti_app.domain.investigation_experiment import (
     HYPOTHESIS_DECLARE_TOOL_SCHEMA_VERSION,
     HYPOTHESIS_ID_PATTERN,
 )
-from cti_app.domain.investigation_state import Hypothesis
+from cti_app.domain.investigation_state import Hypothesis, InvestigationWorkingState
 from cti_app.domain.osint_open import osint_effective_policy_authorizes_binding
 
 _LEGACY_SCHEMA_V1_TOOLS = frozenset(
@@ -833,6 +833,8 @@ class OperatorToolInvocationService:
         expected_sha256: str | None = None,
         before_pending_context_clear: Callable[[], Awaitable[None]] | None = None,
         after_pending_context_clear: Callable[[], Awaitable[None]] | None = None,
+        transaction_checkpoint: Callable[[], Awaitable[None]] | None = None,
+        after_context_build: Callable[[], Awaitable[None]] | None = None,
     ) -> InvestigationOperatorContextV1:
         state = await self._states.get(self._investigation_id)
         if state is None:
@@ -906,16 +908,23 @@ class OperatorToolInvocationService:
                 else ()
             ),
         )
-        context = await self._context_builder.build(
-            investigation_id=self._investigation_id,
-            synthesis_artifact_id=investigation.synthesis_artifact_id,
-            state=state,
-            tool_context=tool_context,
-            budget_remaining={
-                dimension.value: amount for dimension, amount in budget.remaining.items()
-            },
-            registry=self._registry,
-        )
+        try:
+            if transaction_checkpoint is not None:
+                await transaction_checkpoint()
+            context = await self._context_builder.build(
+                investigation_id=self._investigation_id,
+                synthesis_artifact_id=investigation.synthesis_artifact_id,
+                state=state,
+                tool_context=tool_context,
+                budget_remaining={
+                    dimension.value: amount for dimension, amount in budget.remaining.items()
+                },
+                registry=self._registry,
+                transaction_checkpoint=transaction_checkpoint,
+            )
+        finally:
+            if after_context_build is not None:
+                await after_context_build()
         context_bytes = context.canonical_bytes()
         content_bytes = _canonical_context_content_bytes(context)
         return InvestigationOperatorContextV1(
@@ -1558,11 +1567,17 @@ class OperatorToolInvocationService:
             for item in await self._invocations.list_for_investigation(self._investigation_id)
             if item.operation_key.startswith(operation_prefix)
         )
-        if prior:
+
+        async def replay_prior(
+            prior_rows: tuple[ToolInvocation, ...],
+            state: InvestigationWorkingState,
+        ) -> OperatorToolInvocationResult | None:
+            if not prior_rows:
+                return None
             # Prefer this request's own row: a key reused by another operation
             # is a conflict, but it must not shadow the recorded replay.
             existing = next(
-                (item for item in prior if item.operation_key == operation_key), prior[0]
+                (item for item in prior_rows if item.operation_key == operation_key), prior_rows[0]
             )
             if existing.operation_key != operation_key:
                 raise OperatorToolInvocationError("idempotency_conflict", 409)
@@ -1590,6 +1605,10 @@ class OperatorToolInvocationService:
             if before_invocation_persist is not None:
                 await before_invocation_persist()
             return await self._result(existing, state.version, state.sha256, replay=True)
+
+        replay_result = await replay_prior(prior, state)
+        if replay_result is not None:
+            return replay_result
 
         semantic_parameters = _semantic_parameters_fingerprint(
             tool_name, arguments, self._investigation_id
@@ -1717,8 +1736,16 @@ class OperatorToolInvocationService:
         guidance = None
         guidance_state_version = state.version
 
+        lock_failures: list[BaseException] = []
+
         async def reacquire_operation_prefix_after_pending_clear() -> None:
-            await self._reacquire_operation_prefix_lock(operation_prefix)
+            try:
+                await self._reacquire_operation_prefix_lock(operation_prefix)
+            except BaseException as exc:
+                # Advisory-context failures are swallowed below; losing the
+                # operation lock must never be.
+                lock_failures.append(exc)
+                raise
 
         try:
             operator_context = await self.get_context(
@@ -1729,7 +1756,22 @@ class OperatorToolInvocationService:
                     if before_invocation_persist is not None
                     else None
                 ),
+                transaction_checkpoint=getattr(
+                    self._execution, "commit_current_uow", None
+                ),
+                after_context_build=reacquire_operation_prefix_after_pending_clear,
             )
+            prior_after_context = tuple(
+                item
+                for item in await self._invocations.list_for_investigation(self._investigation_id)
+                if item.operation_key.startswith(operation_prefix)
+            )
+            fresh_state = await self._states.get(self._investigation_id)
+            replay_result = await replay_prior(
+                prior_after_context, fresh_state if fresh_state is not None else state
+            )
+            if replay_result is not None:
+                return replay_result
             guidance = operator_context.context.advisor_guidance
             guidance_state_version = operator_context.working_state_version
             if operator_context.working_state_version != state.version:
@@ -1751,6 +1793,8 @@ class OperatorToolInvocationService:
             # Checkpoint guidance is advisory and must not make a locally
             # authorized operator action unavailable if the recap is unreadable.
             guidance = None
+        if lock_failures:
+            raise lock_failures[0]
 
         advisor_denial_reason = None
         if not advisor_external_allowed:
