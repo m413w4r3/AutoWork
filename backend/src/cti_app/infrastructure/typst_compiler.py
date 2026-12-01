@@ -7,11 +7,13 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from io import BytesIO
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from pypdf import PdfReader
@@ -95,6 +97,20 @@ def typst_process_environment() -> dict[str, str]:
     if temporary_root is not None:
         environment["TMPDIR"] = temporary_root
     return environment
+
+
+@lru_cache(maxsize=None)
+def resolve_typst_binary_identity(binary: str) -> dict[str, str]:
+    """Resolve and hash a Typst executable once per process and binary setting."""
+    resolved = shutil.which(binary)
+    if resolved is None:
+        raise FileNotFoundError(f"Typst executable was not found: {binary}")
+    binary_path = Path(resolved).resolve(strict=True)
+    digest = hashlib.sha256()
+    with binary_path.open("rb") as executable:
+        for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"binary_path": str(binary_path), "binary_sha256": digest.hexdigest()}
 
 
 class AsyncioTypstProcessRunner:
@@ -416,6 +432,15 @@ class TypstSubprocessCompiler:
         _raise_process_failure(result)
         return result.stdout
 
+    def binary_identity(self) -> dict[str, str] | None:
+        """Return executable provenance only when this compiler uses real subprocesses."""
+        if not isinstance(self._runner, AsyncioTypstProcessRunner):
+            return None
+        try:
+            return resolve_typst_binary_identity(self._binary)
+        except OSError:
+            return None
+
     async def _run(
         self, argv: Sequence[str], *, stdout_limit: int = TYPST_MAX_STDOUT_BYTES
     ) -> TypstProcessResult:
@@ -446,6 +471,14 @@ class TypstSubprocessCompiler:
                     f"required Typst version {TYPST_COMPILER_VERSION}, reported {report[:64]!r}"
                 )
             self._version_verified = True
+            identity = self.binary_identity()
+            if identity is not None:
+                _LOGGER.info(
+                    "typst compiler verified: version=%s path=%s sha256=%s",
+                    reported_version,
+                    identity["binary_path"],
+                    identity["binary_sha256"],
+                )
 
 
 def _validate_pdf(pdf_bytes: bytes) -> None:
