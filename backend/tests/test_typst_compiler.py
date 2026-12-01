@@ -35,6 +35,7 @@ from cti_app.infrastructure.typst_compiler import (
     TypstProcessResult,
     TypstProcessStatus,
     TypstSubprocessCompiler,
+    resolve_typst_binary_identity,
     typst_process_environment,
 )
 from cti_app.logging import reset_correlation_id, set_correlation_id
@@ -119,6 +120,19 @@ def _request(tmp_path: Path, *, font_paths: tuple[Path, ...] = ()) -> TypstCompi
     )
 
 
+def test_typst_binary_identity_resolves_and_hashes_executable(tmp_path: Path) -> None:
+    binary = tmp_path / "typst"
+    binary.write_bytes(b"pinned typst executable")
+    binary.chmod(0o755)
+
+    identity = resolve_typst_binary_identity(str(binary))
+
+    assert identity == {
+        "binary_path": str(binary.resolve()),
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    }
+
+
 @pytest.mark.asyncio
 async def test_valid_pdf_compiles_and_checks_version_only_once(tmp_path: Path) -> None:
     pdf_bytes = _valid_pdf()
@@ -136,6 +150,7 @@ async def test_valid_pdf_compiles_and_checks_version_only_once(tmp_path: Path) -
     assert first.byte_size == len(pdf_bytes)
     assert first.compiler == "typst"
     assert first.compiler_version == TYPST_COMPILER_VERSION
+    assert compiler.binary_identity() is None
     assert second.sha256 == first.sha256
     assert runner.calls[0] == ("typst", "--version")
     assert sum(call[-1] == "--version" for call in runner.calls) == 1

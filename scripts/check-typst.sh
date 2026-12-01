@@ -28,4 +28,14 @@ case "$reported" in
         ;;
 esac
 
+if ! smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/typst-check.XXXXXX"); then
+    problem "Impossible de créer un répertoire temporaire pour vérifier la compilation Typst."
+fi
+trap 'rm -rf "$smoke_dir"' EXIT HUP INT TERM
+printf '#text("Typst smoke check")\n' >"$smoke_dir/probe.typ"
+if ! "$typst_path" compile --ignore-system-fonts --creation-timestamp 0 \
+    "$smoke_dir/probe.typ" "$smoke_dir/probe.pdf" >/dev/null 2>&1; then
+    problem "Typst $TYPST_VERSION ne peut pas compiler une source dans un répertoire temporaire (échec de lecture du fichier .typ ; possible confinement snap)."
+fi
+
 printf 'OK: Typst %s est disponible.\n' "$TYPST_VERSION"
