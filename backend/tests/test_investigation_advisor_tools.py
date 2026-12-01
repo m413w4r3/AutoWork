@@ -677,13 +677,16 @@ def _attach_sample_policy(tool, sample_blob_id, sample_hash, **flags):
     )
     tool._sample_associations = _SampleAssociations([sample_hash])
     sample = {
+        "id": uuid4(),
         "expected_hash": sample_hash,
         "source_object_id": None,
         "state": "quarantined",
         "blob_id": sample_blob_id,
+        "original_name": "synthetic-sample.bin",
         "tlp": TLP.GREEN,
         "do_not_submit": False,
         "external_llm_allowed": True,
+        "license_restriction": None,
     }
     sample.update(flags)
     tool._samples = _Samples([SimpleNamespace(**sample)])
@@ -2286,8 +2289,10 @@ async def test_yara_draft_preserves_claims_and_sends_only_verified_offsets() -> 
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
                 do_not_submit=False,
                 external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -2501,6 +2506,7 @@ async def test_plan_investigation_selects_relevant_content_from_six_refs() -> No
                 expected_hash=sample_hash,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
                 blob_id=blob_id,
             )
             for sample_hash, blob_id in sample_blobs.items()
@@ -2627,6 +2633,7 @@ async def test_minimal_plan_assembles_evidence_and_parses_structured_output() ->
                 expected_hash="c" * 64,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
                 blob_id=sample_blob_id,
                 size_bytes=4096,
             ),
@@ -3693,8 +3700,10 @@ async def test_large_legacy_sample_measurements_are_provenance_only() -> None:
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
                 do_not_submit=False,
                 external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob,
             ),
         )
@@ -5898,6 +5907,49 @@ async def test_unreferenced_restricted_sample_does_not_block_unrelated_consultat
 
 
 @pytest.mark.asyncio
+async def test_restricted_hash_in_article_passage_is_redacted_before_advisor_transport() -> None:
+    investigation_id = uuid4()
+    restricted_hash = "0123456789abcdef0123456789abcdef"
+    transport = Transport(
+        TurnSubmission(TurnSubmissionStatus.SUCCEEDED, output_text="Synthetic response.")
+    )
+    tool, sample_blob_id = make_tool(investigation_id=investigation_id, transport=transport)
+    _attach_sample_policy(
+        tool,
+        sample_blob_id,
+        restricted_hash,
+        original_name="restricted-fixture.exe",
+        tlp=TLP.RED,
+    )
+    snapshot = await tool._article_snapshots.resolve(uuid4())
+    snapshot.article.short_summary = "A report about a sample association."
+    snapshot.article_passages = (
+        SimpleNamespace(
+            claim_id="S1P1",
+            heading="Sample reference",
+            text=f"The article passage contains {restricted_hash}.",
+        ),
+    )
+    tool._article_snapshots.resolve = async_get(snapshot)
+
+    result = await tool.execute(
+        {
+            "consultation_type": "plan_investigation",
+            "question": "Summarize the article passage.",
+        },
+        make_context(investigation_id, key="operator:advisor:restricted-article-passage"),
+    )
+
+    assert len(transport.calls) == 1
+    prompt = transport.calls[0]["prompt"]
+    assert restricted_hash not in prompt
+    assert "[restricted sample reference redacted]" in prompt
+    audit_note = result.output["prompt_redaction_audit_note"]
+    assert "restricted sample identifier" in audit_note.casefold()
+    assert restricted_hash not in audit_note
+
+
+@pytest.mark.asyncio
 async def test_dotnet_analysis_of_do_not_submit_sample_is_allowed_for_bridge() -> None:
     investigation_id = uuid4()
     sample_hash = "c" * 64
@@ -6172,6 +6224,9 @@ async def test_minimal_yara_draft_selects_measured_blob_offsets_server_side() ->
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
+                external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -6263,6 +6318,9 @@ async def test_yara_draft_includes_every_required_measurement_from_cited_observa
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
+                external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -6322,6 +6380,9 @@ async def test_yara_measurement_source_sha_mismatch_has_precise_refusal() -> Non
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
+                external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -6445,6 +6506,9 @@ async def test_verified_measurement_candidates_reach_pivot_and_v3_prompts(
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
+                external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -6676,6 +6740,9 @@ async def test_typed_floss_dotnet_and_verified_xxd_content_patterns_are_advisor_
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
+                external_llm_allowed=True,
+                license_restriction=None,
                 blob_id=sample_blob_id,
             ),
         )
@@ -6931,6 +6998,7 @@ async def test_measurement_rejections_report_indexes_without_echoing_candidate_s
                 expected_hash=sample_sha256,
                 source_object_id=None,
                 state="quarantined",
+                tlp=TLP.GREEN,
                 blob_id=sample_blob_id,
             ),
         )

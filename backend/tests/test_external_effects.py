@@ -34,6 +34,7 @@ from cti_app.application.external_effects import (
     HandoffGateRefused,
     NoSubmissionProofKind,
     PhysicalSendCapability,
+    RESTRICTED_SAMPLE_PROMPT_PLACEHOLDER,
     Refused,
     ReuseDecision,
     TransportResponse,
@@ -44,8 +45,12 @@ from cti_app.application.external_effects import (
     external_effect_source_restriction_reason,
     external_observation_hash_policy,
     osint_vt_search_may_cite_unassociated_observation_hash,
+    prompt_leaks_restricted,
+    redact_restricted_prompt,
     resolve_bridge_vt_file_report_hashes,
     resolve_bridge_vt_file_report_sha256,
+    sample_disclosure_restriction_sources,
+    restricted_sample_identifiers,
     validate_external_observation_hash,
 )
 from cti_app.application.model_gateway import BridgeExternalEffectBinding
@@ -91,6 +96,144 @@ from tests.virustotal_external_effect_fakes import authorized_vt_read
 _INVESTIGATION_ID = UUID("b4079022-263e-48cb-86f7-460be4457fcb")
 _INVOCATION_ID = UUID("7f540f99-69eb-49c5-b512-94a297c57208")
 _APPROVAL_ID = UUID("b5e03b5a-9619-461f-9a39-10ec2856373d")
+
+
+def test_restricted_sample_identifier_inventory_includes_all_aliases() -> None:
+    sample_id = UUID("123e4567-e89b-12d3-a456-426614174000")
+    association_id = UUID("987e6543-e21b-12d3-a456-426614174000")
+    md5 = "0123456789abcdef0123456789abcdef"
+    sha1 = "0123456789abcdef0123456789abcdef01234567"
+    sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    inventory = (
+        {
+            "association_id": str(association_id),
+            "sample_id": str(sample_id),
+            "sha256": sha256,
+            "sha1": sha1,
+            "md5": md5,
+            "filename": "payload.zip",
+            "archive_member": "nested/loader.dll",
+            "tlp": "RED",
+            "approved_tlp": "GREEN",
+            "external_llm_allowed": True,
+            "license_restriction": None,
+            "policy_available": True,
+            "context_available": True,
+            "strings": [{"value": "DistinctiveMutexPath"}],
+        },
+    )
+
+    identifiers = restricted_sample_identifiers(inventory)
+
+    assert md5 in identifiers
+    assert sha1 in identifiers
+    assert sha256 in identifiers
+    assert str(sample_id) in identifiers
+    assert str(sample_id).replace("-", "") in identifiers
+    assert str(sample_id).upper() in identifiers
+    assert str(association_id) in identifiers
+    assert "payload.zip" in identifiers
+    assert "nested/loader.dll" in identifiers
+    assert "DistinctiveMutexPath" in identifiers
+
+
+def test_restricted_sample_identifier_inventory_collects_nested_archive_member_names() -> None:
+    archive_members = [
+        ["nested/loader_with_distinctive_name.dll", "archive/config/long_unique_name.json"],
+        ("deep/path/another_distinctive_member.bin",),
+    ]
+    inventory = (
+        {
+            "archive_member_names": archive_members,
+            "tlp": "RED",
+            "approved_tlp": "GREEN",
+            "external_llm_allowed": True,
+            "license_restriction": None,
+            "policy_available": True,
+            "context_available": True,
+        },
+    )
+
+    identifiers = restricted_sample_identifiers(inventory)
+
+    assert "nested/loader_with_distinctive_name.dll" in identifiers
+    assert "archive/config/long_unique_name.json" in identifiers
+    assert "deep/path/another_distinctive_member.bin" in identifiers
+
+    redacted_prompt, redaction_count = redact_restricted_prompt(
+        "The archive contains nested/loader_with_distinctive_name.dll.", identifiers
+    )
+
+    assert redaction_count == 1
+    assert "nested/loader_with_distinctive_name.dll" not in redacted_prompt
+    assert RESTRICTED_SAMPLE_PROMPT_PLACEHOLDER in redacted_prompt
+
+
+def test_restricted_prompt_redaction_preserves_clean_prompt_bytes() -> None:
+    prompt = "Répondre au sujet sans modifier ce passage; caractères: é, \n et \t."
+    identifiers = ("restricted_sample_alias_123",)
+
+    redacted_prompt, redaction_count = redact_restricted_prompt(prompt, identifiers)
+
+    assert redaction_count == 0
+    assert redacted_prompt.encode("utf-8") == prompt.encode("utf-8")
+
+
+def test_restricted_prompt_gate_normalizes_hash_and_uuid_aliases_without_prefix_false_positive() -> None:
+    sample_id = UUID("123e4567-e89b-12d3-a456-426614174000")
+    md5 = "0123456789abcdef0123456789abcdef"
+    identifiers = restricted_sample_identifiers(
+        (
+            {
+                "sample_id": str(sample_id),
+                "md5": md5,
+                "tlp": "RED",
+                "approved_tlp": "GREEN",
+                "external_llm_allowed": True,
+                "license_restriction": None,
+                "policy_available": True,
+                "context_available": True,
+            },
+        )
+    )
+    spaced_md5 = "0x" + " ".join(md5[index : index + 4] for index in range(0, len(md5), 4))
+    compact_uuid = str(sample_id).replace("-", "")
+    longer_unrelated_sha256 = md5 + "f" * 32
+
+    assert prompt_leaks_restricted(f"hash={md5.upper()}", identifiers)
+    assert prompt_leaks_restricted(f"hash={spaced_md5}", identifiers)
+    assert prompt_leaks_restricted(f"sample {compact_uuid.upper()}", identifiers)
+    assert prompt_leaks_restricted(f"prefix {md5[:16]}", identifiers)
+    assert not prompt_leaks_restricted(f"published hash {longer_unrelated_sha256}", identifiers)
+
+    redacted_prompt, redacted_count = redact_restricted_prompt(
+        f"Article passage cites {md5}; UUID {compact_uuid}.", identifiers
+    )
+    assert redacted_count == 2
+    assert md5 not in redacted_prompt
+    assert compact_uuid not in redacted_prompt
+    assert not prompt_leaks_restricted(redacted_prompt, identifiers)
+
+
+def test_md5_only_and_missing_context_flag_are_treated_as_restricted() -> None:
+    md5 = "abcdef0123456789abcdef0123456789"
+    identifiers = restricted_sample_identifiers(
+        (
+            {
+                "association_id": str(_INVOCATION_ID),
+                "md5": md5,
+                "policy_available": True,
+                "tlp": "GREEN",
+                "approved_tlp": "GREEN",
+                "external_llm_allowed": True,
+                "license_restriction": None,
+                # Missing context_available means the record is unverified.
+            },
+        )
+    )
+
+    assert md5 in identifiers
+    assert prompt_leaks_restricted(f"sample={md5}", identifiers)
 
 
 @pytest.mark.parametrize(
@@ -535,6 +678,152 @@ def test_sample_disclosure_profile_controls_source_labels_only(
         )
         == "sample_source_restricted"
     )
+
+
+@pytest.mark.parametrize("sample_tlp", [None, "unknown", "TLP:unknown"])
+def test_unknown_sample_tlp_fails_closed(sample_tlp: object) -> None:
+    sample = {"tlp": sample_tlp}
+
+    assert "tlp_unrecognized" in sample_disclosure_restriction_sources(
+        sample, approved_tlp="GREEN", disclosure_profile="standard"
+    )
+
+
+@pytest.mark.parametrize("approved_tlp", [None, "unknown", "TLP:unknown"])
+def test_unknown_envelope_tlp_fails_closed_for_known_sample(approved_tlp: object) -> None:
+    sample = {"tlp": "GREEN"}
+    envelope = SimpleNamespace(disclosure=SimpleNamespace(tlp=approved_tlp))
+
+    assert "tlp_unrecognized" in sample_disclosure_restriction_sources(
+        sample, envelope=envelope, disclosure_profile="standard"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked_path", ["consume", "record_reuse"])
+async def test_locked_repository_paths_use_persisted_envelope_tlp_supplier(
+    locked_path: str,
+) -> None:
+    authority = _authority()
+    if locked_path == "consume":
+        prepared = _prepared(
+            family="bridge.test_consume", provider="bridge", request={"prompt": "test"}
+        )
+    else:
+        # record_reuse intentionally rejects Bridge/Advisor model-lineage
+        # families; this registered provider binding isolates its supplier path.
+        prepared = _prepared(
+            family="vt.file_report", provider="bridge", request={"hash": "c" * 64}
+        )
+    binding = ExternalEffectFamilyBinding(
+        provider="bridge",
+        provider_scopes=frozenset({prepared.provider_scope}),
+        normalizer_versions=frozenset({prepared.normalizer_version}),
+        invocation_tool_binding=None,
+        model_submission=True,
+    )
+    envelope = SimpleNamespace(disclosure_tlp="GREEN")
+    investigation = SimpleNamespace(subject_id=uuid4())
+    reservation = SimpleNamespace(status="reserved")
+    seen_ceilings: list[object] = []
+
+    class _Context:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: object):
+            return None
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: object):
+            return None
+
+        def begin(self):
+            return _Context()
+
+        async def scalar(self, *args: object, **kwargs: object):
+            if locked_path == "consume":
+                return None
+            return SimpleNamespace(
+                state=EffectClaimState.COMPLETED.value,
+                effect_key="locked-effect",
+                application_request_sha256=prepared.application_request_sha256,
+                canonical_request_sha256=prepared.canonical_request_sha256,
+            )
+
+        async def execute(self, *args: object, **kwargs: object):
+            return SimpleNamespace(scalar_one_or_none=lambda: uuid4())
+
+        async def flush(self) -> None:
+            return None
+
+    class _SupplierProbeStore(SqlAlchemyExternalEffectClaimStore):
+        async def _lock_authority(self, *args: object, **kwargs: object):
+            return investigation, envelope, None, reservation, []
+
+        async def _check_authority(self, *args: object, **kwargs: object):
+            return None
+
+        async def _validate_external_source_refs(self, *args: object, **kwargs: object):
+            return None
+
+        async def _lock_and_consume_family_attempt(self, *args: object, **kwargs: object):
+            return None
+
+        async def _lock_and_start_model_attempt(self, *args: object, **kwargs: object):
+            return None
+
+        async def _check_source_restrictions(
+            self,
+            session: object,
+            authority: object,
+            prepared: object,
+            subject_id: object,
+            family_binding: object,
+            *,
+            approved_tlp_supplier=None,
+            **kwargs: object,
+        ) -> None:
+            assert approved_tlp_supplier is not None
+            ceiling = approved_tlp_supplier()
+            seen_ceilings.append(ceiling)
+            if sample_disclosure_restriction_sources(
+                {"tlp": "GREEN"}, approved_tlp=ceiling, disclosure_profile="standard"
+            ):
+                raise _ConsumeDenied("sample_source_restricted")
+
+    store = _SupplierProbeStore(
+        lambda: _Session(),  # type: ignore[arg-type]
+        family_bindings={prepared.family: binding},
+    )
+    # The envelope can change after request preparation; the locked path must
+    # consult the persisted ceiling supplied at consume/reuse time.
+    envelope.disclosure_tlp = "UNKNOWN"
+    if locked_path == "consume":
+        outcome = await store.consume(
+            authority,
+            prepared,
+            effect_key=effect_key(authority.investigation_id, prepared),
+            occurrence_digest=occurrence_sha256(prepared.occurrence_id),
+        )
+        assert outcome == ConsumeRefused("sample_source_restricted")
+    else:
+        claim = SimpleNamespace(
+            id=uuid4(),
+            invocation_id=authority.invocation_id,
+            effect_key="locked-effect",
+        )
+        result = await store.record_reuse(
+            claim,  # type: ignore[arg-type]
+            authority,
+            prepared,
+            ReuseDecision(source_invocation_id=authority.invocation_id, observation_refs=()),
+        )
+        assert result is None
+    assert seen_ceilings == ["UNKNOWN"]
 
 
 @pytest.mark.parametrize(
@@ -2559,26 +2848,57 @@ async def test_source_dependent_family_rejects_untrusted_source_refs(case: str) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sample_hash_alias", "sample_blob_sha256", "external_llm_allowed", "expected_reason"),
+    (
+        "sample_hash_alias",
+        "sample_blob_sha256",
+        "external_llm_allowed",
+        "sample_tlp",
+        "expected_reason",
+    ),
     [
-        pytest.param("md5", "c" * 64, True, None, id="owned-md5-allowed"),
+        pytest.param("md5", "c" * 64, True, "GREEN", None, id="owned-md5-allowed"),
         pytest.param(
-            "sha256", "d" * 64, True, None, id="owned-sha256-lineage-via-md5-report-allowed"
+            "sha256",
+            "d" * 64,
+            True,
+            "GREEN",
+            None,
+            id="owned-sha256-lineage-via-md5-report-allowed",
+        ),
+        pytest.param(
+            "md5",
+            "c" * 64,
+            True,
+            "GREEN",
+            None,
+            id="sample-tlp-at-envelope-ceiling-allowed",
         ),
         pytest.param(
             "md5",
             "d" * 64,
             True,
+            "GREEN",
             "vt_source_observation_hash_mismatch",
             id="owned-md5-conflicting-real-digest-denied",
         ),
-        pytest.param("md5", "c" * 64, False, "sample_source_restricted", id="owned-md5-restricted"),
+        pytest.param(
+            "md5", "c" * 64, False, "GREEN", "sample_source_restricted", id="owned-md5-restricted"
+        ),
+        pytest.param(
+            "md5",
+            "c" * 64,
+            True,
+            "AMBER",
+            "sample_source_restricted",
+            id="sample-tlp-above-approved-ceiling-denied",
+        ),
     ],
 )
 async def test_bridge_md5_report_uses_resolved_sha256_for_owned_sample_controls(
     sample_hash_alias: str,
     sample_blob_sha256: str,
     external_llm_allowed: bool,
+    sample_tlp: str,
     expected_reason: str | None,
 ) -> None:
     md5 = "a" * 32
@@ -2623,7 +2943,7 @@ async def test_bridge_md5_report_uses_resolved_sha256_for_owned_sample_controls(
         blob_id=uuid4(),
         expected_hash=md5 if sample_hash_alias == "md5" else sha256,
         source_object_id=None,
-        tlp="CLEAR",
+        tlp=sample_tlp,
         external_llm_allowed=external_llm_allowed,
         do_not_submit=True,
         license_restriction=None,
@@ -2678,6 +2998,7 @@ async def test_bridge_md5_report_uses_resolved_sha256_for_owned_sample_controls(
             prepared,
             subject_id,
             binding,
+            approved_tlp="GREEN",
             report_blob_contents={observation_id: report_content},
         )
     else:
@@ -2688,6 +3009,7 @@ async def test_bridge_md5_report_uses_resolved_sha256_for_owned_sample_controls(
                 prepared,
                 subject_id,
                 binding,
+                approved_tlp="GREEN",
                 report_blob_contents={observation_id: report_content},
             )
         assert denied.value.reason == expected_reason

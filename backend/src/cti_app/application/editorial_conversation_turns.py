@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict
 from uuid import UUID
 
 from cti_app.application.blobs import BlobCatalogService
+from cti_app.application.external_effects import redact_restricted_prompt
 from cti_app.application.model_gateway import (
     BridgeExternalEffectBinding,
     ModelAttachment,
@@ -510,10 +511,21 @@ class EditorialConversationTurns:
         message: str,
         context: EditorialDiscussionContext,
         objective: EditorialDiscussionObjective,
+        *,
+        restricted_sample_identifiers: tuple[str, ...] = (),
     ) -> bool:
+        expected_prompt = _editorial_discussion_prompt(
+            message,
+            context,
+            objective=objective,
+            nonce="0" * 32,
+        )
+        expected_prompt, _ = redact_restricted_prompt(
+            expected_prompt, restricted_sample_identifiers
+        )
         return _editorial_discussion_data_from_prompt(
             persisted_input
-        ) == _editorial_discussion_data(message, context, objective)
+        ) == _editorial_discussion_data_from_prompt(expected_prompt)
 
     @staticmethod
     def valid_objective(

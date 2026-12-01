@@ -131,11 +131,18 @@ The advisor checks selected sample restrictions against the current envelope
 while assembling the dossier and rechecks G2 admission before transport. The
 separate database consume guard in
 `backend/src/cti_app/infrastructure/database/repositories/external_effects.py`
-rechecks sample subject, TLP RED, `external_llm_allowed`, `do_not_submit` where
-the effect contract uses it, and licence restrictions while locking sample
-rows. It does not currently compare non-RED sample TLP values against the
-envelope's approved TLP ceiling at consume time. That check is outside the
-advisor-owned module set and remains an independent follow-up for the parent.
+rechecks sample subject, TLP RED, non-RED TLP against the persisted envelope
+ceiling, `external_llm_allowed`, `do_not_submit` where the effect contract uses
+it, and licence restrictions while locking sample rows. The advisor also scans
+the serialized prompt immediately before transport, redacts matched restricted
+sample identifiers with a constant placeholder, and verifies the redacted prompt
+before submission. Unknown TLP or an unreadable inventory remains fail-closed
+with an actionable repair step.
+
+The prompt alias scan intentionally ignores stored sample strings shorter than
+8 characters, longer than 160 characters, or containing fewer than four distinct
+alphanumeric characters. This avoids redacting short common words; those values
+are outside the string-alias coverage of this gate.
 
 ## Deterministic offline oracle
 

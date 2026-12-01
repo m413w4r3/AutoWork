@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -68,6 +69,7 @@ from cti_app.application.research_context_builder import (
     MAX_CONTEXT_SOURCE_PAGE,
     ArticleSnapshot,
     CanonicalEvidenceSummaryPort,
+    ResearchContextInventoryUnavailable,
     RepositoryInvestigationGraphReadPort,
     ResearchContextBuilder,
     current_tool_readiness_block,
@@ -557,8 +559,25 @@ async def test_operator_context_summarizes_pcap_and_keeps_revised_finding() -> N
             )
         )
 
+    async def get_empty_investigation(_investigation_id):
+        return SimpleNamespace(subject_id=uuid4())
+
+    async def get_empty_envelope(_investigation_id):
+        return None
+
+    async def list_empty(_key):
+        return ()
+
     store._catalog = SimpleNamespace(
-        _uow_factory=lambda: _AsyncContext(SimpleNamespace(blobs=SimpleNamespace(get=get_blob)))
+        _uow_factory=lambda: _AsyncContext(
+            SimpleNamespace(
+                blobs=SimpleNamespace(get=get_blob),
+                analyst_investigations=SimpleNamespace(get=get_empty_investigation),
+                investigation_envelopes=SimpleNamespace(get=get_empty_envelope),
+                sample_associations=SimpleNamespace(list_for_investigation=list_empty),
+                samples=SimpleNamespace(list_for_subject=list_empty),
+            )
+        )
     )
 
     async def forbidden_read_bytes(_blob_id, *, max_bytes):
@@ -888,7 +907,7 @@ async def test_tool_coverage_caps_history_by_item_count_without_a_byte_ceiling()
         allowed_providers=(),
         budget=InvestigationBudget(),
         acquire_hits_allowed=False,
-        disclosure=DisclosureBounds(),
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN),
         approval_decision_id=uuid4(),
         approval_actor_id="analyst-test",
     )
@@ -1486,10 +1505,11 @@ async def test_context_exposes_exact_registered_tool_argument_schema() -> None:
         approval_decision_id=uuid4(),
         approval_actor_id="analyst-test",
     )
+    state = _state(investigation_id)
     context = await builder.build(
         investigation_id=investigation_id,
         synthesis_artifact_id=synthesis_artifact_id,
-        state=_state(investigation_id),
+        state=state,
         tool_context=ToolExecutionContext(
             investigation_id=investigation_id,
             envelope=envelope,
@@ -1531,12 +1551,15 @@ def test_legacy_context_remaining_does_not_hide_tools(dimension: BudgetDimension
         idempotency_key="legacy-context-remains-informational",
     )
 
-    assert current_tool_readiness_block(
-        definition,
-        snapshot=SimpleNamespace(),
-        tool_context=context,
-        budget_remaining={dimension.value: 0},
-    ) is None
+    assert (
+        current_tool_readiness_block(
+            definition,
+            snapshot=SimpleNamespace(),
+            tool_context=context,
+            budget_remaining={dimension.value: 0},
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -1699,6 +1722,25 @@ async def test_context_indexes_acquired_samples_and_recent_tool_results() -> Non
         )
 
     class SampleSummaries:
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(association_id),
+                    "sample_id": str(sample_id),
+                    "sha256": sample_sha256,
+                    "byte_size": 8_487_424,
+                    "detected_type": "application/octet-stream",
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "GREEN",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                },
+            )
+
         async def summary(self, observation):
             if observation.id == download_result.id:
                 return {
@@ -1789,6 +1831,534 @@ async def test_context_indexes_acquired_samples_and_recent_tool_results() -> Non
 
 
 @pytest.mark.asyncio
+async def test_restricted_samples_are_omitted_from_bridge_context_and_rendered_prompt() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    restricted_samples = (
+        ("a" * 64, uuid4(), uuid4(), "AMBER", True, None, "above-envelope-secret-string"),
+        ("b" * 64, uuid4(), uuid4(), "RED", True, None, "red-secret-string"),
+        ("c" * 64, uuid4(), uuid4(), "GREEN", False, None, "external-secret-string"),
+        ("d" * 64, uuid4(), uuid4(), "GREEN", True, "restricted licence", "licence-secret-string"),
+    )
+    allowed_sample = ("e" * 64, uuid4(), uuid4(), "GREEN", True, None, "allowed-sample-string")
+    all_samples = (*restricted_samples, allowed_sample)
+    observations = InMemoryEvidenceObservationRepository()
+    invocations = InMemoryToolInvocationRepository()
+    observation_facts: dict[UUID, dict[str, Any]] = {}
+    sample_inventory = []
+
+    for (
+        sample_hash,
+        association_id,
+        sample_id,
+        tlp,
+        external_allowed,
+        licence,
+        marker,
+    ) in all_samples:
+        sample_inventory.append(
+            {
+                "association_id": str(association_id),
+                "sample_id": str(sample_id),
+                "sha256": sample_hash,
+                "byte_size": 128,
+                "detected_type": "application/octet-stream",
+                "provenance": "vt_download",
+                "qualification": "candidate",
+                "tlp": tlp,
+                "external_llm_allowed": external_allowed,
+                "license_restriction": licence,
+                "license_restricted": False,
+                "do_not_submit": True,
+                "policy_available": True,
+                "context_available": True,
+            }
+        )
+        string_observation = EvidenceObservation(
+            investigation_id=investigation_id,
+            kind=EvidenceKind.BINARY_STRING,
+            blob_id=uuid4(),
+            sha256=hashlib.sha256(marker.encode()).hexdigest(),
+            source="sample.analyze",
+            source_version="sample-strings.v1",
+            observed_at=datetime.now(UTC),
+            object_type="sample_strings",
+            object_id=sample_hash,
+        )
+        result_observation = EvidenceObservation(
+            investigation_id=investigation_id,
+            kind=EvidenceKind.OTHER,
+            blob_id=uuid4(),
+            sha256=hashlib.sha256((marker + "-result").encode()).hexdigest(),
+            source="AutoWork InvestigationToolDispatcher",
+            source_version="1",
+            observed_at=datetime.now(UTC),
+            object_type="tool_result",
+            object_id="sample.analyze",
+        )
+        await observations.append_if_absent(string_observation)
+        await observations.append_if_absent(result_observation)
+        observation_facts[string_observation.id] = {
+            "schema": "sample-strings.v1",
+            "sample_sha256": sample_hash,
+            "strings": [marker],
+        }
+        observation_facts[result_observation.id] = {
+            "association_id": str(association_id),
+            "sample_id": str(sample_id),
+            "sample_sha256": sample_hash,
+            "strings": [marker],
+        }
+        await invocations.add_if_absent(
+            ToolInvocation(
+                investigation_id=investigation_id,
+                operation_key=f"analyze-{sample_hash[0]}",
+                tool_name="sample.analyze",
+                schema_version="1",
+                normalized_parameters={
+                    "association_id": str(association_id),
+                    "sample_sha256": sample_hash,
+                },
+                purpose="Review an associated sample.",
+                status=ToolInvocationStatus.SUCCEEDED,
+                response_refs=(string_observation.id, result_observation.id),
+            )
+        )
+
+    class SampleSummaries:
+        async def sample_inventory(self, _investigation_id):
+            return tuple(sample_inventory)
+
+        async def summary(self, observation):
+            return observation_facts.get(observation.id)
+
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
+        synthesis_sha256="f" * 64,
+        article=ArticleContextV1(
+            short_summary="Synthetic article.",
+            claims=(),
+            documented_samples=(restricted_samples[0][0], "9" * 64),
+            known_chain=(),
+            open_questions=(),
+        ),
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=observations,
+        findings=InMemoryFindingRepository(),
+        invocations=invocations,
+        evidence_summaries=SampleSummaries(),
+    )
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+
+    state = _state(investigation_id)
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=state,
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="restricted-sample-context",
+        ),
+        budget_remaining={},
+    )
+    prompt = render_investigation_prompt(context)
+
+    for (
+        sample_hash,
+        association_id,
+        sample_id,
+        _tlp,
+        _allowed,
+        _licence,
+        marker,
+    ) in restricted_samples:
+        assert sample_hash not in prompt
+        assert str(association_id) not in prompt
+        assert str(sample_id) not in prompt
+        assert marker not in prompt
+    assert allowed_sample[0] in prompt
+    assert str(allowed_sample[1]) in prompt
+    assert str(allowed_sample[2]) in prompt
+    assert allowed_sample[-1] in prompt
+    assert "Des échantillons ont été omis par politique." in prompt
+    assert re.search(r"\b\d+ échantillon\(s\) omis par politique\b", prompt) is None
+    assert "sample_deltas" not in context.investigation.truncation_counts
+    assert "9" * 64 in prompt
+
+    restricted_hash = restricted_samples[0][0]
+    extra_hidden = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.BINARY_STRING,
+        blob_id=uuid4(),
+        sha256=hashlib.sha256(b"additional restricted string observation").hexdigest(),
+        source="sample.analyze",
+        source_version="sample-strings.v1",
+        observed_at=datetime.now(UTC),
+        object_type="sample_strings",
+        object_id=restricted_hash,
+    )
+    await observations.append_if_absent(extra_hidden)
+    observation_facts[extra_hidden.id] = {
+        "schema": "sample-strings.v1",
+        "sample_sha256": restricted_hash,
+        "strings": ["another-hidden-observation-marker"],
+    }
+    context_with_extra_hidden = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=state,
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="restricted-sample-context-with-extra-hidden",
+        ),
+        budget_remaining={},
+    )
+
+    def numeric_omission_fields(built_context):
+        return (
+            dict(built_context.investigation.truncation_counts),
+            tuple(
+                (
+                    entry.section,
+                    entry.total,
+                    entry.selected,
+                    entry.omitted,
+                    tuple(sorted((key.value, value) for key, value in entry.omission_reasons.items())),
+                )
+                for entry in built_context.investigation.pagination_manifest
+            ),
+        )
+
+    assert numeric_omission_fields(context_with_extra_hidden) == numeric_omission_fields(context)
+
+
+@pytest.mark.asyncio
+async def test_unverified_sample_omits_related_evidence_and_is_recorded() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    unverified_sample = ("f" * 64, uuid4(), uuid4(), "unverified-secret-string")
+    available_sample = ("e" * 64, uuid4(), uuid4(), "available-sample-string")
+    observations = InMemoryEvidenceObservationRepository()
+    summary_by_observation: dict[UUID, dict[str, Any]] = {}
+    for sample_hash, _association_id, _sample_id, marker in (
+        unverified_sample,
+        available_sample,
+    ):
+        observation = EvidenceObservation(
+            investigation_id=investigation_id,
+            kind=EvidenceKind.BINARY_STRING,
+            blob_id=uuid4(),
+            sha256=hashlib.sha256(marker.encode()).hexdigest(),
+            source="sample.analyze",
+            source_version="sample-strings.v1",
+            observed_at=datetime.now(UTC),
+            object_type="sample_strings",
+            object_id=sample_hash,
+        )
+        await observations.append_if_absent(observation)
+        summary_by_observation[observation.id] = {
+            "schema": "sample-strings.v1",
+            "sample_sha256": sample_hash,
+            "strings": [marker],
+        }
+
+    class SampleSummaries:
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(unverified_sample[1]),
+                    "sample_id": str(unverified_sample[2]),
+                    "sha256": unverified_sample[0],
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "GREEN",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    # Missing context_available is unverified, not available.
+                },
+                {
+                    "association_id": str(available_sample[1]),
+                    "sample_id": str(available_sample[2]),
+                    "sha256": available_sample[0],
+                    "byte_size": 128,
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                },
+            )
+
+        async def summary(self, observation):
+            return summary_by_observation.get(observation.id)
+
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
+        synthesis_sha256="a" * 64,
+        article=ArticleContextV1(
+            short_summary="Synthetic article.",
+            claims=(),
+            documented_samples=(),
+            known_chain=(),
+            open_questions=(),
+        ),
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=observations,
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SampleSummaries(),
+    )
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="unverified-sample-context",
+        ),
+        budget_remaining={},
+    )
+    prompt = render_investigation_prompt(context)
+
+    assert unverified_sample[0] not in prompt
+    assert str(unverified_sample[1]) not in prompt
+    assert str(unverified_sample[2]) not in prompt
+    assert unverified_sample[3] not in prompt
+    assert available_sample[0] in prompt
+    assert available_sample[3] in prompt
+    assert any(item.get("policy_omitted") is True for item in context.investigation.sample_deltas)
+
+
+@pytest.mark.asyncio
+async def test_restricted_sample_aliases_are_scrubbed_from_article_and_notes() -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    association_id = uuid4()
+    sample_id = uuid4()
+    sample_sha256 = "a" * 64
+    sample_sha1 = "b" * 40
+    sample_md5 = "c" * 32
+
+    class SampleSummaries:
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(association_id),
+                    "sample_id": str(sample_id),
+                    "sha256": sample_sha256,
+                    "sha1": sample_sha1,
+                    "md5": sample_md5,
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "RED",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                },
+            )
+
+        async def summary(self, _observation):
+            return None
+
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
+        synthesis_sha256="d" * 64,
+        article=ArticleContextV1(
+            short_summary=f"Summary references {sample_md5}.",
+            claims=(
+                ArticleClaimV1(
+                    id="restricted-claim",
+                    statement=f"Claim references {sample_sha1}.",
+                    source_refs=(f"source:{sample_id}",),
+                ),
+            ),
+            documented_samples=(sample_sha256, sample_sha1, sample_md5, "9" * 64),
+            known_chain=({"summary": f"Chain references {sample_sha256}."},),
+            open_questions=(f"Question references {sample_id}.",),
+            publication_anchors=(
+                PublicationAnchorV1(
+                    anchor="source:restricted",
+                    excerpt=f"Excerpt references {sample_sha1}.",
+                ),
+            ),
+        ),
+    )
+    note = SimpleNamespace(
+        id=uuid4(),
+        anchor="lead:restricted",
+        state=AnalystObservationState.UNRESOLVED,
+        relation=AnalystObservationRelation.UNRESOLVED,
+        text=f"Note references {sample_md5}.",
+        finding_refs=(),
+        evidence_refs=(),
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SampleSummaries(),
+        opinions=_OpinionPort(SimpleNamespace(observations=(note,))),
+    )
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(
+            investigation_id,
+            agenda=InvestigationAgenda(
+                (
+                    AgendaItem(
+                        question=f"Review sample {sample_md5}", potential=1.0, rank=1
+                    ),
+                    AgendaItem(
+                        question="Verify the unrelated network claim", potential=0.8, rank=2
+                    ),
+                )
+            ),
+        ),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="restricted-sample-alias-context",
+        ),
+        budget_remaining={},
+    )
+    prompt = render_investigation_prompt(context)
+
+    for alias in (sample_sha256, sample_sha1, sample_md5, str(sample_id), str(association_id)):
+        assert alias not in prompt
+        assert alias not in context.investigation.agenda[0]
+    assert "[échantillon omis par politique]" in prompt
+    assert "9" * 64 in prompt
+
+
+@pytest.mark.asyncio
+async def test_sample_inventory_reader_failure_is_typed_and_fail_closed() -> None:
+    class BrokenInventory:
+        async def sample_inventory(self, _investigation_id):
+            raise RuntimeError("synthetic reader failure")
+
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=uuid4(),
+        synthesis_sha256="1" * 64,
+        article=ArticleContextV1(
+            short_summary="Synthetic article.",
+            claims=(),
+            documented_samples=(),
+            known_chain=(),
+            open_questions=(),
+        ),
+    )
+    investigation_id = uuid4()
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=BrokenInventory(),
+    )
+
+    with pytest.raises(ResearchContextInventoryUnavailable):
+        await builder._sample_index(investigation_id, (), (), envelope=None)
+
+
+@pytest.mark.asyncio
+async def test_unknown_sample_tlp_fails_closed_with_actionable_message() -> None:
+    class UnknownTlpInventory:
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(uuid4()),
+                    "sample_id": str(uuid4()),
+                    "sha256": "a" * 64,
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "PURPLE",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                },
+            )
+
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(
+            ArticleSnapshot(
+                subject_id=uuid4(),
+                production_run_id=uuid4(),
+                synthesis_artifact_id=uuid4(),
+                synthesis_sha256="1" * 64,
+                article=ArticleContextV1(
+                    short_summary="Synthetic article.",
+                    claims=(),
+                    documented_samples=(),
+                    known_chain=(),
+                    open_questions=(),
+                ),
+            )
+        ),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=UnknownTlpInventory(),
+    )
+
+    with pytest.raises(ResearchContextInventoryUnavailable) as failure:
+        await builder._sample_index(uuid4(), (), (), envelope=None)
+    assert failure.value.reason == "unknown_tlp"
+    assert "Complete the sample classification" in str(failure.value)
+
+
+@pytest.mark.asyncio
 async def test_context_indexes_canonical_operator_imports_before_analysis() -> None:
     investigation_id = uuid4()
     synthesis_artifact_id = uuid4()
@@ -1824,6 +2394,12 @@ async def test_context_indexes_canonical_operator_imports_before_analysis() -> N
                     "detected_type": "application/vnd.tcpdump.pcap",
                     "provenance": "operator_import",
                     "qualification": "candidate",
+                    "tlp": "GREEN",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
                 },
             )
 
@@ -2776,7 +3352,7 @@ async def test_full_context_includes_bounded_current_hypotheses_with_local_evide
         allowed_providers=(),
         budget=InvestigationBudget(),
         acquire_hits_allowed=False,
-        disclosure=DisclosureBounds(),
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN),
         approval_decision_id=uuid4(),
         approval_actor_id="analyst-1",
     )
@@ -3067,6 +3643,12 @@ async def test_large_operator_led_context_is_preserved_deterministically() -> No
                     "sha256": "c" * 64,
                     "provenance": "operator_import",
                     "qualification": "confirmed",
+                    "tlp": "GREEN",
+                    "approved_tlp": "GREEN",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
                 },
             )
 
@@ -3119,7 +3701,7 @@ async def test_large_operator_led_context_is_preserved_deterministically() -> No
         allowed_providers=(),
         budget=InvestigationBudget(),
         acquire_hits_allowed=False,
-        disclosure=DisclosureBounds(),
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN),
         approval_decision_id=uuid4(),
         approval_actor_id="analyst-test",
     )
@@ -4081,10 +4663,10 @@ async def test_context_build_pages_large_sources_with_fixed_memory_budget_and_ma
         entry = manifest[section]
         assert entry.source_bounded is False
         assert entry.unbounded_reason == ("In-memory repository materializes the full collection")
-        assert entry.total == MAX_CONTEXT_SOURCE_PAGE + 1
+        assert entry.total == MAX_CONTEXT_SOURCE_PAGE
         assert entry.selected + entry.omitted == entry.total
         assert sum(entry.omission_reasons.values()) == entry.omitted
-        assert ContextOmissionReason.PAGINATION in entry.omission_reasons
+        assert ContextOmissionReason.PAGINATION not in entry.omission_reasons
 
     class BoundedPageRepository:
         def __init__(self, delegate):
@@ -4186,7 +4768,7 @@ async def test_context_build_pages_large_sources_with_fixed_memory_budget_and_ma
     assert no_page_observations.list_calls == 1
     assert fallback_manifest["evidence_index"].source_bounded is False
     assert fallback_manifest["evidence_index"].unbounded_reason
-    assert ContextOmissionReason.PAGINATION in fallback_manifest["evidence_index"].omission_reasons
+    assert ContextOmissionReason.PAGINATION not in fallback_manifest["evidence_index"].omission_reasons
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from cti_app.application.external_effects import advisor_disclosure_policy
+from cti_app.application.external_effects import sample_disclosure_restriction_sources
 from cti_app.application.publication_secret_guard import is_operational_secret_field_name
 from cti_app.domain.advisor_completeness import (
     AdvisorEvidenceStatus,
@@ -594,55 +594,12 @@ def _sample_disclosure_restriction_sources(
     *,
     disclosure_profile: str | None = None,
 ) -> tuple[str, ...]:
-    """Return disclosure veto names for a sample under the current envelope.
-
-    ``do_not_submit`` is not a Bridge disclosure veto. The sample's own TLP,
-    external-LLM, and licence restrictions continue to apply.
-    """
-
-    def value(name: str, default: object = None) -> object:
-        if isinstance(sample, Mapping):
-            return sample.get(name, default)
-        return getattr(sample, name, default)
-
-    policy = advisor_disclosure_policy(disclosure_profile)
-    if policy.ignores_restriction_labels("advisor.consult"):
-        return ()
-
-    sources: list[str] = []
-    tlp = value("tlp")
-    raw_tlp = getattr(tlp, "value", tlp)
-    if isinstance(raw_tlp, str):
-        tlp_name = raw_tlp.strip().casefold()
-        if tlp_name.startswith("tlp:"):
-            tlp_name = tlp_name[4:].strip()
-        tlp_ranks = {
-            "white": 0,
-            "clear": 1,
-            "green": 2,
-            "amber": 3,
-            "amber+strict": 4,
-            "red": 5,
-        }
-        if tlp_name == "red":
-            sources.append("tlp_red")
-        elif (
-            envelope is not None
-            and envelope.disclosure.tlp is not None
-            and tlp_name in tlp_ranks
-            and envelope.disclosure.tlp.value.casefold() in tlp_ranks
-            and tlp_ranks[tlp_name] > tlp_ranks[envelope.disclosure.tlp.value.casefold()]
-        ):
-            sources.append("tlp_above_envelope_bound")
-
-    if value("external_llm_allowed", True) is False:
-        sources.append("external_llm_disallowed")
-    license_restriction = value("license_restriction")
-    if (license_restriction is not None and bool(str(license_restriction).strip())) or value(
-        "license_restricted", False
-    ) is True:
-        sources.append("license_restriction")
-    return tuple(sources)
+    """Keep the dossier's established helper API over the shared policy predicate."""
+    return sample_disclosure_restriction_sources(
+        sample,
+        envelope,
+        disclosure_profile=disclosure_profile,
+    )
 
 
 def build_advisor_dossier(

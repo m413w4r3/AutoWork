@@ -28,7 +28,13 @@ from cti_app.application.context_pagination import (
     order_keyset_items,
     source_reference,
 )
-from cti_app.application.external_effects import external_effect_source_do_not_submit_blocks
+from cti_app.application.external_effects import (
+    RestrictedSampleInventoryUnavailable,
+    external_effect_source_do_not_submit_blocks,
+    redact_restricted_prompt,
+    restricted_sample_identifiers,
+    sample_disclosure_restriction_sources,
+)
 from cti_app.application.investigation_contracts import (
     MAX_CONTEXT_CONFIRMED_IOCS,
     AdvisorGuidanceV1,
@@ -152,6 +158,12 @@ MAX_CONTEXT_RULE_CANDIDATES = 16
 USER_REQUEST_ACTION_PREFIX = "user-request:"
 MAX_OPERATOR_REQUESTS = 8
 MAX_OPERATOR_REQUEST_BYTES = 32_768
+_POLICY_OMITTED_SAMPLE_NOTICE = "Des échantillons ont été omis par politique."
+_POLICY_OMITTED_SAMPLE_PLACEHOLDER = "[échantillon omis par politique]"
+
+
+class ResearchContextInventoryUnavailable(RestrictedSampleInventoryUnavailable):
+    """Typed refusal to build a Bridge context without trustworthy sample policy data."""
 
 
 def current_tool_readiness_block(
@@ -355,12 +367,18 @@ class CanonicalEvidenceSummaryPort:
         catalog = getattr(self._artifact_store, "_catalog", None)
         uow_factory = getattr(catalog, "_uow_factory", None)
         if not callable(uow_factory):
-            return ()
+            raise ResearchContextInventoryUnavailable("reader_failed")
         try:
             async with uow_factory() as uow:
                 investigation = await uow.analyst_investigations.get(investigation_id)
                 if investigation is None:
-                    return ()
+                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                envelope = await uow.investigation_envelopes.get(investigation_id)
+                approved_tlp = (
+                    getattr(envelope.disclosure.tlp, "value", envelope.disclosure.tlp)
+                    if envelope is not None
+                    else None
+                )
                 associations = tuple(
                     await uow.sample_associations.list_for_investigation(investigation_id)
                 )
@@ -376,48 +394,80 @@ class CanonicalEvidenceSummaryPort:
                         ),
                         None,
                     )
-                    if sample is None or sample.source_service not in {
-                        "virustotal",
-                        "operator_import",
-                    }:
-                        continue
-                    if getattr(sample.state, "value", sample.state) not in {
-                        "quarantined",
-                        "review_candidate",
-                    }:
-                        continue
-                    blob = await uow.blobs.get(sample.blob_id)
-                    if (
-                        blob is None
-                        or blob.descriptor.sha256 != association.sample_sha256
-                        or blob.descriptor.logical_bucket
-                        not in {"samples-quarantine", "network-captures-quarantine"}
-                    ):
-                        continue
-                    mime_type = blob.descriptor.mime_type
-                    rows.append(
-                        {
-                            "association_id": str(association.id),
-                            "sample_id": str(sample.id),
-                            "sha256": association.sample_sha256,
-                            "byte_size": blob.descriptor.size,
-                            "detected_type": (
-                                None
-                                if mime_type.casefold()
-                                in {"application/octet-stream", "binary/octet-stream"}
-                                else mime_type
-                            ),
-                            "provenance": (
-                                "operator_import"
-                                if sample.source_service == "operator_import"
-                                else "vt_download"
-                            ),
-                            "qualification": association.qualification.value,
-                        }
-                    )
+                    policy_row: dict[str, Any] = {
+                        "association_id": str(association.id),
+                        "sample_id": str(sample.id) if sample is not None else None,
+                        "sha256": association.sample_sha256,
+                        "qualification": association.qualification.value,
+                        "approved_tlp": approved_tlp,
+                        "policy_available": sample is not None,
+                        "context_available": False,
+                    }
+                    if sample is not None:
+                        for hash_name in (
+                            "md5",
+                            "sha1",
+                            "sha256",
+                            "expected_hash",
+                            "source_object_id",
+                        ):
+                            hash_value = getattr(sample, hash_name, None)
+                            if isinstance(hash_value, str) and hash_value:
+                                policy_row[hash_name] = hash_value
+                        canonical_hashes = getattr(sample, "hashes", None)
+                        if isinstance(canonical_hashes, Mapping):
+                            for hash_name in ("md5", "sha1", "sha256"):
+                                hash_value = canonical_hashes.get(hash_name)
+                                if isinstance(hash_value, str) and hash_value:
+                                    policy_row[hash_name] = hash_value
+                        policy_row.update(
+                            {
+                                "tlp": getattr(sample.tlp, "value", sample.tlp),
+                                "external_llm_allowed": sample.external_llm_allowed,
+                                "license_restriction": sample.license_restriction,
+                                "original_name": getattr(sample, "original_name", None),
+                                "filename": getattr(sample, "filename", None),
+                            }
+                        )
+                        sample_state = getattr(sample.state, "value", sample.state)
+                        if sample.source_service in {
+                            "virustotal",
+                            "operator_import",
+                        } and sample_state in {"quarantined", "review_candidate"}:
+                            blob = await uow.blobs.get(sample.blob_id)
+                            if (
+                                blob is not None
+                                and blob.descriptor.sha256 == association.sample_sha256
+                                and blob.descriptor.logical_bucket
+                                in {"samples-quarantine", "network-captures-quarantine"}
+                            ):
+                                mime_type = blob.descriptor.mime_type
+                                policy_row.update(
+                                    {
+                                        "byte_size": blob.descriptor.size,
+                                        "detected_type": (
+                                            None
+                                            if mime_type.casefold()
+                                            in {
+                                                "application/octet-stream",
+                                                "binary/octet-stream",
+                                            }
+                                            else mime_type
+                                        ),
+                                        "provenance": (
+                                            "operator_import"
+                                            if sample.source_service == "operator_import"
+                                            else "vt_download"
+                                        ),
+                                        "context_available": True,
+                                    }
+                                )
+                    rows.append(policy_row)
                 return tuple(rows)
-        except Exception:
-            return ()
+        except ResearchContextInventoryUnavailable:
+            raise
+        except Exception as exc:
+            raise ResearchContextInventoryUnavailable("reader_failed") from exc
 
     async def summary(self, observation: EvidenceObservation) -> Mapping[str, Any] | None:
         if (
@@ -1203,17 +1253,7 @@ class ResearchContextBuilder:
             position=lambda item: (item.created_at, item.id),
             latest_only=True,
         )
-        superseded_finding_count = max(
-            0,
-            await self._findings.version_count_for_investigation(investigation_id)
-            - finding_source_page.total,
-        )
         findings = finding_source_page.items
-        all_observation_ids = {item.id for item in observations}
-        all_finding_ids = {item.id for item in findings}
-        # Every Bridge turn is an independent Temporary Chat. Include the newest
-        # bounded evidence on every turn so the prompt remains self-contained.
-        evidence_summary = await self._evidence_context(tuple(reversed(observations)))
         invocation_source_page = (
             await self._page_source(
                 self._invocations,
@@ -1232,11 +1272,133 @@ class ResearchContextBuilder:
             if invocation_source_page is not None
             else ()
         )
+        (
+            sample_deltas,
+            sample_deltas_truncated,
+            sample_deltas_total,
+            policy_omitted_samples,
+        ) = await self._sample_index(
+            investigation_id,
+            tool_invocations,
+            observations,
+            envelope=tool_context.envelope,
+        )
+        restricted_sample_references = {
+            value.casefold()
+            for sample in policy_omitted_samples
+            for value in (
+                sample.get("sha256", ""),
+                sample.get("sha1", ""),
+                sample.get("md5", ""),
+                sample.get("association_id", ""),
+                sample.get("sample_id", ""),
+            )
+            if value
+        }
+        restricted_sample_references.update(
+            value.casefold() for value in restricted_sample_identifiers(policy_omitted_samples)
+        )
+        restricted_sample_hashes: set[str] = set()
+        restricted_observation_ids: set[UUID] = set()
+        restricted_invocation_ids: set[UUID] = set()
+        if policy_omitted_samples:
+            (
+                restricted_observation_ids,
+                restricted_invocation_ids,
+                restricted_sample_references,
+            ) = await self._restricted_sample_source_ids(
+                observations, tool_invocations, restricted_sample_references
+            )
+            restricted_sample_hashes = {
+                reference
+                for reference in restricted_sample_references
+                if _is_sample_hash(reference)
+            }
+            observations = tuple(
+                item for item in observations if item.id not in restricted_observation_ids
+            )
+            tool_invocations = tuple(
+                item for item in tool_invocations if item.id not in restricted_invocation_ids
+            )
+            findings = tuple(
+                item
+                for item in findings
+                if not set(item.observation_refs).intersection(restricted_observation_ids)
+                and not any(
+                    reference in item.statement.casefold()
+                    for reference in restricted_sample_references
+                )
+                and not any(
+                    reference in claim_ref.casefold()
+                    for claim_ref in item.claim_refs
+                    for reference in restricted_sample_references
+                )
+            )
+            sample_deltas = (
+                *sample_deltas,
+                {
+                    "policy_omitted": True,
+                    "summary": _POLICY_OMITTED_SAMPLE_NOTICE,
+                },
+            )
+            sample_deltas_total += 1
+        # Count only visible latest rows. Repository version totals include rows
+        # whose evidence can be removed by the disclosure filter.
+        superseded_finding_count = sum(
+            max(0, getattr(item, "version", 1) - 1) for item in findings
+        )
+        restricted_prompt_identifiers = restricted_sample_identifiers(
+            (
+                *policy_omitted_samples,
+                {"restricted": True, "identifiers": tuple(restricted_sample_references)},
+            )
+        )
+        restricted_sample_references.update(
+            item.casefold() for item in restricted_prompt_identifiers
+        )
+        observation_manifest_page = observation_source_page.model_copy(
+            update={
+                "items": tuple(
+                    item
+                    for item in observation_source_page.items
+                    if item.id not in restricted_observation_ids
+                ),
+                "total": len(observations),
+                "has_more": False,
+                "next_cursor": None,
+            }
+        )
+        finding_manifest_page = finding_source_page.model_copy(
+            update={
+                "items": findings,
+                "total": len(findings),
+                "has_more": False,
+                "next_cursor": None,
+            }
+        )
+        invocation_manifest_page = (
+            invocation_source_page.model_copy(
+                update={
+                    "items": tuple(
+                        item
+                        for item in invocation_source_page.items
+                        if item.id not in restricted_invocation_ids
+                    ),
+                    "total": len(tool_invocations),
+                    "has_more": False,
+                    "next_cursor": None,
+                }
+            )
+            if invocation_source_page is not None
+            else None
+        )
+        all_observation_ids = {item.id for item in observations}
+        all_finding_ids = {item.id for item in findings}
+        # Every Bridge turn is an independent Temporary Chat. Include the newest
+        # bounded evidence on every turn so the prompt remains self-contained.
+        evidence_summary = await self._evidence_context(tuple(reversed(observations)))
         tool_coverage, tool_coverage_truncated = await self._tool_coverage(
             tool_invocations, observations
-        )
-        sample_deltas, sample_deltas_truncated, sample_deltas_total = await self._sample_index(
-            investigation_id, tool_invocations, observations
         )
         latest_tool_results = await self._latest_tool_results(tool_invocations, observations)
         all_blocked = await blocked_capabilities_from_history(
@@ -1266,10 +1428,28 @@ class ResearchContextBuilder:
             current_opinion,
             finding_ids=all_finding_ids,
             observation_ids=all_observation_ids,
+            excluded_observation_ids=restricted_observation_ids,
         )
+        if restricted_sample_references:
+            opinion_notes = tuple(
+                item.model_copy(
+                    update={"text": _replace_sample_references(item.text, restricted_sample_references)}
+                )
+                for item in opinion_notes
+                if not any(reference in item.anchor.casefold() for reference in restricted_sample_references)
+            )
         rule_corpus_deltas = await self._rule_corpus_inventory_context(
             investigation_id, observations
         )
+        if restricted_sample_references:
+            rule_corpus_deltas = tuple(
+                item
+                for item in rule_corpus_deltas
+                if not any(
+                    reference in canonical_json_bytes(item).decode("utf-8").casefold()
+                    for reference in restricted_sample_references
+                )
+            )
         availability_context = replace(tool_context, blocked_capabilities=all_blocked)
         selected_registry = registry or self._registry
         tool_availability = (
@@ -1372,15 +1552,39 @@ class ResearchContextBuilder:
                 }
             )
         )[:MAX_CONTEXT_TOOLS]
+        visible_hypotheses = tuple(
+            item
+            for item in state.hypotheses
+            if not any(
+                reference in item.statement.casefold()
+                for reference in restricted_sample_references
+            )
+        )
         hypothesis_payload = tuple(
             self._hypothesis_payload(
                 item,
                 observation_ids=all_observation_ids,
                 finding_ids=all_finding_ids,
             )
-            for item in state.hypotheses[:MAX_CONTEXT_HYPOTHESES]
+            for item in visible_hypotheses[:MAX_CONTEXT_HYPOTHESES]
         )
         indicator_inventory = self._indicator_inventory(snapshot)
+        if restricted_sample_references:
+            indicator_inventory = indicator_inventory.model_copy(
+                update={
+                    "items": tuple(
+                        item
+                        for item in indicator_inventory.items
+                        if not any(
+                            reference
+                            in canonical_json_bytes(item.model_dump(mode="json"))
+                            .decode("utf-8")
+                            .casefold()
+                            for reference in restricted_sample_references
+                        )
+                    )
+                }
+            )
         pivot_observations = tuple(
             item
             for item in observations
@@ -1408,71 +1612,94 @@ class ResearchContextBuilder:
             blocked_tool_reasons=blocked_tool_reasons,
             retryable_vt_tool_versions=retryable_vt_tool_versions,
         )
+        if restricted_sample_references:
+            available_pivots = tuple(
+                item
+                for item in available_pivots
+                if not any(
+                    reference
+                    in canonical_json_bytes(item.model_dump(mode="json")).decode("utf-8").casefold()
+                    for reference in restricted_sample_references
+                )
+            )
         available_pivots_truncated = pivots_truncated or pivot_observations_truncated
-        user_requests = self._user_requests_from_actions(state.recent_actions)
+        visible_recent_actions = tuple(
+            action
+            for action in state.recent_actions
+            if not any(reference in action.casefold() for reference in restricted_sample_references)
+        )
+        user_requests = self._user_requests_from_actions(visible_recent_actions)
         all_previous_actions = tuple(
             {"summary": _truncate(_safe_untrusted(action), 300)}
-            for action in state.recent_actions
+            for action in visible_recent_actions
             if not action.startswith(USER_REQUEST_ACTION_PREFIX)
         )
         previous_actions = all_previous_actions[-8:]
+        filtered_article = snapshot.article
+        if restricted_sample_references:
+            filtered_article = _scrub_article_sample_references(
+                filtered_article, restricted_sample_references
+            )
+        full_article = self._full_article(snapshot, article=filtered_article)
         truncation_counts: dict[str, int] = {}
-        if observation_source_page.total > len(evidence_summary):
-            truncation_counts["new_evidence"] = observation_source_page.total - len(
-                evidence_summary
-            )
-        if observation_source_page.total > len(evidence_index):
-            truncation_counts["evidence_index"] = observation_source_page.total - len(
-                evidence_index
-            )
-        if finding_source_page.total > len(finding_summary):
-            truncation_counts["findings"] = finding_source_page.total - len(finding_summary)
+        if len(observations) > len(evidence_summary):
+            truncation_counts["new_evidence"] = len(observations) - len(evidence_summary)
+        if len(observations) > len(evidence_index):
+            truncation_counts["evidence_index"] = len(observations) - len(evidence_index)
+        if len(findings) > len(finding_summary):
+            truncation_counts["findings"] = len(findings) - len(finding_summary)
         if superseded_finding_count:
             truncation_counts["findings_superseded"] = superseded_finding_count
-        opinion_note_count = len(current_opinion.observations) if current_opinion else 0
+        opinion_note_count = (
+            sum(
+                not set(note.evidence_refs).intersection(restricted_observation_ids)
+                and not any(
+                    reference in note.anchor.casefold()
+                    for reference in restricted_sample_references
+                )
+                for note in current_opinion.observations
+            )
+            if current_opinion
+            else 0
+        )
         if opinion_note_count > len(opinion_notes):
             truncation_counts["opinion_notes"] = opinion_note_count - len(opinion_notes)
-        invocation_total = invocation_source_page.total if invocation_source_page is not None else 0
+        invocation_total = len(tool_invocations)
         if invocation_total > len(tool_coverage):
             truncation_counts["tool_coverage"] = invocation_total - len(tool_coverage)
-        if len(state.hypotheses) > len(hypothesis_payload):
-            truncation_counts["hypotheses"] = len(state.hypotheses) - len(hypothesis_payload)
+        if len(visible_hypotheses) > len(hypothesis_payload):
+            truncation_counts["hypotheses"] = len(visible_hypotheses) - len(hypothesis_payload)
         if sample_deltas_total > len(sample_deltas):
             truncation_counts["sample_deltas"] = sample_deltas_total - len(sample_deltas)
-        full_article = self._full_article(snapshot)
-        if len(snapshot.article.publication_anchors) > len(full_article.publication_anchors):
+        if len(filtered_article.publication_anchors) > len(full_article.publication_anchors):
             truncation_counts["publication_anchors"] = len(
-                snapshot.article.publication_anchors
+                filtered_article.publication_anchors
             ) - len(full_article.publication_anchors)
-        for section_name, truncated, source_count, retained_count in (
+        for section_name, source_count, retained_count in (
             (
                 "article_claims",
-                full_article.claims_truncated,
-                len(snapshot.article.claims),
+                len(filtered_article.claims),
                 len(full_article.claims),
             ),
             (
                 "documented_samples",
-                full_article.documented_samples_truncated,
-                len(snapshot.article.documented_samples),
+                len(filtered_article.documented_samples),
                 len(full_article.documented_samples),
             ),
             (
                 "known_chain",
-                full_article.known_chain_truncated,
-                len(snapshot.article.known_chain),
+                len(filtered_article.known_chain),
                 len(full_article.known_chain),
             ),
             (
                 "open_questions",
-                full_article.open_questions_truncated,
-                len(snapshot.article.open_questions),
+                len(filtered_article.open_questions),
                 len(full_article.open_questions),
             ),
         ):
-            if truncated:
-                truncation_counts[section_name] = max(0, source_count - retained_count)
-        article_long_texts = self._article_long_text_count(snapshot.article)
+            if source_count > retained_count:
+                truncation_counts[section_name] = source_count - retained_count
+        article_long_texts = self._article_long_text_section_count(filtered_article)
         if article_long_texts:
             truncation_counts["article_long_texts"] = article_long_texts
         if len(all_previous_actions) > len(previous_actions):
@@ -1481,10 +1708,14 @@ class ResearchContextBuilder:
             )
         investigation_context = ContextInvestigationV1(
             agenda=tuple(
-                _truncate(_safe_untrusted(item.question), 500) for item in state.agenda.items
+                redact_restricted_prompt(
+                    _truncate(_safe_untrusted(item.question), 500),
+                    restricted_prompt_identifiers,
+                )[0]
+                for item in state.agenda.items
             ),
             hypotheses=hypothesis_payload,
-            hypotheses_truncated=(len(state.hypotheses) > len(hypothesis_payload) or None),
+            hypotheses_truncated=(len(visible_hypotheses) > len(hypothesis_payload) or None),
             new_evidence=evidence_summary,
             new_evidence_truncated=len(observations) > len(evidence_summary) or None,
             evidence_index=evidence_index,
@@ -1497,21 +1728,21 @@ class ResearchContextBuilder:
             pagination_manifest=(
                 self._source_manifest_entry(
                     section="new_evidence",
-                    page=observation_source_page,
+                    page=observation_manifest_page,
                     selected=len(evidence_summary),
                     selected_items=evidence_summary,
                     investigation_id=investigation_id,
                 ),
                 self._source_manifest_entry(
                     section="evidence_index",
-                    page=observation_source_page,
+                    page=observation_manifest_page,
                     selected=len(evidence_index),
                     selected_items=evidence_index,
                     investigation_id=investigation_id,
                 ),
                 self._source_manifest_entry(
                     section="findings",
-                    page=finding_source_page,
+                    page=finding_manifest_page,
                     selected=len(finding_summary),
                     selected_items=finding_summary,
                     investigation_id=investigation_id,
@@ -1520,7 +1751,7 @@ class ResearchContextBuilder:
                     (
                         self._source_manifest_entry(
                             section="tool_coverage",
-                            page=invocation_source_page,
+                            page=invocation_manifest_page,
                             selected=len(tool_coverage),
                             selected_items=tool_coverage,
                             investigation_id=investigation_id,
@@ -1592,17 +1823,25 @@ class ResearchContextBuilder:
                 )
             ),
             current_opinion=self._current_opinion_context(current_opinion),
+            restricted_sample_identifiers=restricted_prompt_identifiers,
         )
         context = self._attach_materialized_omission_manifest(
             context,
             snapshot=snapshot,
             state=state,
+            filtered_article=filtered_article,
+            visible_hypothesis_count=len(visible_hypotheses),
         )
         context = self._reconcile_pagination_manifest(context)
         validated = InvestigationContextV1.model_validate(
             context.model_dump(mode="python", by_alias=True)
         )
-        return validated.model_copy(update={"current_opinion": context.current_opinion})
+        return validated.model_copy(
+            update={
+                "current_opinion": context.current_opinion,
+                "restricted_sample_identifiers": context.restricted_sample_identifiers,
+            }
+        )
 
     @staticmethod
     def _reconcile_pagination_manifest(
@@ -1727,10 +1966,12 @@ class ResearchContextBuilder:
         *,
         snapshot: ArticleSnapshot,
         state: InvestigationWorkingState,
+        filtered_article: ArticleContextV1,
+        visible_hypothesis_count: int,
     ) -> InvestigationContextV1:
         if context.article is None:
             return context
-        article = snapshot.article
+        article = filtered_article
         projected_article = context.article
         artifact_id = getattr(snapshot, "synthesis_artifact_id", None)
         artifact_sha256 = getattr(snapshot, "synthesis_sha256", None)
@@ -1785,7 +2026,7 @@ class ResearchContextBuilder:
             ),
             (
                 "hypotheses",
-                len(state.hypotheses),
+                visible_hypothesis_count,
                 context.investigation.hypotheses,
                 f"working-state:{state.sha256}:hypotheses",
             ),
@@ -2396,7 +2637,7 @@ class ResearchContextBuilder:
                 if self._invocations is not None
                 else ()
             )
-            sample_rows, _truncated, sample_total = await self._sample_index(
+            sample_rows, _truncated, sample_total, _policy_omitted = await self._sample_index(
                 investigation_id,
                 sample_invocations,
                 observations,
@@ -3163,6 +3404,7 @@ class ResearchContextBuilder:
         *,
         finding_ids: set[UUID],
         observation_ids: set[UUID],
+        excluded_observation_ids: set[UUID] | None = None,
         ordered_notes: Sequence[Any] | None = None,
         max_items: int = MAX_CONTEXT_OPINION_NOTES,
     ) -> tuple[tuple[OpinionNoteSummaryV1, ...], bool]:
@@ -3176,6 +3418,8 @@ class ResearchContextBuilder:
         )
         truncated = len(notes) > max_items
         for note in notes:
+            if set(note.evidence_refs).intersection(excluded_observation_ids or set()):
+                continue
             item = OpinionNoteSummaryV1(
                 note_id=note.id,
                 anchor=note.anchor,
@@ -3217,66 +3461,336 @@ class ResearchContextBuilder:
                 )
         return tuple(facts)
 
+    async def _restricted_sample_source_ids(
+        self,
+        observations: Sequence[EvidenceObservation],
+        invocations: Sequence[ToolInvocation],
+        restricted_references: set[str],
+    ) -> tuple[set[UUID], set[UUID], set[str]]:
+        """Find evidence and tool results tied to samples omitted by disclosure policy."""
+
+        references = {item.casefold() for item in restricted_references}
+
+        def contains_reference(value: object) -> bool:
+            if isinstance(value, Mapping):
+                return any(contains_reference(item) for item in value.values())
+            if isinstance(value, (tuple, list)):
+                return any(contains_reference(item) for item in value)
+            if isinstance(value, str):
+                normalized = value.casefold()
+                return any(reference in normalized for reference in references)
+            return False
+
+        def collect_aliases(value: object) -> None:
+            if isinstance(value, Mapping):
+                for raw_name, item in value.items():
+                    name = str(raw_name).casefold().replace("-", "_")
+                    if name in {"sample_id", "association_id"} and isinstance(item, str):
+                        references.add(item.casefold())
+                    is_hash_field = name in {
+                        "hash",
+                        "md5",
+                        "sha1",
+                        "sha256",
+                        "expected_hash",
+                        "sample_md5",
+                        "sample_sha1",
+                        "sample_sha256",
+                    } or name.endswith(("_md5", "_sha1", "_sha256"))
+                    if is_hash_field and _is_sample_hash_alias(item):
+                        references.add(item.casefold())
+                    if name in {
+                        "filename",
+                        "original_name",
+                        "logical_filename",
+                        "archive_member",
+                        "archive_member_name",
+                        "archive_member_names",
+                        "archive_members",
+                        "member_name",
+                        "file_name",
+                        "source_filename",
+                        "wide_strings",
+                        "string_values",
+                        "path",
+                    } and isinstance(item, str):
+                        references.add(item.casefold())
+                    if name in {
+                        "strings",
+                        "wide_strings",
+                        "string_values",
+                        "decoded_strings",
+                        "decoded_values",
+                        "configuration_values",
+                    }:
+                        references.update(
+                            alias.casefold()
+                            for alias in restricted_sample_identifiers(
+                                {"restricted": True, "strings": item}
+                            )
+                        )
+                    collect_aliases(item)
+            elif isinstance(value, (tuple, list)):
+                for item in value:
+                    collect_aliases(item)
+
+        summary_cache: dict[UUID, Mapping[str, Any] | str | None] = {}
+
+        async def summary_for(observation: EvidenceObservation) -> Mapping[str, Any] | str | None:
+            if observation.id in summary_cache:
+                return summary_cache[observation.id]
+            if self._evidence_summaries is None:
+                summary_cache[observation.id] = None
+                return None
+            try:
+                summary = await self._evidence_summaries.summary(observation)
+            except Exception:
+                summary = None
+            summary_cache[observation.id] = summary
+            return summary
+
+        hidden_invocation_ids: set[UUID] = set()
+        hidden_observation_ids: set[UUID] = set()
+        while True:
+            references_before = len(references)
+            hidden_observations_before = len(hidden_observation_ids)
+            hidden_invocations_before = len(hidden_invocation_ids)
+            for invocation in invocations:
+                parameters = thaw_json(invocation.normalized_parameters)
+                linked = contains_reference(parameters) or bool(
+                    set(invocation.response_refs).intersection(hidden_observation_ids)
+                )
+                if not linked:
+                    continue
+                hidden_invocation_ids.add(invocation.id)
+                hidden_observation_ids.update(invocation.response_refs)
+                collect_aliases(parameters)
+
+            for observation in observations:
+                linked = observation.id in hidden_observation_ids or contains_reference(
+                    (observation.source, observation.object_type, observation.object_id)
+                )
+                summary = await summary_for(observation)
+                if not linked and contains_reference(summary):
+                    linked = True
+                if linked:
+                    hidden_observation_ids.add(observation.id)
+                    collect_aliases(summary)
+
+            if (
+                len(references) == references_before
+                and len(hidden_observation_ids) == hidden_observations_before
+                and len(hidden_invocation_ids) == hidden_invocations_before
+            ):
+                break
+        return hidden_observation_ids, hidden_invocation_ids, references
+
+    async def current_restricted_sample_identifiers(
+        self,
+        investigation_id: UUID,
+        *,
+        envelope: object | None,
+    ) -> tuple[str, ...]:
+        """Refresh non-serialized prompt-gate aliases for a replayed context snapshot."""
+        _, _, _, policy_omitted = await self._sample_index(
+            investigation_id, (), (), envelope=envelope
+        )
+        if not policy_omitted:
+            return ()
+        identifiers = set(restricted_sample_identifiers(policy_omitted))
+        observation_page = await self._page_source(
+            self._observations,
+            investigation_id=investigation_id,
+            section="evidence_observations",
+            cursor=None,
+            limit=MAX_CONTEXT_SOURCE_PAGE,
+            descending=True,
+            position=lambda item: (item.observed_at, item.id),
+        )
+        invocation_page = (
+            await self._page_source(
+                self._invocations,
+                investigation_id=investigation_id,
+                section="tool_coverage",
+                cursor=None,
+                limit=MAX_CONTEXT_SOURCE_PAGE,
+                descending=True,
+                position=lambda item: (item.created_at, item.id),
+            )
+            if self._invocations is not None
+            else None
+        )
+        observations = tuple(reversed(observation_page.items))
+        invocations = tuple(reversed(invocation_page.items)) if invocation_page is not None else ()
+        _, _, references = await self._restricted_sample_source_ids(
+            observations, invocations, {value.casefold() for value in identifiers}
+        )
+        identifiers.update(
+            restricted_sample_identifiers(
+                {"restricted": True, "identifiers": tuple(references)}
+            )
+        )
+        return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value)))
+
     async def _sample_index(
         self,
         investigation_id: UUID,
         invocations: Sequence[ToolInvocation],
         observations: Sequence[EvidenceObservation],
         *,
+        envelope: object | None = None,
         offset: int = 0,
         limit: int = MAX_CONTEXT_ACQUIRED_SAMPLES,
-    ) -> tuple[tuple[dict[str, Any], ...], bool, int]:
+    ) -> tuple[tuple[dict[str, Any], ...], bool, int, tuple[dict[str, str], ...]]:
         observation_by_id = {item.id: item for item in observations}
         rows: dict[str, dict[str, Any]] = {}
+        policy_omitted: dict[str, dict[str, str]] = {}
         inventory_reader = getattr(self._evidence_summaries, "sample_inventory", None)
         if callable(inventory_reader):
             try:
                 inventory = await inventory_reader(investigation_id)
-            except Exception:
-                inventory = ()
-            if isinstance(inventory, Sequence) and not isinstance(inventory, str | bytes):
-                for item in inventory:
-                    if not isinstance(item, Mapping):
-                        continue
-                    association_id = _safe_uuid_string(item.get("association_id"))
-                    sample_id = _safe_uuid_string(item.get("sample_id"))
-                    sample_sha256 = item.get("sha256")
-                    provenance = item.get("provenance")
-                    qualification = item.get("qualification")
-                    if (
-                        association_id is None
-                        or sample_id is None
-                        or not _is_sample_hash(sample_sha256)
-                        or provenance not in {"vt_download", "operator_import"}
-                    ):
-                        continue
-                    rows[association_id] = {
+            except ResearchContextInventoryUnavailable:
+                raise
+            except Exception as exc:
+                raise ResearchContextInventoryUnavailable("reader_failed") from exc
+            if not isinstance(inventory, Sequence) or isinstance(inventory, str | bytes):
+                raise ResearchContextInventoryUnavailable("invalid_inventory")
+            for item in inventory:
+                if not isinstance(item, Mapping):
+                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                association_id = _safe_uuid_string(item.get("association_id"))
+                sample_id = _safe_uuid_string(item.get("sample_id"))
+                sample_sha256 = item.get("sha256")
+                provenance = item.get("provenance")
+                qualification = item.get("qualification")
+                if association_id is None:
+                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                sample_sha256_valid = _is_sample_hash(sample_sha256)
+                sample_sha256 = sample_sha256.lower() if sample_sha256_valid else ""
+                sample_aliases = {
+                    name: item[name].casefold()
+                    for name in ("sha1", "md5")
+                    if _is_sample_hash_alias(item.get(name))
+                }
+                policy_fields_available = all(
+                    key in item
+                    for key in ("tlp", "external_llm_allowed", "license_restriction")
+                )
+                restrictions = sample_disclosure_restriction_sources(
+                    item,
+                    envelope,
+                    approved_tlp=item.get("approved_tlp"),
+                )
+                if (
+                    "tlp_unrecognized" in restrictions
+                    and item.get("policy_available") is True
+                    and policy_fields_available
+                ):
+                    raise ResearchContextInventoryUnavailable("unknown_tlp")
+                if (
+                    not sample_sha256_valid
+                    or item.get("policy_available") is not True
+                    or not policy_fields_available
+                    or item.get("context_available") is not True
+                    or restrictions
+                ):
+                    policy_row: dict[str, Any] = {
                         "association_id": association_id,
-                        "sample_id": sample_id,
-                        "sha256": sample_sha256.lower(),
-                        "sha256_short": sample_sha256[:12].lower(),
-                        "byte_size": _safe_nonnegative_int(item.get("byte_size")),
-                        "detected_type": _safe_mime_type(item.get("detected_type")),
-                        "provenance": provenance,
-                        "qualification": qualification
-                        if qualification
-                        in {"candidate", "related", "confirmed", "rejected", "uncertain"}
-                        else "candidate",
-                        "analysis_status": "not_analyzed",
-                        "analysis_engines": [],
-                        "observation_ids": [],
-                        "local_activity": {
-                            "invocation_counts": {},
-                            "observation_ids": [],
-                            "truncated_tool_names": 0,
-                            "truncated_observation_ids": 0,
-                        },
+                        **sample_aliases,
                     }
+                    if sample_sha256:
+                        policy_row["sha256"] = sample_sha256
+                    if sample_id is not None:
+                        policy_row["sample_id"] = sample_id
+                    for name in (
+                        "filename",
+                        "original_name",
+                        "logical_filename",
+                        "archive_member",
+                        "archive_member_name",
+                        "archive_member_names",
+                        "archive_members",
+                        "member_name",
+                        "source_filename",
+                        "strings",
+                        "wide_strings",
+                        "string_values",
+                        "decoded_strings",
+                        "decoded_values",
+                        "configuration_values",
+                    ):
+                        if name in item:
+                            policy_row[name] = item[name]
+                    policy_omitted[association_id] = policy_row
+                    continue
+                if sample_id is None or not sample_sha256_valid:
+                    raise ResearchContextInventoryUnavailable("invalid_inventory")
+                if provenance not in {"vt_download", "operator_import"}:
+                    continue
+                rows[association_id] = {
+                    "association_id": association_id,
+                    "sample_id": sample_id,
+                    "sha256": sample_sha256,
+                    "sha256_short": sample_sha256[:12].lower(),
+                    "byte_size": _safe_nonnegative_int(item.get("byte_size")),
+                    "detected_type": _safe_mime_type(item.get("detected_type")),
+                    "provenance": provenance,
+                    "qualification": qualification
+                    if qualification
+                    in {"candidate", "related", "confirmed", "rejected", "uncertain"}
+                    else "candidate",
+                    "analysis_status": "not_analyzed",
+                    "analysis_engines": [],
+                    "observation_ids": [],
+                    "local_activity": {
+                        "invocation_counts": {},
+                        "observation_ids": [],
+                        "truncated_tool_names": 0,
+                        "truncated_observation_ids": 0,
+                    },
+                }
         completed = {
             ToolInvocationStatus.SUCCEEDED,
             ToolInvocationStatus.PARTIAL,
             ToolInvocationStatus.EMPTY,
         }
+        for invocation in invocations:
+            parameters = thaw_json(invocation.normalized_parameters)
+            sample_sha256 = (
+                parameters.get("sample_sha256") if isinstance(parameters, Mapping) else None
+            )
+            association_id = _safe_uuid_string(
+                parameters.get("association_id") if isinstance(parameters, Mapping) else None
+            )
+            sample_id = _safe_uuid_string(
+                parameters.get("sample_id") if isinstance(parameters, Mapping) else None
+            )
+            if _is_sample_hash(sample_sha256):
+                normalized_hash = sample_sha256.lower()
+                if any(row["sha256"] == normalized_hash for row in rows.values()) or any(
+                    item["sha256"] == normalized_hash for item in policy_omitted.values()
+                ):
+                    continue
+            elif (
+                (association_id is None and sample_id is None)
+                or association_id in rows
+                or association_id in policy_omitted
+                or any(row.get("sample_id") == sample_id for row in rows.values())
+                or any(row.get("sample_id") == sample_id for row in policy_omitted.values())
+            ):
+                continue
+            else:
+                normalized_hash = ""
+            omitted_reference = association_id or sample_id or normalized_hash
+            omitted_key = (
+                f"hash:{normalized_hash}" if normalized_hash else f"association:{omitted_reference}"
+            )
+            policy_omitted[omitted_key] = {
+                "association_id": omitted_reference,
+                "sha256": normalized_hash,
+            }
+            if sample_id is not None:
+                policy_omitted[omitted_key]["sample_id"] = sample_id
         for invocation in sorted(invocations, key=lambda item: (item.created_at, item.id.hex)):
             if invocation.tool_name.startswith("ghidra."):
                 if invocation.status not in completed:
@@ -3286,6 +3800,14 @@ class ResearchContextBuilder:
                     parameters.get("sample_sha256") if isinstance(parameters, Mapping) else None
                 )
                 if not _is_sample_hash(sample_sha256):
+                    continue
+                if sample_sha256.lower() in {item["sha256"] for item in policy_omitted.values()}:
+                    continue
+                if not any(row["sha256"] == sample_sha256.lower() for row in rows.values()):
+                    policy_omitted[f"hash:{sample_sha256.lower()}"] = {
+                        "association_id": sample_sha256.lower(),
+                        "sha256": sample_sha256.lower(),
+                    }
                     continue
                 analysis_observations = tuple(
                     observation
@@ -3334,6 +3856,8 @@ class ResearchContextBuilder:
             )
             if association_id is None:
                 continue
+            if association_id in policy_omitted:
+                continue
             sample_sha256 = output.get("sample_sha256")
             if not _is_sample_hash(sample_sha256):
                 sample_sha256 = output.get("sha256") or (
@@ -3342,6 +3866,14 @@ class ResearchContextBuilder:
             if not _is_sample_hash(sample_sha256):
                 sample_sha256 = rows.get(association_id, {}).get("sha256")
             if not _is_sample_hash(sample_sha256):
+                continue
+            if sample_sha256.lower() in {item["sha256"] for item in policy_omitted.values()}:
+                continue
+            if association_id not in rows:
+                policy_omitted[association_id] = {
+                    "association_id": association_id,
+                    "sha256": sample_sha256.lower(),
+                }
                 continue
 
             if invocation.tool_name == "vt.download_sample":
@@ -3534,6 +4066,7 @@ class ResearchContextBuilder:
             tuple(ordered[offset : offset + limit]),
             len(ordered) > MAX_CONTEXT_ACQUIRED_SAMPLES,
             len(ordered),
+            tuple(policy_omitted[key] for key in sorted(policy_omitted)),
         )
 
     async def _latest_tool_results(
@@ -3700,8 +4233,10 @@ class ResearchContextBuilder:
         }
 
     @staticmethod
-    def _full_article(snapshot: ArticleSnapshot) -> ArticleContextV1:
-        article = snapshot.article
+    def _full_article(
+        snapshot: ArticleSnapshot, *, article: ArticleContextV1 | None = None
+    ) -> ArticleContextV1:
+        article = article or snapshot.article
         publication_anchors: list[PublicationAnchorV1] = []
         ordered_anchors = sorted(article.publication_anchors, key=lambda item: item.anchor)
         anchors_truncated = article.publication_anchors_truncated or (
@@ -3973,6 +4508,92 @@ def _safe_uuid_string(value: Any) -> str | None:
 
 def _is_sample_hash(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def _is_sample_hash_alias(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch(
+        r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value
+    ) is not None
+
+
+def _replace_sample_references(value: str, references: set[str]) -> str:
+    result = value
+    for reference in sorted(references, key=len, reverse=True):
+        result = re.sub(
+            re.escape(reference),
+            _POLICY_OMITTED_SAMPLE_PLACEHOLDER,
+            result,
+            flags=re.IGNORECASE,
+        )
+    return result
+
+
+def _scrub_sample_references(value: Any, references: set[str]) -> Any:
+    if isinstance(value, str):
+        return _replace_sample_references(value, references)
+    if isinstance(value, Mapping):
+        return {
+            _replace_sample_references(str(key), references): _scrub_sample_references(
+                item, references
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        return tuple(_scrub_sample_references(item, references) for item in value)
+    if isinstance(value, list):
+        return [_scrub_sample_references(item, references) for item in value]
+    return value
+
+
+def _scrub_article_sample_references(
+    article: ArticleContextV1, references: set[str]
+) -> ArticleContextV1:
+    documented_samples = tuple(
+        sample
+        for sample in article.documented_samples
+        if not any(reference in sample.casefold() for reference in references)
+    )
+    publication_anchors = tuple(
+        anchor.model_copy(
+            update={"excerpt": _replace_sample_references(anchor.excerpt, references)}
+        )
+        for anchor in article.publication_anchors
+        if not any(reference in anchor.anchor.casefold() for reference in references)
+    )
+    return article.model_copy(
+        update={
+            "short_summary": _replace_sample_references(article.short_summary, references),
+            "claims": tuple(
+                claim.model_copy(
+                    update={
+                        "id": _replace_sample_references(claim.id, references),
+                        "statement": _replace_sample_references(claim.statement, references),
+                        "source_refs": tuple(
+                            _replace_sample_references(reference, references)
+                            for reference in claim.source_refs
+                        ),
+                    }
+                )
+                for claim in article.claims
+            ),
+            "documented_samples": documented_samples,
+            "documented_samples_truncated": (
+                article.documented_samples_truncated
+                or len(documented_samples) != len(article.documented_samples)
+            ),
+            "known_chain": tuple(
+                _scrub_sample_references(item, references) for item in article.known_chain
+            ),
+            "open_questions": tuple(
+                _replace_sample_references(item, references) for item in article.open_questions
+            ),
+            "publication_anchors": publication_anchors,
+            "publication_anchors_truncated": (
+                article.publication_anchors_truncated
+                or len(publication_anchors) != len(article.publication_anchors)
+            ),
+        }
+    )
 
 
 def _safe_nonnegative_int(value: Any) -> int | None:

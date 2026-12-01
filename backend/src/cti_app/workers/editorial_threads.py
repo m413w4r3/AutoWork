@@ -439,6 +439,14 @@ class EditorialThreadWorker:
                 reason_code=error.code,
                 message="L’image archivée de cette figure n’est pas disponible pour ce tour.",  # noqa: RUF001
             )
+        elif error.code == "restricted_sample_prompt_remains":
+            outcome = EditorialThreadRefusalOutcome(
+                reason_code=error.code,
+                message=(
+                    "Une référence d’échantillon restait dans le prompt après anonymisation. "
+                    "Retirez-la ou reformulez le passage, puis réessayez."
+                ),
+            )
         else:
             outcome = EditorialThreadRefusalOutcome(
                 reason_code="editorial_context_unavailable",
