@@ -134,6 +134,7 @@ from cti_app.domain.external_effects import (
     ExternalEffectValidationError,
     invocation_arguments_digest,
 )
+from cti_app.domain.agentic_operator import AgentSessionState
 from cti_app.domain.investigation import (
     CONTEXT_BUDGET_DIMENSIONS,
     AgendaItem,
@@ -644,6 +645,8 @@ class InvestigationService:
         self._disclosure_policy = advisor_disclosure_policy(disclosure_profile)
         owner = getattr(commit_uow, "__self__", None)
         self._audit_decisions = audit_decisions or getattr(owner, "analyst_decisions", None)
+        self._agent_sessions = getattr(owner, "agent_sessions", None)
+        self._investigation_tasks = getattr(owner, "investigation_tasks", None)
 
     @property
     def available_capabilities(self) -> frozenset[str]:
@@ -2224,6 +2227,12 @@ class InvestigationService:
                     family="advisor.consult",
                 ):
                     return FrameworkPreSubmissionProof.DISCLOSURE_REVOKED
+            if agent_session_id is not None and not await self._agent_session_allows_external_effect(
+                investigation_id=investigation.id,
+                task_id=task_id,
+                session_id=agent_session_id,
+            ):
+                return FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED
             return None
 
         result = await self._dispatcher.dispatch(
@@ -4823,6 +4832,35 @@ class InvestigationService:
         """Reload the durable stop decision at every externally visible boundary."""
         state = await self._require_state(investigation_id)
         return state if state.stop_reason is not None else None
+
+    async def _agent_session_allows_external_effect(
+        self,
+        *,
+        investigation_id: UUID,
+        task_id: UUID | None,
+        session_id: UUID,
+    ) -> bool:
+        """Re-read agent-session state after advisory/task locks before external dispatch."""
+        tasks = self._investigation_tasks
+        sessions = self._agent_sessions
+        if task_id is None or tasks is None or sessions is None:
+            await self._commit_current_uow()
+            return False
+        await tasks.lock_investigation(investigation_id)
+        task = await tasks.lock_task(task_id)
+        current = await sessions.get(session_id)
+        allowed = bool(
+            task is not None
+            and task.investigation_id == investigation_id
+            and current is not None
+            and current.investigation_id == investigation_id
+            and current.task_id == task_id
+            and current.state is not AgentSessionState.INTERRUPT_REQUESTED
+            and not current.is_terminal
+        )
+        # Release the session/task locks before any provider or Bridge call.
+        await self._commit_current_uow()
+        return allowed
 
     async def _record_policy_reduction(
         self,

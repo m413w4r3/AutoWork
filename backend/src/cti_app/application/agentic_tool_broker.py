@@ -83,6 +83,9 @@ from cti_app.application.investigation_tasks import (
     TaskSessionOutcome,
     TaskSessionRelease,
 )
+from cti_app.application.investigation_task_sweep import (
+    mark_session_running_invocations_for_review,
+)
 from cti_app.application.operator_tool_invocation import (
     OperatorToolInvocationResult,
     OperatorToolInvocationService,
@@ -457,10 +460,12 @@ class _BoundSessionPort:
         session: VerifiedAgentSession,
         sessions: AgentSessionRepository | None,
         releases: list[TaskSessionRelease] | None = None,
+        invocations: ToolInvocationRepository | None = None,
     ) -> None:
         self._session = session
         self._sessions = sessions
         self._releases = releases
+        self._invocations = invocations
 
     async def is_active_session(
         self, *, session_id: UUID, investigation_id: UUID, task_id: UUID
@@ -489,6 +494,12 @@ class _BoundSessionPort:
             outcome=outcome.value,
             reason=reason,
         )
+        if self._invocations is not None:
+            await mark_session_running_invocations_for_review(
+                self._invocations,
+                investigation_id=investigation_id,
+                session_id=session_id,
+            )
         if self._releases is not None:
             self._releases.append(
                 TaskSessionRelease(
@@ -729,6 +740,16 @@ class AgenticToolBroker:
         # so a revocation committed after the cheap gate above cannot slip
         # between the revalidation and the persisted effect.
         task = await self._lock_lease_authority(session, task_id=task.id)
+        if self._invocations.is_external_effect_tool(tool_name, schema_version):
+            session_row = await self._uow.agent_sessions.get(session.session_id)
+            if (
+                session_row is None
+                or session_row.state is AgentSessionState.INTERRUPT_REQUESTED
+                or session_row.is_terminal
+            ):
+                raise AgenticSessionInactiveError(
+                    "the agent session cannot start an external effect after interruption"
+                )
         result: OperatorToolInvocationResult = await self._invocations.invoke(
             tool_name=tool_name,
             schema_version=schema_version,
@@ -800,7 +821,12 @@ class AgenticToolBroker:
         engine = InvestigationTaskService(
             tasks=self._uow.investigation_tasks,
             decisions=self._uow.analyst_decisions,
-            sessions=_BoundSessionPort(session, self._uow.agent_sessions, self._releases),
+            sessions=_BoundSessionPort(
+                session,
+                self._uow.agent_sessions,
+                self._releases,
+                getattr(self._uow, "tool_invocations", None),
+            ),
             limits=self._task_limits,
             workspace_bindings=self._uow.workspace_bindings,
             workspace_file_revisions=self._uow.workspace_file_revisions,

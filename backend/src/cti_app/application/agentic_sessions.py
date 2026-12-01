@@ -76,6 +76,9 @@ from cti_app.application.investigation_task_events import (
     TaskNotFoundError,
     append_task_event,
 )
+from cti_app.application.investigation_task_sweep import (
+    mark_session_running_invocations_for_review,
+)
 from cti_app.application.investigation_tasks import (
     SYSTEM_TASK_ACTOR,
     InvestigationTaskService,
@@ -1679,6 +1682,11 @@ class SessionService:
                             close_reason="resume_unavailable",
                         ),
                     )
+                    await mark_session_running_invocations_for_review(
+                        uow.tool_invocations,
+                        investigation_id=current.investigation_id,
+                        session_id=current.id,
+                    )
                     await uow.commit()
                 raise SessionResumeUnavailableError(
                     "the adapter refused to resume; open a new session with a new handoff"
@@ -1829,6 +1837,12 @@ class SessionService:
                         result.termination_summary,
                         now=timestamp,
                     ),
+                )
+            if current.state in (AgentSessionState.CLOSED, AgentSessionState.LOST):
+                await mark_session_running_invocations_for_review(
+                    uow.tool_invocations,
+                    investigation_id=current.investigation_id,
+                    session_id=current.id,
                 )
             await uow.commit()
         return current
@@ -2050,6 +2064,12 @@ class SessionService:
                 uow,
                 session.with_state(target, now=timestamp, close_reason=reason.strip()),
             )
+            if closed.state is AgentSessionState.CLOSED:
+                await mark_session_running_invocations_for_review(
+                    uow.tool_invocations,
+                    investigation_id=closed.investigation_id,
+                    session_id=closed.id,
+                )
             await uow.commit()
         # Pre-lease close: the DB row is terminal, so the host object (if any)
         # must be stopped or its unconfirmed effect durably marked (B2).
@@ -2538,6 +2558,11 @@ class SessionService:
                 return session
             stopped = await self._persist(
                 uow, session.with_state(AgentSessionState.STOPPED, now=timestamp)
+            )
+            await mark_session_running_invocations_for_review(
+                uow.tool_invocations,
+                investigation_id=stopped.investigation_id,
+                session_id=stopped.id,
             )
             await uow.commit()
             return stopped

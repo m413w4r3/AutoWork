@@ -30,6 +30,7 @@ from pydantic import ValidationError
 
 from cti_app.api.agent_sessions import router as agent_sessions_router
 from cti_app.application.agent_session_disclosure import build_session_disclosure_gate
+from cti_app.application.external_effects import ExternalEffectClaim
 from cti_app.application.agent_session_verification import (
     AgentSessionBindingError,
     AgentSessionLeaseError,
@@ -128,6 +129,7 @@ from cti_app.domain.investigation import (
     ToolInvocationActorKind,
     ToolInvocationStatus,
 )
+from cti_app.domain.external_effects import EffectClaimState
 from cti_app.domain.investigation_handoff import (
     HandoffActor,
     HandoffActorKind,
@@ -216,6 +218,7 @@ class _FakeUnitOfWork:
         self.investigation_handoffs: InvestigationHandoffRepository = harness.handoffs
         self.agent_sessions: AgentSessionRepository = harness.sessions
         self.tool_invocations: Any = harness.invocations
+        self.external_effect_claims = harness.external_effect_claims
 
     async def __aenter__(self) -> _FakeUnitOfWork:
         self._harness.transaction_depth += 1
@@ -579,6 +582,7 @@ class _Harness:
         self.handoffs = InMemoryInvestigationHandoffRepository()
         self.sessions = InMemoryAgentSessionRepository()
         self.invocations = InMemoryToolInvocationRepository()
+        self.external_effect_claims: dict[UUID, ExternalEffectClaim] = {}
         self.investigations = _InvestigationRepository(self.investigation_id)
         self.decisions = _DecisionRepository()
         self.envelopes = _EnvelopeRepository()
@@ -3179,6 +3183,60 @@ async def _seed_invocation(
         updated_at=created_at,
     )
     return await harness.invocations.add_if_absent(invocation)
+
+
+async def test_interrupt_moves_running_session_invocation_to_needs_review() -> None:
+    harness = _Harness()
+    task = await harness.seed_task()
+    prepared = await harness.open(task=task)
+    invocation = await _seed_invocation(
+        harness,
+        prepared.session,
+        tool_name="advisor.consult",
+        status=ToolInvocationStatus.RUNNING,
+        reserved_budget={BudgetDimension.BRIDGE_TURNS: 1},
+    )
+    envelope = harness.envelopes.items[harness.investigation_id]
+    global_budget = InvestigationBudget(limits={BudgetDimension.BRIDGE_TURNS: 4})
+    global_budget.reserve(invocation.operation_key, {BudgetDimension.BRIDGE_TURNS: 1})
+    harness.envelopes.items[harness.investigation_id] = replace(
+        envelope, budget=global_budget, version=envelope.version + 1
+    )
+    claim = ExternalEffectClaim(
+        id=uuid4(),
+        investigation_id=harness.investigation_id,
+        invocation_id=invocation.id,
+        effect_key="a" * 64,
+        family="advisor.consultation.v1",
+        provider="bridge",
+        provider_scope="bridge-test",
+        canonical_request_sha256="b" * 64,
+        application_request_sha256="c" * 64,
+        envelope_version=envelope.version,
+        approval_decision_id=envelope.approval_decision_id,
+        state=EffectClaimState.CONSUMED,
+    )
+    harness.external_effect_claims[claim.id] = claim
+    reservations_before = global_budget.reservations
+
+    stopped = await harness.service.interrupt(
+        harness.investigation_id,
+        prepared.session.id,
+        reason="operator asked to stop",
+        actor=HUMAN_ACTOR,
+    )
+
+    reconciled = await harness.invocations.get(invocation.id)
+    assert stopped.state is AgentSessionState.STOPPED
+    assert reconciled is not None
+    assert reconciled.status is ToolInvocationStatus.NEEDS_REVIEW
+    assert reconciled.version == invocation.version + 1
+    assert reconciled.reserved_budget == invocation.reserved_budget
+    assert reconciled.consumed_budget == invocation.consumed_budget
+    assert harness.external_effect_claims == {claim.id: claim}
+    current_budget = harness.envelopes.items[harness.investigation_id].budget
+    assert current_budget.reservations == reservations_before
+    assert current_budget.reserved[BudgetDimension.BRIDGE_TURNS] == 1
 
 
 def _all_keys(value: Any) -> list[str]:

@@ -463,6 +463,23 @@ remains the authority on every call. Everything else is rejected locally. `bridg
 just `advisor.consult`; an ambiguous consult returns `consultation_pending_reconciliation` and
 must not be resubmitted (D9).
 
+**Session interruption at advisor submission (OPEN DECISION).** The advisor performs its final
+session-state check after preparing and archiving the question, while the investigation/task
+locks are held. That transaction commits and releases those locks before the adapter continues
+to the external-effect claim consume/handoff and Bridge transport call. An interrupt that commits
+after this check but before the transport sends bytes can therefore race with submission: a
+Bridge request may be sent after the session becomes `INTERRUPT_REQUESTED`. The adapter's check
+still refuses when it observes `INTERRUPT_REQUESTED`, `CLOSED`, or `FAILED`; that refusal is
+reported as a typed pre-send error with the saved question/draft reference and a direction to
+re-launch the consultation from the registry. Interruption never cancels an unknown remote
+state, and ambiguous submissions remain non-resubmittable (D9). This iteration accepts the
+check-to-send window to avoid introducing another lock/claim coordination path; no PostgreSQL
+lock is held over Bridge or host calls. The claim already records its invocation id and the
+invocation records its originating session id, so a later atomic gate appears to need no schema
+migration. It would still add session/task lock coordination to claim consume/permit issuance and
+require lock-order and concurrency tests. The open options are to retain this documented window
+or add that gate later.
+
 ## 8. Provider profiles and differences
 
 | Capability | Codex 0.163.0 (VERIFIED help) | Claude Code 2.1.284 (VERIFIED help) |
