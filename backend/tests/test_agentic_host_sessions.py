@@ -55,6 +55,7 @@ from cti_app.application.agentic_host_sessions import (
     HostSessionStateConflictError,
     HostSessionStatusV1,
     HostStartSessionRequestV1,
+    HostToolManifestAcceptedV1,
     HostToolManifestEntryV1,
     HostToolManifestRequestV1,
 )
@@ -80,6 +81,7 @@ from cti_app.domain.agentic_operator import (
     SessionStatusRequest,
     StartSessionRequest,
 )
+from cti_app.infrastructure.agentic import host_operator as host_operator_module
 from cti_app.infrastructure.agentic.host_operator import (
     HostOperatorAdapter,
     HostSessionPreparationRegistry,
@@ -262,6 +264,72 @@ async def test_reconcile_intent_version_reaches_host_idempotency_key() -> None:
     )
     assert reconcile_call in host.calls
     assert host.names().index("reconcile_session") < host.names().index("get_logs")
+
+
+async def test_manifest_idempotency_key_tracks_digest_across_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ManifestKeyRecordingHost(FakeHostSessionsPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.manifest_keys: list[str] = []
+
+        async def set_tool_manifest(
+            self,
+            session_id: UUID,
+            request: HostToolManifestRequestV1,
+            *,
+            idempotency_key: str,
+        ) -> HostToolManifestAcceptedV1:
+            self.manifest_keys.append(idempotency_key)
+            return await super().set_tool_manifest(
+                session_id, request, idempotency_key=idempotency_key
+            )
+
+    host = _ManifestKeyRecordingHost()
+    operator = _codex_adapter(host, HostSessionPreparationRegistry())
+    capabilities = await operator.probe_capabilities(
+        ProbeCapabilitiesRequest(
+            adapter_kind=OperatorAdapterKind.CODEX_CLI, executable="codex-cli"
+        )
+    )
+    prepared = await operator.prepare_session(_prepare_request(capabilities.capability_sha256))
+
+    old_manifest = _manifest_without_task_get()
+    current_manifest = agent_session_tool_manifest()
+    monkeypatch.setattr(
+        host_operator_module, "agent_session_tool_manifest", lambda: old_manifest
+    )
+    await operator.set_tool_manifest(
+        SESSION_ID,
+        host_session_ref=prepared.host_session_ref,
+        capability_sha256=capabilities.capability_sha256,
+    )
+    old_key = host.manifest_keys[-1]
+    assert old_key == host_idempotency_key(
+        "manifest", SESSION_ID, old_manifest.manifest_sha256
+    )
+
+    monkeypatch.setattr(
+        host_operator_module, "agent_session_tool_manifest", lambda: current_manifest
+    )
+    await operator.set_tool_manifest(
+        SESSION_ID,
+        host_session_ref=prepared.host_session_ref,
+        capability_sha256=capabilities.capability_sha256,
+    )
+    resumed_key = host.manifest_keys[-1]
+    assert resumed_key == host_idempotency_key(
+        "manifest", SESSION_ID, current_manifest.manifest_sha256
+    )
+    assert resumed_key != old_key
+
+    await operator.set_tool_manifest(
+        SESSION_ID,
+        host_session_ref=prepared.host_session_ref,
+        capability_sha256=capabilities.capability_sha256,
+    )
+    assert host.manifest_keys[-1] == resumed_key
 
 
 async def test_resume_available_reconciliation_captures_cli_facts_without_teardown() -> None:
@@ -928,14 +996,18 @@ def _tool_body(tool_name: str) -> dict[str, object]:
     return {
         "tool_name": tool_name,
         "schema_version": "1",
-        "arguments": {
-            "investigation_id": str(INVESTIGATION_ID),
-            "task_id": str(TASK_ID),
-            "expected_status_version": 2,
-            "lease_fence": 0,
-            "nonce": f"m24h0-{tool_name}-nonce",
-            "hash": "a" * 64,
-        },
+        "arguments": (
+            {}
+            if tool_name == "task.get"
+            else {
+                "investigation_id": str(INVESTIGATION_ID),
+                "task_id": str(TASK_ID),
+                "expected_status_version": 2,
+                "lease_fence": 0,
+                "nonce": f"m24h0-{tool_name}-nonce",
+                "hash": "a" * 64,
+            }
+        ),
     }
 
 
@@ -985,6 +1057,16 @@ def _manifest_with_tools(names: set[str]) -> HostToolManifestRequestV1:
     production = agent_session_tool_manifest()
     tools = tuple(tool for tool in production.tools if tool.broker_name in names)
     assert {tool.broker_name for tool in tools} == names
+    payload = {"tools": [tool.model_dump(mode="json") for tool in tools]}
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return HostToolManifestRequestV1(manifest_sha256=digest, tools=tools)
+
+
+def _manifest_without_task_get() -> HostToolManifestRequestV1:
+    production = agent_session_tool_manifest()
+    tools = tuple(tool for tool in production.tools if tool.broker_name != "task.get")
     payload = {"tools": [tool.model_dump(mode="json") for tool in tools]}
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1093,14 +1175,42 @@ async def _manifest_relay_flow(
             secret=SessionSecret(SECRET_HEX),
             idempotency_key=_PREPARE_KEY,
         )
+        # A session prepared by the previous backend release has the older
+        # manifest cached under the fixed per-session key.  Resume posts the
+        # changed production manifest, then replays that unchanged body safely.
+        previous_manifest = _manifest_without_task_get()
+        old_accepted = await host.set_tool_manifest(
+            SESSION_ID,
+            previous_manifest,
+            idempotency_key=host_idempotency_key("manifest", SESSION_ID),
+        )
+        assert old_accepted.accepted is True
+        assert old_accepted.manifest_sha256 == previous_manifest.manifest_sha256
+
         # WIRE-1 production sequence: the closed manifest is posted after the
         # secret hand-off and before any run; the profile requires it, so this
-        # call is what lets the run start.
+        # call is what lets the run start.  The digest-based key allows this
+        # changed body to replace the old accepted manifest.
         await operator.set_tool_manifest(
             SESSION_ID,
             host_session_ref=prepared.host_session_ref,
             capability_sha256=capabilities.capability_sha256,
         )
+        await operator.set_tool_manifest(
+            SESSION_ID,
+            host_session_ref=prepared.host_session_ref,
+            capability_sha256=capabilities.capability_sha256,
+        )
+        current_manifest = agent_session_tool_manifest()
+        replayed = await host.set_tool_manifest(
+            SESSION_ID,
+            current_manifest,
+            idempotency_key=host_idempotency_key(
+                "manifest", SESSION_ID, current_manifest.manifest_sha256
+            ),
+        )
+        assert replayed.accepted is True
+        assert replayed.manifest_sha256 == current_manifest.manifest_sha256
         write_fake_script(
             running,
             fake_script(
@@ -1151,7 +1261,9 @@ async def _manifest_relay_flow(
         assert calls[0].json_body() == _tool_body("vt.file_report")
 
         # A catalogue tool the accepted manifest omits is refused before any
-        # forward: the relay never widens beyond the closed manifest.
+        # forward: the relay never widens beyond the closed manifest.  The
+        # legacy manifest also lacks task.get, which remains a typed relay
+        # refusal until the new manifest is accepted.
         await host.set_tool_manifest(
             SESSION_ID,
             _manifest_with_tools({"vt.file_report"}),
@@ -1167,7 +1279,18 @@ async def _manifest_relay_flow(
         assert cast(dict[str, object], reply["details"])["reason"] == "tool_not_in_manifest"
         assert len(backend.requests) == 1
 
-        # Re-posting the production manifest restores the exact tool surface.
+        status, reply = _relay_http_call(
+            broker_socket,
+            body=_tool_body("task.get"),
+            idempotency_key="m24h0-relay-legacy-task-get",
+        )
+        assert status == 403, reply
+        assert reply["error"] == "relay_operation_not_allowed"
+        assert cast(dict[str, object], reply["details"])["reason"] == "tool_not_in_manifest"
+        assert len(backend.requests) == 1
+
+        # A fresh manifest request restores the exact surface after this test's
+        # deliberate reduction; the production resume path was exercised above.
         await host.set_tool_manifest(
             SESSION_ID,
             agent_session_tool_manifest(),
@@ -1175,11 +1298,18 @@ async def _manifest_relay_flow(
         )
         status, reply = _relay_http_call(
             broker_socket,
+            body=_tool_body("task.get"),
+            idempotency_key="m24h0-relay-task-get-restored",
+        )
+        assert status == 200, reply
+        assert len(backend.requests) == 2
+        status, reply = _relay_http_call(
+            broker_socket,
             body=_tool_body("shodan.host"),
             idempotency_key="m24h0-relay-0003",
         )
         assert status == 200, reply
-        assert len(backend.requests) == 2
+        assert len(backend.requests) == 3
 
         interrupted = await operator.interrupt_session(
             InterruptSessionRequest(

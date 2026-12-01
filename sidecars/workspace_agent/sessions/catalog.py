@@ -351,8 +351,10 @@ _HEARTBEAT = ToolSpec(
     broker_name="task.heartbeat",
     schema_version="1",
     description=(
-        "Renew the task lease. Identical arguments replay the recorded heartbeat; set a "
-        "fresh nonce for a genuine later renewal."
+        "Call autowork_task_get first and use its current status_version and lease_fence. "
+        "A heartbeat does not increment status_version. The shim replays identical "
+        "arguments by its deterministic key, so repeating one does not renew the lease; "
+        "use a fresh nonce for each real renewal."
     ),
     input_schema=_object(
         {
@@ -378,6 +380,9 @@ _SUBMIT_RESULT = ToolSpec(
     broker_name="task.submit_result",
     schema_version="1",
     description=(
+        "Call autowork_task_get first and use its current status_version and lease_fence. "
+        "The task identifier is called `task_id` by task.get and `id` in "
+        "task.heartbeat/task.submit_result results. "
         "Submit the task result refs for human review (task command submit). Identical "
         "arguments replay; set a fresh nonce only for a genuinely new submission."
     ),
@@ -526,6 +531,19 @@ def _broker_tool(
         timeout_seconds=timeout_seconds,
         max_arguments_bytes=max_arguments_bytes,
     )
+
+
+_TASK_GET = _broker_tool(
+    "task.get",
+    "Read your own current task lease snapshot. The identifier is `task_id` here and `id` "
+    "in task.heartbeat/task.submit_result results. Call this before either command and "
+    "use its status_version and lease_fence. Heartbeats do not increment status_version; "
+    "the shim replays identical arguments by deterministic key without renewing the "
+    "lease, so use a fresh nonce for each real heartbeat renewal.",
+    {},
+    (),
+    timeout_seconds=_COMMAND_TIMEOUT_SECONDS,
+)
 
 
 _STATIC_SHA256 = _string(min_length=64, max_length=64, pattern=_SHA256_PATTERN)
@@ -1184,6 +1202,7 @@ _BROKER_CATALOGUE: tuple[ToolSpec, ...] = (
 
 CATALOGUE: tuple[ToolSpec, ...] = (
     _BRIDGE_CONSULT,
+    _TASK_GET,
     _HEARTBEAT,
     _SUBMIT_RESULT,
     _INSTRUCTION_PENDING,

@@ -90,7 +90,7 @@ from cti_app.application.work_contributions import (
     WorkContributionService,
 )
 from cti_app.application.workspace_agent import WorkspaceAgentError
-from cti_app.domain.agentic_operator import AgentSessionV1
+from cti_app.domain.agentic_operator import AgentSessionState, AgentSessionV1
 from cti_app.domain.investigation import (
     FindingAssessment,
     FindingKind,
@@ -170,11 +170,13 @@ AGENTIC_REGISTRY_TOOLS: frozenset[str] = frozenset(
         "rule.operator_syntax_fix",
     }
 )
+AGENTIC_TASK_READ_TOOLS: frozenset[str] = frozenset({"task.get"})
 AGENTIC_TASK_TOOLS: frozenset[str] = frozenset({"task.heartbeat", "task.submit_result"})
 AGENTIC_HANDOFF_TOOL = "handoff.submit"
 AGENTIC_CONTRIBUTION_TOOL = "contribution.import"
 AGENTIC_TOOL_NAMES: frozenset[str] = (
     AGENTIC_REGISTRY_TOOLS
+    | AGENTIC_TASK_READ_TOOLS
     | AGENTIC_TASK_TOOLS
     | {AGENTIC_HANDOFF_TOOL, AGENTIC_CONTRIBUTION_TOOL, NOTE_CAPTURE_TOOL}
 )
@@ -223,7 +225,7 @@ class AgenticLeaseRefusedError(AgenticBrokerError):
 
 
 class AgenticSessionInactiveError(AgenticBrokerError):
-    """The session row is no longer active or no longer bound to the task."""
+    """The session is not fully active for the tool or no longer bound to the task."""
 
     code = "agent_session_inactive"
     status_code = 409
@@ -570,6 +572,20 @@ class AgenticToolBroker:
             lease_fence=task.lease_fence,
             client_key=client_idempotency_key,
         )
+        if canonical_tool in AGENTIC_TASK_READ_TOOLS:
+            session_row = await self._uow.agent_sessions.get(session.session_id)
+            if session_row is None:
+                raise AgenticSessionInactiveError("the agent session is not active")
+            self._require_current_authority(session, session_row, task, now=timestamp)
+            if session_row.state not in {
+                AgentSessionState.RUNNING,
+                AgentSessionState.AWAITING_INSTRUCTION,
+            }:
+                raise AgenticSessionInactiveError(
+                    "the agent session is not fully active for task.get"
+                )
+            self._require_bound_arguments(arguments, task=task)
+            return self._task_get(session=session, task=task)
         if canonical_tool in AGENTIC_TASK_TOOLS:
             return await self._task_command(
                 session=session,
@@ -733,6 +749,32 @@ class AgenticToolBroker:
 
     # ------------------------------------------------------------- task path
 
+    @staticmethod
+    def _task_get(
+        *, session: VerifiedAgentSession, task: InvestigationTaskV1
+    ) -> AgenticToolResult:
+        """Return the active lease snapshot for the authenticated session's task."""
+        if task.lease_session_id is None or task.lease_expires_at is None:
+            raise AgenticLeaseRefusedError("the task lease is missing")
+        return AgenticToolResult(
+            investigation_id=session.investigation_id,
+            session_id=session.session_id,
+            task_id=task.id,
+            tool_name="task.get",
+            status=task.status.value,
+            idempotent_replay=False,
+            output={
+                "task": {
+                    "task_id": str(task.id),
+                    "status": task.status.value,
+                    "status_version": task.status_version,
+                    "lease_fence": task.lease_fence,
+                    "lease_session_id": str(task.lease_session_id),
+                    "lease_expires_at": task.lease_expires_at.isoformat(),
+                }
+            },
+        )
+
     async def _task_command(
         self,
         *,
@@ -799,6 +841,7 @@ class AgenticToolBroker:
                     "id": str(command.task.id),
                     "status": command.task.status.value,
                     "status_version": command.task.status_version,
+                    "lease_fence": command.task.lease_fence,
                     "result_verification_status": (command.task.result_verification_status.value),
                     "event_sequence": command.task.event_sequence,
                 },
@@ -1190,6 +1233,7 @@ __all__ = [
     "AGENTIC_IDEMPOTENCY_MAX_LENGTH",
     "AGENTIC_IDEMPOTENCY_PREFIX",
     "AGENTIC_REGISTRY_TOOLS",
+    "AGENTIC_TASK_READ_TOOLS",
     "AGENTIC_TASK_TOOLS",
     "AGENTIC_TOOL_NAMES",
     "BRIDGE_CONSULT_ALIAS",

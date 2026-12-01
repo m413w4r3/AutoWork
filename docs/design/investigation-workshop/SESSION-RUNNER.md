@@ -34,7 +34,7 @@ Operator facts: `.autowork-runs/m24/00-inventory-host-frontend.md` §A/§B.
 | Session secret | Derived by the backend (ADR D7:189). It transits the UDS once in `POST /v1/sessions`, is held in supervisor memory only (never disk), and is handed over a per-session 0600 UDS socket to the shim process; that one-shot socket is re-armed before every run from memory. Never in argv, env, config file, workspace, prompt or log. |
 | Reasoning session | The CLI runs inside a user-level `bwrap` sandbox in its **own network namespace** (`--unshare-net`, only `lo`, no route); allowlisted read-only binds, rw scratch, scrubbed env, per-session `HOME`/`CODEX_HOME`/`CLAUDE_CONFIG_DIR`, cwd = session scratch. Egress is provider-only: a trusted in-sandbox `entrypoint.py` forwarder byte-pipes to the host CONNECT proxy (`ipc/egress.sock`, per-adapter exact-host allowlist), and the broker path goes over the per-session `ipc/broker.sock` relay. `AGENT_SESSIONS_CLI_NETWORK_MODE` is the closed single value `isolated_egress`; `host_network_unsafe`, slirp4netns and `--disable-host-loopback` are removed. Fail-closed if `bwrap`, the entrypoint or the netns attestation is unavailable. |
 | Technical execution | Agent-written scripts run **only** through the attested `analysis-worker` via a new typed broker tool `analysis.run_script` (H3). Host `bwrap` is never the script boundary; no arbitrary shell is ever exposed to the model. |
-| What the CLI can call | Only the generated MCP tool catalogue served by the shim: the broker tools allowed for this session, `bridge.consult` (mapped to `advisor.consult`), `task.heartbeat`, `task.submit_result`, `handoff.submit`, `note.capture`, and the fixed `instruction.pending`/`instruction.ack` pair. No generic shell, HTTP, URL or path passthrough. |
+| What the CLI can call | Only the generated MCP tool catalogue served by the shim: the broker tools allowed for this session, `bridge.consult` (mapped to `advisor.consult`), `task.get`, `task.heartbeat`, `task.submit_result`, `handoff.submit`, `note.capture`, and the fixed `instruction.pending`/`instruction.ack` pair. No generic shell, HTTP, URL or path passthrough. |
 | Who talks to the backend | The shim signs with the ADR D7 HMAC and sends one HTTP/1.1 request per connection over the per-session `ipc/broker.sock`; the supervisor's relay (same workspace-agent process) forwards a closed route set byte-exact to a fixed loopback backend URL and never re-signs, never chooses a URL and follows no redirect. The sandboxed CLI has no backend URL and no direct outbound path; this relay loopback connection plus the provider CONNECT proxy are the only host egress exceptions (WORKSPACE-AGENT §1 amendment). |
 | Session model | One session = one or more **runs**. Claude prefers one long `-p --input-format stream-json` process; Codex `exec` is one-shot and instructions become `codex exec resume` runs. The business state stays ADR D2/D7's; the host mirrors it. |
 | Interrupt | SIGTERM to the run's process group, 10 s grace, SIGKILL; no CLI stop flag is required (none is printed for Codex; `claude stop` targets background sessions only). |
@@ -433,10 +433,11 @@ env.
 (`autowork_bridge_consult` ↔ broker `advisor.consult`; `autowork_<sanitized broker name>` for the
 rest). `tools/call` validates the JSON schema locally, maps to the fixed backend route, signs, and
 returns a bounded JSON result (256 KiB; `truncated` + refs beyond). Unknown tool or unknown
-argument → JSON-RPC error, no network call. Fixed tools: `task.heartbeat`, `task.submit_result`,
-`handoff.submit`, `note.capture`, `instruction.pending`, `instruction.ack`. There is no URL,
-path, method or header parameter anywhere. The catalogue has no `context.read` tool: M25-F7b
-delivers read-only working context as files in the CLI cwd (§6), never as a new signed tool.
+argument → JSON-RPC error, no network call. Fixed tools: `task.get`, `task.heartbeat`,
+`task.submit_result`, `handoff.submit`, `note.capture`, `instruction.pending`, `instruction.ack`.
+There is no URL, path, method or header parameter anywhere. The catalogue has no `context.read`
+tool: M25-F7b delivers read-only working context as files in the CLI cwd (§6), never as a new
+signed tool.
 
 **Signing.** ADR D7:189 exact scheme: `v1=<hex>` = HMAC-SHA256(secret,
 `method\0path+query\0session_id\0sha256(body)\0idempotency_key\0timestamp`), headers
@@ -444,6 +445,11 @@ delivers read-only working context as files in the CLI cwd (§6), never as a new
 `sha256("mcp.v1\0"+session_id+"\0"+broker_name+"\0"+canonical_json(arguments))`; identical calls
 replay (idempotent by design), a genuine retry varies an argument (e.g. `nonce`). Backend key is
 `agent:<session_id>:<task_id>:<lease_fence>:<client_key>` (ADR D7:191).
+For `task.get`, the snapshot calls the task identifier `task_id`; heartbeat/submit results call it
+`id`. Call `task.get` before either command to read the current `status_version` and `lease_fence`.
+A heartbeat does not increment `status_version`; repeating identical heartbeat arguments reuses
+the shim's deterministic key and replays the prior result without renewing the lease. Use a fresh
+nonce for each real heartbeat renewal.
 
 **Backend routes called.** The shim sends one signed HTTP/1.1 request per connection over
 `<session>/ipc/broker.sock`. The supervisor relay admits only `POST
