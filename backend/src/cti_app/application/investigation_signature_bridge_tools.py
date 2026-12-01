@@ -591,11 +591,14 @@ class _SignatureBridgeAdapter(ToolAdapter):
                     or not provenances
                     or len(positive_ids) != len(candidate.positive_sample_sha256s)
                 ):
+                    reason_codes, message = _candidate_provenance_limitation(candidate)
                     decisions.append(
                         {
                             "feature_key": candidate.feature_key,
                             "status": "not_proposed",
                             "reasons": ["p09_source_provenance_unresolvable"],
+                            "reason_codes": reason_codes,
+                            "message": message,
                         }
                     )
                     continue
@@ -919,6 +922,55 @@ def _candidate_provenances(
     provenances = tuple(unique[key] for key in sorted(unique))
     source_samples = {item.sample_sha256 for item in provenances}
     return provenances if set(candidate.positive_sample_sha256s).issubset(source_samples) else ()
+
+
+def _candidate_provenance_limitation(candidate: SignatureCandidate) -> tuple[list[str], str]:
+    causes: set[str] = set()
+    for sample_sha256 in candidate.positive_sample_sha256s:
+        presence = next(
+            (
+                item
+                for item in candidate.source_offsets
+                if item.sample_sha256 == sample_sha256 and item.selected and item.present
+            ),
+            None,
+        )
+        sources = presence.sources if presence is not None else ()
+        if not sources:
+            causes.add("p09_feature_pack_source_missing")
+            continue
+        feature_sources = tuple(
+            source for source in sources if source.source_kind == "sample_feature_pack"
+        )
+        if not feature_sources:
+            causes.add("p09_source_kind_unsupported")
+            continue
+        sources_with_ids = tuple(
+            source
+            for source in feature_sources
+            if source.source_id is not None and _uuid_or_none(source.source_id) is not None
+        )
+        if not sources_with_ids:
+            causes.add("p09_feature_pack_id_missing")
+        elif not any(source.offset is not None for source in sources_with_ids):
+            causes.add("p09_feature_offset_missing")
+
+    if not causes:
+        causes.add("p09_source_provenance_unresolvable")
+    labels = {
+        "p09_feature_pack_id_missing": "feature pack ID missing",
+        "p09_feature_offset_missing": "feature offset missing",
+        "p09_source_kind_unsupported": "source kind unsupported",
+        "p09_feature_pack_source_missing": "feature pack source missing",
+        "p09_source_provenance_unresolvable": "source provenance could not be resolved",
+    }
+    reason_codes = sorted(causes)
+    cause_text = ", ".join(labels[code] for code in reason_codes)
+    message = (
+        f"P09 provenance is unresolved: {cause_text}. "
+        "Re-run sample analysis to refresh the feature pack."
+    )
+    return reason_codes, message
 
 
 def _rule_motif(

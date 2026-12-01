@@ -392,6 +392,7 @@ class RepositorySampleFeaturePackReader(SampleFeaturePackPort, SampleAcquisition
         if not isinstance(payload, Mapping):
             return None
         return {
+            "id": item.get("id"),
             "sample_sha256": sample_sha256,
             "extractor_version": item.get("extractor_version"),
             "parameters_sha256": item.get("parameters_sha256"),

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from cti_app.application.invariants import InvariantProposalResult, InvariantRegistryService
+from cti_app.application.investigation_composition import RepositorySampleFeaturePackReader
 from cti_app.application.investigation_rule_tools import register_rule_tools
 from cti_app.application.investigation_signature_bridge_tools import (
     register_signature_bridge_tools,
@@ -28,7 +29,13 @@ from cti_app.application.rule_workbench import (
     RuleCorpusBytesUnavailable,
     RuleWorkbench,
 )
-from cti_app.application.sample_similarity import StoredFamilyFeatureComparison
+from cti_app.application.sample_similarity import (
+    SampleSimilarityService,
+    StoredFamilyFeatureComparison,
+)
+from cti_app.domain.analysis import SampleFeatureSetV1, SampleFormat
+from cti_app.domain.blobs import BlobDescriptor, BlobRecord
+from cti_app.domain.classification import TLP
 from cti_app.domain.goodware import NonDiscriminantPatternRegistry
 from cti_app.domain.invariants import (
     CandidateInvariant,
@@ -59,6 +66,8 @@ from cti_app.domain.rule_workbench import (
     RuleTestCorpusRole,
 )
 from cti_app.domain.sample_similarity import (
+    CorpusMember,
+    CorpusSnapshot,
     FamilyFeatureClass,
     FamilyFeatureComparisonV1,
     FeatureComparison,
@@ -199,6 +208,136 @@ class _FakeUowFactory:
 
     def __call__(self) -> AbstractAsyncContextManager[Any]:
         return self.uow
+
+
+class _PersistedSampleFeatureSets:
+    """In-memory repository with the persisted row shape consumed by the reader."""
+
+    def __init__(self, *, include_id: bool) -> None:
+        self.include_id = include_id
+        self.rows: list[dict[str, Any]] = []
+
+    async def add_if_absent(self, feature_set: SampleFeatureSetV1, feature_blob_id: UUID) -> bool:
+        self.rows.append(
+            {
+                "id": str(uuid4()),
+                "sample_id": str(feature_set.sample_id),
+                "blob_id": str(feature_set.blob_id),
+                "feature_blob_id": str(feature_blob_id),
+                "blob_sha256": feature_set.sha256,
+                "extractor_version": feature_set.extractor_version,
+                "parameters_sha256": feature_set.parameters_sha256,
+                "payload": feature_set.as_json(),
+            }
+        )
+        return True
+
+    async def index(self, feature_set: SampleFeatureSetV1) -> None:
+        del feature_set
+
+    async def list_for_samples(self, sample_ids: Sequence[UUID]) -> list[dict[str, Any]]:
+        requested = {str(sample_id) for sample_id in sample_ids}
+        result = [
+            dict(row)
+            for row in self.rows
+            if row["sample_id"] in requested
+        ]
+        if not self.include_id:
+            for row in result:
+                row.pop("id", None)
+        return result
+
+    def id_for_sample(self, sample_id: UUID) -> str:
+        return next(row["id"] for row in self.rows if row["sample_id"] == str(sample_id))
+
+
+class _FixedCorpusSnapshots:
+    def __init__(self, snapshot: CorpusSnapshot) -> None:
+        self.snapshot = snapshot
+
+    async def get_snapshot(self, investigation_id: UUID) -> CorpusSnapshot:
+        assert investigation_id == self.snapshot.investigation_id
+        return self.snapshot
+
+
+class _SimilarityArtifactStore:
+    async def ingest(self, source: Any, *, logical_bucket: str, mime_type: str) -> BlobRecord:
+        payload = source.read()
+        return BlobRecord(
+            id=uuid4(),
+            descriptor=BlobDescriptor(
+                sha256=hashlib.sha256(payload).hexdigest(),
+                size=len(payload),
+                mime_type=mime_type,
+                logical_bucket=logical_bucket,
+            ),
+        )
+
+
+async def _persisted_similarity_service(
+    *, include_pack_id: bool
+) -> tuple[SampleSimilarityService, _FakeUowFactory, _PersistedSampleFeatureSets, dict[str, str]]:
+    sample_hashes = (_A, _B, _C)
+    uow_factory = _FakeUowFactory(sample_hashes)
+    repository = _PersistedSampleFeatureSets(include_id=include_pack_id)
+    uow_factory.uow.sample_feature_sets = repository
+    sample_by_hash = {
+        uow_factory.uow.samples_by_blob[row.blob_id]: row
+        for row in uow_factory.uow.sample_rows
+    }
+    pack_ids: dict[str, str] = {}
+    for sample_hash, value, offset in (
+        (_A, "PersistedFeatureProvenanceMarker", 16),
+        (_B, "PersistedFeatureProvenanceMarker", 24),
+        (_C, "DifferentContextFeatureMarker", 40),
+    ):
+        sample = sample_by_hash[sample_hash]
+        feature_set = SampleFeatureSetV1(
+            sample_id=sample.id,
+            blob_id=sample.blob_id,
+            extractor_version="static-v1",
+            parameters_sha256="c" * 64,
+            format=SampleFormat.UNKNOWN,
+            size=128,
+            md5="a" * 32,
+            sha1="b" * 40,
+            sha256=sample_hash,
+            strings=(
+                {"value": value, "encoding": "ascii", "offset": offset, "occurrence_count": 1},
+            ),
+            sections=(),
+            imports=(),
+            exports=(),
+            resources=(),
+            signature=None,
+            imphash=None,
+            ssdeep=None,
+            tlsh=None,
+            rich_header_hash=None,
+            opcode_fragment16=(),
+            partial_errors=(),
+            tlp=TLP.CLEAR,
+            do_not_submit=False,
+            external_llm_allowed=False,
+        )
+        assert await repository.add_if_absent(feature_set, uuid4())
+        await repository.index(feature_set)
+        pack_ids[sample_hash] = repository.id_for_sample(sample.id)
+
+    reader = RepositorySampleFeaturePackReader(uow_factory.uow, _INVESTIGATION_ID)
+    snapshot = CorpusSnapshot(
+        investigation_id=_INVESTIGATION_ID,
+        members=tuple(
+            CorpusMember(sample_sha256=sample_hash, qualification="candidate", origin="seed")
+            for sample_hash in sample_hashes
+        ),
+    )
+    service = SampleSimilarityService(
+        feature_packs=reader,
+        corpus_snapshots=_FixedCorpusSnapshots(snapshot),  # type: ignore[arg-type]
+        artifacts=_SimilarityArtifactStore(),
+    )
+    return service, uow_factory, repository, pack_ids
 
 
 class _FakeInvariantRegistry:
@@ -361,12 +500,17 @@ def _bridge_context() -> ToolExecutionContext:
 
 def _bridge_harness(
     comparison: FamilyFeatureComparisonV1,
+    *,
+    service: Any | None = None,
+    sample_hashes: Sequence[str] | None = None,
+    uow_factory: Any | None = None,
+    invariant_registry: Any | None = None,
 ) -> tuple[InMemoryToolRegistry, dict[str, Any]]:
-    service = _FakeSimilarity(comparison)
-    associations = _FakeAssociations(comparison.comparison_sample_sha256s)
+    service = service or _FakeSimilarity(comparison)
+    associations = _FakeAssociations(sample_hashes or comparison.comparison_sample_sha256s)
     recorder = _FakeRecorder()
-    uow_factory = _FakeUowFactory(comparison.comparison_sample_sha256s)
-    invariant_registry = _FakeInvariantRegistry()
+    uow_factory = uow_factory or _FakeUowFactory(comparison.comparison_sample_sha256s)
+    invariant_registry = invariant_registry or _FakeInvariantRegistry()
     rule_tools = _FakeRuleTools()
     registry = InMemoryToolRegistry()
     register_signature_bridge_tools(
@@ -430,6 +574,121 @@ async def test_bridge_records_p09_provenance_and_proposes_rule_v1() -> None:
     assert motif["observation_refs"] == [str(dependencies["recorder"].observation_id)]
     assert _FEATURE_KEY in motif["rationale"]
     assert len(result.observation_refs) == 2
+
+
+@pytest.mark.asyncio
+async def test_persisted_feature_set_ids_resolve_through_similarity_and_signature_bridge() -> None:
+    service, uow_factory, _feature_sets, pack_ids = await _persisted_similarity_service(
+        include_pack_id=True
+    )
+    stored = await service.compare(
+        investigation_id=_INVESTIGATION_ID,
+        sample_sha256s=(_A, _B),
+    )
+    feature = next(
+        item for item in stored.comparison.features
+        if item.value == "PersistedFeatureProvenanceMarker"
+    )
+    candidate = feature.signature_candidates[0]
+    measured_sources = {
+        presence.sample_sha256: presence.sources[0]
+        for presence in candidate.source_offsets
+    }
+    assert measured_sources[_A].source_id == pack_ids[_A]
+    assert measured_sources[_B].source_id == pack_ids[_B]
+    assert measured_sources[_A].extractor_version == "static-v1"
+    assert measured_sources[_A].parameters_sha256 == "c" * 64
+    assert measured_sources[_A].offset == 16
+    assert measured_sources[_B].offset == 24
+
+    sample_hash_by_id = {
+        sample.id: uow_factory.uow.samples_by_blob[sample.blob_id]
+        for sample in uow_factory.uow.sample_rows
+    }
+    invariant_repository = _MemoryInvariantRepository(
+        sample_hash_by_id=sample_hash_by_id,
+        positive_hashes_by_value={
+            "persistedfeatureprovenancemarker": {_A, _B},
+        },
+        feature_set_ids_by_hash=pack_ids,
+        feature_offsets_by_hash={_A: (16,), _B: (24,)},
+    )
+    uow_factory.uow.invariants = invariant_repository
+    invariant_registry = InvariantRegistryService(uow_factory)  # type: ignore[arg-type]
+    registry, dependencies = _bridge_harness(
+        stored.comparison,
+        service=service,
+        sample_hashes=(_A, _B, _C),
+        uow_factory=uow_factory,
+        invariant_registry=invariant_registry,
+    )
+    registration = registry.get("rule.propose_from_candidates", "1")
+    assert registration is not None
+    _definition, adapter = registration
+    result = await adapter.execute(
+        {
+            "sample_sha256s": [_A, _B],
+            "feature_keys": [candidate.feature_key],
+            "condition": "any",
+        },
+        _bridge_context(),
+    )
+
+    assert result.status is ToolInvocationStatus.SUCCEEDED
+    assert result.output["candidates"][0]["status"] == "p09_proposed"
+    assert dependencies["rule_tools"].calls[0][0] == "rule.propose"
+    proposed = next(iter(invariant_repository.invariants_by_key.values()))
+    assert {item.sample_sha256: item.feature_id for item in proposed.provenances} == {
+        _A: pack_ids[_A],
+        _B: pack_ids[_B],
+    }
+
+
+@pytest.mark.asyncio
+async def test_missing_persisted_feature_pack_id_is_reported_without_inventing_provenance() -> None:
+    service, uow_factory, _feature_sets, _pack_ids = await _persisted_similarity_service(
+        include_pack_id=False
+    )
+    stored = await service.compare(
+        investigation_id=_INVESTIGATION_ID,
+        sample_sha256s=(_A, _B),
+    )
+    feature = next(
+        item for item in stored.comparison.features
+        if item.value == "PersistedFeatureProvenanceMarker"
+    )
+    candidate = feature.signature_candidates[0]
+    assert all(
+        source.source_id is None
+        for presence in candidate.source_offsets
+        for source in presence.sources
+    )
+    registry, dependencies = _bridge_harness(
+        stored.comparison,
+        service=service,
+        sample_hashes=(_A, _B, _C),
+        uow_factory=uow_factory,
+    )
+    registration = registry.get("rule.propose_from_candidates", "1")
+    assert registration is not None
+    _definition, adapter = registration
+    result = await adapter.execute(
+        {
+            "sample_sha256s": [_A, _B],
+            "feature_keys": [candidate.feature_key],
+            "condition": "any",
+        },
+        _bridge_context(),
+    )
+
+    decision = result.output["candidates"][0]
+    assert result.status is ToolInvocationStatus.EMPTY
+    assert decision["status"] == "not_proposed"
+    assert "p09_source_provenance_unresolvable" in decision["reasons"]
+    assert list(decision["reason_codes"]) == ["p09_feature_pack_id_missing"]
+    assert "Re-run sample analysis to refresh the feature pack" in decision["message"]
+    assert dependencies["invariant_registry"].calls == []
+    assert dependencies["rule_tools"].calls == []
 
 
 @pytest.mark.asyncio
@@ -552,9 +811,16 @@ class _MemoryInvariantRepository:
         *,
         sample_hash_by_id: Mapping[UUID, str],
         positive_hashes_by_value: Mapping[str, set[str]],
+        feature_set_ids_by_hash: Mapping[str, str] | None = None,
+        feature_offsets_by_hash: Mapping[str, Sequence[int]] | None = None,
     ) -> None:
         self.sample_hash_by_id = dict(sample_hash_by_id)
         self.positive_hashes_by_value = dict(positive_hashes_by_value)
+        self.feature_set_ids_by_hash = dict(feature_set_ids_by_hash or {})
+        self.feature_offsets_by_hash = {
+            sample_hash: set(offsets)
+            for sample_hash, offsets in (feature_offsets_by_hash or {}).items()
+        }
         self.invariants_by_key: dict[str, CandidateInvariant] = {}
 
     async def lock_proposal(self, proposal_key: str) -> None:
@@ -576,6 +842,15 @@ class _MemoryInvariantRepository:
         if provenance.sample_sha256 not in self.positive_hashes_by_value.get(
             pattern.lower(), set()
         ):
+            return None
+        expected_feature_set_id = self.feature_set_ids_by_hash.get(provenance.sample_sha256)
+        if (
+            expected_feature_set_id is not None
+            and provenance.feature_id != expected_feature_set_id
+        ):
+            return None
+        expected_offsets = self.feature_offsets_by_hash.get(provenance.sample_sha256)
+        if expected_offsets is not None and not set(provenance.offsets).issubset(expected_offsets):
             return None
         return ResolvedFeature(
             source_id=provenance.feature_id,
