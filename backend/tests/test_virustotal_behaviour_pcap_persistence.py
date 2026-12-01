@@ -208,12 +208,14 @@ async def test_vt_sandbox_pcap_is_quarantined_associated_and_idempotent(tmp_path
     assert len(state.samples) == 1
     sample = state.samples[0]
     assert sample.state is SampleState.QUARANTINED
+    assert sample.expected_hash == sha256
     assert sample.origin == "vt_sandbox_pcap"
     assert sample.origin_kind is EntitySampleOrigin.VT_HUNT_HIT
     assert sample.do_not_submit is True
     assert sample.external_llm_allowed is False
     assert len(state.associations) == 1
     assert state.associations[0].origin is AssociationSampleOrigin.BEHAVIOR
+    assert state.associations[0].sample_sha256 == sha256
     assert len(state.provenance) == 1
     assert state.provenance[0].payload["provenance"] == "vt_sandbox_pcap"
     assert state.provenance[0].event_type == "sample_imported_from_vt_sandbox_pcap"

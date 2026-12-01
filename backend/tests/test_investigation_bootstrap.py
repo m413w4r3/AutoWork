@@ -91,6 +91,7 @@ from cti_app.application.virustotal import (
     VirusTotalObjectReport,
     VirusTotalQuotaExceededError,
     VirusTotalRouteUnavailableError,
+    VirusTotalTransportError,
 )
 from cti_app.application.workspace_agent import WorkspaceBindingV1
 from cti_app.config import Settings
@@ -909,6 +910,7 @@ def _harness(
         file_relationships=caps.relationships,
         behaviour_reports=caps.behaviour,
         file_download=caps.download,
+        behaviour_pcap=caps.pcap,
     )
     registry = InMemoryToolRegistry()
 
@@ -1249,6 +1251,183 @@ async def test_b07_behaviour_report_records_route_limits() -> None:
         BootstrapCoverageKind.ROUTE_UNAVAILABLE,
     }
     assert harness.vt.calls["behaviour_pcap"] == 0
+
+
+async def _persist_behaviour_capture_report(
+    harness: _Harness,
+    descriptors: list[dict[str, Any]],
+    *,
+    file_hash: str = _DEFAULT_SEED,
+) -> None:
+    recorder = ProductionEvidenceRecorder(harness.artifact_store, harness.db.evidence)
+    await recorder.record_json(
+        investigation_id=harness.investigation.id,
+        kind=EvidenceKind.VT_BEHAVIOUR,
+        payload={
+            "schema": "virustotal-investigation-summary.v1",
+            "file_hash": file_hash,
+            "descriptors": descriptors,
+        },
+        source="VirusTotal",
+        source_version="proxy:v3",
+        object_type="file",
+        object_id=file_hash,
+        observed_at=_FIXED_NOW,
+        idempotency_key=f"bootstrap-test-behaviour:{uuid4()}",
+    )
+
+
+def _behaviour_capture_descriptor(
+    sandbox_id: str = "sandbox-a", *, has_pcap: bool = True
+) -> dict[str, Any]:
+    return {"sandbox_id": sandbox_id, "has_pcap": has_pcap}
+
+
+def _pcap_only_capabilities(
+    *, pcap: bool = True, route: bool = True
+) -> BootstrapVtCapabilities:
+    return BootstrapVtCapabilities(pcap=pcap, pcap_route_configured=route)
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_pcap_phase_plans_only_observed_normalized_capture_sandboxes() -> None:
+    harness = _harness(capabilities=_pcap_only_capabilities())
+    await _persist_behaviour_capture_report(
+        harness,
+        [
+            _behaviour_capture_descriptor(" sandbox-a "),
+            _behaviour_capture_descriptor("sandbox-a"),
+            _behaviour_capture_descriptor("sandbox-no-capture", has_pcap=False),
+            {"sandbox_id": "sandbox-unknown"},
+        ],
+    )
+    harness.vt.pcap_bytes = b"synthetic-pcap"
+
+    snapshot = await harness.run(idempotency_key="pcap-phase-plan")
+
+    pcap_operations = [
+        operation
+        for ioc in snapshot.iocs
+        for operation in ioc.operations
+        if operation.tool_name == "vt.behaviour_pcap"
+    ]
+    assert len(pcap_operations) == 1
+    assert pcap_operations[0].status is ToolInvocationStatus.SUCCEEDED
+    assert harness.vt.calls["behaviour_pcap"] == 1
+    assert snapshot.pcap_phase.present == 3
+    assert snapshot.pcap_phase.eligible == 1
+    assert snapshot.pcap_phase.planned == 1
+    assert snapshot.pcap_phase.processed == 1
+    assert snapshot.pcap_phase.outcomes.no_capture == 1
+    assert snapshot.pcap_phase.outcomes.evidence_unavailable == 1
+    assert snapshot.pcap_phase.outcomes.acquired == 1
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_pcap_phase_reports_missing_behaviour_evidence() -> None:
+    harness = _harness(capabilities=_pcap_only_capabilities())
+
+    snapshot = await harness.run(idempotency_key="pcap-missing-behaviour")
+
+    assert snapshot.pcap_phase.present == 1
+    assert snapshot.pcap_phase.eligible == 0
+    assert snapshot.pcap_phase.planned == 0
+    assert snapshot.pcap_phase.processed == 0
+    assert snapshot.pcap_phase.outcomes.evidence_unavailable == 1
+    assert harness.vt.calls["behaviour_pcap"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capabilities", "allowed_providers", "vt_units", "expected_reason"),
+    [
+        (_pcap_only_capabilities(pcap=False), ("vt",), 20, "capability_disabled"),
+        (_pcap_only_capabilities(route=False), ("vt",), 20, "route_unavailable"),
+        (_pcap_only_capabilities(), (), 20, "policy_denied"),
+        (_pcap_only_capabilities(), ("vt",), 1, "quota"),
+    ],
+)
+async def test_bootstrap_pcap_phase_records_pre_dispatch_reasons(
+    capabilities: BootstrapVtCapabilities,
+    allowed_providers: tuple[str, ...],
+    vt_units: int,
+    expected_reason: str,
+) -> None:
+    harness = _harness(
+        capabilities=capabilities,
+        allowed_providers=allowed_providers,
+        vt_units=vt_units,
+    )
+    await _persist_behaviour_capture_report(
+        harness, [_behaviour_capture_descriptor()]
+    )
+
+    snapshot = await harness.run(idempotency_key=f"pcap-{expected_reason}")
+
+    assert getattr(snapshot.pcap_phase.outcomes, expected_reason) == 1
+    assert snapshot.pcap_phase.eligible == 1
+    assert harness.vt.calls["behaviour_pcap"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_reason"),
+    [
+        (VirusTotalHttpError("sandbox missing", status_code=404), "sandbox_not_found"),
+        (VirusTotalTransportError("offline"), "fetch_failed"),
+    ],
+)
+async def test_bootstrap_pcap_phase_keeps_failed_reads_distinct_from_no_capture(
+    error: Exception, expected_reason: str
+) -> None:
+    harness = _harness(capabilities=_pcap_only_capabilities())
+    await _persist_behaviour_capture_report(
+        harness, [_behaviour_capture_descriptor()]
+    )
+    harness.vt.errors["behaviour_pcap"] = error
+
+    snapshot = await harness.run(idempotency_key=f"pcap-{expected_reason}")
+
+    assert getattr(snapshot.pcap_phase.outcomes, expected_reason) == 1
+    assert snapshot.pcap_phase.outcomes.no_capture == 0
+    assert snapshot.pcap_phase.eligible == 1
+    assert snapshot.pcap_phase.planned == 1
+    assert snapshot.pcap_phase.processed == 1
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_pcap_phase_is_idempotent_and_preserves_partial_budget_results() -> None:
+    harness = _harness(capabilities=_pcap_only_capabilities(), vt_units=2)
+    await _persist_behaviour_capture_report(
+        harness,
+        [
+            _behaviour_capture_descriptor("sandbox-a"),
+            _behaviour_capture_descriptor("sandbox-b"),
+        ],
+    )
+    harness.vt.pcap_bytes = b"synthetic-pcap"
+
+    first = await harness.run(idempotency_key="pcap-partial")
+    same_key_replay = await harness.run(idempotency_key="pcap-partial")
+    new_snapshot_replay = await harness.run(idempotency_key="pcap-partial-new-snapshot")
+    activity = await harness.bootstrap.activity(harness.investigation.id)
+
+    assert same_key_replay == first
+    assert first.pcap_phase.present == 2
+    assert first.pcap_phase.eligible == 2
+    assert first.pcap_phase.planned == 1
+    assert first.pcap_phase.processed == 1
+    assert first.pcap_phase.outcomes.acquired == 1
+    assert first.pcap_phase.outcomes.quota == 1
+    assert harness.vt.calls["behaviour_pcap"] == 1
+    assert new_snapshot_replay.pcap_phase.outcomes.acquired == 1
+    assert any(
+        operation.idempotent_replay
+        for ioc in new_snapshot_replay.iocs
+        for operation in ioc.operations
+        if operation.tool_name == "vt.behaviour_pcap"
+    )
+    assert activity.pcap_phase == new_snapshot_replay.pcap_phase
 
 
 @pytest.mark.asyncio
@@ -1856,7 +2035,14 @@ def test_b14_bootstrap_capabilities_from_settings_are_route_scoped() -> None:
         virustotal_file_download_enabled=True,
         virustotal_behaviour_pcap_enabled=True,
     )
-    assert BootstrapVtCapabilities.from_settings(flags_only) == BootstrapVtCapabilities()
+    flags_only_caps = BootstrapVtCapabilities.from_settings(flags_only)
+    assert flags_only_caps.file_report is False
+    assert flags_only_caps.relationships is False
+    assert flags_only_caps.behaviour is False
+    assert flags_only_caps.download is False
+    assert flags_only_caps.pcap is False
+    assert flags_only_caps.pcap_enabled is True
+    assert flags_only_caps.pcap_route_configured is False
     assert virustotal_capabilities_from_settings(flags_only) == VirusTotalCapabilities()
 
     configured = Settings(
@@ -1873,6 +2059,7 @@ def test_b14_bootstrap_capabilities_from_settings_are_route_scoped() -> None:
     assert bootstrap_caps.file_report is worker_caps.file_report is True
     assert bootstrap_caps.relationships is worker_caps.file_relationships is True
     assert bootstrap_caps.behaviour is worker_caps.behaviour_reports is True
+    assert bootstrap_caps.pcap_enabled is True
     assert bootstrap_caps.download is worker_caps.file_download is True
     assert bootstrap_caps.pcap is worker_caps.behaviour_pcap is True
     assert bootstrap_caps.pcap_route_configured is True

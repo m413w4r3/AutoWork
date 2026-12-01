@@ -9,6 +9,7 @@
 import type {
   BootstrapActivityCountsV1,
   BootstrapActivityV1,
+  BootstrapPcapOutcomeCountsV1,
 } from "../api/bootstrap";
 import { INVOCATION_STATUS_LABELS } from "../samples/samplesLabels";
 import { formatTimestamp } from "../tasks/labels";
@@ -41,6 +42,21 @@ const IOC_COUNTS: readonly CountEntry[] = [
   { key: "policy_denied", label: "Refusés (politique)" },
   { key: "running", label: "En cours" },
   { key: "pending", label: "En attente" },
+];
+
+const PCAP_OUTCOME_LABELS: readonly {
+  key: keyof BootstrapPcapOutcomeCountsV1;
+  label: string;
+}[] = [
+  { key: "no_capture", label: "Aucun PCAP annoncé" },
+  { key: "evidence_unavailable", label: "Preuve comportementale indisponible" },
+  { key: "capability_disabled", label: "Capacité désactivée" },
+  { key: "route_unavailable", label: "Route indisponible" },
+  { key: "quota", label: "Quota atteint" },
+  { key: "policy_denied", label: "Refus de politique" },
+  { key: "fetch_failed", label: "Lecture échouée" },
+  { key: "sandbox_not_found", label: "Sandbox introuvable (lecture échouée)" },
+  { key: "acquired", label: "Captures acquises et vérifiées" },
 ];
 
 function activityStatusLine(
@@ -95,6 +111,7 @@ export function BootstrapActivityReport({
   onRefresh: () => void;
   refreshing: boolean;
 }) {
+  const pcapPhase = activity.pcap_phase;
   const total = activity.operations_covered || (running ? coveredFallback : 0);
   const recorded = activity.operations_recorded;
   const progressMax = Math.max(total, recorded, 1);
@@ -134,6 +151,37 @@ export function BootstrapActivityReport({
         <dt>IOC ({formatCount(activity.iocs_planned)})</dt>
         <dd>{countsSummary(activity.iocs, IOC_COUNTS)}</dd>
       </dl>
+      {pcapPhase ? (
+        <section aria-label="Phase de récupération des PCAP">
+          <h5>Phase PCAP VirusTotal</h5>
+          <p>
+            Descripteurs présents : {formatCount(pcapPhase.present)} · sandboxes
+            éligibles : {formatCount(pcapPhase.eligible)} · lectures planifiées :{" "}
+            {formatCount(pcapPhase.planned)} · lectures traitées :{" "}
+            {formatCount(pcapPhase.processed)}
+          </p>
+          <p>
+            <code>has_pcap=true</code> indique qu’une capture est annoncée dans
+            le rapport comportemental. Une acquisition est comptée après la
+            lecture, la vérification des empreintes et la mise en quarantaine.
+          </p>
+          <p>
+            {PCAP_OUTCOME_LABELS
+              .map(
+                (entry) =>
+                  `${entry.label} : ${formatCount(pcapPhase.outcomes[entry.key])}`,
+              )
+              .join(" · ")}
+          </p>
+          {pcapPhase.limitations.length > 0 ? (
+            <ul aria-label="Limites de la phase PCAP">
+              {pcapPhase.limitations.map((limitation) => (
+                <li key={limitation}>{limitation}</li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
       {activity.attention.length > 0 ? (
         <section aria-label="Opérations à revoir">
           <h5>Opérations à revoir</h5>
