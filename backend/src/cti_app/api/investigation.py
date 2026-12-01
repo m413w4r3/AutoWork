@@ -4744,7 +4744,7 @@ class InvocationReconciliationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_version: int = Field(ge=1)
-    outcome: InvocationReconciliationOutcome
+    outcome: InvocationReconciliationOutcome | Literal["declare_irrecoverable"]
     reason: str = Field(min_length=1, max_length=4_000)
     response_refs: tuple[UUID, ...] = Field(default=(), max_length=128)
 
@@ -4753,7 +4753,7 @@ class InvocationReconciliationResponse(BaseModel):
     invocation_id: UUID
     status: ToolInvocationStatus
     version: int
-    outcome: InvocationReconciliationOutcome
+    outcome: InvocationReconciliationOutcome | Literal["declare_irrecoverable"]
     response_refs: tuple[UUID, ...]
 
 
@@ -5324,18 +5324,33 @@ async def reconcile_investigation_invocation(
     async with _uow_factory(request)() as uow:
         try:
             composition = _composition_factory(request).build(uow, investigation_id)
-            invocation = await composition.service.reconcile_invocation(
-                investigation_id,
-                invocation_id,
-                outcome=InvocationReconciliationOutcome(payload.outcome),
-                actor=identity.actor_id,
-                reason=payload.reason,
-                response_refs=payload.response_refs,
-                expected_version=payload.expected_version,
-                idempotency_key=_decision_correlation(
-                    f"invocation:{invocation_id}", idempotency_key
-                ),
+            reconciliation_key = _decision_correlation(
+                f"invocation:{invocation_id}", idempotency_key
             )
+            if payload.outcome == "declare_irrecoverable":
+                if not payload.reason.strip():
+                    raise _http_error(422, "irrecoverable_reason_required")
+                if payload.response_refs:
+                    raise _http_error(422, "irrecoverable_decision_references_forbidden")
+                invocation = await composition.service.declare_irrecoverable_invocation(
+                    investigation_id,
+                    invocation_id,
+                    actor=identity.actor_id,
+                    reason=payload.reason,
+                    expected_version=payload.expected_version,
+                    idempotency_key=reconciliation_key,
+                )
+            else:
+                invocation = await composition.service.reconcile_invocation(
+                    investigation_id,
+                    invocation_id,
+                    outcome=InvocationReconciliationOutcome(payload.outcome),
+                    actor=identity.actor_id,
+                    reason=payload.reason,
+                    response_refs=payload.response_refs,
+                    expected_version=payload.expected_version,
+                    idempotency_key=reconciliation_key,
+                )
             await uow.commit()
         except LookupError as exc:
             raise _http_error(status.HTTP_404_NOT_FOUND, "invocation_not_found") from exc

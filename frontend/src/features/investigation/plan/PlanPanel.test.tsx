@@ -115,6 +115,7 @@ function consultationRow(overrides: Partial<Record<string, unknown>> = {}) {
     contributions: [],
     limitations: [],
     reconciliation_state: "not_required",
+    irrecoverable_declared: false,
     created_at: "2026-11-22T10:00:00Z",
     updated_at: "2026-11-22T10:00:00Z",
     response_observed_at: null,
@@ -314,6 +315,207 @@ describe("PlanPanel consultation ledger", () => {
     expect(answeredRow).not.toBeNull();
     expect(
       within(answeredRow as HTMLElement).getByText(/Réussi · Non parsé/),
+    ).toBeVisible();
+  });
+
+  it("explique une récupération Bridge impossible et permet la décision irrécoverable", async () => {
+    const user = userEvent.setup();
+    const archiveId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let declaredIrrecoverable = false;
+    const recorder = installFetch(({ url, init }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow({
+              invocation_status: declaredIrrecoverable
+                ? "failed"
+                : "needs_review",
+              invocation_version: declaredIrrecoverable ? 5 : 4,
+              visible_recovery_eligible: !declaredIrrecoverable,
+              visible_recovery_disabled_reason: null,
+              call_observation_id: archiveId,
+              reconciliation_state: declaredIrrecoverable
+                ? "recorded"
+                : "required",
+              irrecoverable_declared: declaredIrrecoverable,
+            }),
+          ],
+        });
+      }
+      if (
+        url.endsWith(
+          `/operator/invocations/${INVOCATION_ID}/recovery/visible`,
+        ) &&
+        init?.method === "POST"
+      ) {
+        return errorResponse(409, "bridge_run_unresolved");
+      }
+      if (
+        url.endsWith(`/invocations/${INVOCATION_ID}/reconcile`) &&
+        init?.method === "POST"
+      ) {
+        declaredIrrecoverable = true;
+        return jsonResponse({
+          invocation_id: INVOCATION_ID,
+          status: "failed",
+          version: 5,
+          outcome: "declare_irrecoverable",
+          response_refs: [],
+        });
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(1\)/),
+    );
+
+    const reviewRow = screen.getByText(/Récupération à tenter/).closest("li");
+    expect(reviewRow).not.toBeNull();
+    expect(
+      within(reviewRow as HTMLElement).getByText(
+        /Revue humaine requise · Récupération à tenter/,
+      ),
+    ).toBeVisible();
+    expect(
+      within(reviewRow as HTMLElement).queryByText(/Échec avant réponse/),
+    ).toBeNull();
+    expect(
+      within(reviewRow as HTMLElement).getByText(archiveId),
+    ).toBeVisible();
+
+    const recoveryForm = screen
+      .getByRole("button", { name: "Récupérer la réponse visible" })
+      .closest("form");
+    if (!(recoveryForm instanceof HTMLFormElement)) {
+      throw new Error("the recovery control should belong to a form");
+    }
+    await user.type(
+      within(recoveryForm).getByLabelText("Motif de récupération"),
+      "Vérifier si Bridge a capturé la réponse.",
+    );
+    await user.click(within(recoveryForm).getByRole("checkbox"));
+    await user.click(
+      within(recoveryForm).getByRole("button", {
+        name: "Récupérer la réponse visible",
+      }),
+    );
+    expect(
+      await screen.findByText(/le run Bridge associé n'a pas pu être résolu/i),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Relancez cette consultation depuis le registre/),
+    ).toBeVisible();
+
+    const decisionForm = screen
+      .getByRole("button", { name: "Déclarer la consultation irrécupérable" })
+      .closest("form");
+    if (!(decisionForm instanceof HTMLFormElement)) {
+      throw new Error("the irrecoverable decision should belong to a form");
+    }
+    await user.type(
+      within(decisionForm).getByLabelText("Motif de déclaration irrécupérable"),
+      "Bridge ne fournit aucun aperçu récupérable.",
+    );
+    await user.click(
+      within(decisionForm).getByRole("button", {
+        name: "Déclarer la consultation irrécupérable",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        /Consultation déclarée irrécupérable.*sans conclure au résultat de Bridge/,
+      ),
+    ).toBeVisible();
+    expect(
+      await screen.findByText(/Décision humaine : consultation irrécupérable/),
+    ).toBeVisible();
+    expect(screen.getByText(archiveId)).toBeVisible();
+    const decisionCall = recorder.calls.find((call) =>
+      call.url.endsWith(`/invocations/${INVOCATION_ID}/reconcile`),
+    );
+    expect(bodyOf(decisionCall?.init)).toEqual({
+      expected_version: 4,
+      outcome: "declare_irrecoverable",
+      reason: "Bridge ne fournit aucun aperçu récupérable.",
+      response_refs: [],
+    });
+    expect(headersOf(decisionCall?.init)["Idempotency-Key"]).toBeTruthy();
+  });
+
+  it("explique quand Bridge ne fournit aucun aperçu récupérable", async () => {
+    const user = userEvent.setup();
+    installFetch(({ url, init }) => {
+      if (url.endsWith(`/api/investigations/${INVESTIGATION_ID}`)) {
+        return jsonResponse({ version: 7 });
+      }
+      if (url.endsWith("/plans")) {
+        return jsonResponse({ current_version: null, plans: [] });
+      }
+      if (url.endsWith("/consultations")) {
+        return jsonResponse({
+          investigation_id: INVESTIGATION_ID,
+          consultations: [
+            consultationRow({
+              invocation_status: "needs_review",
+              invocation_version: 4,
+              visible_recovery_eligible: true,
+              visible_recovery_disabled_reason: null,
+            }),
+          ],
+        });
+      }
+      if (
+        url.endsWith(
+          `/operator/invocations/${INVOCATION_ID}/recovery/visible`,
+        ) &&
+        init?.method === "POST"
+      ) {
+        return errorResponse(409, "recovery_unavailable");
+      }
+      if (url.endsWith("/tasks")) return jsonResponse(emptyPage());
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderPanel();
+    await user.click(
+      await screen.findByText(/Registre des consultations Bridge \(1\)/),
+    );
+    const recoveryForm = screen
+      .getByRole("button", { name: "Récupérer la réponse visible" })
+      .closest("form");
+    if (!(recoveryForm instanceof HTMLFormElement)) {
+      throw new Error("the recovery control should belong to a form");
+    }
+    await user.type(
+      within(recoveryForm).getByLabelText("Motif de récupération"),
+      "Vérifier si Bridge a capturé la réponse.",
+    );
+    await user.click(within(recoveryForm).getByRole("checkbox"));
+    await user.click(
+      within(recoveryForm).getByRole("button", {
+        name: "Récupérer la réponse visible",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        /Bridge n'a pas fourni d'aperçu textuel récupérable/,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/Avis Bridge récupéré/)).toBeNull();
+    expect(
+      screen.getByText(/Relancez cette consultation depuis le registre/),
     ).toBeVisible();
   });
 

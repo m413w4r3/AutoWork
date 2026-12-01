@@ -198,6 +198,7 @@ export interface InvestigationConsultationV1 {
   contributions: string[];
   limitations: string[];
   reconciliation_state: ConsultationReconciliationState;
+  irrecoverable_declared: boolean;
   created_at: IsoTimestamp;
   updated_at: IsoTimestamp;
   response_observed_at: IsoTimestamp | null;
@@ -262,6 +263,19 @@ export interface VisibleAdvisorRecoveryResponseV1 {
   non_probative: true;
   is_evidence: false;
   canonical_promotion: false;
+}
+
+export interface IrrecoverableAdvisorDecisionInputV1 {
+  expected_version: number;
+  reason: string;
+}
+
+export interface IrrecoverableAdvisorDecisionResponseV1 {
+  invocation_id: Uuid;
+  status: ToolInvocationStatus;
+  version: number;
+  outcome: "declare_irrecoverable";
+  response_refs: Uuid[];
 }
 
 export const plansKeys = {
@@ -343,6 +357,29 @@ export function recoverVisibleAdvisorResponse(
       `/operator/invocations/${encodeSegment(invocationId)}/recovery/visible`,
     ),
     input,
+    idempotencyKey,
+    signal,
+  );
+}
+
+export function declareIrrecoverableAdvisorInvocation(
+  investigationId: string,
+  invocationId: string,
+  input: IrrecoverableAdvisorDecisionInputV1,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<IrrecoverableAdvisorDecisionResponseV1> {
+  return postJson<IrrecoverableAdvisorDecisionResponseV1>(
+    investigationPath(
+      investigationId,
+      `/invocations/${encodeSegment(invocationId)}/reconcile`,
+    ),
+    {
+      expected_version: input.expected_version,
+      outcome: "declare_irrecoverable",
+      reason: input.reason,
+      response_refs: [],
+    },
     idempotencyKey,
     signal,
   );
@@ -471,6 +508,34 @@ export function useRecoverVisibleAdvisorResponse(investigationId: string) {
           investigationId,
           variables.invocationId,
         ),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: tasksKeys.timeline(investigationId),
+      });
+    },
+  });
+}
+
+export interface IrrecoverableAdvisorMutationVariables {
+  invocationId: string;
+  input: IrrecoverableAdvisorDecisionInputV1;
+  /** One key is retained while an unchanged human decision is retried. */
+  idempotencyKey?: string;
+}
+
+export function useDeclareIrrecoverableAdvisorInvocation(investigationId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ invocationId, input, idempotencyKey }: IrrecoverableAdvisorMutationVariables) =>
+      declareIrrecoverableAdvisorInvocation(
+        investigationId,
+        invocationId,
+        input,
+        idempotencyKey ?? createIdempotencyKey(),
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: plansKeys.consultations(investigationId),
       });
       void queryClient.invalidateQueries({
         queryKey: tasksKeys.timeline(investigationId),
