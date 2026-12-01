@@ -26,8 +26,8 @@ detail next to the canonical status, never as a parallel state machine.
 Code facts recorded as typed coverage instead of fake success: ``vt.object_report``
 is gated by the ``file_report`` capability (no dedicated flag), no standalone
 comments operation exists, the download proxy route is HOST-UNKNOWN after the
-old 404 audit, and ``vt.behaviour_pcap`` needs a sandbox id from a persisted
-behaviour report so it is deferred rather than planned as a concrete call.
+old 404 audit, and ``vt.behaviour_pcap`` is planned as a dependent phase only
+after a persisted behaviour report supplies a sandbox id with ``has_pcap=true``.
 """
 
 from __future__ import annotations
@@ -95,9 +95,12 @@ from cti_app.domain.virustotal import (
 
 INVENTORY_SCHEMA_VERSION: Literal["vt-bootstrap-inventory.v1"] = "vt-bootstrap-inventory.v1"
 PLAN_SCHEMA_VERSION: Literal["vt-bootstrap-plan.v1"] = "vt-bootstrap-plan.v1"
-SNAPSHOT_SCHEMA_VERSION: Literal["vt-bootstrap-snapshot.v1"] = "vt-bootstrap-snapshot.v1"
+_LEGACY_SNAPSHOT_SCHEMA_VERSION: Literal["vt-bootstrap-snapshot.v1"] = (
+    "vt-bootstrap-snapshot.v1"
+)
+SNAPSHOT_SCHEMA_VERSION: Literal["vt-bootstrap-snapshot.v2"] = "vt-bootstrap-snapshot.v2"
 EXPORT_SCHEMA_VERSION: Literal["vt-bootstrap-export.v1"] = "vt-bootstrap-export.v1"
-ACTIVITY_SCHEMA_VERSION: Literal["vt-bootstrap-activity.v1"] = "vt-bootstrap-activity.v1"
+ACTIVITY_SCHEMA_VERSION: Literal["vt-bootstrap-activity.v2"] = "vt-bootstrap-activity.v2"
 
 # Stable purpose prefix for every bootstrap tool invocation.  The progress
 # projection matches persisted invocations on this prefix, never on memory.
@@ -131,6 +134,7 @@ _BOOTSTRAP_NAMESPACE = UUID("6c1f9f3e-5c86-4f8d-9a5f-1b7c2f4a8d10")
 # Every bootstrap purpose carries the canonical IOC id (``_ioc_id`` shape);
 # the activity projection recovers it to attribute journal rows to an IOC.
 _BOOTSTRAP_IOC_ID = re.compile(r"\bioc-[0-9a-f]{24}\b")
+_BOOTSTRAP_SANDBOX_ID = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 # Statuses that keep an operation visible in the "à revoir" list; ``running``
 # needs human reconciliation if its process died, so it is shown, never
@@ -322,6 +326,18 @@ class BootstrapReason(StrEnum):
     INVOCATION_FAILED = "invocation_failed"
 
 
+class BootstrapPcapOutcome(StrEnum):
+    NO_CAPTURE = "no_capture"
+    EVIDENCE_UNAVAILABLE = "evidence_unavailable"
+    CAPABILITY_DISABLED = "capability_disabled"
+    ROUTE_UNAVAILABLE = "route_unavailable"
+    QUOTA = "quota"
+    POLICY_DENIED = "policy_denied"
+    FETCH_FAILED = "fetch_failed"
+    SANDBOX_NOT_FOUND = "sandbox_not_found"
+    ACQUIRED = "acquired"
+
+
 class _StrictModel(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
@@ -334,6 +350,7 @@ class BootstrapVtCapabilities(_StrictModel):
     behaviour: bool = False
     download: bool = False
     pcap: bool = False
+    pcap_enabled: bool = False
     pcap_route_configured: bool = False
 
     @property
@@ -359,6 +376,7 @@ class BootstrapVtCapabilities(_StrictModel):
             behaviour=settings.virustotal_behaviour_reports_enabled and proxy_ready,
             download=download_ready,
             pcap=pcap_ready,
+            pcap_enabled=settings.virustotal_behaviour_pcap_enabled,
             # ``_default_routing_policy`` adds the proxy BEHAVIOUR_PCAP route
             # exactly when the flag is set and proxy routing exists
             # (infrastructure/virustotal.py:2569-2581).
@@ -547,8 +565,46 @@ class BootstrapSnapshotLimitsV1(_StrictModel):
     stopped_reason: BootstrapReason | None = None
 
 
+class BootstrapPcapOutcomeCountsV1(_StrictModel):
+    """PCAP phase results; a sandbox 404 is a failed read, not a negative result."""
+
+    no_capture: int = Field(default=0, ge=0)
+    evidence_unavailable: int = Field(default=0, ge=0)
+    capability_disabled: int = Field(default=0, ge=0)
+    route_unavailable: int = Field(default=0, ge=0)
+    quota: int = Field(default=0, ge=0)
+    policy_denied: int = Field(default=0, ge=0)
+    fetch_failed: int = Field(default=0, ge=0)
+    sandbox_not_found: int = Field(default=0, ge=0)
+    acquired: int = Field(default=0, ge=0)
+
+    def add(self, outcome: BootstrapPcapOutcome) -> BootstrapPcapOutcomeCountsV1:
+        return self.model_copy(update={outcome.value: getattr(self, outcome.value) + 1})
+
+
+class BootstrapPcapPhaseV1(_StrictModel):
+    """Counts from behavior evidence through planned and processed PCAP reads.
+
+    ``present`` counts unique sandbox descriptors, plus one unresolved slot for
+    each sample whose behavior report is missing or unreadable. ``eligible``
+    counts only normalized sandbox IDs whose persisted descriptor says
+    ``has_pcap=true``. It never means that a capture was acquired.
+    """
+
+    present: int = Field(default=0, ge=0)
+    eligible: int = Field(default=0, ge=0)
+    planned: int = Field(default=0, ge=0)
+    processed: int = Field(default=0, ge=0)
+    outcomes: BootstrapPcapOutcomeCountsV1 = Field(
+        default_factory=BootstrapPcapOutcomeCountsV1
+    )
+    limitations: tuple[str, ...] = Field(default=(), max_length=16)
+
+
 class BootstrapSnapshotV1(_StrictModel):
-    schema_version: Literal["vt-bootstrap-snapshot.v1"] = SNAPSHOT_SCHEMA_VERSION
+    schema_version: Literal["vt-bootstrap-snapshot.v1", "vt-bootstrap-snapshot.v2"] = (
+        SNAPSHOT_SCHEMA_VERSION
+    )
     snapshot_id: UUID
     investigation_id: UUID
     pinned_synthesis_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -560,6 +616,7 @@ class BootstrapSnapshotV1(_StrictModel):
     plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     iocs: tuple[BootstrapSnapshotIocV1, ...] = Field(default=(), max_length=MAX_INVENTORY_IOCS)
     coverage: tuple[BootstrapCoverageEntryV1, ...] = Field(default=(), max_length=64)
+    pcap_phase: BootstrapPcapPhaseV1 | None = None
     limits: BootstrapSnapshotLimitsV1
     limitations: tuple[str, ...] = Field(default=(), max_length=16)
 
@@ -624,7 +681,9 @@ class BootstrapActivityV1(_StrictModel):
     batch did nothing.
     """
 
-    schema_version: Literal["vt-bootstrap-activity.v1"] = ACTIVITY_SCHEMA_VERSION
+    schema_version: Literal["vt-bootstrap-activity.v1", "vt-bootstrap-activity.v2"] = (
+        ACTIVITY_SCHEMA_VERSION
+    )
     generated_at: datetime
     investigation_id: UUID
     plan_state: BootstrapPlanState
@@ -639,6 +698,7 @@ class BootstrapActivityV1(_StrictModel):
     last_activity_at: datetime | None = None
     latest_snapshot_at: datetime | None = None
     latest_snapshot_stopped_reason: BootstrapReason | None = None
+    pcap_phase: BootstrapPcapPhaseV1 | None = None
     attention: tuple[BootstrapActivityOperationV1, ...] = Field(
         default=(), max_length=MAX_ACTIVITY_ATTENTION
     )
@@ -866,6 +926,22 @@ def _hash_family(value: str) -> Literal["md5", "sha1", "sha256"] | None:
     return cast(Literal["md5", "sha1", "sha256"], family)
 
 
+def _normalize_bootstrap_sandbox_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    return candidate if _BOOTSTRAP_SANDBOX_ID.fullmatch(candidate) else None
+
+
+def _bootstrap_pcap_descriptor_sort_key(value: object) -> tuple[int, str]:
+    if not isinstance(value, Mapping):
+        return (1, "")
+    return (
+        0 if value.get("has_pcap") is True else 1,
+        _normalize_bootstrap_sandbox_id(value.get("sandbox_id")) or "",
+    )
+
+
 def _hash_alias(hash_type: str, value: str) -> BootstrapHashAliasV1 | None:
     family = _hash_family(value)
     if family is None or family != hash_type:
@@ -996,7 +1072,10 @@ class InvestigationBootstrapService:
                 item
                 for item in observations
                 if item.source == BOOTSTRAP_SOURCE
-                and item.source_version == BOOTSTRAP_SOURCE_VERSION
+                and item.source_version in {
+                    BOOTSTRAP_SOURCE_VERSION,
+                    _LEGACY_SNAPSHOT_SCHEMA_VERSION,
+                }
                 and item.object_type == BOOTSTRAP_SNAPSHOT_OBJECT_TYPE
             ),
             key=lambda item: (item.observed_at, str(item.id)),
@@ -1179,6 +1258,7 @@ class InvestigationBootstrapService:
             latest_snapshot_stopped_reason=(
                 snapshot.limits.stopped_reason if snapshot is not None else None
             ),
+            pcap_phase=snapshot.pcap_phase if snapshot is not None else None,
             attention=attention,
             limitations=tuple(limitations)[:16],
         )
@@ -1246,6 +1326,15 @@ class InvestigationBootstrapService:
             envelope = await uow.investigation_envelopes.get(investigation_id)
             plan = self._build_plan(context, envelope)
             if plan.state is not BootstrapPlanState.READY or envelope is None:
+                pcap_phase, _pcap_operations = await self._plan_pcap_phase(
+                    uow=uow,
+                    context=context,
+                    plan=plan,
+                    envelope=envelope,
+                    adapter_available=False,
+                    allow_plan=False,
+                    stopped_reason=self._pcap_phase_stop_reason(plan, envelope),
+                )
                 snapshot = self._snapshot_from_plan(
                     context,
                     plan,
@@ -1259,6 +1348,7 @@ class InvestigationBootstrapService:
                         if plan.state is BootstrapPlanState.AWAITING_G2
                         else None
                     ),
+                    pcap_phase=pcap_phase,
                 )
                 await self._persist_snapshot(uow, snapshot, idempotency_key)
                 return snapshot
@@ -1279,6 +1369,49 @@ class InvestigationBootstrapService:
                 executor=executor,
                 prior_evidence=prior_evidence,
             )
+            latest_envelope = await uow.investigation_envelopes.get(investigation_id)
+            latest_state = await uow.investigation_states.get(investigation_id)
+            if latest_state is None:
+                raise BootstrapStateUnavailableError(
+                    "The investigation working state must exist before a bootstrap batch"
+                )
+            available_capabilities = getattr(executor, "available_capabilities", frozenset())
+            adapter_available = (
+                isinstance(available_capabilities, (set, frozenset, tuple, list))
+                and "vt.behaviour_pcap" in available_capabilities
+            )
+            pcap_phase, pcap_operations = await self._plan_pcap_phase(
+                uow=uow,
+                context=context,
+                plan=plan,
+                envelope=latest_envelope,
+                adapter_available=adapter_available,
+                allow_plan=True,
+                stopped_reason=stopped_reason,
+            )
+            pcap_outcomes: tuple[_OperationOutcome, ...] = ()
+            pcap_stopped_reason: BootstrapReason | None = None
+            if pcap_operations:
+                pcap_plan = plan.model_copy(update={"operations": pcap_operations})
+                pcap_outcomes, pcap_stopped_reason = await self._dispatch_operations(
+                    uow=uow,
+                    context=context,
+                    plan=pcap_plan,
+                    state=latest_state,
+                    actor_id=actor_id,
+                    executor=executor,
+                    prior_evidence={},
+                )
+                pcap_phase = self._record_pcap_dispatch(
+                    pcap_phase, pcap_outcomes, pcap_stopped_reason
+                )
+            combined_outcomes = (*outcomes, *pcap_outcomes)
+            final_stopped_reason = stopped_reason or pcap_stopped_reason
+            if (
+                final_stopped_reason is None
+                and pcap_phase.outcomes.quota > 0
+            ):
+                final_stopped_reason = BootstrapReason.QUOTA
             snapshot = self._snapshot_from_plan(
                 context,
                 plan,
@@ -1287,8 +1420,9 @@ class InvestigationBootstrapService:
                 # persistence, not at batch start, so an interrupted lot never
                 # looks like a finished one dated hours earlier.
                 generated_at=self._now(),
-                outcomes=outcomes,
-                stopped_reason=stopped_reason,
+                outcomes=combined_outcomes,
+                stopped_reason=final_stopped_reason,
+                pcap_phase=pcap_phase,
             )
             await self._persist_snapshot(uow, snapshot, idempotency_key)
             return snapshot
@@ -1716,6 +1850,15 @@ class InvestigationBootstrapService:
         executable = [item for item in operations if item.status is ToolInvocationStatus.PENDING]
         if executable:
             state = BootstrapPlanState.READY
+        elif (
+            self._capabilities.pcap
+            and self._capabilities.pcap_route_configured
+            and any(ioc.kind is BootstrapIocKind.SAMPLE for ioc in context.inventory.seeds)
+        ):
+            # A concrete PCAP operation cannot be planned until a persisted
+            # behaviour report supplies its sandbox_id. Keep the plan runnable
+            # so the dependent phase can inspect prior reports after G2.
+            state = BootstrapPlanState.READY
         elif not self._capabilities.any:
             state = BootstrapPlanState.UNAVAILABLE
         elif all(
@@ -2085,7 +2228,7 @@ class InvestigationBootstrapService:
                     ),
                 )
             )
-        if not self._capabilities.pcap:
+        if not self._capabilities.pcap and not self._capabilities.pcap_enabled:
             entries.append(
                 BootstrapCoverageEntryV1(
                     kind=BootstrapCoverageKind.CAPABILITY_ABSENT,
@@ -2095,7 +2238,7 @@ class InvestigationBootstrapService:
                     ),
                 )
             )
-        elif not self._capabilities.pcap_route_configured:
+        elif not self._capabilities.pcap_route_configured or not self._capabilities.pcap:
             entries.append(
                 BootstrapCoverageEntryV1(
                     kind=BootstrapCoverageKind.ROUTE_UNAVAILABLE,
@@ -2112,8 +2255,8 @@ class InvestigationBootstrapService:
                     kind=BootstrapCoverageKind.DEFERRED,
                     target="vt.behaviour_pcap",
                     detail=(
-                        "Le PCAP exige un sandbox_id issu d'un rapport behaviour persisté ; "
-                        "aucune opération PCAP concrète n'est planifiée par lot."
+                        "La phase PCAP suit la persistance du rapport comportemental et ne "
+                        "planifie que les sandbox_id normalisés dont has_pcap=true."
                     ),
                 )
             )
@@ -2139,6 +2282,273 @@ class InvestigationBootstrapService:
         return tuple(entries[:64])
 
     # --------------------------------------------------------------- snapshot
+
+    @staticmethod
+    def _pcap_phase_stop_reason(
+        plan: BootstrapPlanV1, envelope: InvestigationEnvelope | None
+    ) -> BootstrapReason | None:
+        if envelope is None:
+            return BootstrapReason.POLICY_DENIED
+        if any(
+            operation.status is ToolInvocationStatus.POLICY_DENIED
+            or operation.reason
+            in {BootstrapReason.PROVIDER_NOT_ALLOWED, BootstrapReason.DISCLOSURE_BOUNDS}
+            for operation in plan.operations
+        ):
+            return BootstrapReason.POLICY_DENIED
+        if any(
+            operation.reason is BootstrapReason.BUDGET_EXCEEDED
+            for operation in plan.operations
+        ):
+            return BootstrapReason.QUOTA
+        if plan.state is BootstrapPlanState.BLOCKED:
+            return BootstrapReason.POLICY_DENIED
+        return None
+
+    async def _plan_pcap_phase(
+        self,
+        *,
+        uow: BootstrapUnitOfWork,
+        context: _BootstrapContext,
+        plan: BootstrapPlanV1,
+        envelope: InvestigationEnvelope | None,
+        adapter_available: bool,
+        allow_plan: bool,
+        stopped_reason: BootstrapReason | None,
+    ) -> tuple[BootstrapPcapPhaseV1, tuple[BootstrapPlannedOperationV1, ...]]:
+        """Plan concrete PCAP reads only from saved, hash-anchored behavior reports."""
+        observations = await uow.evidence_observations.list_for_investigation(
+            context.investigation.id
+        )
+        outcomes = BootstrapPcapOutcomeCountsV1()
+        present = 0
+        eligible = 0
+        planned_count = 0
+        limitations: list[str] = []
+        planned: list[BootstrapPlannedOperationV1] = []
+        operations_per_ioc: dict[str, int] = {}
+        for operation in plan.operations:
+            operations_per_ioc[operation.ioc_id] = (
+                operations_per_ioc.get(operation.ioc_id, 0) + 1
+            )
+        simulated = self._simulated_budget(envelope.budget) if envelope is not None else None
+
+        seen_file_hashes: set[str] = set()
+        for ioc in context.inventory.seeds:
+            if ioc.kind is not BootstrapIocKind.SAMPLE:
+                continue
+            if ioc.value in seen_file_hashes:
+                continue
+            seen_file_hashes.add(ioc.value)
+            reports = tuple(
+                item
+                for item in observations
+                if item.kind is EvidenceKind.VT_BEHAVIOUR
+                and item.source == "VirusTotal"
+                and item.object_type == "file"
+                and item.object_id == ioc.value
+            )
+            valid_reports: list[Mapping[str, Any]] = []
+            for report in reports:
+                try:
+                    payload = await self._artifact_store.read_json(report.blob_id)
+                    if not isinstance(payload, Mapping):
+                        continue
+                    payload_bytes = ProductionArtifactStore.canonical_json_bytes(payload)
+                except Exception:
+                    continue
+                if (
+                    hashlib.sha256(payload_bytes).hexdigest() == report.sha256
+                    and payload.get("schema") == "virustotal-investigation-summary.v1"
+                    and payload.get("file_hash") == ioc.value
+                    and isinstance(payload.get("descriptors"), list)
+                ):
+                    valid_reports.append(payload)
+
+            seen_slots: set[str] = set()
+            report_descriptors: list[Any] = []
+            for report in valid_reports:
+                descriptors = report.get("descriptors")
+                if not isinstance(descriptors, list):
+                    continue
+                report_descriptors.extend(descriptors[: MAX_OPERATIONS_PER_IOC * 3])
+            report_descriptors.sort(key=_bootstrap_pcap_descriptor_sort_key)
+            for descriptor_count, descriptor in enumerate(report_descriptors):
+                if not isinstance(descriptor, Mapping):
+                    slot_key = f"unknown:{descriptor_count}"
+                    if slot_key not in seen_slots:
+                        seen_slots.add(slot_key)
+                        present += 1
+                        outcomes = outcomes.add(BootstrapPcapOutcome.EVIDENCE_UNAVAILABLE)
+                    continue
+                raw_sandbox_id = descriptor.get("sandbox_id")
+                sandbox_id = _normalize_bootstrap_sandbox_id(raw_sandbox_id)
+                if sandbox_id is not None:
+                    slot_key = f"sandbox:{sandbox_id}"
+                else:
+                    try:
+                        descriptor_bytes = json.dumps(
+                            descriptor,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ).encode("utf-8")
+                    except (TypeError, ValueError):
+                        descriptor_bytes = str(descriptor_count).encode("ascii")
+                    slot_key = "descriptor:" + hashlib.sha256(descriptor_bytes).hexdigest()
+                if slot_key in seen_slots:
+                    continue
+                seen_slots.add(slot_key)
+                present += 1
+
+                has_pcap = descriptor.get("has_pcap")
+                if has_pcap is False:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.NO_CAPTURE)
+                    continue
+                if has_pcap is not True or sandbox_id is None:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.EVIDENCE_UNAVAILABLE)
+                    continue
+
+                eligible += 1
+                if stopped_reason in {BootstrapReason.QUOTA, BootstrapReason.BUDGET_EXCEEDED}:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.QUOTA)
+                    continue
+                if stopped_reason in {
+                    BootstrapReason.POLICY_DENIED,
+                    BootstrapReason.PROVIDER_DENIED,
+                } or envelope is None:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.POLICY_DENIED)
+                    continue
+                if not self._capabilities.pcap and not self._capabilities.pcap_enabled:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.CAPABILITY_DISABLED)
+                    continue
+                if (
+                    not self._capabilities.pcap
+                    or not self._capabilities.pcap_route_configured
+                    or not adapter_available
+                ):
+                    outcomes = outcomes.add(BootstrapPcapOutcome.ROUTE_UNAVAILABLE)
+                    continue
+                if not allow_plan or simulated is None:
+                    outcomes = outcomes.add(BootstrapPcapOutcome.POLICY_DENIED)
+                    continue
+                if (
+                    len(plan.operations) + len(planned) >= MAX_OPERATIONS
+                    or operations_per_ioc.get(ioc.ioc_id, 0) >= MAX_OPERATIONS_PER_IOC
+                ):
+                    truncation_note = (
+                        "Les opérations PCAP sont tronquées aux plafonds du bootstrap."
+                    )
+                    if truncation_note not in limitations:
+                        limitations.append(
+                            truncation_note
+                        )
+                    continue
+
+                operation = self._planned(
+                    context.investigation.id,
+                    ioc,
+                    "vt.behaviour_pcap",
+                    {"file_hash": ioc.value, "sandbox_id": sandbox_id},
+                    reserved_vt_units=2,
+                    limitations=(
+                        "La réponse du sandbox est une lecture passive ; un 404 reste un "
+                        "échec de lecture et ne prouve pas l'absence de capture.",
+                    ),
+                )
+                authorised = self._authorize(operation, envelope, simulated)
+                if authorised.status is not ToolInvocationStatus.PENDING:
+                    outcome = (
+                        BootstrapPcapOutcome.QUOTA
+                        if authorised.reason is BootstrapReason.BUDGET_EXCEEDED
+                        else BootstrapPcapOutcome.POLICY_DENIED
+                    )
+                    outcomes = outcomes.add(outcome)
+                    continue
+                planned.append(authorised)
+                planned_count += 1
+                operations_per_ioc[ioc.ioc_id] = (
+                    operations_per_ioc.get(ioc.ioc_id, 0) + 1
+                )
+
+            if not valid_reports or not seen_slots:
+                # Missing, unreadable, malformed, or descriptor-free evidence
+                # leaves the sandbox identity unknown; never infer no capture.
+                present += 1
+                outcomes = outcomes.add(BootstrapPcapOutcome.EVIDENCE_UNAVAILABLE)
+
+        return (
+            BootstrapPcapPhaseV1(
+                present=present,
+                eligible=eligible,
+                planned=planned_count,
+                processed=0,
+                outcomes=outcomes,
+                limitations=tuple(limitations[:16]),
+            ),
+            tuple(planned),
+        )
+
+    @staticmethod
+    def _record_pcap_dispatch(
+        phase: BootstrapPcapPhaseV1,
+        outcomes: Sequence[_OperationOutcome],
+        stopped_reason: BootstrapReason | None,
+    ) -> BootstrapPcapPhaseV1:
+        phase_outcomes = phase.outcomes
+        processed = 0
+        for outcome in outcomes:
+            if outcome.status is ToolInvocationStatus.PENDING:
+                if stopped_reason in {
+                    BootstrapReason.QUOTA,
+                    BootstrapReason.BUDGET_EXCEEDED,
+                }:
+                    reason = BootstrapPcapOutcome.QUOTA
+                elif stopped_reason in {
+                    BootstrapReason.POLICY_DENIED,
+                    BootstrapReason.PROVIDER_DENIED,
+                }:
+                    reason = BootstrapPcapOutcome.POLICY_DENIED
+                else:
+                    reason = BootstrapPcapOutcome.FETCH_FAILED
+            else:
+                processed += 1
+                raw_reason = outcome.output.get("reason")
+                if outcome.status is ToolInvocationStatus.SUCCEEDED:
+                    reason = BootstrapPcapOutcome.ACQUIRED
+                elif raw_reason in {
+                    "quota",
+                    "pcap_provider_rate_limited",
+                    "budget_exceeded",
+                } or outcome.reason in {BootstrapReason.QUOTA, BootstrapReason.BUDGET_EXCEEDED}:
+                    reason = BootstrapPcapOutcome.QUOTA
+                elif raw_reason in {
+                    "provider_authorization_refused",
+                    "pcap_provider_authorization_refused",
+                } or outcome.status is ToolInvocationStatus.POLICY_DENIED:
+                    reason = BootstrapPcapOutcome.POLICY_DENIED
+                elif raw_reason in {
+                    "pcap_sandbox_not_found",
+                    "sandbox_not_found",
+                }:
+                    reason = BootstrapPcapOutcome.SANDBOX_NOT_FOUND
+                elif raw_reason in {
+                    "pcap_route_unavailable",
+                    "capability_unavailable",
+                } or (isinstance(raw_reason, str) and "route" in raw_reason):
+                    reason = BootstrapPcapOutcome.ROUTE_UNAVAILABLE
+                elif raw_reason == "behaviour_report_evidence_unavailable":
+                    reason = BootstrapPcapOutcome.EVIDENCE_UNAVAILABLE
+                else:
+                    reason = BootstrapPcapOutcome.FETCH_FAILED
+            phase_outcomes = phase_outcomes.add(reason)
+        return phase.model_copy(
+            update={
+                "processed": phase.processed + processed,
+                "outcomes": phase_outcomes,
+            }
+        )
 
     async def _dispatch_operations(
         self,
@@ -2272,9 +2682,12 @@ class InvestigationBootstrapService:
                 # ground the separately authorised download of the same file.
                 batch_refs.setdefault(planned.ioc_id, []).extend(outcome.observation_refs)
             raw_reason = result.output.get("reason")
-            if raw_reason == "quota":
+            if raw_reason in {"quota", "pcap_provider_rate_limited"}:
                 stopped_reason = BootstrapReason.QUOTA
-            elif raw_reason == "provider_authorization_refused":
+            elif raw_reason in {
+                "provider_authorization_refused",
+                "pcap_provider_authorization_refused",
+            }:
                 stopped_reason = BootstrapReason.PROVIDER_DENIED
             elif (
                 outcome.status is ToolInvocationStatus.POLICY_DENIED
@@ -2336,6 +2749,7 @@ class InvestigationBootstrapService:
         generated_at: datetime,
         outcomes: tuple[_OperationOutcome, ...],
         stopped_reason: BootstrapReason | None,
+        pcap_phase: BootstrapPcapPhaseV1 | None = None,
     ) -> BootstrapSnapshotV1:
         by_ioc: dict[str, list[_OperationOutcome]] = {}
         for outcome in outcomes:
@@ -2402,6 +2816,7 @@ class InvestigationBootstrapService:
             plan_sha256=_model_sha256(plan),
             iocs=tuple(iocs),
             coverage=plan.coverage,
+            pcap_phase=pcap_phase,
             limits=limits,
             limitations=plan.limitations,
         )
@@ -2456,7 +2871,10 @@ class InvestigationBootstrapService:
                 item
                 for item in observations
                 if item.source == BOOTSTRAP_SOURCE
-                and item.source_version == BOOTSTRAP_SOURCE_VERSION
+                and item.source_version in {
+                    BOOTSTRAP_SOURCE_VERSION,
+                    _LEGACY_SNAPSHOT_SCHEMA_VERSION,
+                }
                 and item.object_type == BOOTSTRAP_SNAPSHOT_OBJECT_TYPE
                 and item.object_id == str(snapshot_id)
             ),
@@ -2851,6 +3269,9 @@ __all__ = [
     "BootstrapPlanState",
     "BootstrapPlanV1",
     "BootstrapPlannedOperationV1",
+    "BootstrapPcapOutcome",
+    "BootstrapPcapOutcomeCountsV1",
+    "BootstrapPcapPhaseV1",
     "BootstrapQuarantinedSampleV1",
     "BootstrapReason",
     "BootstrapRouteStatus",

@@ -251,8 +251,30 @@ export interface BootstrapSnapshotLimitsV1 {
   stopped_reason: BootstrapReason | null;
 }
 
+export interface BootstrapPcapOutcomeCountsV1 {
+  no_capture: number;
+  evidence_unavailable: number;
+  capability_disabled: number;
+  route_unavailable: number;
+  quota: number;
+  policy_denied: number;
+  fetch_failed: number;
+  sandbox_not_found: number;
+  acquired: number;
+}
+
+/** PCAP phase counters; an announced capture is not an acquisition. */
+export interface BootstrapPcapPhaseV1 {
+  present: number;
+  eligible: number;
+  planned: number;
+  processed: number;
+  outcomes: BootstrapPcapOutcomeCountsV1;
+  limitations: string[];
+}
+
 export interface BootstrapSnapshotV1 {
-  schema_version: "vt-bootstrap-snapshot.v1";
+  schema_version: "vt-bootstrap-snapshot.v1" | "vt-bootstrap-snapshot.v2";
   snapshot_id: Uuid;
   investigation_id: Uuid;
   pinned_synthesis_sha256: string;
@@ -264,6 +286,7 @@ export interface BootstrapSnapshotV1 {
   plan_sha256: string;
   iocs: BootstrapSnapshotIocV1[];
   coverage: BootstrapCoverageEntryV1[];
+  pcap_phase?: BootstrapPcapPhaseV1 | null;
   limits: BootstrapSnapshotLimitsV1;
   limitations: string[];
 }
@@ -303,7 +326,7 @@ export interface BootstrapActivityOperationV1 {
  * was never written.
  */
 export interface BootstrapActivityV1 {
-  schema_version: "vt-bootstrap-activity.v1";
+  schema_version: "vt-bootstrap-activity.v1" | "vt-bootstrap-activity.v2";
   generated_at: IsoTimestamp;
   investigation_id: Uuid;
   plan_state: BootstrapPlanState;
@@ -318,6 +341,7 @@ export interface BootstrapActivityV1 {
   last_activity_at: IsoTimestamp | null;
   latest_snapshot_at: IsoTimestamp | null;
   latest_snapshot_stopped_reason: BootstrapReason | null;
+  pcap_phase?: BootstrapPcapPhaseV1 | null;
   attention: BootstrapActivityOperationV1[];
   limitations: string[];
 }
