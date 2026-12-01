@@ -21,14 +21,16 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import TracebackType
-from typing import Protocol, Self
+from typing import Protocol
 from uuid import UUID
 
 from cti_app.application.workspace_agent import (
+    SnapshotPageV1,
     WorkspaceAgentError,
     WorkspaceAgentPort,
-    WorkspaceBindingV1,
+    WorkspaceIngestError,
+    WorkspaceIngestService,
+    WorkspaceUnitOfWork,
 )
 from cti_app.domain.work_contribution import is_relative_workspace_path
 
@@ -59,21 +61,8 @@ class NoteCaptureError(ValueError):
         super().__init__(message)
 
 
-class WorkspaceBindingReader(Protocol):
-    async def get_for_investigation(self, investigation_id: UUID) -> WorkspaceBindingV1 | None: ...
-
-
-class NoteCaptureUnitOfWork(Protocol):
-    workspace_bindings: WorkspaceBindingReader
-
-    async def __aenter__(self) -> Self: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None: ...
+class NoteCaptureUnitOfWork(WorkspaceUnitOfWork, Protocol):
+    """The workspace stores needed to persist and verify a note revision."""
 
 
 class NoteCaptureUnitOfWorkFactory(Protocol):
@@ -227,6 +216,37 @@ class AgenticNoteCaptureService:
                 exc.code, str(exc), status_code=exc.http_status, details=exc.details
             ) from exc
         revision = result.revision
+        try:
+            page = await self._workspace_agent.list_files(
+                binding.workspace_id, prefix=revision.path, limit=20
+            )
+        except WorkspaceAgentError as exc:
+            raise NoteCaptureError(
+                exc.code, str(exc), status_code=exc.http_status, details=exc.details
+            ) from exc
+        state = next((item for item in page.files if item.path == revision.path), None)
+        if (
+            state is None
+            or state.revision_id != revision.revision_id
+            or state.sha256 != revision.sha256
+            or state.task_id != str(task_id)
+        ):
+            raise NoteCaptureError(
+                "note_revision_sync_failed",
+                "the captured revision could not be verified in the bound workspace",
+                status_code=409,
+            )
+        try:
+            await WorkspaceIngestService(self._uow_factory).ingest_snapshot_page(
+                workspace_id=binding.workspace_id,
+                page=SnapshotPageV1(generation=page.generation, files=[state]),
+            )
+        except WorkspaceIngestError as exc:
+            raise NoteCaptureError(
+                "note_revision_sync_failed",
+                "the captured revision could not be synced to canonical workspace metadata",
+                status_code=409,
+            ) from exc
         return NoteCaptureResult(
             target=target,
             path=revision.path,

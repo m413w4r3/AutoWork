@@ -56,8 +56,12 @@ from uuid import UUID, uuid4, uuid5
 
 from cti_app.application.investigation_persistence import (
     AgentSessionRepository,
+    InvestigationHandoffRepository,
     InvestigationTaskRepository,
+    ToolInvocationRepository,
     VersionConflictError,
+    WorkspaceBindingRepository,
+    WorkspaceFileRevisionRepository,
 )
 from cti_app.application.investigation_task_events import (
     TaskEvent,
@@ -71,7 +75,7 @@ from cti_app.domain.editorial import (
     AnalystDecisionTargetType,
     AnalystDecisionType,
 )
-from cti_app.domain.investigation import thaw_json
+from cti_app.domain.investigation import ToolInvocationStatus, thaw_json
 from cti_app.domain.investigation_task import (
     TASK_LIMIT_DEFAULTS,
     BlockedReason,
@@ -165,6 +169,11 @@ class TaskLimitExceededError(TaskCommandError):
 
 class TaskDependencyError(TaskCommandError):
     code = "task_dependency_invalid"
+    status_code = 422
+
+
+class TaskResultFileRefError(TaskCommandError):
+    code = "task_result_file_ref_invalid"
     status_code = 422
 
 
@@ -496,11 +505,19 @@ class InvestigationTaskService:
         decisions: AnalystDecisionRepository,
         sessions: TaskSessionPort,
         limits: TaskLimits = TASK_LIMIT_DEFAULTS,
+        workspace_bindings: WorkspaceBindingRepository | None = None,
+        workspace_file_revisions: WorkspaceFileRevisionRepository | None = None,
+        handoffs: InvestigationHandoffRepository | None = None,
+        tool_invocations: ToolInvocationRepository | None = None,
     ) -> None:
         self._tasks = tasks
         self._decisions = decisions
         self._sessions = sessions
         self._limits = limits
+        self._workspace_bindings = workspace_bindings
+        self._workspace_file_revisions = workspace_file_revisions
+        self._handoffs = handoffs
+        self._tool_invocations = tool_invocations
 
     # ------------------------------------------------------------------ create
 
@@ -1209,15 +1226,21 @@ class InvestigationTaskService:
             lease_session_id = await self._require_current_lease(
                 task, actor, lease_fence=lease_fence
             )
+            normalized_refs = await self._validate_file_result_refs(
+                task, result_refs, session_id=lease_session_id
+            )
             released = task.with_released_lease(now=timestamp)
-            base = replace(released, result_refs=tuple(result_refs))
+            base = replace(released, result_refs=normalized_refs)
         else:
             if (
                 task.assigned_actor_kind is not TaskActorKind.HUMAN
                 or task.assigned_actor_id != actor.actor_id
             ):
                 raise TaskPermissionError("a human only submits the task assigned to them")
-            base = replace(task, result_refs=tuple(result_refs))
+            normalized_refs = await self._validate_file_result_refs(
+                task, result_refs, session_id=None
+            )
+            base = replace(task, result_refs=normalized_refs)
         self._require_transition(task, TaskStatus.AWAITING_REVIEW, actor)
         updated = base.with_status(TaskStatus.AWAITING_REVIEW, now=timestamp)
         result = await self._commit_status(
@@ -1234,6 +1257,103 @@ class InvestigationTaskService:
                 task, lease_session_id, TaskSessionOutcome.CLOSED, "submitted"
             )
         return result
+
+    async def _validate_file_result_refs(
+        self,
+        task: InvestigationTaskV1,
+        result_refs: Sequence[Mapping[str, Any]],
+        *,
+        session_id: UUID | None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        normalized_refs = [thaw_json(item) for item in result_refs]
+        file_refs = tuple(
+            (index, item)
+            for index, item in enumerate(result_refs)
+            if isinstance(item, Mapping) and item.get("kind") == "file"
+        )
+        if not file_refs:
+            return tuple(normalized_refs)
+        if self._workspace_bindings is None or self._workspace_file_revisions is None:
+            raise TaskResultFileRefError("file result references cannot be verified")
+        binding = await self._workspace_bindings.get_for_investigation(task.investigation_id)
+        if binding is None or binding.investigation_id != task.investigation_id:
+            raise TaskResultFileRefError("the task investigation has no bound workspace")
+        invocations = (
+            await self._tool_invocations.list_for_investigation(task.investigation_id)
+            if self._tool_invocations is not None
+            else ()
+        )
+
+        for index, source_ref in file_refs:
+            result_ref = dict(thaw_json(source_ref))
+            has_revision_id = "revision_id" in result_ref
+            has_legacy_id = "id" in result_ref
+            revision_id = (
+                result_ref.get("revision_id") if has_revision_id else result_ref.get("id")
+            )
+            if not isinstance(revision_id, str) or not revision_id:
+                raise TaskResultFileRefError("a file result reference needs revision_id or id")
+            revision = await self._workspace_file_revisions.get(binding.workspace_id, revision_id)
+            if revision is None or revision.workspace_id != binding.workspace_id:
+                raise TaskResultFileRefError(
+                    "the file revision is not in this investigation workspace"
+                )
+            if "path" in result_ref and result_ref["path"] != revision.path:
+                raise TaskResultFileRefError("the declared file path does not match the revision")
+            if "sha256" in result_ref and result_ref["sha256"] != revision.sha256:
+                raise TaskResultFileRefError("the declared file sha256 does not match the revision")
+
+            capture_anchors = tuple(
+                invocation
+                for invocation in invocations
+                if invocation.tool_name == "note.capture"
+                and invocation.status is ToolInvocationStatus.SUCCEEDED
+                and invocation.normalized_parameters.get("revision_id") == revision_id
+            )
+            first_capture = min(
+                capture_anchors,
+                key=lambda invocation: (invocation.created_at, invocation.id.hex),
+                default=None,
+            )
+            original_session_id = (
+                first_capture.agent_session_id if first_capture is not None else None
+            )
+            produced_by_this_session = (
+                session_id is not None and original_session_id == session_id
+            )
+            if produced_by_this_session:
+                provenance_status = "produced_by_this_session"
+                adopted_implicitly = False
+            elif result_ref.get("adopted") is True:
+                provenance_status = "adopted_explicitly"
+                adopted_implicitly = False
+            else:
+                provenance_status = "adopted_implicitly"
+                adopted_implicitly = True
+
+            legacy_id = result_ref.pop("id", None)
+            if has_legacy_id:
+                result_ref["legacy_id"] = legacy_id
+            result_ref["revision_id"] = revision_id
+            if has_revision_id and has_legacy_id and legacy_id != revision_id:
+                result_ref["normalization_warnings"] = [
+                    {
+                        "code": "legacy_id_conflict",
+                        "message": "revision_id was authoritative; legacy id was retained",
+                    }
+                ]
+            else:
+                result_ref.pop("normalization_warnings", None)
+            result_ref["provenance_status"] = provenance_status
+            result_ref["adopted_implicitly"] = adopted_implicitly
+            result_ref["produced_by_this_session"] = produced_by_this_session
+            result_ref["requires_adoption"] = False
+            result_ref["original_producing_session_id"] = (
+                str(original_session_id) if original_session_id is not None else None
+            )
+            normalized_refs[index] = result_ref
+
+        return tuple(normalized_refs)
 
     # ------------------------------------------------------------- verification
 
@@ -2048,6 +2168,7 @@ __all__ = [
     "TaskLimitExceededError",
     "TaskNotFoundCommandError",
     "TaskPermissionError",
+    "TaskResultFileRefError",
     "TaskSessionInactiveError",
     "TaskSessionOutcome",
     "TaskSessionPort",

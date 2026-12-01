@@ -32,6 +32,7 @@ from cti_app.application.investigation_tasks import (
     TaskDependencyResult,
     TaskLeaseExpiredError,
     TaskLeaseFenceError,
+    TaskResultFileRefError,
     TaskSessionOutcome,
     TaskSessionPort,
 )
@@ -334,6 +335,64 @@ def test_concurrent_identical_command_single_effect(temporary_postgres_url: str)
                 assert stored.status is TaskStatus.ASSIGNED
                 assert stored.status_version == 2
                 assert stored.event_sequence == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_file_result_ref_refusal_keeps_postgres_lease_and_session_open(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "head")
+
+    async def exercise() -> None:
+        engine = create_postgres_engine(temporary_postgres_url)
+        try:
+            factory = create_session_factory(engine)
+            investigation = await _seed_investigation(factory)
+            session_id = uuid4()
+            task = await _create_task(
+                factory,
+                investigation.id,
+                status=TaskStatus.RUNNING,
+                assigned_actor_kind=TaskActorKind.OPERATOR,
+                assigned_actor_id=OPERATOR.actor_id,
+                lease=True,
+                lease_session_id=session_id,
+            )
+            sessions = _SessionPort(active=(session_id,))
+            event_count = await _task_event_count(factory, task.id)
+
+            with pytest.raises(TaskResultFileRefError) as refused:
+                async with SqlAlchemyUnitOfWork(factory) as uow:
+                    await _service(uow, sessions).submit(
+                        task_id=task.id,
+                        actor=OPERATOR,
+                        expected_status_version=1,
+                        idempotency_key="refuse-unverified-file",
+                        lease_fence=1,
+                        result_refs=(
+                            {
+                                "kind": "file",
+                                "revision_id": "revision-not-verified",
+                            },
+                        ),
+                    )
+
+            assert refused.value.code == "task_result_file_ref_invalid"
+            assert sessions.active == {session_id}
+            assert sessions.closed == []
+            assert await _task_event_count(factory, task.id) == event_count
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                stored = await uow.investigation_tasks.get(task.id)
+            assert stored is not None
+            assert stored.status is TaskStatus.RUNNING
+            assert stored.status_version == task.status_version
+            assert stored.lease_id == task.lease_id
+            assert stored.lease_session_id == session_id
+            assert stored.lease_fence == task.lease_fence
         finally:
             await engine.dispose()
 

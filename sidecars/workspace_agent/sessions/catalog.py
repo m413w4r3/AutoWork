@@ -382,7 +382,13 @@ _SUBMIT_RESULT = ToolSpec(
     description=(
         "Call autowork_task_get first and use its current status_version and lease_fence. "
         "The task identifier is called `task_id` by task.get and `id` in "
-        "task.heartbeat/task.submit_result results. "
+        "task.heartbeat/task.submit_result results. For a captured file, copy the exact "
+        "`revision_id`, `path`, and `sha256` from note.capture into a result ref with "
+        "`kind: file`. A revision produced by another session is accepted as "
+        "`adopted_implicitly` and includes its original producing session in the result. "
+        "The `adopted` field is optional; when supplied, its value is retained. If both "
+        "`revision_id` and legacy `id` are present, `revision_id` is authoritative and "
+        "the legacy value is retained with a warning. "
         "Submit the task result refs for human review (task command submit). Identical "
         "arguments replay; set a fresh nonce only for a genuinely new submission."
     ),
