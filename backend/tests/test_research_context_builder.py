@@ -1,6 +1,9 @@
 import hashlib
 import json
+import inspect
+import random
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -9,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import cti_app.application.research_context_builder as research_context_builder
 from cti_app.application.analyst_handoff import (
     AnalystHandoffPolicy,
     AnalystPostSynthesisService,
@@ -2290,6 +2294,252 @@ async def test_restricted_sample_aliases_are_scrubbed_from_article_and_notes() -
     assert "9" * 64 in prompt
 
 
+def test_sample_reference_scrubbing_matches_legacy_sequential_algorithm() -> None:
+    rng = random.Random(5744)
+    alphabet = "abAB19-_./[]{}éİıſK"
+    corpus = [
+        ("xabcd", {"abcd", "abc"}),
+        ("abcde", {"bcde", "abc"}),
+        (
+            "restricted sample alias",
+            {"restricted", "om"},
+        ),
+        ("İıſK", {"i", "s", "k"}),
+        ("[hash] hash hash", {"[hash]", "hash"}),
+        ("aaaaa", {"aaa", "aa", "a"}),
+    ]
+    for _ in range(500):
+        references = {
+            "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8)))
+            for _ in range(rng.randint(1, 8))
+        }
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 64)))
+        text += " " + rng.choice(tuple(references))
+        corpus.append((text, references))
+    ascii_rng = random.Random(5745)
+    ascii_alphabet = "0123456789vwxyzVWXYZ-_/"
+    for _ in range(500):
+        references = {
+            "".join(ascii_rng.choice(ascii_alphabet) for _ in range(ascii_rng.randint(1, 8)))
+            for _ in range(ascii_rng.randint(1, 8))
+        }
+        text = "".join(ascii_rng.choice(ascii_alphabet) for _ in range(64))
+        text += " " + ascii_rng.choice(tuple(references))
+        corpus.append((text, references))
+
+    for text, references in corpus:
+        expected = text
+        for reference in sorted(references, key=len, reverse=True):
+            expected = re.sub(
+                re.escape(reference),
+                "[échantillon omis par politique]",
+                expected,
+                flags=re.IGNORECASE,
+            )
+        assert research_context_builder._replace_sample_references(
+            text, references
+        ) == expected
+
+
+def test_casefolded_sample_reference_matcher_matches_legacy_substring_checks() -> None:
+    rng = random.Random(5744)
+    alphabet = "abAB19-_./[]{}éİıſKß"
+    for _ in range(500):
+        references = {
+            "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 8)))
+            for _ in range(rng.randint(0, 12))
+        }
+        value = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 96)))
+        matcher = research_context_builder._compiled_casefolded_sample_reference_search(
+            tuple(sorted({reference.casefold() for reference in references}))
+        )
+        assert research_context_builder._contains_casefolded_sample_reference(
+            value, matcher
+        ) == any(reference.casefold() in value.casefold() for reference in references)
+
+
+@pytest.mark.asyncio
+async def test_context_build_scans_restricted_aliases_linearly_for_large_observation_set(
+    monkeypatch,
+) -> None:
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    association_id = uuid4()
+    sample_id = uuid4()
+    aliases = tuple(f"synthetic-restricted-sample-alias-{index:02}.bin" for index in range(20))
+    observations = InMemoryEvidenceObservationRepository()
+    expected_alias_patterns = {re.escape(alias) for alias in aliases}
+    for index in range(1_000):
+        await observations.append_if_absent(
+            EvidenceObservation(
+                investigation_id=investigation_id,
+                kind=EvidenceKind.OTHER,
+                blob_id=uuid4(),
+                sha256=f"{index + 10_000:064x}",
+                source="synthetic.context-perf",
+                source_version="test.v1",
+                observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+                object_type="host",
+                object_id=f"synthetic-host-{index:04}",
+            )
+        )
+
+    class SampleSummaries:
+        async def sample_inventory(self, _investigation_id):
+            return (
+                {
+                    "association_id": str(association_id),
+                    "sample_id": str(sample_id),
+                    "sha256": "a" * 64,
+                    "sha1": "b" * 40,
+                    "md5": "c" * 32,
+                    "provenance": "vt_download",
+                    "qualification": "candidate",
+                    "tlp": "RED",
+                    "external_llm_allowed": True,
+                    "license_restriction": None,
+                    "policy_available": True,
+                    "context_available": True,
+                    "strings": aliases,
+                },
+            )
+
+        async def summary(self, observation):
+            index = int(observation.object_id.rsplit("-", 1)[1])
+            return {
+                "link": aliases[index % len(aliases)],
+                "filename": f"synthetic-observation-file-{index:04}.bin",
+                "sha256": f"{index + 1:064x}",
+                "sha1": f"{index + 1:040x}",
+                "md5": f"{index + 1:032x}",
+            }
+
+    summary_aliases = set(aliases)
+    for index in range(1_000):
+        summary_aliases.update(
+            {
+                f"synthetic-observation-file-{index:04}.bin",
+                f"{index + 1:064x}",
+                f"{index + 1:040x}",
+                f"{index + 1:032x}",
+            }
+        )
+    expected_alias_patterns = {re.escape(alias) for alias in summary_aliases}
+    compiler = research_context_builder.re._compiler
+    original_compile = compiler.compile
+    original_sub = research_context_builder.re.sub
+    compile_counts: dict[str, int] = {}
+    sample_reference_sub_calls = 0
+    matcher_calls = 0
+
+    def counted_compile(pattern, flags=0):
+        if isinstance(pattern, str) and pattern in expected_alias_patterns:
+            compile_counts[pattern] = compile_counts.get(pattern, 0) + 1
+        return original_compile(pattern, flags)
+
+    def counted_sub(pattern, replacement, value, *args, **kwargs):
+        nonlocal sample_reference_sub_calls
+        if isinstance(pattern, str) and pattern in expected_alias_patterns:
+            sample_reference_sub_calls += 1
+        return original_sub(pattern, replacement, value, *args, **kwargs)
+
+    compiled_pattern_cache = getattr(
+        research_context_builder, "_compiled_sample_reference_patterns", None
+    )
+    if compiled_pattern_cache is not None:
+        compiled_pattern_cache.cache_clear()
+
+    matcher_type = getattr(
+        research_context_builder, "_CasefoldedSampleReferenceMatcher", None
+    )
+    if matcher_type is not None:
+        original_contains = matcher_type.contains
+        original_matches_by_priority = matcher_type.matches_by_priority
+
+        def counted_contains(matcher, value):
+            nonlocal matcher_calls
+            matcher_calls += 1
+            return original_contains(matcher, value)
+
+        def counted_matches_by_priority(matcher, value):
+            nonlocal matcher_calls
+            matcher_calls += 1
+            return original_matches_by_priority(matcher, value)
+
+    monkeypatch.setattr(compiler, "compile", counted_compile)
+    monkeypatch.setattr(research_context_builder.re, "sub", counted_sub)
+    if matcher_type is not None:
+        monkeypatch.setattr(matcher_type, "contains", counted_contains)
+        monkeypatch.setattr(matcher_type, "matches_by_priority", counted_matches_by_priority)
+    monkeypatch.setattr(research_context_builder, "MAX_CONTEXT_SOURCE_PAGE", 1_000)
+
+    snapshot = ArticleSnapshot(
+        subject_id=uuid4(),
+        production_run_id=uuid4(),
+        synthesis_artifact_id=synthesis_artifact_id,
+        synthesis_sha256="d" * 64,
+        article=ArticleContextV1(
+            short_summary="Synthetic references: " + " ".join(aliases),
+            claims=(),
+            documented_samples=(),
+            known_chain=(),
+            open_questions=("Follow-up references: " + " ".join(aliases),),
+        ),
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(snapshot),
+        observations=observations,
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SampleSummaries(),
+    )
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=("bridge",),
+        budget=InvestigationBudget(),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(tlp=TLPLevel.GREEN, external_llm_allowed=True),
+        approval_decision_id=uuid4(),
+        approval_actor_id="analyst-test",
+    )
+
+    started = time.perf_counter()
+    checkpoints: list[None] = []
+
+    async def transaction_checkpoint() -> None:
+        checkpoints.append(None)
+
+    build_arguments = {
+        "investigation_id": investigation_id,
+        "synthesis_artifact_id": synthesis_artifact_id,
+        "state": _state(investigation_id),
+        "tool_context": ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=envelope,
+            budget=envelope.budget,
+            idempotency_key="restricted-alias-context-perf",
+        ),
+        "budget_remaining": {},
+    }
+    if "transaction_checkpoint" in inspect.signature(builder.build).parameters:
+        build_arguments["transaction_checkpoint"] = transaction_checkpoint
+    context = await builder.build(**build_arguments)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 5.0
+    assert all(alias not in context.article.short_summary for alias in aliases)
+    assert all(alias not in context.article.open_questions[0] for alias in aliases)
+    assert sample_reference_sub_calls == 0, (
+        "ASCII sample aliases should not be substituted one regular expression at a time: "
+        f"observed {sample_reference_sub_calls} per-alias substitutions"
+    )
+    assert not compile_counts, "ASCII aliases should use the compiled multi-pattern matcher"
+    assert len(checkpoints) == 2, "context reads should release their UoW before slow work"
+    assert matcher_calls < 10_000, (
+        "restricted aliases were scanned individually across context text fields: "
+        f"{matcher_calls} matcher passes for {len(expected_alias_patterns)} unique aliases"
+    )
+
+
 @pytest.mark.asyncio
 async def test_unreadable_sample_inventory_omits_sample_content_without_raising() -> None:
     class BrokenInventory:
@@ -2549,6 +2799,119 @@ async def test_missing_sample_inventory_reader_is_incomplete_when_associations_e
     assert sample_hash in context.restricted_sample_identifiers
     assert str(association_id) in context.restricted_sample_identifiers
     assert sample_hash not in render_investigation_prompt(context)
+
+
+@pytest.mark.asyncio
+async def test_prompt_identifier_aliases_are_redacted_from_article_text() -> None:
+    """Aliases expanded late (compact UUID) must reach the redactor, not only the filters."""
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    association_id = uuid4()
+    sample_hash = "c" * 64
+
+    class Associations:
+        async def list_for_investigation(self, requested_investigation_id):
+            return (SimpleNamespace(id=association_id, sample_sha256=sample_hash),)
+
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(
+            ArticleSnapshot(
+                subject_id=uuid4(),
+                production_run_id=uuid4(),
+                synthesis_artifact_id=synthesis_artifact_id,
+                synthesis_sha256="1" * 64,
+                article=ArticleContextV1(
+                    short_summary=f"Compact alias {association_id.hex} leaked here.",
+                    claims=(),
+                    documented_samples=(),
+                    known_chain=(),
+                    open_questions=(),
+                ),
+            )
+        ),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=SimpleNamespace(),
+        sample_associations=Associations(),
+    )
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=None,
+            budget=InvestigationBudget(),
+            idempotency_key="prompt-identifier-alias-redaction",
+        ),
+        budget_remaining={},
+    )
+
+    assert association_id.hex in context.restricted_sample_identifiers
+    assert association_id.hex not in context.article.short_summary
+    assert association_id.hex not in render_investigation_prompt(context)
+
+
+@pytest.mark.asyncio
+async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
+    """Aliases expanded late (compact UUID) must reach the redactor, not only the filters."""
+    investigation_id = uuid4()
+    synthesis_artifact_id = uuid4()
+    association_id = uuid4()
+    sample_hash = "c" * 64
+
+    class Associations:
+        async def list_for_investigation(self, requested_investigation_id):
+            return (SimpleNamespace(id=association_id, sample_sha256=sample_hash),)
+
+    findings = InMemoryFindingRepository()
+    await findings.append_version(
+        InvestigationFinding(
+            investigation_id=investigation_id,
+            kind=FindingKind.CLAIM_VERIFICATION,
+            assessment=FindingAssessment.INCONCLUSIVE,
+            statement="Neutral statement.",
+            observation_refs=(),
+            claim_refs=(association_id.hex,),
+        ),
+        expected_previous_id=None,
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(
+            ArticleSnapshot(
+                subject_id=uuid4(),
+                production_run_id=uuid4(),
+                synthesis_artifact_id=synthesis_artifact_id,
+                synthesis_sha256="1" * 64,
+                article=ArticleContextV1(
+                    short_summary=f"Compact alias {association_id.hex} leaked here.",
+                    claims=(),
+                    documented_samples=(),
+                    known_chain=(),
+                    open_questions=(),
+                ),
+            )
+        ),
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=findings,
+        evidence_summaries=SimpleNamespace(),
+        sample_associations=Associations(),
+    )
+    context = await builder.build(
+        investigation_id=investigation_id,
+        synthesis_artifact_id=synthesis_artifact_id,
+        state=_state(investigation_id),
+        tool_context=ToolExecutionContext(
+            investigation_id=investigation_id,
+            envelope=None,
+            budget=InvestigationBudget(),
+            idempotency_key="prompt-identifier-alias-redaction",
+        ),
+        budget_remaining={},
+    )
+
+    assert association_id.hex in context.restricted_sample_identifiers
+    assert association_id.hex not in context.model_dump_json()
 
 
 @pytest.mark.asyncio
