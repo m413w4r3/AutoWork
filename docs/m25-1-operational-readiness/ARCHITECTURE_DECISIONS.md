@@ -1,0 +1,14 @@
+# M25.1 — Architecture decisions
+
+AD-1 Disclosure: ONE predicate (application/external_effects.py) used by advisor dossier, context builder and the locked consume check; final-prompt gate in BridgeInvestigator, advisor and editorial turns: normalise aliases (sha256/sha1/md5, ids, filenames incl. archive members, distinctive strings >=8 chars), redact with a constant placeholder, rescan, stop only on residue or on an incomplete alias inventory. Unknown TLP/ceiling/policy = unverified. Context building NEVER raises; samples are omitted (per sample; globally only if the envelope ceiling is unknown). Rationale: owner asked to reduce frictions; guards kept for restricted/unverified data.
+AD-2 Limits (accepted): a text gate cannot catch semantic paraphrase or identifiers absent from the inventory; short strings (<8 chars) are not redacted. Direct ModelGateway pipelines (discovery, extraction, synthesis, enrichment), invariant proposals and the generic turns API have no subject-aware gate (article/edition prompts, no sample context) — RESIDUAL RISK.
+AD-3 Owner decision pending: `m14_research_permissive` early-return disables ALL sample restrictions (pre-existing). Untouched.
+AD-4 Owner decision pending: claim state after visible recovery adopts a response for a NEEDS_REVIEW claim (no canonical transition exists; left in review).
+AD-5 Interrupt: persisted intent + host call outside tx + reconcile preserved; no PG lock across Bridge calls; residual window between the second state check and the Bridge send accepted and documented (strict option = check inside the locked claim consume, no migration needed).
+AD-6 Result refs: provenance anchor is the backend capture event, never file content; ref refusal never closes the session.
+AD-7 Friction policy (owner, 2026-12-01): prefer auto-remediation to refusal for non-security checks.
+
+## Owner decisions (2026-12-01, late)
+- AUTHORISED: browser replays on the real instance (investigation 356be3c1) and tests on a real corpus. Not authorised: git push, publication of the existing Avis, volume destruction.
+- "Take the most permissive decisions for the rest": AD-3 `m14_research_permissive` kept as is; AD-4 claim after visible recovery -> explicit human/recovery resolution to be implemented (lot L2c-3, Luna xhigh review); AD-5 interrupt residual window kept (lightweight option); local merge of m25-1/integration into main allowed (no push) to deploy for replays.
+- AUTHORISED (2026-12-01): live VirusTotal use (reads, behaviour/PCAP, downloads) — through AutoWork's own tools and UI only, within the investigation's G2 envelope, VT/download budgets and idempotency, with the real proxy contract (the proxy appends the apikey query; see memory vt-proxy-appends-apikey-query). Not authorised: Shodan, any other provider, scanning, direct contact with observed infrastructure, malware execution.

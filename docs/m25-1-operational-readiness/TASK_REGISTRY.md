@@ -1,0 +1,22 @@
+# M25.1 — Task registry
+
+Base SHA: 5744a06ffa0f8b6008a1f8d771ef41e5fea3dce8 (main, clean at start). main untouched; all work on local branches m25-1/*, nothing pushed/merged.
+Orchestrator: Claude Sonnet 5.5. Children: codex/gpt-6-luna via Paseo. DeepSeek profile exists, unused.
+Env note: children repeatedly reported the test env as unusable; `UV_CACHE_DIR=/tmp/autowork-uv-cache uv run --python 3.12 pytest` works and must be given in every prompt. Frontend worktrees need node_modules symlinked to the main checkout (vitest `--configLoader runner`).
+
+| ID | Lot | Task | Branch | Status |
+|----|-----|------|--------|--------|
+| S-L0a/b/c, S-L1a/b, S-L2a | scouts | read-only traces | – | DONE (see ROOT_CAUSES) |
+| L0a | L0.3 P0 | Bridge context restricted-sample guard + envelope-TLP ceiling in consume | m25-1/l0a-bridge-sample-guard | impl + parent re-run 794 green + PG 157 (agent); Luna xhigh review R-L0a running; UNCOMMITTED |
+| L0b | L0.2 | Typst: pinned binary in make test-backend, tmp-dir preflight in check-typst.sh, binary path+sha logged once | m25-1/l0b-typst-determinism | parent re-run 94 green + real render green; lineage change REJECTED & reverted (process-local dict); UNCOMMITTED |
+| L1a | L1.2 UI-80 | task.get + lease_fence in heartbeat/submit; interrupt gate; manifest idem key by digest | m25-1/l1a-task-get | COMMITTED 628c7672; parent re-run 991 green; PG broker 3 (agent); Luna review found 2 blockers, fixed |
+| L1c | L1.4 UI-84 | DeclaredResultContent revision_id + sha mismatch + explicit states | m25-1/l1c-result-render | parent re-run 124 vitest + tsc green; first pass rejected (replaced messages), fixed; UNCOMMITTED |
+| L1b | L1.3 UI-83 | typed/validated file result refs at submit | m25-1/l1b-typed-result-ref | running (Luna xhigh) |
+| L2b | L2.2 UI-77 | interrupt cascade: refuse new advisor when interrupt requested; RUNNING invocations of dead sessions -> needs_review; claim on recovery | m25-1/l2b-interrupt-cascade | running (Luna xhigh) |
+| Queue | L2.3-2.5 Bridge recovery/context visibility, L3 collecte, L4 REV, L5 YARA P09, L6 réseau, L7, L8 | | | not started |
+
+Known pre-existing defects (not from M25.1): `make lint-backend` 11 findings, `make typecheck-backend` 6 errors in unrelated files; leftover container yara_signator_postgres_testing (not ours).
+
+
+## Update 2026-12-01 (late)
+Integration m25-1/integration @314b793d contains L0a, L0b, L1a, L1b, L1c, L2b + 2 integration fix commits (see HANDOFF.md). Scouts done: S-L2c, S-L5a, S-L3a. In flight: L5a (m25-1/l5a-p09-feature-id). Queue: L2c-1 (explicit irrecoverable decision + label coherence), L2c-2 (pre-send context visibility UI-50), L3 PCAP phase, L3 sample sheet (re-scout), L4, L6, L7, L8.
