@@ -13,6 +13,7 @@ counting in-memory transport.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -301,6 +302,7 @@ class _BrokerUnitOfWork:
         self.analyst_investigations = fixture.investigations
         self.workspace_bindings = InMemoryWorkspaceBindingRepository()
         self.workspace_file_revisions = _MemoryWorkspaceRevisionRepository()
+        self.workspace_sync_cursors = InMemoryWorkspaceSyncCursorRepository()
         self.investigation_handoffs = _MemoryHandoffRepository()
         self.tool_invocations = InMemoryToolInvocationRepository()
         self.commit_count = 0
@@ -716,8 +718,11 @@ async def test_broker_refuses_new_external_tool_for_interrupt_requested_session(
     assert uow.commit_count == 0
 
 
+@pytest.mark.parametrize("stale_authority", ["interrupted", "lease_expired", "lease_replaced"])
 @pytest.mark.asyncio
-async def test_bridge_submission_rechecks_session_after_broker_gate() -> None:
+async def test_bridge_submission_rechecks_session_and_lease_after_broker_gate(
+    stale_authority: str,
+) -> None:
     from cti_app.application.investigation_advisor_tools import (
         register_investigation_advisor_tool,
     )
@@ -749,17 +754,33 @@ async def test_bridge_submission_rechecks_session_after_broker_gate() -> None:
     execution = broker._invocations._execution
     execution._available_capabilities = execution._available_capabilities | {"bridge.advisor"}
     original_put_bytes = advisor._artifact_store.put_bytes
+    archived_prompt_calls = 0
 
-    async def interrupt_during_real_advisor_preparation(value, *, bucket, mime_type):
+    async def stale_authority_during_real_advisor_preparation(value, *, bucket, mime_type):
+        nonlocal archived_prompt_calls
+        archived_prompt_calls += 1
         archived = await original_put_bytes(value, bucket=bucket, mime_type=mime_type)
-        row = await sessions.get(session_id)
-        assert row is not None
-        sessions._sessions[session_id] = row.with_state(
-            AgentSessionState.INTERRUPT_REQUESTED, now=NOW
-        )
+        if stale_authority == "interrupted":
+            row = await sessions.get(session_id)
+            assert row is not None
+            sessions._sessions[session_id] = row.with_state(
+                AgentSessionState.INTERRUPT_REQUESTED, now=NOW
+            )
+        elif stale_authority == "lease_expired":
+            tasks._tasks[task.id] = _replace_task(
+                task,
+                heartbeat_at=NOW - timedelta(seconds=400),
+                lease_expires_at=NOW - timedelta(seconds=1),
+            )
+        else:
+            tasks._tasks[task.id] = _replace_task(
+                task,
+                lease_session_id=uuid4(),
+                lease_fence=task.lease_fence + 1,
+            )
         return archived
 
-    advisor._artifact_store.put_bytes = interrupt_during_real_advisor_preparation
+    advisor._artifact_store.put_bytes = stale_authority_during_real_advisor_preparation
     result = await broker.invoke(
         session=_verified(session_id, fixture.investigation_id, task),
         tool_name="advisor.consult",
@@ -1005,6 +1026,53 @@ async def test_broker_task_get_allows_awaiting_input_but_refuses_interrupt_reque
     assert await tasks.list_events(task.id) == ()
     assert await _invocations(fixture) == ()
     assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_stopped_session_after_running_commit_prevents_external_dispatch() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+    original_commit = fixture.service._commit_uow
+    stop_recorded = False
+
+    async def commit_then_stop() -> None:
+        nonlocal stop_recorded
+        await original_commit()
+        if stop_recorded:
+            return
+        invocations = await fixture.invocations.list_for_investigation(fixture.investigation_id)
+        if not any(item.status is ToolInvocationStatus.RUNNING for item in invocations):
+            return
+        row = await sessions.get(session_id)
+        assert row is not None
+        interrupt_requested = row.with_state(AgentSessionState.INTERRUPT_REQUESTED, now=NOW)
+        interrupt_requested = await sessions.update_state(
+            interrupt_requested,
+            expected_state_version=row.state_version,
+        )
+        stopped = interrupt_requested.with_state(AgentSessionState.STOPPED, now=NOW)
+        await sessions.update_state(stopped, expected_state_version=interrupt_requested.state_version)
+        stop_recorded = True
+
+    fixture.service._commit_uow = commit_then_stop
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="vt.file_report",
+        schema_version="1",
+        arguments=_ARGUMENTS,
+        client_idempotency_key="stopped-after-running-commit",
+    )
+
+    stopped = await sessions.get(session_id)
+    assert stop_recorded is True
+    assert stopped is not None and stopped.state is AgentSessionState.STOPPED
+    assert await tasks.get(task.id) == task
+    assert result.error_code == "operator_interrupted_before_tool_dispatch"
+    assert fixture.tools["vt.file_report"].calls == []
 
 
 @pytest.mark.asyncio
@@ -1806,6 +1874,61 @@ async def test_broker_maps_handoff_submit_to_the_session_task() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handoff_replay_refuses_a_lease_transferred_after_the_cheap_gate() -> None:
+    fixture = _fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    calls: list[dict[str, Any]] = []
+
+    class _StoredHandoffs:
+        async def create(self, investigation_id: UUID, **kwargs: Any) -> Any:
+            calls.append({"investigation_id": investigation_id, **kwargs})
+            return SimpleNamespace(
+                handoff=SimpleNamespace(
+                    to_payload=lambda: {
+                        "handoff_id": "stored-handoff",
+                        "task_id": str(task.id),
+                    }
+                )
+            )
+
+    broker, _uow = _broker(
+        fixture,
+        tasks,
+        sessions,
+        handoffs=cast(InvestigationHandoffService, _StoredHandoffs()),
+    )
+    original_authority_check = broker._current_lease_task
+
+    async def transfer_after_cheap_authority_check(session, *, now):
+        observed_task = await original_authority_check(session, now=now)
+        tasks._tasks[task.id] = _replace_task(
+            observed_task,
+            lease_session_id=uuid4(),
+            lease_fence=observed_task.lease_fence + 1,
+        )
+        return observed_task
+
+    broker._current_lease_task = transfer_after_cheap_authority_check
+    with pytest.raises(AgenticLeaseRefusedError):
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="handoff.submit",
+            schema_version="investigation-handoff.v1",
+            arguments={
+                "investigation_id": str(fixture.investigation_id),
+                "task_id": str(task.id),
+                "to_actor": {"kind": "human", "actor_id": "analyst:test"},
+                "next_action": "Review the loader result.",
+            },
+            client_idempotency_key="handoff-replay-after-transfer",
+        )
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_broker_refuses_handoff_for_another_task() -> None:
     fixture = _fixture()
     await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
@@ -1970,6 +2093,115 @@ async def test_broker_dispatches_evidence_get_through_registry() -> None:
     assert rows[0].tool_name == "evidence.get"
     assert rows[0].task_id == task.id
     assert rows[0].agent_session_id == session_id
+
+
+@pytest.mark.asyncio
+async def test_registered_read_revalidates_lease_after_context_prelude() -> None:
+    fixture = _fixture()
+    observation_id = uuid4()
+    capability = "investigation.local_read"
+    fixture.available_capabilities = frozenset((*fixture.available_capabilities, capability))
+    fixture.service._available_capabilities = fixture.available_capabilities
+
+    class EvidenceAdapter:
+        async def execute(
+            self, _arguments: Mapping[str, Any], _context: ToolExecutionContext
+        ) -> ToolResult:
+            return ToolResult(status=ToolInvocationStatus.SUCCEEDED, output={})
+
+    fixture.registry.register(
+        ToolDefinition(
+            name="evidence.get",
+            schema_version="1",
+            input_schema={
+                "type": "object",
+                "properties": {"observation_id": {"type": "string", "format": "uuid"}},
+                "required": ["observation_id"],
+                "additionalProperties": False,
+            },
+            effect=ToolEffect.LOCAL_READ,
+            cost_model={},
+            confidentiality=ToolConfidentiality.INTERNAL,
+            limitations=("Offline lock-order oracle.",),
+            capability_key=capability,
+        ),
+        EvidenceAdapter(),
+    )
+    state = await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+    context_started = asyncio.Event()
+    context_finished = asyncio.Event()
+    release_context = asyncio.Event()
+    lock_before_context_finished = False
+    lock_order: list[str] = []
+    original_lock_investigation = tasks.lock_investigation
+    original_lock_task = tasks.lock_task
+    original_authority_check = broker._require_current_authority
+
+    async def blocked_context(**_kwargs: Any) -> Any:
+        context_started.set()
+        await release_context.wait()
+        context_finished.set()
+        return SimpleNamespace(
+            context=SimpleNamespace(advisor_guidance=None),
+            working_state_version=state.version,
+        )
+
+    async def observe_investigation_lock(investigation_id: UUID) -> None:
+        nonlocal lock_before_context_finished
+        if not context_finished.is_set():
+            lock_before_context_finished = True
+        lock_order.append("investigation_lock")
+        await original_lock_investigation(investigation_id)
+
+    async def observe_task_lock(task_id: UUID) -> Any:
+        lock_order.append("task_lock")
+        return await original_lock_task(task_id)
+
+    def observe_authority_check(
+        session: Any,
+        session_row: Any,
+        task: Any,
+        *,
+        now: datetime,
+    ) -> Any:
+        nonlocal lock_before_context_finished
+        if context_finished.is_set():
+            if lock_order[-2:] != ["investigation_lock", "task_lock"]:
+                raise AssertionError("lease authority was checked before both locks were acquired")
+            lock_order.append("authority_revalidated")
+        elif len(lock_order) > 0:
+            lock_before_context_finished = True
+        return original_authority_check(session, session_row, task, now=now)
+
+    broker._invocations.get_context = blocked_context
+    tasks.lock_investigation = observe_investigation_lock
+    tasks.lock_task = observe_task_lock
+    broker._require_current_authority = observe_authority_check
+    invocation = asyncio.create_task(
+        broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="evidence.get",
+            schema_version="1",
+            arguments={"observation_id": str(observation_id)},
+            client_idempotency_key="evidence-get-context-lock-order",
+        )
+    )
+    try:
+        await asyncio.wait_for(context_started.wait(), timeout=1)
+        assert not lock_before_context_finished, (
+            "the task lease lock must not be held while the registered read builds context"
+        )
+    finally:
+        release_context.set()
+    result = await invocation
+    assert result.status == ToolInvocationStatus.SUCCEEDED.value
+    assert context_finished.is_set()
+    assert not lock_before_context_finished
+    assert lock_order == ["investigation_lock", "task_lock", "authority_revalidated"]
 
 
 @pytest.mark.asyncio
@@ -2917,6 +3149,25 @@ async def test_broker_contribution_import_attributes_task_fence_and_emits_event(
     assert replay.idempotent_replay is True
     assert len(await harness.tasks.list_events(task.id)) == 1
 
+    original_authority_check = broker._current_lease_task
+
+    async def cancel_after_cheap_authority_check(session, *, now):
+        observed_task = await original_authority_check(session, now=now)
+        harness.tasks._tasks[task.id] = observed_task.with_released_lease(
+            now=now
+        ).with_status(TaskStatus.CANCELLED, now=now)
+        return observed_task
+
+    broker._current_lease_task = cancel_after_cheap_authority_check
+    with pytest.raises(AgenticLeaseRefusedError):
+        await broker.invoke(
+            session=session,
+            tool_name=AGENTIC_CONTRIBUTION_TOOL,
+            schema_version="1",
+            arguments=arguments,
+            client_idempotency_key="contribution-1",
+        )
+
 
 @pytest.mark.asyncio
 async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> None:
@@ -2940,6 +3191,7 @@ async def test_broker_note_capture_publishes_agent_note_under_task_subtree() -> 
     )
     agent = _RecordingWorkspaceAgent()
     uow = _BrokerUnitOfWork(fixture, tasks, sessions)
+    uow.workspace_bindings = bindings
     notes = AgenticNoteCaptureService(
         uow_factory=lambda: _NoteUnitOfWork(bindings, uow.workspace_file_revisions),
         workspace_agent=agent,

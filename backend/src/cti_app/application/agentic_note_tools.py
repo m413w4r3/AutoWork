@@ -160,6 +160,7 @@ class AgenticNoteCaptureService:
         text: str,
         expected_sha256: str,
         idempotency_key: str,
+        unit_of_work: NoteCaptureUnitOfWork | None = None,
     ) -> NoteCaptureResult:
         if target not in NOTE_CAPTURE_TARGETS:
             raise NoteCaptureError("note_target_invalid", "the capture target is not allowlisted")
@@ -240,6 +241,7 @@ class AgenticNoteCaptureService:
             await WorkspaceIngestService(self._uow_factory).ingest_snapshot_page(
                 workspace_id=binding.workspace_id,
                 page=SnapshotPageV1(generation=page.generation, files=[state]),
+                unit_of_work=unit_of_work,
             )
         except WorkspaceIngestError as exc:
             raise NoteCaptureError(

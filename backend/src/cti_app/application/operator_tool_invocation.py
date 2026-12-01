@@ -48,6 +48,7 @@ from cti_app.application.investigation_service import (
     _VT_PASSIVE_READ_TOOLS,
     _VT_SOURCE_REFS_PARAMETER,
     InvestigationService,
+    PreparedExternalEffectEvidence,
 )
 from cti_app.application.investigation_state import (
     InvestigationStateRepository,
@@ -830,6 +831,8 @@ class OperatorToolInvocationService:
         *,
         expected_version: int | None = None,
         expected_sha256: str | None = None,
+        before_pending_context_clear: Callable[[], Awaitable[None]] | None = None,
+        after_pending_context_clear: Callable[[], Awaitable[None]] | None = None,
     ) -> InvestigationOperatorContextV1:
         state = await self._states.get(self._investigation_id)
         if state is None:
@@ -839,11 +842,27 @@ class OperatorToolInvocationService:
             raise _stale_working_state_error(expected_version, expected_sha256, state)
         if expected_sha256 is not None and state.sha256 != expected_sha256:
             raise _stale_working_state_error(expected_version, expected_sha256, state)
+        consumes_pending_context = (
+            state.pending_context_sha256 is not None
+            and state.pending_context_sha256 == state.last_context_sha256
+        )
+        if consumes_pending_context and before_pending_context_clear is not None:
+            await before_pending_context_clear()
         state = await self._clear_consumed_pending_context(
             state,
             expected_version=expected_version,
             expected_sha256=expected_sha256,
         )
+        if consumes_pending_context and before_pending_context_clear is not None:
+            # Release the task lock before the context projection reaches its
+            # independent inventory, evidence and blob readers. The caller
+            # reacquires the operation-prefix lock in the new transaction.
+            await self._execution.commit_current_uow()
+            if after_pending_context_clear is not None:
+                await after_pending_context_clear()
+            state = await self._states.get(self._investigation_id) or state
+            expected_version = None
+            expected_sha256 = None
         if state.pending_context_sha256 is not None:
             raise _bridge_checkpoint_pending_error(state, self._investigation_id)
         investigation = await self._investigations.get(self._investigation_id)
@@ -1249,6 +1268,7 @@ class OperatorToolInvocationService:
         context_task_id: UUID | None = None,
         idempotency_scope: str | None = None,
         request_identity: Mapping[str, Any] | None = None,
+        before_invocation_persist: Callable[[], Awaitable[None]] | None = None,
     ) -> OperatorToolInvocationResult:
         if not 1 <= len(idempotency_key) <= 255:
             raise OperatorToolInvocationError("idempotency_key_invalid", 422)
@@ -1333,6 +1353,7 @@ class OperatorToolInvocationService:
                     task_id=task_id,
                     agent_session_id=agent_session_id,
                     context_task_id=context_task_id,
+                    before_invocation_persist=before_invocation_persist,
                 )
 
     def _canonical_schema_version(self, tool_name: str, schema_version: str) -> str:
@@ -1469,6 +1490,7 @@ class OperatorToolInvocationService:
         task_id: UUID | None = None,
         agent_session_id: UUID | None = None,
         context_task_id: UUID | None = None,
+        before_invocation_persist: Callable[[], Awaitable[None]] | None = None,
     ) -> OperatorToolInvocationResult:
         state = await self._states.get(self._investigation_id)
         if state is None:
@@ -1548,6 +1570,8 @@ class OperatorToolInvocationService:
                 # A persisted RUNNING row may still belong to a live adapter call
                 # in another process. Never settle it or turn it into a retryable
                 # NEEDS_REVIEW occurrence from the request replay path.
+                if before_invocation_persist is not None:
+                    await before_invocation_persist()
                 return await self._result(existing, state.version, state.sha256, replay=True)
             if (
                 existing.status is ToolInvocationStatus.NEEDS_REVIEW
@@ -1560,7 +1584,11 @@ class OperatorToolInvocationService:
                 if state.version == expected_version and (
                     expected_sha256 is None or state.sha256 == expected_sha256
                 ):
+                    if before_invocation_persist is not None:
+                        await before_invocation_persist()
                     existing = await self._settle_passive_read_reservation(existing)
+            if before_invocation_persist is not None:
+                await before_invocation_persist()
             return await self._result(existing, state.version, state.sha256, replay=True)
 
         semantic_parameters = _semantic_parameters_fingerprint(
@@ -1599,6 +1627,8 @@ class OperatorToolInvocationService:
                 raise _stale_working_state_error(expected_version, expected_sha256, state)
             proof, proof_rejection = await self._framework_pre_submission_proof(existing)
             if existing.status is ToolInvocationStatus.NEEDS_REVIEW and proof is not None:
+                if before_invocation_persist is not None:
+                    await before_invocation_persist()
                 resolved = existing.resolve_pre_submission_failure()
                 existing = await self._invocations.update_if_version(
                     resolved, expected_version=existing.version
@@ -1627,6 +1657,8 @@ class OperatorToolInvocationService:
                 # invocation even if canonical result archival failed; the
                 # coordinator still checks current authority, disclosure and
                 # budget before each physical request.
+                if before_invocation_persist is not None:
+                    await before_invocation_persist()
                 await self._settle_passive_read_reservation(existing)
                 await self._reacquire_operation_prefix_lock(operation_prefix)
                 continue
@@ -1684,9 +1716,19 @@ class OperatorToolInvocationService:
         checkpoint = trace.get("checkpoint") if isinstance(trace, Mapping) else None
         guidance = None
         guidance_state_version = state.version
+
+        async def reacquire_operation_prefix_after_pending_clear() -> None:
+            await self._reacquire_operation_prefix_lock(operation_prefix)
+
         try:
             operator_context = await self.get_context(
-                expected_version=None if nonblocking_local_freshness else state.version
+                expected_version=None if nonblocking_local_freshness else state.version,
+                before_pending_context_clear=before_invocation_persist,
+                after_pending_context_clear=(
+                    reacquire_operation_prefix_after_pending_clear
+                    if before_invocation_persist is not None
+                    else None
+                ),
             )
             guidance = operator_context.context.advisor_guidance
             guidance_state_version = operator_context.working_state_version
@@ -1887,7 +1929,22 @@ class OperatorToolInvocationService:
                         updated_state,
                         hypotheses=(*state.hypotheses, hypothesis),
                     )
+        prepared_external_effect_evidence: PreparedExternalEffectEvidence | None = None
+        prepare_external_effect_evidence = getattr(
+            self._execution, "prepare_external_effect_evidence", None
+        )
+        if callable(prepare_external_effect_evidence):
+            prepared_external_effect_evidence = (
+                await prepare_external_effect_evidence(
+                    investigation=investigation,
+                    envelope=envelope,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                )
+            )
         if not nonblocking_local_freshness:
+            if before_invocation_persist is not None:
+                await before_invocation_persist()
             try:
                 updated_state = await self._states.save_if_version(
                     updated_state, expected_version=state.version
@@ -1927,6 +1984,8 @@ class OperatorToolInvocationService:
                 task_id=task_id,
                 agent_session_id=agent_session_id,
                 context_task_id=context_task_id,
+                prepared_external_effect_evidence=prepared_external_effect_evidence,
+                before_invocation_persist=before_invocation_persist,
                 check_stop_before_dispatch=False,
             )
             if advisor_disclosure_denied:

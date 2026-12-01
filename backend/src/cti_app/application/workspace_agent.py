@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import AsyncIterator, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Literal, Protocol, Self
@@ -811,6 +812,7 @@ class WorkspaceIngestService:
         *,
         workspace_id: str,
         page: SnapshotPageV1,
+        unit_of_work: WorkspaceUnitOfWork | None = None,
     ) -> WorkspaceIngestPageV1:
         """Insert every complete per-file revision of one snapshot page once.
 
@@ -819,7 +821,13 @@ class WorkspaceIngestService:
         (WORKSPACE-AGENT §4) while the canonical table requires both (ADR-0011
         D2); the snapshot is the complete metadata feed.
         """
-        async with self._uow_factory() as uow:
+        owns_uow = unit_of_work is None
+        if owns_uow:
+            scope = self._uow_factory()
+        else:
+            assert unit_of_work is not None
+            scope = nullcontext(unit_of_work)
+        async with scope as uow:
             binding = await uow.workspace_bindings.get(workspace_id)
             if binding is None:
                 raise WorkspaceIngestError("workspace is not bound to an investigation")
@@ -852,7 +860,8 @@ class WorkspaceIngestService:
             else:
                 cursor = current
             stored = await uow.workspace_sync_cursors.save(cursor)
-            await uow.commit()
+            if owns_uow:
+                await uow.commit()
         return WorkspaceIngestPageV1(
             workspace_id=workspace_id,
             generation=stored.generation,

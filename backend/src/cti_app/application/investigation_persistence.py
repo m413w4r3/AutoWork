@@ -73,6 +73,17 @@ class VersionConflictError(RuntimeError):
     """Raised when a compare-and-swap append does not match the current version."""
 
 
+class InvestigationTaskLockBusyError(RuntimeError):
+    """A bounded wait for task lease authority locks expired; the caller may retry."""
+
+    code = "lease_lock_busy"
+    status_code = 503
+    retryable = True
+
+    def __init__(self) -> None:
+        super().__init__("The investigation task authority lock is busy; retry shortly.")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HandoffRecord:
     """One persisted handoff row: the domain content plus its append identity.
@@ -2464,6 +2475,7 @@ __all__ = [
     "InvestigationHandoffRepository",
     "InvestigationPlanRepository",
     "InvestigationTaskRepository",
+    "InvestigationTaskLockBusyError",
     "NoteProposalRepository",
     "SampleAssociationRepository",
     "ToolInvocationRepository",

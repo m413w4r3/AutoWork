@@ -54,6 +54,7 @@ from cti_app.application.agentic_sessions import (
     SessionUnitOfWork,
 )
 from cti_app.application.investigation_handoffs import HandoffError
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_tasks import TaskCommandError
 from cti_app.application.investigation_transfers import (
     TransferUnitOfWork,
@@ -251,7 +252,13 @@ def _verifier(request: Request) -> AgentSessionVerifier:
 
 
 def _session_http_error(
-    exc: SessionError | AgentSessionVerificationError | HandoffError | TaskCommandError,
+    exc: (
+        SessionError
+        | AgentSessionVerificationError
+        | HandoffError
+        | TaskCommandError
+        | InvestigationTaskLockBusyError
+    ),
 ) -> HTTPException:
     details = getattr(exc, "details", None)
     return _http_error(
@@ -281,7 +288,7 @@ def _signed_session_id(request: Request) -> UUID:
         session_id, _timestamp, _signature = parse_agent_session_headers(
             request.headers, now=datetime.now(UTC)
         )
-    except AgentSessionVerificationError as exc:
+    except (AgentSessionVerificationError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return session_id
 
@@ -314,7 +321,7 @@ async def _verified_operator_call(
             investigation_id=investigation_id,
             require_current_lease=require_current_lease,
         )
-    except AgentSessionVerificationError as exc:
+    except (AgentSessionVerificationError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
 
 
@@ -352,7 +359,7 @@ async def agent_session_capabilities(
         capabilities = await _service(request).probe_session_capabilities(
             adapter_kind, executable=executable
         )
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     except WorkspaceAgentError as exc:
         if exc.code == WORKSPACE_LOCAL_UNAVAILABLE:
@@ -400,7 +407,7 @@ async def list_agent_sessions(
         await _human_actor(request)
     try:
         sessions = await _service(request).list(investigation_id, task_id=task_id)
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return [session.to_payload() for session in sessions]
 
@@ -446,7 +453,7 @@ async def open_agent_session(
             idempotency_key=idempotency_key,
             model=body.model,
         )
-    except (SessionError, HandoffError, TaskCommandError) as exc:
+    except (SessionError, HandoffError, TaskCommandError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return _session_response(prepared)
 
@@ -507,7 +514,7 @@ async def send_instruction(
                 idempotency_key=idempotency_key,
                 note_refs=body.note_refs,
             )
-        except SessionError as exc:
+        except (SessionError, InvestigationTaskLockBusyError) as exc:
             raise _session_http_error(exc) from exc
         return enqueued.to_payload()
     if body.action == "cancel":
@@ -520,7 +527,7 @@ async def send_instruction(
                 reason=cast(str, body.reason),
                 actor=actor,
             )
-        except SessionError as exc:
+        except (SessionError, InvestigationTaskLockBusyError) as exc:
             raise _session_http_error(exc) from exc
         return cancelled.to_payload()
     # pull and ack are the owning operator's signed actions (D7); only the
@@ -545,7 +552,7 @@ async def send_instruction(
             instruction_ids=body.instruction_ids,
             actor=actor,
         )
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return [view.to_payload() for view in acknowledged]
 
@@ -559,7 +566,7 @@ async def interrupt_agent_session(
         session = await _service(request).interrupt(
             investigation_id, session_id, reason=body.reason, actor=actor
         )
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return session.to_payload()
 
@@ -582,7 +589,7 @@ async def close_agent_session(
         session = await _service(request).close(
             investigation_id, session_id, reason=body.reason, actor=actor
         )
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return session.to_payload()
 
@@ -594,7 +601,7 @@ async def resume_agent_session(
     actor = await _human_actor(request)
     try:
         session = await _service(request).resume(investigation_id, session_id, actor=actor)
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return session.to_payload()
 
@@ -612,7 +619,7 @@ async def reconcile_agent_session(
     actor = await _operator_actor(request, verified)
     try:
         session = await _service(request).reconcile(investigation_id, session_id, actor=actor)
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return session.to_payload()
 
@@ -638,7 +645,7 @@ async def collect_agent_results(
         results = await _service(request).collect(
             investigation_id, session_id, actor=actor, cursor=collect_request.cursor
         )
-    except SessionError as exc:
+    except (SessionError, InvestigationTaskLockBusyError) as exc:
         raise _session_http_error(exc) from exc
     return results.model_dump(mode="json")
 

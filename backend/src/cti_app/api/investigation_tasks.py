@@ -47,6 +47,7 @@ from cti_app.application.agentic_sessions import (
 from cti_app.application.identity import IdentityScope
 from cti_app.application.investigation_persistence import (
     AgentSessionRepository,
+    InvestigationTaskLockBusyError,
     InvestigationTaskRepository,
 )
 from cti_app.application.investigation_task_events import TaskEvent, TaskEventType
@@ -458,7 +459,7 @@ def _visible_to_operator(
     return False
 
 
-def _command_error(exc: TaskCommandError) -> Any:
+def _command_error(exc: TaskCommandError | InvestigationTaskLockBusyError) -> Any:
     return _http_error(exc.status_code, exc.code, str(exc))
 
 
@@ -731,7 +732,7 @@ async def create_task(
                 execution_policy=payload.execution_policy,
                 expected_outputs=payload.expected_outputs,
             )
-        except TaskCommandError as exc:
+        except (TaskCommandError, InvestigationTaskLockBusyError) as exc:
             raise _command_error(exc) from exc
         await uow.commit()
     return TaskCommandResponse(
@@ -774,7 +775,7 @@ async def run_task_command(
                 verified=_verified_session(request),
                 idempotency_key=idempotency_key,
             )
-        except TaskCommandError as exc:
+        except (TaskCommandError, InvestigationTaskLockBusyError) as exc:
             raise _command_error(exc) from exc
         await uow.commit()
     if releases:

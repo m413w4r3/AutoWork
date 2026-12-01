@@ -299,19 +299,25 @@ async def test_agent_contribution_import_via_broker_persists_event(
                 clock=lambda: NOW,
                 commit=uow.commit,
             )
-            result = await broker.invoke(
-                session=verified,
-                tool_name="contribution.import",
-                schema_version="1",
-                arguments=arguments,
-                client_idempotency_key="pg-agent-contribution-1",
+            result = await asyncio.wait_for(
+                broker.invoke(
+                    session=verified,
+                    tool_name="contribution.import",
+                    schema_version="1",
+                    arguments=arguments,
+                    client_idempotency_key="pg-agent-contribution-1",
+                ),
+                timeout=2,
             )
-            replay = await broker.invoke(
-                session=verified,
-                tool_name="contribution.import",
-                schema_version="1",
-                arguments=arguments,
-                client_idempotency_key="pg-agent-contribution-1",
+            replay = await asyncio.wait_for(
+                broker.invoke(
+                    session=verified,
+                    tool_name="contribution.import",
+                    schema_version="1",
+                    arguments=arguments,
+                    client_idempotency_key="pg-agent-contribution-1",
+                ),
+                timeout=2,
             )
 
         assert result.status == "imported"

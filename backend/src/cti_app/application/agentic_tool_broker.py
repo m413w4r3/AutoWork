@@ -70,6 +70,7 @@ from cti_app.application.investigation_persistence import (
     ToolInvocationRepository,
     WorkspaceBindingRepository,
     WorkspaceFileRevisionRepository,
+    WorkspaceSyncCursorRepository,
 )
 from cti_app.application.investigation_state import InvestigationStateRepository
 from cti_app.application.investigation_task_events import (
@@ -86,6 +87,7 @@ from cti_app.application.investigation_tasks import (
 from cti_app.application.investigation_task_sweep import (
     mark_session_running_invocations_for_review,
 )
+from cti_app.application.locked_lease_authority import LockedLeaseAuthority
 from cti_app.application.operator_tool_invocation import (
     OperatorToolInvocationResult,
     OperatorToolInvocationService,
@@ -411,6 +413,7 @@ class AgenticBrokerUnitOfWork(Protocol):
     tool_invocations: ToolInvocationRepository
     workspace_bindings: WorkspaceBindingRepository
     workspace_file_revisions: WorkspaceFileRevisionRepository
+    workspace_sync_cursors: WorkspaceSyncCursorRepository
     investigation_handoffs: InvestigationHandoffRepository
 
     async def commit(self) -> None: ...
@@ -585,6 +588,34 @@ class AgenticToolBroker:
             raise AgenticBindingRefusedError("the agent session belongs to another investigation")
         timestamp = self._clock() if now is None else now
         task = await self._current_lease_task(session, now=timestamp)
+        locked_authority: LockedLeaseAuthority | None = None
+        if canonical_tool not in AGENTIC_REGISTRY_TOOLS:
+            # Revalidate under the canonical lock order before dispatch. The
+            # handoff and contribution services release this precheck before
+            # taking their own persistence locks; note.capture keeps it across
+            # the host write and uses this UoW for the canonical revision.
+            task = await self._lock_lease_authority(session, task_id=task.id)
+            if task.lease_fence is None:  # pragma: no cover - checked by the lease gate
+                raise AgenticLeaseRefusedError("the task lease is expired or superseded")
+            locked_authority = LockedLeaseAuthority._from_broker(
+                investigation_id=self._investigation_id,
+                task_id=task.id,
+                session_id=session.session_id,
+                lease_fence=task.lease_fence,
+            )
+            if canonical_tool in {AGENTIC_HANDOFF_TOOL, AGENTIC_CONTRIBUTION_TOOL}:
+                # These services revalidate under the locks in their own
+                # persistence UoW. Release this precheck transaction first so
+                # its task FOR UPDATE cannot block the service's FK key-share
+                # check on the task row. Handoff and contribution replay paths
+                # also revalidate before returning a stored row.
+                commit = self._commit or getattr(self._uow, "commit", None)
+                if not callable(commit):
+                    raise AgenticBrokerUnavailableError(
+                        "the broker cannot release its lease precheck before persistence"
+                    )
+                await commit()
+                locked_authority = None
         operator_id = task.assigned_actor_id
         if operator_id is None:  # pragma: no cover - checked by the lease gate
             raise AgenticBindingRefusedError("the task is not assigned to an operator")
@@ -625,6 +656,7 @@ class AgenticToolBroker:
                 operator_id=operator_id,
                 arguments=arguments,
                 idempotency_key=key,
+                locked_authority=locked_authority,
             )
         if canonical_tool == AGENTIC_CONTRIBUTION_TOOL:
             return await self._contribution(
@@ -634,6 +666,7 @@ class AgenticToolBroker:
                 arguments=arguments,
                 idempotency_key=key,
                 now=timestamp,
+                locked_authority=locked_authority,
             )
         if canonical_tool == NOTE_CAPTURE_TOOL:
             return await self._note_capture(
@@ -735,21 +768,24 @@ class AgenticToolBroker:
         state = await self._uow.investigation_states.get(self._investigation_id)
         if state is None:
             raise AgenticInvestigationNotStartedError("the investigation has no working state")
-        # The invocation journal row and its reservation are committed inside
-        # ``invoke``; the task row lock taken here is held across that commit,
-        # so a revocation committed after the cheap gate above cannot slip
-        # between the revalidation and the persisted effect.
-        task = await self._lock_lease_authority(session, task_id=task.id)
-        if self._invocations.is_external_effect_tool(tool_name, schema_version):
-            session_row = await self._uow.agent_sessions.get(session.session_id)
-            if (
-                session_row is None
-                or session_row.state is AgentSessionState.INTERRUPT_REQUESTED
-                or session_row.is_terminal
-            ):
-                raise AgenticSessionInactiveError(
-                    "the agent session cannot start an external effect after interruption"
-                )
+
+        async def revalidate_before_persist() -> None:
+            # Context construction and its canonical readers may take separate
+            # database connections or read blobs. Do not hold the task row lock
+            # across that prelude; acquire it immediately before the invocation
+            # is persisted and keep it through the RUNNING commit.
+            await self._lock_lease_authority(session, task_id=task.id)
+            if self._invocations.is_external_effect_tool(tool_name, schema_version):
+                session_row = await self._uow.agent_sessions.get(session.session_id)
+                if (
+                    session_row is None
+                    or session_row.state is AgentSessionState.INTERRUPT_REQUESTED
+                    or session_row.is_terminal
+                ):
+                    raise AgenticSessionInactiveError(
+                        "the agent session cannot start an external effect after interruption"
+                    )
+
         result: OperatorToolInvocationResult = await self._invocations.invoke(
             tool_name=tool_name,
             schema_version=schema_version,
@@ -766,6 +802,7 @@ class AgenticToolBroker:
             requester_actor_kind=ToolInvocationActorKind.OPERATOR,
             task_id=session.task_id,
             agent_session_id=session.session_id,
+            before_invocation_persist=revalidate_before_persist,
         )
         return AgenticToolResult(
             investigation_id=self._investigation_id,
@@ -932,6 +969,7 @@ class AgenticToolBroker:
         operator_id: str,
         arguments: Mapping[str, Any],
         idempotency_key: str,
+        locked_authority: LockedLeaseAuthority | None,
     ) -> AgenticToolResult:
         payload = {
             name: value for name, value in arguments.items() if name not in {"investigation_id"}
@@ -954,6 +992,7 @@ class AgenticToolBroker:
                 session_id=session.session_id,
                 lease_fence=task.lease_fence,
             ),
+            locked_authority=locked_authority,
         )
         return AgenticToolResult(
             investigation_id=self._investigation_id,
@@ -976,6 +1015,7 @@ class AgenticToolBroker:
         arguments: Mapping[str, Any],
         idempotency_key: str,
         now: datetime,
+        locked_authority: LockedLeaseAuthority | None,
     ) -> AgenticToolResult:
         """Import one revision through the M24-07 writer under this task's lease.
 
@@ -1018,6 +1058,7 @@ class AgenticToolBroker:
                 authority=authority,
                 idempotency_key=_bound_effect_key("contribution", idempotency_key),
                 event_writer=recorder,
+                locked_authority=locked_authority,
             )
         except WorkContributionError as exc:
             raise AgenticContributionRefusedError(
@@ -1030,7 +1071,9 @@ class AgenticToolBroker:
             event, created = recorder.result
         else:
             # A replay returns the stored row without writing anything: repair
-            # its event idempotently in the route UoW, never a second effect.
+            # its event idempotently in the route UoW. The service's replay
+            # UoW has exited, so reacquire authority for this short write.
+            task = await self._lock_lease_authority(session, task_id=task.id)
             event, created = await _append_contribution_event(
                 self._uow.investigation_tasks,
                 contribution,
@@ -1082,11 +1125,10 @@ class AgenticToolBroker:
             request = AgenticNoteCaptureArguments.model_validate(payload)
         except ValueError as exc:
             raise AgenticArgumentsInvalidError(f"invalid note capture payload: {exc}") from None
-        # The host write is the effect and it is not transactional with the
-        # backend: hold the task row lock across it so a cancel/sweep cannot
-        # commit between the revalidation and the published revision.  The
-        # route's unit of work releases the lock when it exits.
-        await self._lock_lease_authority(session, task_id=task.id)
+        # The broker holds the investigation advisory and task row locks from
+        # before this path through the host write. It is not transactional with
+        # the backend, so a cancel/sweep cannot commit between revalidation and
+        # the published revision; the route UoW releases the locks on exit.
         try:
             result = await self._notes.capture(
                 self._investigation_id,
@@ -1097,6 +1139,7 @@ class AgenticToolBroker:
                 text=request.text,
                 expected_sha256=request.expected_sha256,
                 idempotency_key=_bound_effect_key("note", idempotency_key),
+                unit_of_work=self._uow,
             )
         except NoteCaptureError as exc:
             raise AgenticNoteCaptureRefusedError(

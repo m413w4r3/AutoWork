@@ -14,7 +14,9 @@ second transaction revoke it before the persisting transaction locks the row.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,6 +30,7 @@ from cti_app.application.agentic_tool_broker import (
     AgenticSessionInactiveError,
     AgenticToolBroker,
 )
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_handoffs import (
     HandoffActor,
     HandoffCreateRequest,
@@ -35,6 +38,7 @@ from cti_app.application.investigation_handoffs import (
     HandoffLeaseAuthorityError,
     InvestigationHandoffService,
 )
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_tasks import (
     InvestigationTaskService,
     RepositoryTaskSessionPort,
@@ -44,8 +48,20 @@ from cti_app.application.investigation_tasks import (
     TaskLeaseExpiredError,
     TaskLimits,
 )
+from cti_app.application.investigation_tools import (
+    InMemoryToolRegistry,
+    RegistryToolDispatcher,
+    ToolResult,
+)
 from cti_app.domain.agentic_operator import OperatorAdapterKind
 from cti_app.domain.investigation_handoff import HandoffActorKind
+from cti_app.domain.investigation import (
+    BudgetDimension,
+    DisclosureBounds,
+    InvestigationBudget,
+    InvestigationEnvelope,
+    ToolInvocationStatus,
+)
 from cti_app.domain.investigation_task import TaskActor, TaskActorKind, TaskStatus
 from cti_app.infrastructure.database.session import create_postgres_engine
 from cti_app.infrastructure.database.uow import SqlAlchemyUnitOfWork
@@ -94,18 +110,25 @@ class _GatedTaskRepository:
         return row
 
 
-class _BlockingExecutor(_PersistingExecutor):
-    """Holds the invocation transaction open so a cancel must wait for it."""
+class _GatedInvocationRepository:
+    """The real invocation repository with one gate after its SQL insert."""
 
-    def __init__(self, uow: Any) -> None:
-        super().__init__(uow)
-        self.reached_persist = asyncio.Event()
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._armed = True
+        self.inserted = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def execute_tool_call(self, **kwargs: Any) -> Any:
-        self.reached_persist.set()
-        await self.release.wait()
-        return await super().execute_tool_call(**kwargs)
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def add_if_absent(self, invocation: Any) -> Any:
+        stored = await self._inner.add_if_absent(invocation)
+        if self._armed and stored.id == invocation.id:
+            self._armed = False
+            self.inserted.set()
+            await self.release.wait()
+        return stored
 
 
 class _BlockingNoteService:
@@ -142,7 +165,14 @@ def _verified(investigation_id: UUID, task_id: UUID, session_id: UUID) -> Verifi
     )
 
 
-def _service(uow: Any, investigation_id: UUID, executor: Any | None = None) -> _InvocationService:
+def _service(
+    uow: Any,
+    investigation_id: UUID,
+    executor: Any | None = None,
+    *,
+    registry: Any | None = None,
+) -> _InvocationService:
+    selected_registry = registry or _registry()
     return _InvocationService(
         investigation_id=investigation_id,
         investigations=uow.analyst_investigations,
@@ -151,7 +181,7 @@ def _service(uow: Any, investigation_id: UUID, executor: Any | None = None) -> _
         invocations=uow.tool_invocations,
         context_builder=_ContextBuilder(),
         execution=executor or _PersistingExecutor(uow),
-        registry=_registry(),
+        registry=selected_registry,
         available_capabilities=frozenset({"sample.analysis.read"}),
         unavailable_tool_reasons={},
         observations=uow.evidence_observations,
@@ -160,7 +190,12 @@ def _service(uow: Any, investigation_id: UUID, executor: Any | None = None) -> _
 
 
 async def _broker_with_authority(
-    uow: Any, investigation_id: UUID, *, notes: Any = None, executor: Any = None
+    uow: Any,
+    investigation_id: UUID,
+    *,
+    notes: Any = None,
+    executor: Any = None,
+    registry: Any | None = None,
 ) -> AgenticToolBroker:
     investigation = await uow.analyst_investigations.get(investigation_id)
     assert investigation is not None
@@ -168,7 +203,7 @@ async def _broker_with_authority(
         investigation_id=investigation_id,
         prose_authority=investigation.prose_authority,
         uow=uow,
-        invocations=_service(uow, investigation_id, executor),
+        invocations=_service(uow, investigation_id, executor, registry=registry),
         handoffs=None,
         notes=notes,
         task_limits=TaskLimits(),
@@ -224,6 +259,41 @@ async def _invocation_count(uow_factory: Any, investigation_id: UUID) -> int:
     return len(rows)
 
 
+@pytest.mark.parametrize("lock_kind", ["investigation_advisory", "task_row"])
+async def test_authority_lock_timeout_is_typed_and_bounded(
+    uow_factory: Any,
+    migrated_postgres_url: str,
+    lock_kind: str,
+) -> None:
+    investigation_id, task_id, _session_id, _secret = await _seed(
+        uow_factory.session_factory, migrated_postgres_url
+    )
+    async with uow_factory() as holder:
+        if lock_kind == "investigation_advisory":
+            await holder.investigation_tasks.lock_investigation(investigation_id)
+        else:
+            await holder.investigation_tasks.lock_task(task_id)
+
+        async with uow_factory() as contender:
+            contender.investigation_tasks.lock_timeout_ms = 100
+            if lock_kind == "investigation_advisory":
+                acquire_lock = contender.investigation_tasks.lock_investigation(
+                    investigation_id
+                )
+            else:
+                acquire_lock = contender.investigation_tasks.lock_task(task_id)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            with pytest.raises(InvestigationTaskLockBusyError) as refused:
+                await asyncio.wait_for(acquire_lock, timeout=1.5)
+            elapsed = loop.time() - started
+
+    assert getattr(refused.value, "code", None) == "lease_lock_busy"
+    assert getattr(refused.value, "status_code", None) == 503
+    assert refused.value.retryable is True
+    assert elapsed < 1.5
+
+
 async def test_registry_tool_refuses_a_cancel_committed_between_gate_and_persist(
     uow_factory: Any, migrated_postgres_url: str
 ) -> None:
@@ -265,48 +335,126 @@ async def test_registry_tool_refuses_a_cancel_committed_between_gate_and_persist
 async def test_cancel_waits_for_the_invocation_the_lease_authorized(
     uow_factory: Any, migrated_postgres_url: str
 ) -> None:
-    """While the broker holds the task row, no revocation can commit."""
+    """The real RUNNING write retains the lease lock until its UOW commits."""
     session_factory = uow_factory.session_factory
     investigation_id, task_id, session_id, _secret = await _seed(
         session_factory, migrated_postgres_url
     )
+
+    base_definition, _ = _registry().get(TOOL_NAME, SCHEMA_VERSION) or (None, None)
+    assert base_definition is not None
+    definition = replace(
+        base_definition,
+        cost_model={BudgetDimension.TOOL_SECONDS: 1},
+    )
+
+    class LocalReadAdapter:
+        async def execute(self, _arguments: Any, _context: Any) -> ToolResult:
+            return ToolResult(
+                status=ToolInvocationStatus.SUCCEEDED,
+                output={"summary": "synthetic local read"},
+            )
+
+    class SyntheticObservationWriter:
+        async def archive(
+            self, _invocation: Any, _result: ToolResult
+        ) -> tuple[Any, ...]:
+            # This concurrency oracle checks lease locking; its synthetic output
+            # is not canonical evidence and the harness has no artifact store.
+            return ()
+
+    registry = InMemoryToolRegistry()
+    registry.register(definition, LocalReadAdapter())
+    envelope = InvestigationEnvelope(
+        investigation_id=investigation_id,
+        allowed_providers=(),
+        budget=InvestigationBudget(limits={BudgetDimension.TOOL_SECONDS: 1}),
+        acquire_hits_allowed=False,
+        disclosure=DisclosureBounds(),
+        approval_decision_id=uuid4(),
+        approval_actor_id=OPERATOR_ID,
+    )
     async with uow_factory() as uow:
-        executor = _BlockingExecutor(uow)
-        broker = await _broker_with_authority(uow, investigation_id, executor=executor)
+        await uow.investigation_envelopes.save_if_version(envelope, expected_version=None)
+        await uow.commit()
+
+    async with uow_factory() as uow:
+        gate = _GatedInvocationRepository(uow.tool_invocations)
+        uow.tool_invocations = gate
+        execution = InvestigationService(
+            post_synthesis=SimpleNamespace(),
+            investigations=uow.analyst_investigations,
+            states=uow.investigation_states,
+            context_snapshots=SimpleNamespace(),
+            envelopes=uow.investigation_envelopes,
+            context_builder=_ContextBuilder(),
+            bridge=SimpleNamespace(),
+            registry=registry,
+            dispatcher=RegistryToolDispatcher(registry),
+            invocations=gate,
+            observations=uow.evidence_observations,
+            findings=uow.investigation_findings,
+            opinions=uow.analyst_opinions,
+            sample_associations=uow.sample_associations,
+            budget_snapshots=uow.investigation_budgets,
+            observation_writer=SyntheticObservationWriter(),
+            available_capabilities=frozenset({"sample.analysis.read"}),
+            commit_uow=uow.commit,
+            rollback_uow=uow.rollback,
+        )
+        broker = await _broker_with_authority(
+            uow,
+            investigation_id,
+            executor=execution,
+            registry=registry,
+        )
         invoking = asyncio.create_task(
             broker.invoke(
                 session=_verified(investigation_id, task_id, session_id),
                 tool_name=TOOL_NAME,
                 schema_version=SCHEMA_VERSION,
-                arguments={"association_id": str(uuid4())},
-                client_idempotency_key="pg-dispatch-under-lock",
+                arguments={"observation_id": str(uuid4())},
+                client_idempotency_key="pg-insert-under-lease-lock",
             )
         )
-        await asyncio.wait_for(executor.reached_persist.wait(), timeout=15)
-        cancelling = asyncio.create_task(
-            _cancel(
-                uow_factory,
-                task_id=task_id,
-                expected_status_version=3,
-                key="pg-cancel-blocked",
+        cancelling = None
+        try:
+            await asyncio.wait_for(gate.inserted.wait(), timeout=15)
+            cancelling = asyncio.create_task(
+                _cancel(
+                    uow_factory,
+                    task_id=task_id,
+                    expected_status_version=3,
+                    key="pg-cancel-blocked",
+                )
             )
-        )
-        # The cancel cannot get the investigation advisory lock or the task row
-        # lock while the broker still owns the transaction.
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(cancelling), timeout=0.5)
-        executor.release.set()
+            # The INSERT has run, but its transaction is paused before RUNNING,
+            # reservation persistence, and commit. Cancel must wait for the
+            # advisory/task locks acquired by the real pre-insert revalidation.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(cancelling), timeout=0.5)
+        finally:
+            gate.release.set()
         await asyncio.wait_for(invoking, timeout=15)
+        assert cancelling is not None
         await asyncio.wait_for(cancelling, timeout=15)
 
     async with uow_factory() as uow:
         rows = await uow.tool_invocations.list_for_investigation(investigation_id)
         task = await uow.investigation_tasks.get(task_id)
+        persisted_envelope = await uow.investigation_envelopes.get(investigation_id)
     assert len(rows) == 1
+    assert rows[0].status is ToolInvocationStatus.SUCCEEDED
     assert task is not None
     assert task.status is TaskStatus.CANCELLED
     assert task.lease_id is None
     assert task.lease_fence == 2
+    assert persisted_envelope is not None
+    reservation = next(
+        item for item in persisted_envelope.budget.reservations
+        if item.operation_key == rows[0].operation_key
+    )
+    assert dict(reservation.amounts) == {BudgetDimension.TOOL_SECONDS: 1}
 
 
 async def test_note_capture_holds_the_lease_while_the_host_write_runs(

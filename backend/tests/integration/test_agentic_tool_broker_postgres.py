@@ -44,7 +44,20 @@ from cti_app.application.investigation_tools import (
     ToolEffect,
     ToolResult,
 )
+from cti_app.application.investigation_service import (
+    InvestigationService,
+    PreparedExternalEffectEvidence,
+)
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationService
+from cti_app.application.workspace_agent import (
+    FileStateV1,
+    FilesPageV1,
+    OriginKind,
+    RevisionV1,
+    WorkspaceBindingV1,
+    WriteResultV1,
+    workspace_revision_id,
+)
 from cti_app.config import Settings
 from cti_app.domain.agentic_operator import (
     AgentSessionState,
@@ -58,8 +71,12 @@ from cti_app.domain.editions import Edition
 from cti_app.domain.entities import Subject
 from cti_app.domain.investigation import (
     AgendaItem,
+    BudgetDimension,
+    DisclosureBounds,
     InvestigationBudget,
+    InvestigationEnvelope,
     InvestigationExecutionMode,
+    TLPLevel,
     ToolInvocation,
     ToolInvocationActorKind,
     ToolInvocationStatus,
@@ -91,7 +108,7 @@ pytestmark = pytest.mark.integration
 
 SESSION_KEY = "m" * 32
 OPERATOR_ID = "codex:operator-1"
-TOOL_NAME = "sample.analyze"
+TOOL_NAME = "evidence.get"
 SCHEMA_VERSION = "1"
 
 
@@ -259,25 +276,100 @@ async def _seed(
     return investigation.id, stored_task.id, session_id, secret
 
 
-def _registry() -> InMemoryToolRegistry:
+@pytest.mark.asyncio
+async def test_stopped_session_after_running_commit_refuses_external_dispatch(
+    uow_factory: Any, migrated_postgres_url: str
+) -> None:
+    investigation_id, task_id, session_id, _secret = await _seed(
+        uow_factory.session_factory, migrated_postgres_url
+    )
+    now = datetime.now(UTC)
+    async with uow_factory() as uow:
+        invocation = ToolInvocation(
+            investigation_id=investigation_id,
+            operation_key=f"stopped-session-{uuid4().hex}",
+            tool_name="vt.file_report",
+            schema_version="1",
+            normalized_parameters={"file_hash": "a" * 64},
+            purpose="synthetic external-read regression",
+            task_id=task_id,
+            agent_session_id=session_id,
+            actor_kind=ToolInvocationActorKind.OPERATOR,
+            actor_id=OPERATOR_ID,
+        )
+        pending = await uow.tool_invocations.add_if_absent(invocation)
+        running = await uow.tool_invocations.update_if_version(
+            pending.transition(ToolInvocationStatus.RUNNING),
+            expected_version=pending.version,
+        )
+        assert running is not None and running.status is ToolInvocationStatus.RUNNING
+        await uow.commit()
+
+    async with uow_factory() as uow:
+        session = await uow.agent_sessions.get(session_id)
+        assert session is not None
+        interrupt_requested = await uow.agent_sessions.update_state(
+            session.with_state(AgentSessionState.INTERRUPT_REQUESTED, now=now),
+            expected_state_version=session.state_version,
+        )
+        assert interrupt_requested is not None
+        stopped = await uow.agent_sessions.update_state(
+            interrupt_requested.with_state(AgentSessionState.STOPPED, now=now),
+            expected_state_version=interrupt_requested.state_version,
+        )
+        assert stopped is not None
+        task = await uow.investigation_tasks.get(task_id)
+        assert task is not None and task.lease_session_id == session_id
+        await uow.commit()
+
+    adapter_calls: list[str] = []
+    async with uow_factory() as uow:
+        gate = object.__new__(InvestigationService)
+        gate._investigation_tasks = uow.investigation_tasks
+        gate._agent_sessions = uow.agent_sessions
+        gate._commit_uow = uow.commit
+        allowed = await InvestigationService._agent_session_allows_external_effect(
+            gate,
+            investigation_id=investigation_id,
+            task_id=task_id,
+            session_id=session_id,
+        )
+        if allowed:
+            adapter_calls.append("vt.file_report")
+
+    assert allowed is False
+    assert adapter_calls == []
+
+
+def _registry(
+    *, tool_name: str = TOOL_NAME, effect: ToolEffect = ToolEffect.LOCAL_READ
+) -> InMemoryToolRegistry:
     registry = InMemoryToolRegistry()
     registry.register(
         ToolDefinition(
-            name=TOOL_NAME,
+            name=tool_name,
             schema_version=SCHEMA_VERSION,
             input_schema={
                 "type": "object",
                 "properties": {
-                    "association_id": {"type": "string", "minLength": 36, "maxLength": 36}
+                    (
+                        "file_hash"
+                        if tool_name == "vt.file_report"
+                        else "observation_id"
+                    ): (
+                        {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                        if tool_name == "vt.file_report"
+                        else {"type": "string", "format": "uuid"}
+                    )
                 },
-                "required": ["association_id"],
+                "required": ["file_hash" if tool_name == "vt.file_report" else "observation_id"],
                 "additionalProperties": False,
             },
-            effect=ToolEffect.LOCAL_COMPUTE,
-            cost_model={},
+            effect=effect,
+            cost_model={BudgetDimension.VT_UNITS: 1} if tool_name == "vt.file_report" else {},
             confidentiality=ToolConfidentiality.INTERNAL,
             limitations=("Synthetic broker fixture.",),
-            capability_key="sample.analysis.read",
+            capability_key="vt.read" if tool_name == "vt.file_report" else "sample.analysis.read",
         ),
         SimpleNamespace(),  # the stub executor below never dispatches it
     )
@@ -301,8 +393,30 @@ class _PersistingExecutor:
 
     _available_capabilities = frozenset({"sample.analysis.read"})
 
-    def __init__(self, uow: Any) -> None:
+    def __init__(
+        self,
+        uow: Any,
+        *,
+        stalled_blob_read_entered: Any = None,
+        stalled_blob_read_release: Any = None,
+    ) -> None:
         self._uow = uow
+        self._stalled_blob_read_entered = stalled_blob_read_entered
+        self._stalled_blob_read_release = stalled_blob_read_release
+
+    async def _read_stalled_vt_source_blob(self) -> None:
+        if self._stalled_blob_read_entered is None or self._stalled_blob_read_release is None:
+            return
+        self._stalled_blob_read_entered.set()
+        await self._stalled_blob_read_release.wait()
+
+    async def prepare_external_effect_evidence(
+        self, *, tool_name: str, **_kwargs: Any
+    ) -> PreparedExternalEffectEvidence | None:
+        if tool_name != "vt.file_report":
+            return None
+        await self._read_stalled_vt_source_blob()
+        return PreparedExternalEffectEvidence(references=(), canonical_payload_cache={})
 
     def unapproved_budget_for(self, _investigation: Any) -> InvestigationBudget:
         return InvestigationBudget(limits={})
@@ -320,8 +434,14 @@ class _PersistingExecutor:
         actor_kind: ToolInvocationActorKind | None = None,
         task_id: UUID | None = None,
         agent_session_id: UUID | None = None,
+        before_invocation_persist: Callable[[], Any] | None = None,
+        prepared_external_effect_evidence: PreparedExternalEffectEvidence | None = None,
         **_ignored: Any,
     ) -> tuple[ToolInvocation, ToolResult, tuple[UUID, ...], bool]:
+        if tool_name == "vt.file_report" and prepared_external_effect_evidence is None:
+            await self._read_stalled_vt_source_blob()
+        if before_invocation_persist is not None:
+            await before_invocation_persist()
         existing = await self._uow.tool_invocations.get_by_operation_key(operation_key)
         if existing is not None:
             return existing, ToolResult(existing.status, output={"summary": "replayed"}), (), False
@@ -362,13 +482,45 @@ class _PersistingExecutor:
 class _InvocationService(OperatorToolInvocationService):
     """The real admission logic with a stubbed context projection."""
 
+    def __init__(
+        self,
+        *args: Any,
+        context_entered: Any = None,
+        context_release: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._context_entered = context_entered
+        self._context_release = context_release
+
     async def get_context(self, **_kwargs: Any) -> Any:
+        if self._context_entered is not None:
+            self._context_entered.set()
+        if self._context_release is not None:
+            await self._context_release.wait()
         return SimpleNamespace(
             context=SimpleNamespace(advisor_guidance=None), working_state_version=1
         )
 
 
 class _CompositionFactory:
+    def __init__(
+        self,
+        *,
+        context_entered: Any = None,
+        context_release: Any = None,
+        tool_name: str = TOOL_NAME,
+        tool_effect: ToolEffect = ToolEffect.LOCAL_READ,
+        stalled_blob_read_entered: Any = None,
+        stalled_blob_read_release: Any = None,
+    ) -> None:
+        self._context_entered = context_entered
+        self._context_release = context_release
+        self._tool_name = tool_name
+        self._tool_effect = tool_effect
+        self._stalled_blob_read_entered = stalled_blob_read_entered
+        self._stalled_blob_read_release = stalled_blob_read_release
+
     def build(self, uow: Any, investigation_id: UUID, *, operator_mode: bool = False) -> Any:
         del operator_mode
         service = _InvocationService(
@@ -378,22 +530,47 @@ class _CompositionFactory:
             envelopes=uow.investigation_envelopes,
             invocations=uow.tool_invocations,
             context_builder=_ContextBuilder(),
-            execution=_PersistingExecutor(uow),
-            registry=_registry(),
-            available_capabilities=frozenset({"sample.analysis.read"}),
+            execution=_PersistingExecutor(
+                uow,
+                stalled_blob_read_entered=self._stalled_blob_read_entered,
+                stalled_blob_read_release=self._stalled_blob_read_release,
+            ),
+            registry=_registry(tool_name=self._tool_name, effect=self._tool_effect),
+            available_capabilities=frozenset(
+                {"vt.read" if self._tool_name == "vt.file_report" else "sample.analysis.read"}
+            ),
             unavailable_tool_reasons={},
             observations=uow.evidence_observations,
             evidence_summaries=None,
+            context_entered=self._context_entered,
+            context_release=self._context_release,
         )
         return SimpleNamespace(operator_tool_invocations=service)
 
 
-def _app(uow_factory: Any, *, verifier_clock: Callable[[], datetime] | None = None) -> FastAPI:
+def _app(
+    uow_factory: Any,
+    *,
+    verifier_clock: Callable[[], datetime] | None = None,
+    context_entered: Any = None,
+    context_release: Any = None,
+    tool_name: str = TOOL_NAME,
+    tool_effect: ToolEffect = ToolEffect.LOCAL_READ,
+    stalled_blob_read_entered: Any = None,
+    stalled_blob_read_release: Any = None,
+) -> FastAPI:
     app = FastAPI()
     app.include_router(agentic_tools_router)
     app.state.uow_factory = uow_factory
     app.state.settings = Settings(_env_file=None, m24_agent_session_key=SESSION_KEY)
-    app.state.investigation_composition_factory = _CompositionFactory()
+    app.state.investigation_composition_factory = _CompositionFactory(
+        context_entered=context_entered,
+        context_release=context_release,
+        tool_name=tool_name,
+        tool_effect=tool_effect,
+        stalled_blob_read_entered=stalled_blob_read_entered,
+        stalled_blob_read_release=stalled_blob_read_release,
+    )
     if verifier_clock is not None:
         # Time-boundary oracles pin the D7 verifier clock instead of racing the
         # wall clock; the route honours a mounted verifier over its default.
@@ -411,11 +588,17 @@ def _signed(
     investigation_id: UUID,
     session_id: UUID,
     idempotency_key: str,
+    tool_name: str = TOOL_NAME,
+    arguments: dict[str, Any] | None = None,
 ) -> tuple[str, bytes, dict[str, str]]:
     path = f"/api/investigations/{investigation_id}/agent-sessions/{session_id}/tool-calls"
-    arguments = {"association_id": str(uuid4())}
+    tool_arguments = arguments or {"observation_id": str(uuid4())}
     body = json.dumps(
-        {"tool_name": TOOL_NAME, "schema_version": SCHEMA_VERSION, "arguments": arguments},
+        {
+            "tool_name": tool_name,
+            "schema_version": SCHEMA_VERSION,
+            "arguments": tool_arguments,
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     timestamp = str(int(datetime.now(UTC).timestamp()))
@@ -435,6 +618,283 @@ def _signed(
         "X-AutoWork-Agent-Signature": "v1=" + hmac.new(secret, message, hashlib.sha256).hexdigest(),
     }
     return path, body, headers
+
+
+class _BrokerNoteWorkspaceAgent:
+    """Host-write fake for the PostgreSQL note.capture lock regression."""
+
+    def __init__(self) -> None:
+        self.state: FileStateV1 | None = None
+
+    async def put_file(
+        self,
+        workspace_id: str,
+        *,
+        path: str,
+        content: bytes,
+        expected_sha256: str,
+        origin: OriginKind,
+        task_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> WriteResultV1:
+        del expected_sha256, idempotency_key
+        sha256 = hashlib.sha256(content).hexdigest()
+        revision_id = workspace_revision_id(workspace_id=workspace_id, path=path, sha256=sha256)
+        observed_at = datetime.now(UTC)
+        revision = RevisionV1(
+            revision_id=revision_id,
+            path=path,
+            sha256=sha256,
+            size=len(content),
+            observed_at=observed_at,
+            origin=origin,
+            task_id=task_id,
+        )
+        self.state = FileStateV1(
+            path=path,
+            revision_id=revision_id,
+            sha256=sha256,
+            size=len(content),
+            mode="0600",
+            mtime_ns=1,
+            origin=origin,
+            observed_at=observed_at,
+            policy_class="agent_owned",
+            task_id=task_id,
+        )
+        return WriteResultV1(
+            revision=revision,
+            created=True,
+            already_present=False,
+            conflict=False,
+        )
+
+    async def list_files(
+        self,
+        workspace_id: str,
+        *,
+        prefix: str | None = None,
+        page_token: str | None = None,
+        limit: int = 500,
+    ) -> FilesPageV1:
+        del workspace_id, prefix, page_token, limit
+        assert self.state is not None
+        return FilesPageV1(generation=1, files=[self.state])
+
+
+@pytest.mark.asyncio
+async def test_registered_read_prelude_does_not_block_same_task_heartbeat(
+    uow_factory: Any, migrated_postgres_url: str
+) -> None:
+    session_factory = uow_factory.session_factory
+    investigation_id, task_id, session_id, secret = await _seed(
+        session_factory, migrated_postgres_url
+    )
+    context_entered = asyncio.Event()
+    context_release = asyncio.Event()
+    app = _app(
+        uow_factory,
+        context_entered=context_entered,
+        context_release=context_release,
+    )
+    read_path, read_body, read_headers = _signed(
+        secret,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        idempotency_key="mcp-read-lock-window",
+    )
+    heartbeat_path, heartbeat_body, heartbeat_headers = _signed(
+        secret,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        idempotency_key="mcp-heartbeat-during-read-prelude",
+        tool_name="task.heartbeat",
+        arguments={
+            "task_id": str(task_id),
+            "expected_status_version": 3,
+            "lease_fence": 1,
+        },
+    )
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        read_call = asyncio.create_task(
+            client.post(read_path, content=read_body, headers=read_headers)
+        )
+        try:
+            await asyncio.wait_for(context_entered.wait(), timeout=3)
+            try:
+                heartbeat = await asyncio.wait_for(
+                    client.post(
+                        heartbeat_path,
+                        content=heartbeat_body,
+                        headers=heartbeat_headers,
+                    ),
+                    timeout=3,
+                )
+            except TimeoutError as exc:
+                raise AssertionError(
+                    "task.heartbeat stayed blocked while the registered read was building context"
+                ) from exc
+            assert heartbeat.status_code == 200, heartbeat.text
+        finally:
+            context_release.set()
+            await asyncio.gather(read_call, return_exceptions=True)
+
+        read_response = read_call.result()
+    assert read_response.status_code == 200, read_response.text
+    assert read_response.json()["tool_name"] == TOOL_NAME
+
+
+@pytest.mark.asyncio
+async def test_stalled_vt_source_blob_read_does_not_block_same_task_heartbeat(
+    uow_factory: Any, migrated_postgres_url: str
+) -> None:
+    investigation_id, task_id, session_id, secret = await _seed(
+        uow_factory.session_factory, migrated_postgres_url
+    )
+    async with uow_factory() as uow:
+        envelope = InvestigationEnvelope(
+            investigation_id=investigation_id,
+            allowed_providers=("vt",),
+            budget=InvestigationBudget(limits={BudgetDimension.VT_UNITS: 10}),
+            acquire_hits_allowed=False,
+            disclosure=DisclosureBounds(
+                tlp=TLPLevel.GREEN,
+                do_not_submit=False,
+                external_llm_allowed=True,
+            ),
+            approval_decision_id=uuid4(),
+            approval_actor_id="analyst:test",
+        )
+        await uow.investigation_envelopes.save_if_version(envelope, expected_version=None)
+        await uow.commit()
+
+    blob_read_entered = asyncio.Event()
+    blob_read_release = asyncio.Event()
+    app = _app(
+        uow_factory,
+        tool_name="vt.file_report",
+        tool_effect=ToolEffect.EXTERNAL_READ,
+        stalled_blob_read_entered=blob_read_entered,
+        stalled_blob_read_release=blob_read_release,
+    )
+    read_path, read_body, read_headers = _signed(
+        secret,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        idempotency_key="mcp-vt-source-blob-stall",
+        tool_name="vt.file_report",
+        arguments={"file_hash": "a" * 64},
+    )
+    heartbeat_path, heartbeat_body, heartbeat_headers = _signed(
+        secret,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        idempotency_key="mcp-heartbeat-during-vt-blob-read",
+        tool_name="task.heartbeat",
+        arguments={
+            "task_id": str(task_id),
+            "expected_status_version": 3,
+            "lease_fence": 1,
+        },
+    )
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        read_call = asyncio.create_task(
+            client.post(read_path, content=read_body, headers=read_headers)
+        )
+        try:
+            await asyncio.wait_for(blob_read_entered.wait(), timeout=3)
+            try:
+                heartbeat = await asyncio.wait_for(
+                    client.post(
+                        heartbeat_path,
+                        content=heartbeat_body,
+                        headers=heartbeat_headers,
+                    ),
+                    timeout=3,
+                )
+            except TimeoutError as exc:
+                raise AssertionError(
+                    "task.heartbeat stayed blocked while the VT source blob read was stalled"
+                ) from exc
+            assert heartbeat.status_code == 200, heartbeat.text
+        finally:
+            blob_read_release.set()
+            await asyncio.gather(read_call, return_exceptions=True)
+
+        read_response = read_call.result()
+    assert read_response.status_code == 200, read_response.text
+    assert read_response.json()["tool_name"] == "vt.file_report"
+
+
+@pytest.mark.parametrize("tool_name", ("handoff.submit", "note.capture"))
+@pytest.mark.asyncio
+async def test_nonregistry_broker_paths_avoid_cross_connection_authority_lock_wait(
+    tool_name: str,
+    uow_factory: Any,
+    migrated_postgres_url: str,
+) -> None:
+    investigation_id, task_id, session_id, secret = await _seed(
+        uow_factory.session_factory, migrated_postgres_url
+    )
+    app = _app(uow_factory)
+    if tool_name == "handoff.submit":
+        arguments = {
+            "task_id": str(task_id),
+            "to_actor": {"kind": "human", "actor_id": "analyst:test"},
+            "next_action": "Review the captured loader result.",
+        }
+    else:
+        workspace_id = "ws-" + uuid4().hex
+        async with uow_factory() as uow:
+            investigation = await uow.analyst_investigations.get(investigation_id)
+            assert investigation is not None
+            await uow.workspace_bindings.add_if_absent(
+                WorkspaceBindingV1(
+                    workspace_id=workspace_id,
+                    investigation_id=investigation_id,
+                    subject_id=investigation.subject_id,
+                    delivery_code="IR202611",
+                    article_slug="broker-fixture",
+                    synthesis_sha256="a" * 64,
+                    created_at=datetime.now(UTC),
+                )
+            )
+            await uow.commit()
+        app.state.workspace_agent_port = _BrokerNoteWorkspaceAgent()
+        arguments = {"relpath": "lock-regression.md", "text": "Broker lock regression.\n"}
+
+    path, body, headers = _signed(
+        secret,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        idempotency_key=f"mcp-lock-regression-{tool_name.replace('.', '-')}",
+        tool_name=tool_name,
+        arguments=arguments,
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        try:
+            response = await asyncio.wait_for(
+                client.post(path, content=body, headers=headers),
+                timeout=2,
+            )
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"{tool_name} waited on authority locks held by its own broker request"
+            ) from exc
+    elapsed = loop.time() - started
+
+    assert response.status_code == 200, response.text
+    assert elapsed < 2, f"{tool_name} took {elapsed:.3f}s"
 
 
 @pytest.mark.asyncio

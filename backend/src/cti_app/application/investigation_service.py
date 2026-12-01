@@ -138,6 +138,7 @@ from cti_app.domain.external_effects import (
     invocation_arguments_digest,
 )
 from cti_app.domain.agentic_operator import AgentSessionState
+from cti_app.domain.investigation_task import TaskStatus
 from cti_app.domain.investigation import (
     CONTEXT_BUDGET_DIMENSIONS,
     AgendaItem,
@@ -281,6 +282,12 @@ class _VTSourceDisclosureRefusal:
     source_kind: str
     source_id: str
     target_hash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedExternalEffectEvidence:
+    references: tuple[EvidenceReference, ...]
+    canonical_payload_cache: dict[tuple[UUID, str], bytes | None]
 
 
 def _vt_source_disclosure_correction(refusal: _VTSourceDisclosureRefusal) -> str:
@@ -1799,7 +1806,9 @@ class InvestigationService:
         task_id: UUID | None = None,
         agent_session_id: UUID | None = None,
         context_task_id: UUID | None = None,
+        prepared_external_effect_evidence: PreparedExternalEffectEvidence | None = None,
         actor_kind: ToolInvocationActorKind | None = None,
+        before_invocation_persist: Callable[[], Awaitable[None]] | None = None,
         check_stop_before_dispatch: bool = True,
     ) -> tuple[ToolInvocation, ToolResult, tuple[UUID, ...], bool]:
         """Persist budget and RUNNING invocation before using the shared dispatcher.
@@ -1875,13 +1884,25 @@ class InvestigationService:
         independent_local_effect = uses_nonblocking_local_freshness(tool_name, definition)
         invocation_parameters: Mapping[str, Any] = arguments
         external_effect_evidence_refs: tuple[EvidenceReference, ...] = ()
-        vt_observation_payload_cache: dict[tuple[UUID, str], bytes | None] = {}
+        vt_observation_payload_cache = (
+            prepared_external_effect_evidence.canonical_payload_cache
+            if prepared_external_effect_evidence is not None
+            else {}
+        )
         if tool_name in _VT_COORDINATED_READ_TOOLS:
             if existing is not None:
                 invocation_parameters = existing.normalized_parameters
                 external_effect_evidence_refs = _vt_source_refs_from_parameters(
                     invocation_parameters
                 )
+            elif prepared_external_effect_evidence is not None:
+                external_effect_evidence_refs = prepared_external_effect_evidence.references
+                invocation_parameters = {
+                    **arguments,
+                    _VT_SOURCE_REFS_PARAMETER: [
+                        reference.to_json() for reference in external_effect_evidence_refs
+                    ],
+                }
             else:
                 if tool_name == "vt.download_sample":
                     # Resolve the target with the same policy gate as file_report.
@@ -1953,6 +1974,8 @@ class InvestigationService:
             actor_kind=actor_kind,
             actor_id=actor_id if actor_kind is not None else None,
         )
+        if before_invocation_persist is not None:
+            await before_invocation_persist()
         invocation = await self._invocations.add_if_absent(invocation)
         if tool_name in _VT_COORDINATED_READ_TOOLS:
             invocation_parameters = invocation.normalized_parameters
@@ -2569,6 +2592,46 @@ class InvestigationService:
         await self._commit_current_uow()
         _log_terminal_tool_failure(invocation, result)
         return invocation, result, valid_refs, uncertain_external
+
+    async def prepare_external_effect_evidence(
+        self,
+        *,
+        investigation: AnalystInvestigation,
+        envelope: InvestigationEnvelope | None,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> PreparedExternalEffectEvidence | None:
+        """Resolve VT provenance before the broker takes task authority locks.
+
+        Task leases protect dispatch authority, not immutable evidence rows or
+        their blobs. Preparing those references before the broker's locked
+        revalidation keeps a slow blob read from holding the investigation
+        advisory lock or task row lock. The caller still performs locked
+        revalidation immediately before persisting the invocation.
+        """
+        if tool_name not in _VT_COORDINATED_READ_TOOLS:
+            return None
+        canonical_payload_cache: dict[tuple[UUID, str], bytes | None] = {}
+        if tool_name == "vt.download_sample":
+            references = await self._trusted_vt_source_references(
+                investigation=investigation,
+                tool_name="vt.file_report",
+                arguments={"file_hash": arguments.get("sha256")},
+                envelope=envelope,
+                canonical_payload_cache=canonical_payload_cache,
+            )
+        else:
+            references = await self._trusted_vt_source_references(
+                investigation=investigation,
+                tool_name=tool_name,
+                arguments=arguments,
+                envelope=envelope,
+                canonical_payload_cache=canonical_payload_cache,
+            )
+        return PreparedExternalEffectEvidence(
+            references=references,
+            canonical_payload_cache=canonical_payload_cache,
+        )
 
     async def _verified_local_download_reuse(
         self,
@@ -5002,12 +5065,22 @@ class InvestigationService:
         await tasks.lock_investigation(investigation_id)
         task = await tasks.lock_task(task_id)
         current = await sessions.get(session_id)
+        now = await tasks.database_now()
         allowed = bool(
             task is not None
             and task.investigation_id == investigation_id
+            and task.status in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT)
+            and task.lease_session_id == session_id
+            and task.lease_expires_at is not None
+            and task.lease_expires_at > now
             and current is not None
             and current.investigation_id == investigation_id
             and current.task_id == task_id
+            and current.task_lease_fence == task.lease_fence
+            and current.state in (
+                AgentSessionState.RUNNING,
+                AgentSessionState.AWAITING_INSTRUCTION,
+            )
             and current.state is not AgentSessionState.INTERRUPT_REQUESTED
             and not current.is_terminal
         )

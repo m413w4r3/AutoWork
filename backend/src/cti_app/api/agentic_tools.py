@@ -50,6 +50,7 @@ from cti_app.application.agentic_tool_broker import (
     AgenticToolBroker,
 )
 from cti_app.application.investigation_handoffs import HandoffError, InvestigationHandoffService
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_tasks import TaskCommandError
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationError
 from cti_app.application.work_contributions import (
@@ -215,7 +216,13 @@ def _release_service(request: Request) -> HostSessionReleaseService:
 
 
 def _operator_error(
-    exc: AgenticBrokerError | OperatorToolInvocationError | TaskCommandError | HandoffError,
+    exc: (
+        AgenticBrokerError
+        | OperatorToolInvocationError
+        | TaskCommandError
+        | InvestigationTaskLockBusyError
+        | HandoffError
+    ),
 ) -> Any:
     return _http_error(
         exc.status_code,
@@ -276,6 +283,7 @@ async def call_agentic_tool(
                 AgenticBrokerError,
                 OperatorToolInvocationError,
                 TaskCommandError,
+                InvestigationTaskLockBusyError,
                 HandoffError,
             ) as exc:
                 raise _operator_error(exc) from exc

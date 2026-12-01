@@ -54,6 +54,7 @@ from cti_app.application.investigation_plan_materialization import (
     PlanMaterializationError,
     plan_accept_decision_id,
 )
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_plan_parser import (
     PlanTextParseStatus,
     parse_investigation_plan_text,
@@ -946,6 +947,8 @@ async def accept_plan(
             outcome = await materializer.apply(plan, decision_id=decision_id)
         except PlanMaterializationError as exc:
             raise _materialization_error(exc) from exc
+        except InvestigationTaskLockBusyError as exc:
+            raise _http_error(exc.status_code, exc.code, str(exc)) from exc
         except VersionConflictError as exc:
             raise _http_error(409, "plan_materialization_conflict") from exc
         await uow.commit()

@@ -39,6 +39,7 @@ from cti_app.application.agentic_sessions import (
     HostSessionReleaseService,
     SessionUnitOfWork,
 )
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_transfers import (
     InvestigationTransferService,
     TransferError,
@@ -145,6 +146,8 @@ async def transfer_task(
         )
     except TransferError as exc:
         raise _transfer_http_error(exc) from exc
+    except InvestigationTaskLockBusyError as exc:
+        raise _http_error(exc.status_code, exc.code, str(exc)) from exc
     except WorkspaceAgentError as exc:
         # Fail closed: an unreachable host workspace blocks the transfer before
         # any task or handoff write, with the UI's workspace code.

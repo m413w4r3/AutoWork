@@ -480,6 +480,16 @@ migration. It would still add session/task lock coordination to claim consume/pe
 require lock-order and concurrency tests. The open options are to retain this documented window
 or add that gate later.
 
+## M25.1 lock design: accepted residuals
+
+VT source-reference preparation reads canonical evidence blobs before the broker takes the task
+authority locks; the locked lease and session revalidation still runs immediately before the
+invocation is persisted. Contribution import may leave an unreferenced blob if authority is lost
+between the broker precheck and the service's locked revalidation. `note.capture` holds the
+authority locks across its host write by design and could contend with workspace sync on the same
+revision unique key; the transaction-local 15 s `lock_timeout` bounds that wait, which has not
+been reproduced. That 15 s timeout also applies to later statements in the same transaction.
+
 ## 8. Provider profiles and differences
 
 | Capability | Codex 0.163.0 (VERIFIED help) | Claude Code 2.1.284 (VERIFIED help) |

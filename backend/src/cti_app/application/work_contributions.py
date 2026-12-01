@@ -27,12 +27,14 @@ Authority split (D3/D6/D7): a verified human API call may claim ``human`` or
 operator.  ``agent`` requires a task whose current ``lease_fence``, live lease
 and owning session the service validates — the pre-read before the workspace
 content read is cheap, and the authoritative revalidation runs again in the
-persisting transaction under the advisory-then-task-row order, so a cancel or
-sweep committed during the read refuses the write instead of leaving a
-canonical row under a superseded fence.  Lot 07 exposes **no** unsigned route
-for ``agent``: the session-bound call belongs to lot 05B2, which verifies the
-D7 HMAC and passes this authority.  The route refuses ``agent`` with
-``operator_session_required``.
+persisting transaction under the advisory-then-task-row order. The broker's
+short precheck is released before content reads; this service revalidates in
+its own write UoW, and it also revalidates before returning an agent replay.
+Thus a cancel or sweep committed during the read refuses the write without a
+second connection waiting on the broker's task lock.
+Lot 07 exposes **no** unsigned route for ``agent``: the session-bound call
+belongs to lot 05B2, which verifies the D7 HMAC and passes this authority. The
+route refuses ``agent`` with ``operator_session_required``.
 """
 
 from __future__ import annotations
@@ -63,6 +65,7 @@ from cti_app.application.investigation_persistence import (
     same_work_contribution_request,
 )
 from cti_app.application.investigation_task_events import TaskEvent
+from cti_app.application.locked_lease_authority import LockedLeaseAuthority
 from cti_app.application.persistence import BlobRepository
 from cti_app.application.production_artifact_store import ProductionArtifactStore
 from cti_app.application.research_context_builder import ArticleSnapshotPort
@@ -143,10 +146,9 @@ class WorkContributionStorageError(WorkContributionError):
 class ContributionLeaseAuthorityError(WorkContributionError):
     """The session/lease/fence no longer authorises this agent write (D3).
 
-    Raised only from the locked persistence transaction, after the authority
-    was re-read under the advisory-then-task-row order: a cancel, a sweep or a
-    new session committed between the UDS read and the write leaves no
-    canonical contribution behind.
+    Raised when the locked-authority token does not match or persistence-time
+    revalidation finds that the lease changed. A cancel, sweep or new session
+    committed between the UDS read and the write leaves no canonical row.
     """
 
     code = "work_contribution_lease_stale"
@@ -301,9 +303,26 @@ class WorkContributionService:
         authority: ContributionAuthority,
         idempotency_key: str,
         event_writer: ContributionEventWriter | None = None,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> WorkContributionV1:
         if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
             raise WorkContributionRequestError("Idempotency-Key must match [A-Za-z0-9._:-]{8,128}")
+        if locked_authority is not None and (
+            not isinstance(locked_authority, LockedLeaseAuthority)
+            or authority.origin is not WorkContributionOrigin.AGENT
+            or authority.task_id is None
+            or authority.session_id is None
+            or authority.lease_fence is None
+            or not locked_authority.matches(
+                investigation_id=investigation_id,
+                task_id=authority.task_id,
+                session_id=authority.session_id,
+                lease_fence=authority.lease_fence,
+            )
+        ):
+            raise ContributionLeaseAuthorityError(
+                "the broker's locked lease authority does not match this contribution"
+            )
         target = await self._resolve_target(
             investigation_id,
             workspace_id=workspace_id,
@@ -324,6 +343,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -336,6 +356,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.SKIPPED,
@@ -348,6 +369,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -363,6 +385,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -375,6 +398,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -387,6 +411,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -402,6 +427,7 @@ class WorkContributionService:
                 declaration=declaration,
                 authority=authority,
                 idempotency_key=idempotency_key,
+                locked_authority=locked_authority,
                 task=target.task,
                 event_writer=event_writer,
                 status=WorkContributionImportStatus.REJECTED,
@@ -421,6 +447,7 @@ class WorkContributionService:
             revision=revision,
             declaration=declaration,
             authority=authority,
+            locked_authority=locked_authority,
             task=target.task,
             event_writer=event_writer,
             idempotency_key=idempotency_key,
@@ -467,6 +494,9 @@ class WorkContributionService:
                 investigation_id, idempotency_key
             )
             if replay is not None:
+                # Agent replays remain lease-fenced even though the broker
+                # released its precheck lock before handing off to this UoW.
+                await self._lock_agent_authority(uow, investigation_id, authority)
                 return _ImportTarget(
                     replay=self._replay(
                         replay, workspace_id, workspace_revision_id, declaration, authority
@@ -488,6 +518,7 @@ class WorkContributionService:
                 workspace_id, workspace_revision_id
             )
             if existing_revision is not None:
+                await self._lock_agent_authority(uow, investigation_id, authority)
                 return _ImportTarget(replay=existing_revision)
             task_error, task = await self._resolve_authority(uow, investigation_id, authority)
             if task_error is not None:
@@ -649,6 +680,7 @@ class WorkContributionService:
         content_sha256: str | None = None,
         task: InvestigationTaskV1 | None = None,
         event_writer: ContributionEventWriter | None = None,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> WorkContributionV1:
         row = self._row(
             investigation_id,
@@ -670,6 +702,7 @@ class WorkContributionService:
             revision,
             investigation_id=investigation_id,
             authority=authority,
+            locked_authority=locked_authority,
             event_writer=event_writer,
         )
 
@@ -686,13 +719,18 @@ class WorkContributionService:
         content_sha256: str,
         metadata_line: str | None,
         event_writer: ContributionEventWriter | None = None,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> WorkContributionV1:
         async with self._uow_factory() as uow:
-            # D3/BLOCKER: the authority was checked before the UDS content
-            # read, which is not serialised with a cancel or sweep.  It is
-            # re-checked here, under the advisory-then-task-row order, in the
-            # *same* transaction that writes the row and its event.
-            locked_task = await self._lock_agent_authority(uow, investigation_id, authority)
+            # D3/BLOCKER: re-check authority in the transaction that writes
+            # the row and event. Direct and broker imports take the
+            # advisory/task locks in this persisting UoW.
+            locked_task = await self._lock_agent_authority(
+                uow,
+                investigation_id,
+                authority,
+                locked_authority=locked_authority,
+            )
             if locked_task is not None:
                 task = locked_task
             blob = await uow.blobs.get(blob_id)
@@ -764,6 +802,7 @@ class WorkContributionService:
                         content_sha256=content_sha256,
                         task=task,
                         event_writer=event_writer,
+                        locked_authority=locked_authority,
                     )
                 finding_id = finding.id
                 if finding_declaration.proposed_sample_sha256 is not None:
@@ -833,9 +872,15 @@ class WorkContributionService:
         investigation_id: UUID,
         authority: ContributionAuthority,
         event_writer: ContributionEventWriter | None = None,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> WorkContributionV1:
         async with self._uow_factory() as uow:
-            locked_task = await self._lock_agent_authority(uow, investigation_id, authority)
+            locked_task = await self._lock_agent_authority(
+                uow,
+                investigation_id,
+                authority,
+                locked_authority=locked_authority,
+            )
             active = await uow.work_contributions.get_non_rejected_for_revision(
                 revision.workspace_id, revision.revision_id
             )
@@ -858,13 +903,13 @@ class WorkContributionService:
         uow: WorkContributionUnitOfWork,
         investigation_id: UUID,
         authority: ContributionAuthority,
+        *,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> InvestigationTaskV1 | None:
         """Re-read session/lease/fence under the canonical lock order (D3).
 
-        Runs in the persisting transaction: a release that committed between
-        the pre-read and this point is visible here, and a concurrent release
-        waits on the advisory/row locks until this transaction ends.  A host or
-        human import carries no lease and takes no lock.
+        Direct and broker imports acquire the locks in this persisting
+        transaction. A host or human import carries no lease and takes no lock.
         """
         if authority.origin is not WorkContributionOrigin.AGENT:
             return None
@@ -874,8 +919,20 @@ class WorkContributionService:
             or authority.session_id is None
         ):  # pragma: no cover - ContributionAuthority enforces the triple
             raise RuntimeError("agent authority lost its validated task link")
-        await uow.investigation_tasks.lock_investigation(investigation_id)
-        task = await uow.investigation_tasks.lock_task(authority.task_id)
+        if locked_authority is not None:
+            if not isinstance(locked_authority, LockedLeaseAuthority) or not locked_authority.matches(
+                investigation_id=investigation_id,
+                task_id=authority.task_id,
+                session_id=authority.session_id,
+                lease_fence=authority.lease_fence,
+            ):
+                raise ContributionLeaseAuthorityError(
+                    "the broker's locked lease authority does not match this contribution"
+                )
+            task = await uow.investigation_tasks.get(authority.task_id)
+        else:
+            await uow.investigation_tasks.lock_investigation(investigation_id)
+            task = await uow.investigation_tasks.lock_task(authority.task_id)
         if task is None or task.investigation_id != investigation_id:
             raise ContributionLeaseAuthorityError(
                 "the agent task does not belong to this investigation",

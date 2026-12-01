@@ -57,6 +57,7 @@ from tests.test_agentic_tool_broker import (
     _fixture,
     _invocations,
     _seed_agent_session,
+    _session_row,
     _task_repository,
     _test_clock,
     _verified,
@@ -386,7 +387,9 @@ async def test_operator_handoff_binds_the_session_and_fence_of_the_lease() -> No
 
     harness = _Harness()
     session_id = uuid4()
-    await harness.seed_task(**_operator_task_kwargs(session_id=session_id))
+    task = await harness.seed_task(**_operator_task_kwargs(session_id=session_id))
+    session_row, _secret = _session_row(INVESTIGATION_ID, task, session_id=session_id)
+    await harness.sessions.add(session_row)
 
     record = await harness.service.create(
         INVESTIGATION_ID,

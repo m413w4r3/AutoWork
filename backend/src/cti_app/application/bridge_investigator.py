@@ -31,6 +31,7 @@ from cti_app.application.investigation_contracts import (
     parse_investigation_context,
     validate_decision_hypothesis_references,
 )
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.model_conversations import (
     ConversationNeedsReviewError,
     ConversationPolicyError,
@@ -465,6 +466,8 @@ async def submit_bridge_consultation_once(
         if pre_submission_policy_check is not None:
             try:
                 policy_allows_submission = await pre_submission_policy_check()
+            except InvestigationTaskLockBusyError:
+                raise
             except Exception:
                 return TurnSubmission(
                     TurnSubmissionStatus.UNAVAILABLE,

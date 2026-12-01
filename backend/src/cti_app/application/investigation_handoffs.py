@@ -57,6 +57,7 @@ from cti_app.application.investigation_persistence import (
     WorkspaceFileRevisionRepository,
 )
 from cti_app.application.investigation_tasks import LEASE_HELD_STATUSES
+from cti_app.application.locked_lease_authority import LockedLeaseAuthority
 from cti_app.application.persistence import (
     AnalystDecisionRepository,
     AnalystInvestigationRepository,
@@ -148,9 +149,9 @@ class HandoffTaskStaleError(HandoffError):
 class HandoffLeaseAuthorityError(HandoffError):
     """An operator handoff was attempted without a current lease (D3/D5).
 
-    Raised only after the task row was locked inside the transaction that
-    appends the handoff: a lease revoked between the caller's pre-check and
-    this point (cancel, sweep, reassignment, expiry) leaves no handoff row.
+    Raised when a supplied broker lock token mismatches or the service's
+    persistence-time lease check fails. The service locks the task in its own
+    UoW before checking the lease or replay identity.
     """
 
     code = "handoff_lease_stale"
@@ -162,8 +163,9 @@ class HandoffLeaseAuthority:
     """The exact lease an agentic handoff is authored under (D3/D7).
 
     ``session_id``/``lease_fence`` are the values the broker verified before
-    the call; the service re-reads the locked task row and refuses a mismatch,
-    so a superseded session or fence can never append a handoff.
+    the call; the service re-reads the task while the broker's lock is held or
+    locks it itself, then refuses a mismatch so a superseded lease cannot append
+    a handoff.
     """
 
     task_id: UUID
@@ -310,15 +312,16 @@ class InvestigationHandoffService:
         request: HandoffCreateRequest,
         now: datetime | None = None,
         authority: HandoffLeaseAuthority | None = None,
+        locked_authority: LockedLeaseAuthority | None = None,
     ) -> HandoffRecord:
-        """Append one immutable handoff version inside the caller's UoW.
+        """Append one immutable handoff version inside the service UoW.
 
         An operator handoff is a write under the task lease (D3): the locked
         task row must still hold a live lease, and when the broker supplies the
         exact ``authority`` it verified, the session and fence must match it.
         The check runs after the replay lookup and before the append, so a
-        retry returns the recorded version while a revoked lease appends
-        nothing.
+        retry returns the recorded version only while the same live lease
+        remains authoritative.
         """
         if not isinstance(investigation_id, UUID):
             raise TypeError("investigation_id must be a UUID")
@@ -328,6 +331,21 @@ class InvestigationHandoffService:
             raise TypeError("request must use HandoffCreateRequest")
         if authority is not None and not isinstance(authority, HandoffLeaseAuthority):
             raise TypeError("authority must use HandoffLeaseAuthority")
+        if locked_authority is not None and not isinstance(locked_authority, LockedLeaseAuthority):
+            raise TypeError("locked_authority must use LockedLeaseAuthority")
+        if locked_authority is not None and (
+            authority is None
+            or actor.kind is not HandoffActorKind.OPERATOR
+            or not locked_authority.matches(
+                investigation_id=investigation_id,
+                task_id=request.task_id,
+                session_id=authority.session_id,
+                lease_fence=authority.lease_fence,
+            )
+        ):
+            raise HandoffLeaseAuthorityError(
+                "the broker's locked lease authority does not match this handoff"
+            )
         if not idempotency_key.strip():
             raise ValueError("Idempotency-Key must not be empty")
         self._require_actor_may_handoff(actor)
@@ -339,12 +357,17 @@ class InvestigationHandoffService:
         async with self._uow_factory() as uow:
             if await uow.analyst_investigations.get(investigation_id) is None:
                 raise HandoffNotFoundError(f"investigation {investigation_id} does not exist")
-            task = await uow.investigation_tasks.lock_task(request.task_id)
+            if locked_authority is None:
+                await uow.investigation_tasks.lock_investigation(investigation_id)
+                task = await uow.investigation_tasks.lock_task(request.task_id)
+            else:
+                task = await uow.investigation_tasks.get(request.task_id)
             if task is None or task.investigation_id != investigation_id:
                 raise HandoffNotFoundError(
                     f"task {request.task_id} is not part of investigation {investigation_id}"
                 )
             self._require_actor_owns_task(actor, task)
+            await self._require_lease_authority(uow, task, actor, authority)
 
             existing = await uow.investigation_handoffs.get_by_idempotency(task.id, idempotency_key)
             if existing is not None:
@@ -354,7 +377,6 @@ class InvestigationHandoffService:
                     )
                 return existing
 
-            await self._require_lease_authority(uow, task, actor, authority)
             latest = await uow.investigation_handoffs.latest_for_task(task.id)
             version = 1 if latest is None else latest.handoff.version + 1
             predecessor_id = latest.handoff.handoff_id if latest is not None else None
@@ -480,9 +502,9 @@ class InvestigationHandoffService:
     ) -> None:
         """Revalidate an operator handoff under the locked task row (D3/D7).
 
-        Runs after the replay lookup (a retry still returns its recorded
-        version) and before the append, so a cancel, sweep, expiry or
-        reassignment committed before this transaction refuses the write.
+        Runs before the replay lookup and append, so a cancel, sweep, expiry,
+        reassignment or session stop committed before this transaction refuses
+        both a new handoff and an idempotent replay.
         """
         if actor.kind is not HandoffActorKind.OPERATOR:
             if authority is not None:
@@ -511,6 +533,18 @@ class InvestigationHandoffService:
             ):
                 raise HandoffLeaseAuthorityError(
                     "the agent lease session or fence is stale",
+                    details={"code": "lease_fence_stale", "task_id": str(task.id)},
+                )
+            session = await uow.agent_sessions.get(authority.session_id)
+            if (
+                session is None
+                or not session.is_active
+                or session.investigation_id != task.investigation_id
+                or session.task_id != task.id
+                or session.task_lease_fence != authority.lease_fence
+            ):
+                raise HandoffLeaseAuthorityError(
+                    "the agent session no longer owns the lease",
                     details={"code": "lease_fence_stale", "task_id": str(task.id)},
                 )
         if task.lease_expires_at <= await uow.investigation_tasks.database_now():

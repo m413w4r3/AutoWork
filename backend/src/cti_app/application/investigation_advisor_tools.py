@@ -79,6 +79,7 @@ from cti_app.application.external_effects import (
     restricted_sample_identifiers,
 )
 from cti_app.application.investigation_service import InvestigationService
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_tools import (
     ToolConfidentiality,
     ToolDefinition,
@@ -3058,6 +3059,8 @@ class InvestigationAdvisorTool:
             try:
                 admission_proof = await context.pre_transport_check(context)
             except Exception as exc:
+                if isinstance(exc, InvestigationTaskLockBusyError):
+                    raise
                 if timing is not None:
                     timing.record_duration("admission", admission_started_at)
                 return await self._persist_preflight_failure(

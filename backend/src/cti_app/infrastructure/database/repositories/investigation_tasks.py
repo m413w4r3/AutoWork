@@ -32,9 +32,13 @@ from uuid import UUID
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cti_app.application.investigation_persistence import VersionConflictError
+from cti_app.application.investigation_persistence import (
+    InvestigationTaskLockBusyError,
+    VersionConflictError,
+)
 from cti_app.application.investigation_task_events import TaskEvent, TaskEventType
 from cti_app.domain.investigation import thaw_json
 from cti_app.domain.investigation_task import (
@@ -181,12 +185,43 @@ def _event_values(event: TaskEvent) -> dict[str, Any]:
 
 
 class SqlAlchemyInvestigationTaskRepository:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        lock_timeout_ms: int = 15_000,
+    ) -> None:
+        if isinstance(lock_timeout_ms, bool) or not isinstance(lock_timeout_ms, int):
+            raise TypeError("lock_timeout_ms must be an integer")
+        if lock_timeout_ms < 1:
+            raise ValueError("lock_timeout_ms must be positive")
         self._session = session
+        self.lock_timeout_ms = lock_timeout_ms
+
+    async def _execute_authority_lock(self, statement: Any, params: Any = None) -> Any:
+        """Apply a transaction-local bound and translate PostgreSQL lock timeouts."""
+        await self._session.execute(
+            text("SELECT set_config('lock_timeout', :lock_timeout, true)"),
+            {"lock_timeout": f"{self.lock_timeout_ms}ms"},
+        )
+        try:
+            return await self._session.execute(statement, params or {})
+        except DBAPIError as exc:
+            original: Any = exc
+            while original is not None:
+                if (
+                    getattr(original, "sqlstate", None) == "55P03"
+                    or getattr(original, "pgcode", None) == "55P03"
+                ):
+                    raise InvestigationTaskLockBusyError() from exc
+                original = getattr(original, "orig", None) or getattr(
+                    original, "__cause__", None
+                )
+            raise
 
     async def lock_investigation(self, investigation_id: UUID) -> None:
         """Serialise dependency/limit checks for one investigation (D3 M2)."""
-        await self._session.execute(
+        await self._execute_authority_lock(
             text(
                 "SELECT pg_advisory_xact_lock(hashtextextended(CAST(:investigation_id AS text), 0))"
             ),
@@ -289,12 +324,13 @@ class SqlAlchemyInvestigationTaskRepository:
         return tuple(rows)
 
     async def lock_task(self, task_id: UUID) -> InvestigationTaskV1 | None:
-        row = await self._session.scalar(
+        result = await self._execute_authority_lock(
             select(InvestigationTaskRow)
             .where(InvestigationTaskRow.id == task_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        row = result.scalar_one_or_none()
         return _task_from_row(row) if row is not None else None
 
     async def add(self, task: InvestigationTaskV1) -> InvestigationTaskV1:

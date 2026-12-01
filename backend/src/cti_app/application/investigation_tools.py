@@ -25,6 +25,7 @@ from pydantic import (
 
 from cti_app.application.evidence_recorder import sanitize_evidence_text
 from cti_app.application.external_effects import advisor_disclosure_policy
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.domain.external_effects import EvidenceReference, ExternalEffectAuthority
 from cti_app.domain.investigation import (
     BudgetDimension,
@@ -966,6 +967,8 @@ class RegistryToolDispatcher:
             )
             result = await adapter.execute(arguments, adapter_context)
         except Exception as exc:
+            if isinstance(exc, InvestigationTaskLockBusyError):
+                raise
             # A failed external call may have completed remotely; charge its reservation
             # and cache the result so replay cannot submit it a second time.
             context.budget.commit(operation_key)

@@ -41,6 +41,7 @@ from cti_app.application.agentic_sessions import (
 )
 from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
 from cti_app.application.investigation_composition import InvestigationCompositionFactory
+from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_tasks import TaskCommandError
 from cti_app.application.operator_tool_invocation import OperatorToolInvocationError
 from cti_app.application.persistence import UnitOfWork
@@ -571,7 +572,7 @@ async def propose_note_verification_task(
         )
     except NoteError as exc:
         raise _note_error(exc) from exc
-    except TaskCommandError as exc:
+    except (TaskCommandError, InvestigationTaskLockBusyError) as exc:
         raise _http_error(exc.status_code, exc.code, str(exc)) from exc
     task = result.task
     return NoteVerificationTaskResponseV1(
