@@ -1946,6 +1946,20 @@ async def test_osint_vt_search_allows_cited_unassociated_vt_observation() -> Non
 
 def _compose_fixture_service(fixture: _Fixture) -> Any:
     sample_associations = InMemorySampleAssociationRepository()
+    class _UowContext:
+        def __init__(self, value):
+            self.value = value
+
+        async def __aenter__(self):
+            return self.value
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+    class _EmptySamples:
+        async def list_for_subject(self, _subject_id):
+            return ()
+
     uow = SimpleNamespace(
         analyst_investigations=fixture.investigations,
         investigation_states=fixture.states,
@@ -1955,9 +1969,15 @@ def _compose_fixture_service(fixture: _Fixture) -> Any:
         investigation_findings=fixture.findings,
         sample_associations=sample_associations,
         analyst_opinions=fixture.opinions,
+        samples=_EmptySamples(),
     )
     settings = Settings.model_construct(investigation_no_progress_limit=3)
-    artifact_store = cast(ProductionArtifactStore, SimpleNamespace())
+    artifact_store = cast(
+        ProductionArtifactStore,
+        SimpleNamespace(
+            _catalog=SimpleNamespace(_uow_factory=lambda: _UowContext(uow)),
+        ),
+    )
     dependencies = investigation_tool_dependencies_from_settings(
         settings,
         investigation_id=fixture.investigation_id,
@@ -1969,7 +1989,7 @@ def _compose_fixture_service(fixture: _Fixture) -> Any:
     )
     composition = build_investigation_composition(
         uow,
-        uow_factory=cast(UnitOfWorkFactory, lambda: None),
+        uow_factory=cast(UnitOfWorkFactory, lambda: _UowContext(uow)),
         artifact_store=artifact_store,
         model_conversations=cast(ModelConversationService, SimpleNamespace()),
         settings=settings,
@@ -1980,6 +2000,32 @@ def _compose_fixture_service(fixture: _Fixture) -> Any:
     composition.service.post_synthesis = fixture.handoff
     composition.service._context_snapshots = fixture.context_snapshots
     return composition.service
+
+
+@pytest.mark.asyncio
+async def test_sample_inventory_reader_failure_keeps_bridge_run_open_without_submission() -> None:
+    fixture = _Fixture(responses=[], tools=())
+    state = await fixture.start()
+    service = _compose_fixture_service(fixture)
+
+    class RaisingSampleInventory:
+        async def sample_inventory(self, _investigation_id):
+            raise OSError("synthetic inventory reader failure")
+
+    service._context_builder._evidence_summaries = RaisingSampleInventory()
+
+    result = await service.run(state.investigation_id)
+
+    assert result.stop_reason is None
+    assert fixture.bridge_transport.submission_count == 0
+    assert any(
+        action.startswith("bridge_sample_inventory_unavailable:reader_failed:")
+        and "Restore the canonical inventory reader" in action
+        for action in result.recent_actions
+    )
+    envelope = await fixture.envelopes.get(state.investigation_id)
+    assert envelope is not None
+    assert envelope.budget.reservations == ()
 
 
 def _tool_call(name, query, purpose):

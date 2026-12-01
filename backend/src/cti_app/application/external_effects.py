@@ -17,7 +17,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, SupportsIndex, cast
@@ -41,6 +41,286 @@ from cti_app.domain.external_effects import (
 
 _BRIDGE_FAMILY_PREFIXES = ("bridge.", "advisor.")
 _VT_FAMILY_PREFIXES = ("vt.",)
+RESTRICTED_SAMPLE_PROMPT_PLACEHOLDER = "[restricted sample reference redacted]"
+RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE = (
+    "Restricted sample identifiers were redacted from the prompt before Bridge submission."
+)
+RESTRICTED_SAMPLE_PROMPT_INVENTORY_UNAVAILABLE_AUDIT_NOTE = (
+    "The sample alias inventory was unavailable during prompt remediation; the authorized Bridge "
+    "submission proceeded without additional alias redaction."
+)
+
+
+class RestrictedSampleInventoryUnavailable(RuntimeError):
+    """The local sample inventory cannot establish a safe Bridge prompt boundary."""
+
+    def __init__(self, reason: str = "reader_failed") -> None:
+        self.reason = (
+            reason
+            if reason in {"reader_failed", "unknown_tlp", "invalid_inventory"}
+            else "reader_failed"
+        )
+        message = {
+            "unknown_tlp": (
+                "Bridge submission was skipped because a sample TLP or approved envelope ceiling "
+                "is unknown. Complete the sample classification and envelope review, then retry."
+            ),
+            "invalid_inventory": (
+                "Bridge submission was skipped because the sample inventory is incomplete. "
+                "Repair the canonical sample association and policy record, then retry."
+            ),
+        }.get(
+            self.reason,
+            "Bridge submission was skipped because the sample inventory could not be read. "
+            "Restore the canonical inventory reader and retry; the investigation remains open.",
+        )
+        super().__init__(message)
+
+
+class RestrictedSamplePromptLeak(RuntimeError):
+    """A restricted sample alias remained after final-prompt remediation."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Bridge submission was skipped because a restricted sample reference remained "
+            "after prompt redaction. Review the prompt source text and retry."
+        )
+
+
+_RESTRICTED_HASH_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(?:0[xX]\s*)?[0-9a-fA-F](?:[0-9a-fA-F\s:_\-.]*[0-9a-fA-F])?(?![A-Za-z0-9])"
+)
+_RESTRICTED_UUID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_RESTRICTED_HEX = re.compile(r"^[0-9a-f]{12,64}$")
+_RESTRICTED_SEPARATOR = re.compile(r"[ :_\-.\s]+")
+_RESTRICTED_ID_FIELDS = frozenset({"sample_id", "association_id"})
+_RESTRICTED_HASH_FIELDS = frozenset(
+    {
+        "hash",
+        "md5",
+        "sha1",
+        "sha256",
+        "expected_hash",
+        "source_object_id",
+        "sample_md5",
+        "sample_sha1",
+        "sample_sha256",
+    }
+)
+_RESTRICTED_FILENAME_FIELDS = frozenset(
+    {
+        "filename",
+        "original_name",
+        "logical_filename",
+        "archive_member",
+        "archive_member_name",
+        "archive_member_names",
+        "archive_members",
+        "member_name",
+        "file_name",
+        "source_filename",
+        "path",
+    }
+)
+_RESTRICTED_STRING_FIELDS = frozenset(
+    {
+        "strings",
+        "wide_strings",
+        "string_values",
+        "decoded_strings",
+        "decoded_values",
+        "configuration_values",
+    }
+)
+
+
+def _normalized_restricted_hash(value: str) -> str:
+    normalized = re.sub(r"0x", "", value.casefold())
+    return _RESTRICTED_SEPARATOR.sub("", normalized)
+
+
+def _distinctive_sample_string(value: str) -> bool:
+    candidate = value.strip()
+    if not 8 <= len(candidate) <= 160 or not any(char.isalnum() for char in candidate):
+        return False
+    distinct = {char.casefold() for char in candidate if char.isalnum()}
+    return len(distinct) >= 4
+
+
+def _expand_restricted_sample_alias(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str) or not value.strip():
+        return ()
+    candidate = value.strip()
+    aliases = {candidate, candidate.upper()}
+    if _RESTRICTED_UUID.fullmatch(candidate):
+        compact = candidate.replace("-", "")
+        aliases.update({compact, compact.upper(), candidate.casefold()})
+    normalized = _normalized_restricted_hash(candidate)
+    if _RESTRICTED_HEX.fullmatch(normalized):
+        aliases.update({normalized, normalized.upper()})
+    return tuple(sorted(aliases))
+
+
+def _inventory_record_is_restricted_or_unverified(record: Mapping[str, Any]) -> bool:
+    if record.get("restricted") is True or record.get("policy_restricted") is True:
+        return True
+    if record.get("context_available") is not True or record.get("policy_available") is not True:
+        return True
+    if not all(
+        name in record for name in ("tlp", "external_llm_allowed", "license_restriction")
+    ):
+        return True
+    return bool(
+        sample_disclosure_restriction_sources(
+            record,
+            approved_tlp=record.get("approved_tlp"),
+        )
+    )
+
+
+def restricted_sample_identifiers(inventory: object) -> tuple[str, ...]:
+    """Return every known alias for restricted or unverified sample records.
+
+    The inventory may contain canonical sample rows or explicit restricted rows
+    with an ``identifiers``/``aliases`` list. Content fields are read only from
+    filename and stored strings evidence keys; unrelated prose is not collected.
+    """
+    if isinstance(inventory, Mapping):
+        records: Iterable[object] = (inventory,)
+    elif isinstance(inventory, Sequence) and not isinstance(inventory, str | bytes):
+        records = inventory
+    else:
+        return ()
+
+    aliases: set[str] = set()
+
+    def add(value: object) -> None:
+        if isinstance(value, str):
+            aliases.update(_expand_restricted_sample_alias(value))
+        elif isinstance(value, list | tuple):
+            for child in value:
+                add(child)
+
+    def add_string_evidence(value: object) -> None:
+        if isinstance(value, str):
+            if _distinctive_sample_string(value):
+                add(value)
+        elif isinstance(value, Mapping):
+            for key, child in value.items():
+                if str(key).casefold() in {"value", "text", "string"}:
+                    add_string_evidence(child)
+                elif isinstance(child, Mapping | Sequence) and not isinstance(child, str | bytes):
+                    add_string_evidence(child)
+        elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+            for child in value:
+                add_string_evidence(child)
+
+    def collect_nested_hashes(value: object) -> None:
+        if isinstance(value, Mapping):
+            for raw_key, child in value.items():
+                key = str(raw_key).casefold().replace("-", "_")
+                if (
+                    key in _RESTRICTED_HASH_FIELDS
+                    or key.endswith(("_md5", "_sha1", "_sha256"))
+                    or key in _RESTRICTED_ID_FIELDS
+                ):
+                    add(child)
+                if key in _RESTRICTED_FILENAME_FIELDS:
+                    add(child)
+                if key in _RESTRICTED_STRING_FIELDS:
+                    add_string_evidence(child)
+                if isinstance(child, Mapping | Sequence) and not isinstance(child, str | bytes):
+                    collect_nested_hashes(child)
+        elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+            for child in value:
+                collect_nested_hashes(child)
+
+    for candidate in records:
+        if not isinstance(candidate, Mapping):
+            continue
+        record = candidate
+        if not _inventory_record_is_restricted_or_unverified(record):
+            continue
+        if "id" in record:
+            add(record.get("id"))
+        for field_name in _RESTRICTED_ID_FIELDS | _RESTRICTED_HASH_FIELDS | _RESTRICTED_FILENAME_FIELDS:
+            add(record.get(field_name))
+        for field_name in ("identifiers", "aliases"):
+            raw_aliases = record.get(field_name)
+            if isinstance(raw_aliases, str):
+                add(raw_aliases)
+            elif isinstance(raw_aliases, Sequence) and not isinstance(raw_aliases, bytes):
+                for alias in raw_aliases:
+                    add(alias)
+        collect_nested_hashes(record)
+    return tuple(sorted(aliases, key=lambda value: (value.casefold(), value)))
+
+
+def _restricted_prompt_match_spans(
+    prompt_text: str, identifiers: Iterable[str]
+) -> tuple[tuple[int, int], ...]:
+    raw_identifiers = tuple(identifier for identifier in identifiers if isinstance(identifier, str))
+    uuid_compacts = {
+        _normalized_restricted_hash(identifier)
+        for identifier in raw_identifiers
+        if _RESTRICTED_UUID.fullmatch(identifier.strip())
+    }
+    spans: set[tuple[int, int]] = set()
+    for identifier in raw_identifiers:
+        if not isinstance(identifier, str) or not identifier.strip():
+            continue
+        raw = identifier.strip()
+        normalized = _normalized_restricted_hash(raw)
+        uuid_alias = bool(_RESTRICTED_UUID.fullmatch(raw)) or normalized in uuid_compacts
+        hash_alias = bool(_RESTRICTED_HEX.fullmatch(normalized)) and not uuid_alias
+        if _RESTRICTED_HEX.fullmatch(normalized):
+            for match in _RESTRICTED_HASH_TOKEN.finditer(prompt_text):
+                token = _normalized_restricted_hash(match.group(0))
+                exact = token == normalized
+                truncated_hash_prefix = (
+                    hash_alias
+                    and 12 <= len(token) < len(normalized)
+                    and normalized.startswith(token)
+                )
+                if exact or truncated_hash_prefix:
+                    spans.add(match.span())
+        else:
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(raw)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            spans.update(match.span() for match in pattern.finditer(prompt_text))
+    return tuple(sorted(spans))
+
+
+def prompt_leaks_restricted(prompt_text: str, identifiers: Iterable[str]) -> bool:
+    """Check serialized prompt text for exact restricted aliases or hash prefixes."""
+    return bool(_restricted_prompt_match_spans(prompt_text, identifiers))
+
+
+def redact_restricted_prompt(
+    prompt_text: str, identifiers: Iterable[str]
+) -> tuple[str, int]:
+    """Replace matched aliases with one constant placeholder and report match spans."""
+    spans = _restricted_prompt_match_spans(prompt_text, identifiers)
+    if not spans:
+        return prompt_text, 0
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    redacted = prompt_text
+    for start, end in reversed(merged):
+        redacted = (
+            redacted[:start]
+            + RESTRICTED_SAMPLE_PROMPT_PLACEHOLDER
+            + redacted[end:]
+        )
+    return redacted, len(merged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +353,67 @@ def advisor_disclosure_policy(profile: str | None = None) -> AdvisorDisclosurePo
     if profile not in {"standard", "m14_research_permissive"}:
         raise ValueError("Unsupported advisor disclosure profile")
     return AdvisorDisclosurePolicy(profile=profile)
+
+
+def sample_disclosure_restriction_sources(
+    sample: object,
+    envelope: object | None = None,
+    *,
+    approved_tlp: object | None = None,
+    disclosure_profile: str | None = None,
+) -> tuple[str, ...]:
+    """Return Bridge/advisor sample disclosure restrictions under the G2 TLP ceiling.
+
+    ``approved_tlp`` lets the locked consume guard use the same predicate with its
+    persisted envelope row. ``do_not_submit`` is intentionally not a Bridge veto.
+    """
+
+    def value(name: str, default: object = None) -> object:
+        if isinstance(sample, Mapping):
+            return sample.get(name, default)
+        return getattr(sample, name, default)
+
+    policy = advisor_disclosure_policy(disclosure_profile)
+    if policy.ignores_restriction_labels("advisor.consult"):
+        return ()
+
+    if envelope is not None:
+        disclosure = getattr(envelope, "disclosure", None)
+        approved_tlp = getattr(disclosure, "tlp", None)
+    ranks = {
+        "white": 0,
+        "clear": 1,
+        "green": 2,
+        "amber": 3,
+        "amber+strict": 4,
+        "red": 5,
+    }
+
+    def tlp_name(raw: object) -> str | None:
+        raw_value = getattr(raw, "value", raw)
+        if not isinstance(raw_value, str):
+            return None
+        normalized = raw_value.strip().casefold()
+        return normalized[4:].strip() if normalized.startswith("tlp:") else normalized
+
+    sources: list[str] = []
+    sample_tlp = tlp_name(value("tlp"))
+    approved_tlp_name = tlp_name(approved_tlp)
+    if sample_tlp not in ranks or approved_tlp_name not in ranks:
+        sources.append("tlp_unrecognized")
+    elif sample_tlp == "red":
+        sources.append("tlp_red")
+    elif ranks[sample_tlp] > ranks[approved_tlp_name]:
+        sources.append("tlp_above_envelope_bound")
+
+    if value("external_llm_allowed", True) is False:
+        sources.append("external_llm_disallowed")
+    license_restriction = value("license_restriction")
+    if (license_restriction is not None and bool(str(license_restriction).strip())) or value(
+        "license_restricted", False
+    ) is True:
+        sources.append("license_restriction")
+    return tuple(sources)
 
 
 def external_effect_source_do_not_submit_blocks(family: str, do_not_submit: bool) -> bool:

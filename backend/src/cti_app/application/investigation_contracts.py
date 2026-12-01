@@ -345,6 +345,9 @@ class InvestigationContextV1(_StrictContract):
         )
     )
     current_opinion: CurrentOpinionContextV1 | None = Field(default=None, exclude=True)
+    restricted_sample_identifiers: tuple[str, ...] = Field(
+        default=(), max_length=4_096, exclude=True
+    )
 
     @model_validator(mode="after")
     def validate_view_shape(self) -> InvestigationContextV1:

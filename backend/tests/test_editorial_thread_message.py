@@ -3676,7 +3676,9 @@ async def test_editorial_replay_attaches_exact_succeeded_model_run_output(
     def crash_after_gateway_success_factory():
         nonlocal factory_calls
         factory_calls += 1
-        if factory_calls == 3:
+        # The prompt alias inventory now gets its own short read UOW before
+        # the existing lookup, persistence, and post-gateway finalization UOWs.
+        if factory_calls == 4:
 
             @asynccontextmanager
             async def crash_uow():

@@ -4522,6 +4522,7 @@ async def test_bridge_source_restrictions_accept_provider_report_of_unacquired_h
                         prepared,
                         subject_id,
                         binding,
+                        approved_tlp="CLEAR",
                         report_blob_contents=archived_report,
                     )
                     refused: str | None = None
@@ -4605,6 +4606,7 @@ async def test_bridge_source_restrictions_apply_owned_sample_policy_to_vt_md5_re
                         prepared,
                         subject_id,
                         binding,
+                        approved_tlp="CLEAR",
                         report_blob_contents=report_blob_contents,
                     )
                     refused: _ConsumeDenied | None = None
@@ -4695,6 +4697,7 @@ async def test_bridge_md5_report_rejects_conflicting_samples_found_by_report_ali
                         prepared,
                         subject_id,
                         binding,
+                        approved_tlp="CLEAR",
                         report_blob_contents=report_blob_contents,
                     )
         assert denied.value.reason == "vt_source_observation_hash_mismatch"
@@ -4766,6 +4769,7 @@ async def test_bridge_md5_policy_reloads_sample_tlp_between_consume_checks_and_r
                     prepared,
                     subject_id,
                     binding,
+                    approved_tlp="CLEAR",
                     report_blob_contents=report_blob_contents,
                 )
             async with session_factory() as updater:
@@ -4785,6 +4789,7 @@ async def test_bridge_md5_policy_reloads_sample_tlp_between_consume_checks_and_r
                             prepared,
                             subject_id,
                             binding,
+                            approved_tlp="CLEAR",
                             report_blob_contents=report_blob_contents,
                         )
                 assert denied.value.reason == "sample_source_restricted"
@@ -4921,6 +4926,7 @@ async def test_bridge_report_consume_does_not_block_another_subject_sample_write
                     prepared,
                     subject_id,
                     binding,
+                    approved_tlp="CLEAR",
                     report_blob_contents=archived_report,
                 )
                 writer_task = asyncio.create_task(update_other_subject_sample())
@@ -5006,6 +5012,7 @@ async def test_bridge_sample_restriction_update_waits_for_report_consume(
                     prepared,
                     subject_id,
                     binding,
+                    approved_tlp="CLEAR",
                     report_blob_contents=archived_report,
                 )
                 revoke_task = asyncio.create_task(revoke_sample_disclosure())

@@ -67,10 +67,16 @@ from cti_app.application.content_pivot_candidates import (
 )
 from cti_app.application.evidence_recorder import ProductionEvidenceRecorder
 from cti_app.application.external_effects import (
+    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+    RestrictedSampleInventoryUnavailable,
+    RestrictedSamplePromptLeak,
     VIRUSTOTAL_OBSERVATION_SOURCE,
     BridgeVTFileReportHashes,
     advisor_disclosure_policy,
+    prompt_leaks_restricted,
+    redact_restricted_prompt,
     resolve_bridge_vt_file_report_hashes,
+    restricted_sample_identifiers,
 )
 from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_tools import (
@@ -2010,6 +2016,12 @@ class InvestigationAdvisorTool:
             restricted_sample_hashes = await self._restricted_sample_hashes(
                 context.investigation_id, investigation.subject_id, context.envelope
             )
+            restricted_prompt_identifiers = await self._restricted_sample_prompt_identifiers(
+                context.investigation_id,
+                investigation.subject_id,
+                context.envelope,
+                restricted_sample_hashes,
+            )
             restricted_evidence_refs: tuple[UUID, ...] = ()
             restricted_evidence: tuple[EvidenceObservation, ...] = ()
             if restricted_sample_hashes:
@@ -2679,6 +2691,30 @@ class InvestigationAdvisorTool:
                 for item in prompt_data.get("_context_unavailable", ())
                 if isinstance(item, Mapping)
             ]
+            prompt, initial_redaction_count = redact_restricted_prompt(
+                prompt, restricted_prompt_identifiers
+            )
+            if prompt_leaks_restricted(prompt, restricted_prompt_identifiers):
+                leak = RestrictedSamplePromptLeak()
+                return await self._persist_preflight_failure(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    output={
+                        "advisor_status": "refused",
+                        "failure_stage": "restricted_sample_prompt_gate",
+                        "failure_reason": "restricted_sample_reference_remained_after_redaction",
+                        "next_action": str(leak),
+                        "confirmed_non_execution": True,
+                        "bridge_turns_consumed": 0,
+                        "usable": False,
+                    },
+                    error_code="advisor_restricted_prompt_remains",
+                )
+            if initial_redaction_count:
+                prompt_data["prompt_redaction_audit_note"] = (
+                    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
+                )
             self._record_prompt_sample_hashes(context.investigation_id, prompt, prompt_data)
             encoded = prompt.encode("utf-8")
             timing.record_elapsed("dossier_rendering_ms", time.perf_counter() - dossier_started_at)
@@ -2945,6 +2981,23 @@ class InvestigationAdvisorTool:
                 error_code="advisor_context_invalid",
                 exception_class=type(exc).__name__,
             )
+        except RestrictedSampleInventoryUnavailable as exc:
+            return await self._persist_preflight_failure(
+                context,
+                consultation_type=consultation_type,
+                evidence_refs=tuple(item.id for item in evidence) if "evidence" in locals() else (),
+                output={
+                    "advisor_status": "context_unavailable",
+                    "failure_stage": "sample_inventory",
+                    "failure_reason": exc.reason,
+                    "next_action": str(exc),
+                    "confirmed_non_execution": True,
+                    "bridge_invocation_id": None,
+                    "bridge_turns_consumed": 0,
+                },
+                error_code="advisor_sample_inventory_unavailable",
+                exception_class=type(exc).__name__,
+            )
         except Exception as exc:
             return await self._persist_preflight_failure(
                 context,
@@ -3180,6 +3233,57 @@ class InvestigationAdvisorTool:
                         exception_class=type(exc).__name__,
                     )
                 return late_sample_policy_failure is None
+
+            prompt, final_redaction_count = redact_restricted_prompt(
+                prompt, restricted_prompt_identifiers
+            )
+            if prompt_leaks_restricted(prompt, restricted_prompt_identifiers):
+                leak = RestrictedSamplePromptLeak()
+                return await self._persist_preflight_failure(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    output={
+                        "advisor_status": "refused",
+                        "failure_stage": "restricted_sample_prompt_gate",
+                        "failure_reason": "restricted_sample_reference_remained_after_redaction",
+                        "next_action": str(leak),
+                        "confirmed_non_execution": True,
+                        "bridge_turns_consumed": 0,
+                        "usable": False,
+                    },
+                    error_code="advisor_restricted_prompt_remains",
+                )
+            if final_redaction_count:
+                prompt_data["prompt_redaction_audit_note"] = (
+                    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
+                )
+                encoded = prompt.encode("utf-8")
+                context_sha256 = hashlib.sha256(encoded).hexdigest()
+                prompt_sha256 = context_sha256
+                try:
+                    prompt_blob_id = await self._artifact_store.put_bytes(
+                        encoded,
+                        bucket="advisor-prompts",
+                        mime_type="text/plain; charset=utf-8",
+                    )
+                except Exception as exc:
+                    return await self._persist_preflight_failure(
+                        context,
+                        consultation_type=consultation_type,
+                        evidence_refs=tuple(item.id for item in evidence),
+                        output={
+                            "advisor_status": "prompt_archive_failed",
+                            "failure_stage": "pre_transport_archival",
+                            "failure_reason": type(exc).__name__,
+                            "confirmed_non_execution": True,
+                            "prompt_sha256": prompt_sha256,
+                            "prompt_bytes": len(encoded),
+                            "bridge_turns_consumed": 0,
+                        },
+                        error_code="advisor_prompt_persistence_failed",
+                        exception_class=type(exc).__name__,
+                    )
 
             submission = await submit_bridge_consultation_once(
                 self._transport,
@@ -3436,6 +3540,14 @@ class InvestigationAdvisorTool:
                     ],
                 },
             )
+        if prompt_data.get("prompt_redaction_audit_note"):
+            result = replace(
+                result,
+                output={
+                    **dict(result.output),
+                    "prompt_redaction_audit_note": RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+                },
+            )
         reported_omissions = [
             *[dict(item) for item in vt_report_omissions],
             *[
@@ -3523,6 +3635,11 @@ class InvestigationAdvisorTool:
             ),
             "prompt_bytes": len(encoded),
             "response_bytes": response_bytes,
+            **(
+                {"prompt_redaction_audit_note": RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE}
+                if prompt_data.get("prompt_redaction_audit_note")
+                else {}
+            ),
             "invocation_stage": invocation_stage,
             "submission_status": submission.status.value,
             "submission_state": submission.submission_state,
@@ -7684,11 +7801,15 @@ class InvestigationAdvisorTool:
         sample_list = getattr(self._samples, "list_for_subject", None)
         if not callable(sample_list):
             return set()
-        associations = await self._list_sample_associations(investigation_id)
-        associated_hashes = {association.sample_sha256 for association in associations}
-        observations = await self._list_observations(investigation_id)
+        try:
+            associations = await self._list_sample_associations(investigation_id)
+            associated_hashes = {association.sample_sha256 for association in associations}
+            observations = await self._list_observations(investigation_id)
+            samples = await self._list_subject_samples(subject_id)
+        except Exception as exc:
+            raise RestrictedSampleInventoryUnavailable("reader_failed") from exc
         restricted: set[str] = set()
-        for sample in await self._list_subject_samples(subject_id):
+        for sample in samples:
             sample_hashes = {
                 value
                 for value in (
@@ -7714,6 +7835,164 @@ class InvestigationAdvisorTool:
                 continue
             restricted.update(matched_hashes)
         return restricted
+
+    async def _restricted_sample_prompt_identifiers(
+        self,
+        investigation_id: UUID,
+        subject_id: UUID,
+        envelope: InvestigationEnvelope | None,
+        restricted_hashes: set[str],
+    ) -> tuple[str, ...]:
+        """Build the prompt gate aliases from restricted and unresolved associations."""
+        if self._disclosure_policy.ignores_restriction_labels("advisor.consult"):
+            return ()
+        try:
+            associations = await self._list_sample_associations(investigation_id)
+            samples = await self._list_subject_samples(subject_id)
+            observations = await self._list_observations(investigation_id)
+        except Exception as exc:
+            raise RestrictedSampleInventoryUnavailable("reader_failed") from exc
+        aliases_by_hash: dict[str, list[str]] = {}
+        related_hashes_by_hash: dict[str, list[str]] = {}
+        for association in associations:
+            sample_hash = getattr(association, "sample_sha256", None)
+            if isinstance(sample_hash, str):
+                aliases_by_hash.setdefault(sample_hash, []).append(
+                    str(getattr(association, "id", ""))
+                )
+                related = getattr(association, "related_sample_sha256", ())
+                if isinstance(related, str):
+                    related = (related,)
+                if isinstance(related, Sequence):
+                    related_hashes_by_hash.setdefault(sample_hash, []).extend(
+                        item for item in related if isinstance(item, str)
+                    )
+
+        rows: list[dict[str, Any]] = []
+        known_sample_hashes: set[str] = set()
+        for sample in samples:
+            sample_hashes = {
+                value
+                for value in (
+                    getattr(sample, "expected_hash", None),
+                    getattr(sample, "source_object_id", None),
+                )
+                if isinstance(value, str) and value
+            }
+            matched_hashes = sample_hashes.intersection(aliases_by_hash)
+            if not matched_hashes:
+                continue
+            known_sample_hashes.update(matched_hashes)
+            restrictions = _sample_disclosure_restriction_sources(
+                sample,
+                envelope,
+                disclosure_profile=self._disclosure_policy.profile,
+            )
+            sample_tlp = getattr(sample, "tlp", None)
+            external_llm_allowed = getattr(sample, "external_llm_allowed", None)
+            license_restriction = getattr(sample, "license_restriction", None)
+            policy_fields_available = (
+                sample_tlp is not None
+                and isinstance(external_llm_allowed, bool)
+                and hasattr(sample, "license_restriction")
+            )
+            if "tlp_unrecognized" in restrictions and policy_fields_available:
+                raise RestrictedSampleInventoryUnavailable("unknown_tlp")
+            if (
+                not restrictions
+                and not matched_hashes.intersection(restricted_hashes)
+                and policy_fields_available
+            ):
+                continue
+            row: dict[str, Any] = {
+                "id": str(getattr(sample, "id", "")),
+                "sample_id": str(getattr(sample, "id", "")),
+                "aliases": [
+                    alias
+                    for sample_hash in matched_hashes
+                    for alias in aliases_by_hash.get(sample_hash, ())
+                ],
+                "related_sample_sha256": [
+                    related_hash
+                    for sample_hash in matched_hashes
+                    for related_hash in related_hashes_by_hash.get(sample_hash, ())
+                ],
+                "expected_hash": getattr(sample, "expected_hash", None),
+                "source_object_id": getattr(sample, "source_object_id", None),
+                "original_name": getattr(sample, "original_name", None),
+                "filename": getattr(sample, "filename", None),
+                "archive_member_names": getattr(sample, "archive_member_names", None),
+                "tlp": sample_tlp,
+                "approved_tlp": getattr(
+                    getattr(envelope, "disclosure", None), "tlp", None
+                ),
+                "external_llm_allowed": external_llm_allowed,
+                "license_restriction": license_restriction,
+                "policy_available": policy_fields_available,
+                "context_available": policy_fields_available,
+            }
+            for hash_name in (
+                "md5",
+                "sha1",
+                "sha256",
+                "sample_md5",
+                "sample_sha1",
+                "sample_sha256",
+                "expected_hash",
+                "source_object_id",
+            ):
+                hash_value = getattr(sample, hash_name, None)
+                if isinstance(hash_value, str) and hash_value:
+                    row[hash_name] = hash_value
+            for sample_hash in matched_hashes:
+                if len(sample_hash) == 32:
+                    row.setdefault("md5", sample_hash)
+                elif len(sample_hash) == 40:
+                    row.setdefault("sha1", sample_hash)
+                elif len(sample_hash) == 64:
+                    row.setdefault("sha256", sample_hash)
+            canonical_hashes = getattr(sample, "hashes", None)
+            if isinstance(canonical_hashes, Mapping):
+                row["hashes"] = dict(canonical_hashes)
+            strings: list[str] = []
+            for observation in observations:
+                object_type = str(getattr(observation, "object_type", "")).casefold()
+                if object_type not in {"sample_strings", "sample_string", "strings"}:
+                    continue
+                is_linked = False
+                for sample_hash in matched_hashes:
+                    if await self._observation_references_sample(observation, sample_hash):
+                        is_linked = True
+                        break
+                if not is_linked:
+                    continue
+                try:
+                    payload = await self._load_observation_json_payload(observation)
+                except Exception as exc:
+                    raise RestrictedSampleInventoryUnavailable("reader_failed") from exc
+                if payload is None:
+                    raise RestrictedSampleInventoryUnavailable("reader_failed")
+                strings.extend(_stored_sample_string_evidence(payload))
+            if strings:
+                row["strings"] = strings
+            rows.append(row)
+
+        # A dangling association has no policy row to validate, so treat its
+        # identity and hash as unverified aliases until the canonical record is repaired.
+        for association in associations:
+            sample_hash = getattr(association, "sample_sha256", None)
+            if not isinstance(sample_hash, str) or sample_hash in known_sample_hashes:
+                continue
+            rows.append(
+                {
+                    "restricted": True,
+                    "context_available": False,
+                    "policy_available": False,
+                    "sha256": sample_hash,
+                    "association_id": str(getattr(association, "id", "")),
+                }
+            )
+        return restricted_sample_identifiers(rows)
 
     async def _restricted_sample_association_trace(
         self,
@@ -13529,6 +13808,43 @@ def _payload_sample_hashes(value: object) -> set[str]:
     if isinstance(value, list | tuple):
         return {sample_hash for item in value for sample_hash in _payload_sample_hashes(item)}
     return set()
+
+
+def _stored_sample_string_evidence(value: object) -> list[str]:
+    """Extract strings only from fields that store decoded sample string evidence."""
+    string_fields = {
+        "strings",
+        "wide_strings",
+        "decoded_strings",
+        "decoded_values",
+        "configuration_values",
+        "string_values",
+    }
+    values: list[str] = []
+
+    def collect_strings(item: object) -> None:
+        if isinstance(item, str):
+            values.append(item)
+        elif isinstance(item, Mapping):
+            for child in item.values():
+                collect_strings(child)
+        elif isinstance(item, list | tuple):
+            for child in item:
+                collect_strings(child)
+
+    def walk(item: object) -> None:
+        if isinstance(item, Mapping):
+            for key, child in item.items():
+                if str(key).casefold() in string_fields:
+                    collect_strings(child)
+                elif isinstance(child, Mapping | list | tuple):
+                    walk(child)
+        elif isinstance(item, list | tuple):
+            for child in item:
+                walk(child)
+
+    walk(value)
+    return values
 
 
 def _drop_findings_linked_to_restricted_evidence(

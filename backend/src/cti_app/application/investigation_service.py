@@ -33,6 +33,8 @@ from cti_app.application.evidence_recorder import (
     sanitize_evidence_text,
 )
 from cti_app.application.external_effects import (
+    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+    RestrictedSampleInventoryUnavailable,
     advisor_disclosure_policy,
     external_effect_source_do_not_submit_blocks,
     external_effect_source_restriction_reason,
@@ -96,6 +98,7 @@ from cti_app.application.research_context_builder import (
     USER_REQUEST_ACTION_PREFIX,
     ArticleSnapshot,
     ResearchContextBuilder,
+    ResearchContextInventoryUnavailable,
     provider_authorization_blocked_capabilities,
     provider_download_blocked_capabilities,
 )
@@ -1153,17 +1156,32 @@ class InvestigationService:
                 ):
                     return await self.conclude(investigation_id, StopReason.SUBMISSION_NEEDS_REVIEW)
                 context = parse_investigation_context(pending_json)
-            else:
-                context = await self._context_builder.build(
-                    investigation_id=investigation_id,
-                    synthesis_artifact_id=investigation.synthesis_artifact_id,
-                    state=state,
-                    tool_context=tool_context,
-                    budget_remaining={
-                        dimension.value: amount for dimension, amount in budget.remaining.items()
-                    },
-                    registry=self._registry,
+                try:
+                    current_restricted_identifiers = (
+                        await self._context_builder.current_restricted_sample_identifiers(
+                            investigation_id,
+                            envelope=envelope,
+                        )
+                    )
+                except ResearchContextInventoryUnavailable as exc:
+                    return await self._record_sample_inventory_refusal(investigation_id, exc)
+                context = context.model_copy(
+                    update={"restricted_sample_identifiers": current_restricted_identifiers}
                 )
+            else:
+                try:
+                    context = await self._context_builder.build(
+                        investigation_id=investigation_id,
+                        synthesis_artifact_id=investigation.synthesis_artifact_id,
+                        state=state,
+                        tool_context=tool_context,
+                        budget_remaining={
+                            dimension.value: amount for dimension, amount in budget.remaining.items()
+                        },
+                        registry=self._registry,
+                    )
+                except ResearchContextInventoryUnavailable as exc:
+                    return await self._record_sample_inventory_refusal(investigation_id, exc)
             context_bytes = context.canonical_bytes()
             stopped = await self._requested_stop(investigation_id)
             if stopped is not None:
@@ -1365,13 +1383,37 @@ class InvestigationService:
                 blocked=turn.submissions_made == 0,
                 context_usage=context_usage,
                 confirmed_non_submission=(
-                    turn.status is TurnSubmissionStatus.PRE_SUBMISSION_RETRY_EXHAUSTED
-                    and turn.submission_state == "pre_submission"
+                    turn.submission_state == "pre_submission"
                     and turn.submissions_made == 0
                 ),
             )
             await self._commit_current_uow()
             state = await self._require_state(investigation_id)
+            if turn.prompt_redaction_applied:
+                action = f"bridge_prompt_remediation:{RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE}"
+                if action not in state.recent_actions:
+                    updated = replace(
+                        state,
+                        version=state.version + 1,
+                        recent_actions=(*state.recent_actions, action)[-_RECENT_ACTIONS_LIMIT:],
+                    )
+                    await self._save_state(state, updated)
+                    await self._commit_current_uow()
+                    state = updated
+            if turn.failure_stage == "restricted_sample_prompt_gate":
+                action = (
+                    "bridge_prompt_gate_refused:review_source_text_after_redaction_then_retry"
+                )
+                if action not in state.recent_actions:
+                    updated = replace(
+                        state,
+                        version=state.version + 1,
+                        recent_actions=(*state.recent_actions, action)[-_RECENT_ACTIONS_LIMIT:],
+                    )
+                    await self._save_state(state, updated)
+                    await self._commit_current_uow()
+                    state = updated
+                return state
             if state.stop_reason is not None:
                 return state
             if turn.status is TurnSubmissionStatus.PRE_SUBMISSION_RETRY_EXHAUSTED:
@@ -4694,6 +4736,25 @@ class InvestigationService:
         )
         await self._save_state(current, updated)
         await self._commit_current_uow()
+
+    async def _record_sample_inventory_refusal(
+        self,
+        investigation_id: UUID,
+        error: RestrictedSampleInventoryUnavailable,
+    ) -> InvestigationWorkingState:
+        """Keep the investigation open and record how to restore a safe Bridge build."""
+        state = await self._require_state(investigation_id)
+        action = f"bridge_sample_inventory_unavailable:{error.reason}:{str(error)}"
+        if action not in state.recent_actions:
+            updated = replace(
+                state,
+                version=state.version + 1,
+                recent_actions=(*state.recent_actions, action)[-_RECENT_ACTIONS_LIMIT:],
+            )
+            await self._save_state(state, updated)
+            await self._commit_current_uow()
+            state = updated
+        return state
 
     @staticmethod
     def _external_allowed(

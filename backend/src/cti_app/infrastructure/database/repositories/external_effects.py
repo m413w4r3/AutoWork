@@ -48,6 +48,7 @@ from cti_app.application.external_effects import (
     matching_bridge_provider_report_hashes,
     osint_vt_search_may_cite_unassociated_observation_hash,
     resolve_bridge_vt_file_report_hashes,
+    sample_disclosure_restriction_sources,
     validate_external_observation_hash,
 )
 from cti_app.application.virustotal_evidence import (
@@ -727,6 +728,7 @@ class SqlAlchemyExternalEffectClaimStore:
                                 prepared,
                                 investigation.subject_id,
                                 family_binding,
+                                approved_tlp_supplier=lambda: envelope.disclosure_tlp,
                                 report_blob_contents=report_blob_contents,
                                 vt_observation_payloads=vt_observation_payloads,
                             )
@@ -1091,6 +1093,7 @@ class SqlAlchemyExternalEffectClaimStore:
                         prepared,
                         investigation.subject_id,
                         family_binding,
+                        approved_tlp_supplier=lambda: envelope.disclosure_tlp,
                         report_blob_contents=report_blob_contents,
                         vt_observation_payloads=vt_observation_payloads,
                     )
@@ -1735,6 +1738,8 @@ class SqlAlchemyExternalEffectClaimStore:
         subject_id: UUID,
         family_binding: ExternalEffectFamilyBinding,
         *,
+        approved_tlp: str | None = None,
+        approved_tlp_supplier: Callable[[], str | None] | None = None,
         report_blob_contents: Mapping[UUID, bytes] | None = None,
         vt_observation_payloads: Mapping[UUID, bytes | None] | None = None,
     ) -> None:
@@ -2111,7 +2116,10 @@ class SqlAlchemyExternalEffectClaimStore:
             )
         )
         report_hash_sample_ids = {item.id for item in report_hash_samples}
-        for sample in [*samples, *report_hash_samples]:
+        samples_to_check = [*samples, *report_hash_samples]
+        if is_bridge_submission and samples_to_check and approved_tlp_supplier is not None:
+            approved_tlp = approved_tlp_supplier()
+        for sample in samples_to_check:
             restriction_reason = external_effect_source_restriction_reason(
                 source_kind="sample",
                 source=sample,
@@ -2119,6 +2127,11 @@ class SqlAlchemyExternalEffectClaimStore:
                 family=prepared.family,
                 is_model_submission=is_model_submission,
             )
+            if is_bridge_submission and sample_disclosure_restriction_sources(
+                sample,
+                approved_tlp=approved_tlp,
+            ):
+                restriction_reason = "sample_source_restricted"
             if restriction_reason is not None:
                 detail = None
                 if sample.id in report_hash_sample_ids:

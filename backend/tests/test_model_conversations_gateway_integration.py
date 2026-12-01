@@ -42,7 +42,11 @@ from cti_app.application.external_effects import (
     Refused,
 )
 from cti_app.application.investigation_advisor_tools import _bridge_turns_consumed
-from cti_app.application.model_conversations import ModelConversationService
+from cti_app.application.model_conversations import (
+    EditorialDiscussionContext,
+    EditorialDiscussionObjective,
+    ModelConversationService,
+)
 from cti_app.application.model_gateway import (
     AdapterResult,
     AdapterResultStatus,
@@ -54,6 +58,7 @@ from cti_app.application.model_gateway import (
     ModelRouter,
     SafeModelRequest,
 )
+from cti_app.domain.classification import TLP
 from cti_app.domain.external_effects import (
     ExternalEffectAuthority,
     ExternalEffectAuthorityKind,
@@ -411,6 +416,148 @@ async def test_general_conversation_turn_uses_plain_bridge_gateway(tmp_path: Pat
 
     assert turn.status is ConversationTurnStatus.SUCCEEDED
     assert len(posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_editorial_turn_redacts_restricted_alias_before_bridge_and_proceeds(
+    tmp_path: Path,
+) -> None:
+    alias = "RestrictedSampleAlias-2026"
+
+    class EditorialAdapter(_ScriptedBridgeAdapter):
+        async def invoke(self, request: SafeModelRequest, *, role: ModelRole, output_schema=None):
+            self.calls.append(request)
+            return AdapterResult(
+                status=AdapterResultStatus.COMPLETED,
+                provider=self.provider,
+                requested_model=self.requested_model,
+                actual_model_version=self.requested_model,
+                usage=ModelUsage(input_tokens=3, output_tokens=5, total_tokens=8),
+                output_text=self._answer,
+            )
+
+    subject_id = uuid4()
+    thread_id = uuid4()
+    sample = SimpleNamespace(
+        id=uuid4(),
+        original_name=alias,
+        expected_hash="a" * 64,
+        source_object_id=None,
+        tlp=TLP.RED,
+        external_llm_allowed=True,
+        license_restriction=None,
+    )
+    inventory_read_open = False
+
+    adapter = EditorialAdapter("Réponse éditoriale factice")
+    service, base_factory = _build_service(
+        adapter, tmp_path, known_subject_ids={subject_id}
+    )
+    conversation = await service.create(
+        provider=ModelProvider.OPENAI,
+        transport=ConversationTransport.CHATGPT_BRIDGE,
+        purpose=ConversationPurpose.EDITORIAL_DISCUSSION,
+        title="Discussion éditoriale",
+        edition_id=None,
+        subject_id=subject_id,
+        expected_profile=None,
+        requested_model=None,
+        _editorial_thread_id=thread_id,
+    )
+    thread_record = SimpleNamespace(
+        thread=SimpleNamespace(
+            id=thread_id,
+            model_conversation_id=conversation.id,
+            origin=SimpleNamespace(subject_id=subject_id),
+        )
+    )
+
+    class EditorialThreadRepository:
+        async def get(self, candidate_id: UUID):
+            return thread_record if candidate_id == thread_id else None
+
+    class SampleRepository:
+        async def list_for_subject(self, candidate_id: UUID):
+            nonlocal inventory_read_open
+            assert candidate_id == subject_id
+            inventory_read_open = True
+            return (sample,)
+
+    class TrackedUnitOfWork:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+        async def __aenter__(self):
+            await self._wrapped.__aenter__()
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            nonlocal inventory_read_open
+            inventory_read_open = False
+            return await self._wrapped.__aexit__(exc_type, exc_value, traceback)
+
+    class EditorialUnitOfWorkFactory:
+        def __call__(self):
+            uow = base_factory()
+            uow.editorial_threads = EditorialThreadRepository()
+            uow.samples = SampleRepository()
+            return TrackedUnitOfWork(uow)
+
+    service._uow_factory = EditorialUnitOfWorkFactory()  # type: ignore[assignment]
+    editorial_context = EditorialDiscussionContext(
+        section_title="Section de test",
+        block_text="Texte de test",
+        adjacent_paragraphs=(),
+        admitted_evidence=(f"Référence échantillon: {alias}",),
+        history=(),
+        evidence_pack_hash="b" * 64,
+        context_sha256="c" * 64,
+        effective_tlp=TLP.CLEAR,
+    )
+
+    async def submit_alias_turn():
+        return await service.add_turn(
+            conversation.id,
+            message=f"Discuter de l'alias {alias}.",
+            mode=ConversationMode.FRESH,
+            external_llm_allowed=True,
+            stateless_external=True,
+            idempotency_key="editorial-alias-redaction",
+            correlation_id="editorial-alias-redaction",
+            context_subject_id=subject_id,
+            _editorial_thread_id=thread_id,
+            editorial_objective=EditorialDiscussionObjective.MESSAGE,
+            editorial_context=editorial_context,
+        )
+
+    original_invoke = adapter.invoke
+
+    async def invoke_without_inventory_uow(request, *, role, output_schema=None):
+        assert not inventory_read_open
+        return await original_invoke(request, role=role, output_schema=output_schema)
+
+    adapter.invoke = invoke_without_inventory_uow
+    turn = await submit_alias_turn()
+
+    assert turn.status is ConversationTurnStatus.SUCCEEDED
+    assert len(adapter.calls) == 1
+    transported_prompt = adapter.calls[0].text
+    assert alias not in transported_prompt
+    assert "[restricted sample reference redacted]" in transported_prompt
+    assert adapter.calls[0].metadata["prompt_redaction_audit_note"] == (
+        "Restricted sample identifiers were redacted from the prompt before Bridge submission."
+    )
+    assert base_factory.model_runs[turn.model_run_id].parameters[
+        "prompt_redaction_audit_note"
+    ] == "Restricted sample identifiers were redacted from the prompt before Bridge submission."
+
+    replay = await submit_alias_turn()
+
+    assert replay.id == turn.id
+    assert len(adapter.calls) == 1
 
 
 async def test_q4_drafting_fresh_conversation_reaches_the_adapter_exactly_once(

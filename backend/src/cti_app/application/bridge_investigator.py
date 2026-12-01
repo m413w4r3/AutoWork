@@ -18,6 +18,12 @@ from enum import StrEnum
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid5
 
+from cti_app.application.external_effects import (
+    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+    RestrictedSamplePromptLeak,
+    prompt_leaks_restricted,
+    redact_restricted_prompt,
+)
 from cti_app.application.investigation_contracts import (
     AgentTurnDecisionV1,
     InvestigationContextV1,
@@ -854,6 +860,10 @@ class BridgeTurnResult:
     submissions_made: int = 0
     attempts_made: int = 0
     submission_state: str | None = None
+    prompt_redaction_applied: bool = False
+    prompt_redaction_audit_note: str | None = None
+    failure_stage: str | None = None
+    failure_reason: str | None = None
 
 
 class ModelConversationTurnTransport:
@@ -1743,6 +1753,7 @@ class BridgeInvestigator:
         submissions_made = 0
         attempts_made = 0
         retry_offset = 0
+        prompt_redaction_applied = False
         for failed_attempt in range(self.MAX_CORRECTIVE_ATTEMPTS + 1):
             context_sha256 = hashlib.sha256(active_context.canonical_bytes()).hexdigest()
             idempotency_key = make_investigation_turn_idempotency_key(
@@ -1759,6 +1770,30 @@ class BridgeInvestigator:
                 prompt=render_investigation_prompt(active_context),
                 external_llm_allowed=external_llm_allowed,
             )
+            redacted_prompt, redaction_count = redact_restricted_prompt(
+                submission_kwargs["prompt"], active_context.restricted_sample_identifiers
+            )
+            if redaction_count:
+                prompt_redaction_applied = True
+                submission_kwargs["prompt"] = redacted_prompt
+                if prompt_leaks_restricted(
+                    submission_kwargs["prompt"], active_context.restricted_sample_identifiers
+                ):
+                    leak = RestrictedSamplePromptLeak()
+                    return BridgeTurnResult(
+                        TurnSubmissionStatus.BLOCKED,
+                        None,
+                        context_sha256,
+                        idempotency_key,
+                        detail=str(leak),
+                        submissions_made=0,
+                        attempts_made=0,
+                        submission_state="pre_submission",
+                        prompt_redaction_applied=True,
+                        prompt_redaction_audit_note=RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+                        failure_stage="restricted_sample_prompt_gate",
+                        failure_reason="redaction_rescan_failed",
+                    )
             submission: TurnSubmission | None = None
             pre_submission_attempt = 0
             rate_limit_retries = 0
@@ -1953,6 +1988,8 @@ class BridgeInvestigator:
                         submissions_made,
                         attempts_made,
                         "pre_submission",
+                        prompt_redaction_applied,
+                        RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE if prompt_redaction_applied else None,
                     )
                 break
             assert submission is not None
@@ -1981,6 +2018,10 @@ class BridgeInvestigator:
                     submission.detail or "Bridge submission outcome is uncertain; reconcile it.",
                     submissions_made,
                     attempts_made,
+                    prompt_redaction_applied=prompt_redaction_applied,
+                    prompt_redaction_audit_note=(
+                        RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE if prompt_redaction_applied else None
+                    ),
                 )
             if (
                 submission.status is not TurnSubmissionStatus.SUCCEEDED
@@ -1995,6 +2036,10 @@ class BridgeInvestigator:
                     submission.detail,
                     submissions_made,
                     attempts_made,
+                    prompt_redaction_applied=prompt_redaction_applied,
+                    prompt_redaction_audit_note=(
+                        RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE if prompt_redaction_applied else None
+                    ),
                 )
             normalized = _downgrade_unverifiable_supported_proposals(submission.output_text)
             decision: AgentTurnDecisionV1 | None = None
@@ -2028,6 +2073,10 @@ class BridgeInvestigator:
                         "Corrective attempts exhausted: " + "; ".join(validation_errors),
                         submissions_made,
                         attempts_made,
+                        prompt_redaction_applied=prompt_redaction_applied,
+                        prompt_redaction_audit_note=(
+                            RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE if prompt_redaction_applied else None
+                        ),
                     )
                 active_context = _context_with_validation_error(
                     active_context,
@@ -2045,6 +2094,10 @@ class BridgeInvestigator:
                 submission.detail,
                 submissions_made,
                 attempts_made,
+                prompt_redaction_applied=prompt_redaction_applied,
+                prompt_redaction_audit_note=(
+                    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE if prompt_redaction_applied else None
+                ),
             )
         raise AssertionError("Corrective turn loop must return a result")
 

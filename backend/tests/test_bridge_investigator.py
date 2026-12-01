@@ -314,6 +314,88 @@ async def test_turn_is_structured_and_replayed_by_deterministic_identity() -> No
     assert "do not create hypothesis labels" in transport.prompts[0].lower()
 
 
+@pytest.mark.asyncio
+async def test_turn_redacts_restricted_identifier_before_transport_and_records_safe_audit_note() -> None:
+    investigation_id = uuid4()
+    restricted_hash = "0123456789abcdef0123456789abcdef"
+    response = {
+        "reasoning_summary": "The article passage is usable after local redaction.",
+        "goal": "Review the article claim.",
+        "hypothesis_refs": [],
+        "proposed_tool_calls": [],
+        "finding_proposals": [],
+        "opinion_delta": None,
+        "next_action": AgentNextAction.FINISH.value,
+    }
+    transport = ScriptedTurnTransport([response])
+    context = _context(
+        investigation_id,
+        claims=(
+            ArticleClaimV1(
+                id="C_RESTRICTED",
+                statement=f"The article passage mentions {restricted_hash}.",
+                source_refs=(),
+            ),
+        ),
+    ).model_copy(update={"restricted_sample_identifiers": (restricted_hash,)})
+
+    result = await BridgeInvestigator(transport).turn(
+        investigation_id=investigation_id,
+        subject_id=context.source.subject_id,
+        turn_index=0,
+        context=context,
+        external_llm_allowed=True,
+    )
+
+    assert result.decision is not None
+    assert transport.submission_count == 1
+    assert restricted_hash not in transport.prompts[0]
+    assert "[restricted sample reference redacted]" in transport.prompts[0]
+    assert result.prompt_redaction_applied is True
+    assert "restricted sample identifier" in result.prompt_redaction_audit_note.casefold()
+    assert restricted_hash not in result.prompt_redaction_audit_note
+
+
+@pytest.mark.asyncio
+async def test_long_published_hash_with_restricted_md5_prefix_is_not_redacted() -> None:
+    investigation_id = uuid4()
+    restricted_md5 = "0123456789abcdef0123456789abcdef"
+    published_sha256 = restricted_md5 + "f" * 32
+    response = {
+        "reasoning_summary": "The published hash is independent context.",
+        "goal": "Review the publication.",
+        "hypothesis_refs": [],
+        "proposed_tool_calls": [],
+        "finding_proposals": [],
+        "opinion_delta": None,
+        "next_action": AgentNextAction.FINISH.value,
+    }
+    transport = ScriptedTurnTransport([response])
+    context = _context(
+        investigation_id,
+        claims=(
+            ArticleClaimV1(
+                id="C_PUBLISHED",
+                statement=f"The published hash is {published_sha256}.",
+                source_refs=(),
+            ),
+        ),
+    ).model_copy(update={"restricted_sample_identifiers": (restricted_md5,)})
+
+    result = await BridgeInvestigator(transport).turn(
+        investigation_id=investigation_id,
+        subject_id=context.source.subject_id,
+        turn_index=0,
+        context=context,
+        external_llm_allowed=True,
+    )
+
+    assert result.decision is not None
+    assert transport.submission_count == 1
+    assert published_sha256 in transport.prompts[0]
+    assert "[restricted sample reference redacted]" not in transport.prompts[0]
+
+
 def test_rendered_prompt_has_no_autowork_96000_byte_ceiling() -> None:
     from cti_app.application.bridge_investigator import render_investigation_prompt
 

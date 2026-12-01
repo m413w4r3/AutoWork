@@ -15,6 +15,14 @@ from cti_app.application.editorial_conversation_turns import (
     EditorialTurnContractError,
 )
 from cti_app.application.editorial_thread_common import is_editorial_turn_objective
+from cti_app.application.editorial_thread_types import EditorialThreadApplicationError
+from cti_app.application.external_effects import (
+    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
+    RESTRICTED_SAMPLE_PROMPT_INVENTORY_UNAVAILABLE_AUDIT_NOTE,
+    prompt_leaks_restricted,
+    redact_restricted_prompt,
+    restricted_sample_identifiers,
+)
 from cti_app.application.model_gateway import (
     BRIDGE_SOURCE_PROVENANCE_KEY,
     BridgeExternalEffectBinding,
@@ -124,6 +132,48 @@ async def submit_editorial_turn(
     if editorial_context is not None and editorial_context.include_image and not attachment_allowed:
         raise ConversationPolicyError("editorial_image_attachment_unavailable")
     turn_input_text = editorial_turn.input_text if editorial_turn is not None else message
+    restricted_prompt_identifiers: tuple[str, ...] = ()
+    inventory_available = editorial_turn is None
+    if editorial_turn is not None and context_subject_id is not None:
+        assert editorial_context is not None
+        loaded_identifiers = await _editorial_restricted_sample_identifiers(
+            service,
+            context_subject_id,
+            approved_tlp=editorial_context.effective_tlp,
+        )
+        inventory_available = loaded_identifiers is not None
+        restricted_prompt_identifiers = loaded_identifiers or ()
+        turn_input_text, redaction_count = redact_restricted_prompt(
+            turn_input_text, restricted_prompt_identifiers
+        )
+        if prompt_leaks_restricted(turn_input_text, restricted_prompt_identifiers):
+            raise EditorialThreadApplicationError("restricted_sample_prompt_remains")
+        audit_note = (
+            RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
+            if redaction_count
+            else RESTRICTED_SAMPLE_PROMPT_INVENTORY_UNAVAILABLE_AUDIT_NOTE
+            if not inventory_available
+            else None
+        )
+        if audit_note is not None:
+            assert editorial_turn is not None
+            editorial_turn = replace(
+                editorial_turn,
+                input_text=turn_input_text,
+                request_metadata={
+                    **editorial_turn.request_metadata,
+                    "prompt_redaction_audit_note": audit_note,
+                },
+            )
+    elif editorial_turn is not None:
+        audit_note = RESTRICTED_SAMPLE_PROMPT_INVENTORY_UNAVAILABLE_AUDIT_NOTE
+        editorial_turn = replace(
+            editorial_turn,
+            request_metadata={
+                **editorial_turn.request_metadata,
+                "prompt_redaction_audit_note": audit_note,
+            },
+        )
     duplicate_success: ModelConversationTurn | None = None
     duplicate_conversation: ModelConversation | None = None
     retry_existing_turn: ModelConversationTurn | None = None
@@ -162,6 +212,7 @@ async def submit_editorial_turn(
                     message,
                     editorial_turn.context,
                     editorial_objective,
+                    restricted_sample_identifiers=restricted_prompt_identifiers,
                 ):
                     raise ConversationPolicyError(
                         "La clé d'idempotence appartient à un autre message"
@@ -300,6 +351,7 @@ async def submit_editorial_turn(
                 await uow.model_conversations.save(conversation)
                 await uow.commit()
             return turn
+
 
     if duplicate_success is not None:
         # The durable result may have committed while the process crashed
@@ -479,6 +531,16 @@ async def submit_editorial_turn(
         if retry_turn is not None:
             request = replace(request, allow_failed_resubmit=True)
         run = service._gateway.build_run(request, _role(conversation.purpose))
+        audit_note = (
+            editorial_turn.request_metadata.get("prompt_redaction_audit_note")
+            if editorial_turn is not None
+            else None
+        )
+        if isinstance(audit_note, str):
+            run.parameters = {
+                **run.parameters,
+                "prompt_redaction_audit_note": audit_note,
+            }
         turn = (
             retry_turn
             or resume_existing_turn
@@ -568,3 +630,72 @@ async def submit_editorial_turn(
         lifecycle_policy=lifecycle_policy,
         editorial_turn=editorial_turn,
     )
+
+
+async def _editorial_restricted_sample_identifiers(
+    service: _ConversationTurnService,
+    subject_id: UUID,
+    *,
+    approved_tlp: object,
+) -> tuple[str, ...] | None:
+    """Read subject sample aliases in a short UOW, then return normalized restricted aliases."""
+    try:
+        async with service._uow_factory() as uow:
+            sample_repository = getattr(uow, "samples", None)
+            sample_reader = getattr(sample_repository, "list_for_subject", None)
+            if not callable(sample_reader):
+                return None
+            samples = tuple(await sample_reader(subject_id))
+    except Exception:
+        # Alias remediation reduces disclosure risk but does not change the
+        # already-authorized editorial call decision.
+        return None
+
+    inventory: list[dict[str, object]] = []
+    for sample in samples:
+        row: dict[str, object] = {
+            "approved_tlp": approved_tlp,
+            "context_available": True,
+            "policy_available": all(
+                hasattr(sample, name)
+                for name in ("tlp", "external_llm_allowed", "license_restriction")
+            ),
+        }
+        for field_name in (
+            "id",
+            "sample_id",
+            "association_id",
+            "sha256",
+            "md5",
+            "sha1",
+            "expected_hash",
+            "source_object_id",
+            "filename",
+            "original_name",
+            "logical_filename",
+            "archive_member",
+            "archive_member_name",
+            "archive_member_names",
+            "archive_members",
+            "member_name",
+            "file_name",
+            "source_filename",
+            "path",
+            "strings",
+            "wide_strings",
+            "string_values",
+            "decoded_strings",
+            "decoded_values",
+            "configuration_values",
+            "tlp",
+            "external_llm_allowed",
+            "license_restriction",
+            "hashes",
+        ):
+            value = getattr(sample, field_name, None)
+            if value is not None:
+                row[field_name] = value
+        if "filename" not in row and "original_name" in row:
+            row["filename"] = row["original_name"]
+        inventory.append(row)
+    return restricted_sample_identifiers(inventory)
