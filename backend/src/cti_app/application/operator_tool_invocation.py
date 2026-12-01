@@ -163,6 +163,10 @@ _OPERATOR_ERROR_MESSAGES = {
         "The prior operation has an unconfirmed outcome. Complete the human reconciliation "
         "step before retrying it."
     ),
+    "operator_interrupted_before_tool_dispatch": (
+        "The agent session is stopping or has stopped. The consultation was not sent; its saved "
+        "question and draft can be re-launched from the registry."
+    ),
     "tool_failed": (
         "The tool could not complete the request. Review this error code and the current "
         "investigation context, correct the inputs, then retry."
@@ -808,6 +812,18 @@ class OperatorToolInvocationService:
         self._evidence_summaries = evidence_summaries
         self._effective_policy_for = effective_policy_for
         self._disclosure_policy = advisor_disclosure_policy(disclosure_profile)
+
+    def is_external_effect_tool(self, tool_name: str, schema_version: str) -> bool:
+        """Return whether this registered tool can contact an external provider."""
+        registered = self._registry.get(tool_name, schema_version)
+        if registered is None:
+            return False
+        return registered[0].effect in {
+            ToolEffect.EXTERNAL_READ,
+            ToolEffect.ACQUIRE,
+            ToolEffect.EXTERNAL_ACTIVE,
+            ToolEffect.EXTERNAL_SUBMIT,
+        }
 
     async def get_context(
         self,
@@ -2200,6 +2216,29 @@ class OperatorToolInvocationService:
         }:
             if safe_nested_error_code is not None:
                 result_data = {"error_code": safe_nested_error_code}
+                advisor_output = (
+                    tool_result.output
+                    if tool_result is not None and isinstance(tool_result.output, Mapping)
+                    else {}
+                )
+                if (
+                    invocation.tool_name == "advisor.consult"
+                    and safe_nested_error_code == "operator_interrupted_before_tool_dispatch"
+                    and advisor_output.get("failure_stage")
+                    == "bridge_transport_pre_submission"
+                    and advisor_output.get("failure_reason") == "agent_session_inactive"
+                ):
+                    for key in (
+                        "refusal_guidance",
+                        "draft_recoverable",
+                        "recovery_action",
+                        "prompt_blob_id",
+                        "prompt_sha256",
+                        "prompt_bytes",
+                    ):
+                        value = advisor_output.get(key)
+                        if isinstance(value, (str, bool, int)):
+                            result_data[key] = value
                 if (
                     invocation.tool_name == "vt.download_sample"
                     and tool_result is not None

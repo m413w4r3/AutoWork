@@ -3024,6 +3024,27 @@ class InvestigationAdvisorTool:
                     exception_class=type(exc).__name__,
                 )
             if admission_proof is not None:
+                if admission_proof is FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED:
+                    return await self._persist_preflight_failure(
+                        context,
+                        consultation_type=consultation_type,
+                        evidence_refs=tuple(item.id for item in evidence),
+                        output={
+                            "advisor_status": "refused",
+                            "preflight_status": "POLICY_BLOCKED",
+                            "failure_stage": "bridge_transport_pre_submission",
+                            "failure_reason": "agent_session_inactive",
+                            "confirmed_non_execution": True,
+                            "bridge_turns_consumed": 0,
+                            "usable": False,
+                            "draft_recoverable": True,
+                            "recovery_action": "relaunch_from_registry",
+                            "prompt_blob_id": str(prompt_blob_id),
+                            "prompt_sha256": prompt_sha256,
+                            "prompt_bytes": len(encoded),
+                        },
+                        error_code="operator_interrupted_before_tool_dispatch",
+                    )
                 if timing is not None:
                     timing.record_duration("admission", admission_started_at)
                 return await self._persist_preflight_failure(
@@ -3153,9 +3174,14 @@ class InvestigationAdvisorTool:
             )
         if replayed_response_payload is None:
             late_sample_policy_failure: ToolResult | None = None
+            late_admission_proof: FrameworkPreSubmissionProof | None = None
 
             async def recheck_sample_policy_before_submission() -> bool:
-                nonlocal late_sample_policy_failure
+                nonlocal late_sample_policy_failure, late_admission_proof
+                if context.pre_transport_check is not None:
+                    late_admission_proof = await context.pre_transport_check(context)
+                    if late_admission_proof is not None:
+                        return False
                 try:
                     late_sample_policy_failure = await self._revalidate_prompt_sample_policy(
                         context,
@@ -3204,6 +3230,54 @@ class InvestigationAdvisorTool:
                     "reservation_operation_key": reservation_key,
                 },
             )
+            if late_admission_proof is not None:
+                interrupted = (
+                    late_admission_proof
+                    is FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED
+                )
+                return await self._persist_preflight_failure(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    output={
+                        "advisor_status": "refused",
+                        "preflight_status": "POLICY_BLOCKED",
+                        "failure_stage": (
+                            "bridge_transport_pre_submission"
+                            if interrupted
+                            else "post_preparation_admission"
+                        ),
+                        "failure_reason": (
+                            "agent_session_inactive"
+                            if interrupted
+                            else "current_admission_revoked"
+                        ),
+                        **(
+                            {}
+                            if interrupted
+                            else {"admission_check_code": late_admission_proof.value}
+                        ),
+                        "confirmed_non_execution": True,
+                        "bridge_turns_consumed": 0,
+                        "usable": False,
+                        **(
+                            {
+                                "draft_recoverable": True,
+                                "recovery_action": "relaunch_from_registry",
+                                "prompt_blob_id": str(prompt_blob_id),
+                                "prompt_sha256": prompt_sha256,
+                                "prompt_bytes": len(encoded),
+                            }
+                            if interrupted
+                            else {}
+                        ),
+                    },
+                    error_code=(
+                        "operator_interrupted_before_tool_dispatch"
+                        if interrupted
+                        else "advisor_admission_revoked"
+                    ),
+                )
             if late_sample_policy_failure is not None:
                 return late_sample_policy_failure
             if submission.failure_stage == "pre_submission_policy":
@@ -8724,6 +8798,14 @@ class InvestigationAdvisorTool:
                 )
             )
             safe_output.setdefault("refusal_guidance", message)
+        elif stage == "bridge_transport_pre_submission" and reason == "agent_session_inactive":
+            message = (
+                "The agent session is stopping or has stopped. The consultation was not sent; "
+                "its saved question and draft can be re-launched from the registry."
+            )
+            safe_output.setdefault("refusal_guidance", message)
+            safe_output.setdefault("draft_recoverable", True)
+            safe_output.setdefault("recovery_action", "relaunch_from_registry")
         result = ToolResult(
             ToolInvocationStatus.UNAVAILABLE,
             observation_refs=evidence_refs,

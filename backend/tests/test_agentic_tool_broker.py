@@ -6,8 +6,9 @@ fixtures, so these tests exercise the real idempotency prefix, the real task
 engine and the real dispatcher instead of a mock journal.  The route section
 drives the actual D7 HMAC verifier over a real ``AgentSessionV1`` row.
 
-No live provider is contacted: every tool adapter is the in-memory fake from
-``tests.test_investigation_service``.
+No live provider is contacted: adapters are in-memory fakes except for the
+single advisor regression oracle, which uses the real advisor adapter with a
+counting in-memory transport.
 """
 
 from __future__ import annotations
@@ -94,6 +95,7 @@ from cti_app.domain.agentic_operator import (
 )
 from cti_app.domain.investigation import (
     BudgetDimension,
+    FrameworkPreSubmissionProof,
     InvestigationBudget,
     InvestigationExecutionMode,
     ToolInvocation,
@@ -285,6 +287,7 @@ class _BrokerUnitOfWork:
         self.investigation_states = fixture.states
         self.analyst_decisions = fixture.analyst_decisions
         self.agent_sessions = sessions
+        self.tool_invocations = fixture.invocations
         self.analyst_investigations = fixture.investigations
         self.commit_count = 0
 
@@ -317,6 +320,9 @@ def _broker(
         clock=_test_clock,
         commit=uow.commit,
     )
+    execution = broker._invocations._execution
+    execution._agent_sessions = sessions
+    execution._investigation_tasks = tasks
     return broker, uow
 
 
@@ -643,6 +649,108 @@ async def test_broker_never_resubmits_ambiguous_advisor_consult() -> None:
     assert len(await _invocations(fixture)) == 2
     assert fixture.tools["advisor.consult"].calls == [arguments]
     assert first.invocation_id is not None
+
+
+@pytest.mark.asyncio
+async def test_broker_refuses_new_external_tool_for_interrupt_requested_session() -> None:
+    fixture = _advisor_fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, uow = _broker(fixture, tasks, sessions)
+    row = await sessions.get(session_id)
+    assert row is not None
+    sessions._sessions[session_id] = row.with_state(AgentSessionState.INTERRUPT_REQUESTED, now=NOW)
+
+    with pytest.raises(AgenticSessionInactiveError) as refused:
+        await broker.invoke(
+            session=_verified(session_id, fixture.investigation_id, task),
+            tool_name="advisor.consult",
+            schema_version="advisor-consult.v1",
+            arguments={"consultation_type": "plan_investigation"},
+            client_idempotency_key="consult-after-interrupt",
+        )
+
+    assert refused.value.code == "agent_session_inactive"
+    assert fixture.tools["advisor.consult"].calls == []
+    assert await _invocations(fixture) == ()
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bridge_submission_rechecks_session_after_broker_gate() -> None:
+    from cti_app.application.investigation_advisor_tools import (
+        register_investigation_advisor_tool,
+    )
+    from tests.test_investigation_advisor_tools import Transport, make_tool
+
+    fixture = _advisor_fixture()
+    await fixture.start(execution_mode=InvestigationExecutionMode.OPERATOR_LED)
+    tasks = _task_repository()
+    sessions = InMemoryAgentSessionRepository()
+    task, session_id, _secret = await _seed_agent_session(fixture, tasks, sessions)
+    broker, _uow = _broker(fixture, tasks, sessions)
+    transport = Transport(None)
+    advisor, _sample_blob_id = make_tool(
+        investigation_id=fixture.investigation_id,
+        transport=transport,
+    )
+    existing_definition = next(
+        definition
+        for definition in fixture.registry.list_registered()
+        if definition.name == "advisor.consult"
+    )
+    assert fixture.registry.unregister("advisor.consult", existing_definition.schema_version)
+    register_investigation_advisor_tool(fixture.registry, adapter=advisor)
+    advisor_schema_version = next(
+        definition.schema_version
+        for definition in fixture.registry.list_registered()
+        if definition.name == "advisor.consult"
+    )
+    execution = broker._invocations._execution
+    execution._available_capabilities = execution._available_capabilities | {"bridge.advisor"}
+    original_put_bytes = advisor._artifact_store.put_bytes
+
+    async def interrupt_during_real_advisor_preparation(value, *, bucket, mime_type):
+        archived = await original_put_bytes(value, bucket=bucket, mime_type=mime_type)
+        row = await sessions.get(session_id)
+        assert row is not None
+        sessions._sessions[session_id] = row.with_state(
+            AgentSessionState.INTERRUPT_REQUESTED, now=NOW
+        )
+        return archived
+
+    advisor._artifact_store.put_bytes = interrupt_during_real_advisor_preparation
+    result = await broker.invoke(
+        session=_verified(session_id, fixture.investigation_id, task),
+        tool_name="advisor.consult",
+        schema_version=advisor_schema_version,
+        arguments={
+            "consultation_type": "plan_investigation",
+            "question": "Recover this question after the session stops.",
+        },
+        client_idempotency_key="consult-raced-with-interrupt",
+    )
+
+    assert result.error_code == "operator_interrupted_before_tool_dispatch"
+    assert transport.calls == []
+    assert result.output["error"]["reason"] == (
+        "The agent session is stopping or has stopped. The consultation was not sent; its saved "
+        "question and draft can be re-launched from the registry."
+    )
+    result_data = result.output["data"]["result"]
+    assert result_data["refusal_guidance"] == result.output["error"]["reason"]
+    assert result_data["draft_recoverable"] is True
+    assert result_data["recovery_action"] == "relaunch_from_registry"
+    assert UUID(result_data["prompt_blob_id"]) in advisor._artifact_store.values
+    archived_prompt = advisor._artifact_store.values[UUID(result_data["prompt_blob_id"])].decode()
+    assert "Recover this question after the session stops." in archived_prompt
+    invocations = await _invocations(fixture)
+    assert len(invocations) == 1
+    assert invocations[0].normalized_parameters["question"] == (
+        "Recover this question after the session stops."
+    )
 
 
 @pytest.mark.asyncio

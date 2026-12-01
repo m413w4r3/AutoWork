@@ -32,6 +32,8 @@ from uuid import UUID
 from cti_app.application.investigation_persistence import (
     AgentSessionRepository,
     InvestigationTaskRepository,
+    ToolInvocationRepository,
+    VersionConflictError,
 )
 from cti_app.application.investigation_task_events import (
     TaskEventDraft,
@@ -52,6 +54,7 @@ from cti_app.domain.investigation_task import (
     BlockedReason,
     TaskStatus,
 )
+from cti_app.domain.investigation import ToolInvocationStatus
 
 _ORPHAN_SESSION_STATES = frozenset({AgentSessionState.PROVISIONING, AgentSessionState.READY})
 
@@ -79,6 +82,7 @@ class SweepUnitOfWork(Protocol):
 
     investigation_tasks: InvestigationTaskRepository
     agent_sessions: AgentSessionRepository
+    tool_invocations: ToolInvocationRepository
 
     async def __aenter__(self) -> Self: ...
 
@@ -116,6 +120,14 @@ async def run_expired_lease_sweep(
                 sessions=RepositoryTaskSessionPort(uow.agent_sessions, releases),
             )
             results = await sweeper.sweep_investigation(investigation_id)
+            invocations = getattr(uow, "tool_invocations", None)
+            if invocations is not None:
+                for release in releases:
+                    await mark_session_running_invocations_for_review(
+                        invocations,
+                        investigation_id=release.investigation_id,
+                        session_id=release.session_id,
+                    )
             await uow.commit()
         swept += len(results)
         await flush_releases(releases)
@@ -161,6 +173,30 @@ async def recover_orphan_agent_sessions(
         grace_seconds=grace_seconds, limit=batch_size
     )
     if pending:
+        for candidate in pending:
+            async with uow_factory() as uow:
+                await uow.investigation_tasks.lock_investigation(candidate.investigation_id)
+                await uow.investigation_tasks.lock_task(candidate.task_id)
+                current = await uow.agent_sessions.get(candidate.id)
+                if (
+                    current is not None
+                    and current.investigation_id == candidate.investigation_id
+                    and current.task_id == candidate.task_id
+                    and current.state
+                    in {
+                        AgentSessionState.STOPPED,
+                        AgentSessionState.CLOSED,
+                        AgentSessionState.LOST,
+                    }
+                ):
+                    invocations = getattr(uow, "tool_invocations", None)
+                    if invocations is not None:
+                        await mark_session_running_invocations_for_review(
+                            invocations,
+                            investigation_id=current.investigation_id,
+                            session_id=current.id,
+                        )
+                    await uow.commit()
         await flush_releases(
             [
                 TaskSessionRelease(
@@ -178,6 +214,34 @@ async def recover_orphan_agent_sessions(
             ]
         )
     return len(releases), len(pending)
+
+
+async def mark_session_running_invocations_for_review(
+    invocations: ToolInvocationRepository,
+    *,
+    investigation_id: UUID,
+    session_id: UUID,
+) -> None:
+    """Move unresolved calls for a terminal session into the existing review state.
+
+    Claims remain sealed in their current durable state. This only records the
+    invocation-side reconciliation requirement and is safe to replay.
+    """
+    for invocation in await invocations.list_for_investigation(investigation_id):
+        if (
+            invocation.agent_session_id != session_id
+            or invocation.status is not ToolInvocationStatus.RUNNING
+        ):
+            continue
+        reviewed = invocation.transition(ToolInvocationStatus.NEEDS_REVIEW)
+        try:
+            await invocations.update_if_version(reviewed, expected_version=invocation.version)
+        except VersionConflictError:
+            current = await invocations.get(invocation.id)
+            if current is None or current.status is not ToolInvocationStatus.RUNNING:
+                continue
+            reviewed = current.transition(ToolInvocationStatus.NEEDS_REVIEW)
+            await invocations.update_if_version(reviewed, expected_version=current.version)
 
 
 async def _fail_orphan_session(
@@ -319,6 +383,7 @@ __all__ = [
     "ExpiredLeaseSource",
     "InvestigationTaskSweeper",
     "SweepUnitOfWork",
+    "mark_session_running_invocations_for_review",
     "recover_orphan_agent_sessions",
     "run_expired_lease_sweep",
 ]
