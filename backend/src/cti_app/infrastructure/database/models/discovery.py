@@ -140,7 +140,6 @@ class DiscoveryCandidateRow(Base):
             "position",
             name="uq_discovery_candidates_batch_position",
         ),
-        # candidate.discovery_run_id == candidate.discovery_batch.discovery_run_id
         # est un invariant de provenance : la base le refuse, pas seulement le service.
         ForeignKeyConstraint(
             ["discovery_batch_id", "discovery_run_id"],
