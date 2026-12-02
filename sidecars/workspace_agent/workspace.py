@@ -77,6 +77,7 @@ LAYOUT_DIRECTORIES: tuple[tuple[tuple[str, ...], int], ...] = (
     (("discover_sample",), PRIVATE_DIRECTORY_MODE),
     (("plans",), PRIVATE_DIRECTORY_MODE),
     (("results",), PRIVATE_DIRECTORY_MODE),
+    (("images",), PRIVATE_DIRECTORY_MODE),
     (("notes",), PRIVATE_DIRECTORY_MODE),
     (("notes", "humaines"), PRIVATE_DIRECTORY_MODE),
     (("notes", "bridge"), PRIVATE_DIRECTORY_MODE),

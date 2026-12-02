@@ -1401,6 +1401,7 @@
       #let unanchored-observations = content_section.at("unanchored_observations", default: ())
       #let unresolved-points = content_section.at("unresolved_points", default: ())
       #let protocol-figures = content_section.at("protocol_figures", default: ())
+      #let operator-figures = content_section.at("operator_figures", default: ())
       // The derived reference chain and infrastructure relation tables are internal
       // traceability material: they stay in the render data but are not shown to readers.
       #let has-opinion-content = (
@@ -1409,6 +1410,7 @@
         or unanchored-observations.len() > 0
         or unresolved-points.len() > 0
         or protocol-figures.len() > 0
+        or operator-figures.len() > 0
       )
       #if has-opinion-content [
       #let has-opinion-extras = (
@@ -1511,6 +1513,13 @@
           #pagebreak(weak: true)
           #v(8pt)
           #render-diagram(figure, max-height-fraction: 0.82)
+        ]
+      ]
+      #if operator-figures.len() > 0 [
+        #for figure in operator-figures [
+          #pagebreak(weak: true)
+          #v(8pt)
+          #render-diagram(figure, max-height-fraction: 0.75)
         ]
       ]
       ]

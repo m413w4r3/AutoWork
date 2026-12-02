@@ -229,14 +229,19 @@ def assert_contribution_blob_allowed(content: bytes) -> None:
 
 
 def is_internal_workspace_path(path: str) -> bool:
-    """Return whether a path is an internal projection or materialized sample.
+    """Return whether a path is excluded from evidence contribution imports.
 
+    ``images/*`` contains human-supplied, non-probative screenshots;
     ``.autowork/*`` files are rebuildable projections and ``base_samples/*``
-    are read-only materialized samples; neither is a contribution.  Recording
-    them as ``skipped`` keeps the workspace observation auditable without
-    importing bytes.
+    are read-only materialized samples. Recording these paths as ``skipped``
+    keeps the workspace observation auditable without importing bytes.
     """
-    return path == ".autowork" or path.startswith(".autowork/") or path.startswith("base_samples/")
+    return (
+        path == ".autowork"
+        or path.startswith(".autowork/")
+        or path.startswith("base_samples/")
+        or path.startswith("images/")
+    )
 
 
 def _build_kind_map() -> Mapping[

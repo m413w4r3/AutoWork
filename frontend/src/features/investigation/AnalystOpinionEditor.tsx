@@ -20,6 +20,10 @@ import {
   type OpinionQualification,
   type ProtocolDiagramKind,
 } from "../../api/investigation";
+import {
+  useWorkspaceScreenshots,
+  workspaceScreenshotContentPath,
+} from "./api";
 
 const BLOCK_ORDER: OpinionBlockType[] = [
   "key_findings",
@@ -66,6 +70,7 @@ export function AnalystOpinionEditor({
 }) {
   const opinionQuery = useAnalystOpinion(investigationId);
   const protocolModelsQuery = useProtocolModels(investigationId);
+  const operatorScreenshotsQuery = useWorkspaceScreenshots(investigationId);
   const compose = useComposeAnalystOpinion(investigationId);
   const revise = useReviseAnalystOpinion(investigationId);
   const approve = useApproveAnalystOpinion(investigationId);
@@ -84,6 +89,11 @@ export function AnalystOpinionEditor({
     "state_machine",
     "message_format",
   ]);
+  const [operatorFigures, setOperatorFigures] = useState<
+    { screenshot_id: string; caption: string }[]
+  >([]);
+  const [newOperatorScreenshotId, setNewOperatorScreenshotId] = useState("");
+  const [newOperatorCaption, setNewOperatorCaption] = useState("");
   const [publishedArtifact, setPublishedArtifact] = useState<
     PublishOpinionResponse["publication"] | null
   >(null);
@@ -113,6 +123,12 @@ export function AnalystOpinionEditor({
   useEffect(() => {
     setBlocks(draftBlocks);
     setUnresolvedPoints(draft?.unresolved_points.join("\n") ?? "");
+    setOperatorFigures(
+      (draft?.operator_figures ?? []).map(({ screenshot_id, caption }) => ({
+        screenshot_id,
+        caption,
+      })),
+    );
     setBridgeDraftingGapAcknowledged(false);
     setDirty(false);
   }, [
@@ -120,7 +136,17 @@ export function AnalystOpinionEditor({
     draft?.content_sha256,
     draft?.version,
     draft?.unresolved_points,
+    draft?.operator_figures,
   ]);
+
+  useEffect(() => {
+    if (newOperatorScreenshotId) return;
+    const available = operatorScreenshotsQuery.data?.screenshots.find(
+      (screenshot) =>
+        !operatorFigures.some((figure) => figure.screenshot_id === screenshot.id),
+    );
+    if (available) setNewOperatorScreenshotId(available.id);
+  }, [operatorFigures, operatorScreenshotsQuery.data, newOperatorScreenshotId]);
 
   if (opinionQuery.isPending) return <p role="status">Chargement de l’avis…</p>;
   if (opinionQuery.isError) {
@@ -188,6 +214,7 @@ export function AnalystOpinionEditor({
         .split("\n")
         .map((point) => point.trim())
         .filter(Boolean),
+      operator_figures: operatorFigures,
     });
   }
 
@@ -203,7 +230,39 @@ export function AnalystOpinionEditor({
         .filter(Boolean),
       protocol_model_blob_id: selectedProtocolBlobId,
       protocol_views: protocolViews,
+      operator_figures: operatorFigures,
     });
+  }
+
+  function addOperatorFigure() {
+    const screenshotId = newOperatorScreenshotId;
+    const caption = newOperatorCaption.trim();
+    if (
+      !screenshotId ||
+      !caption ||
+      operatorFigures.some((figure) => figure.screenshot_id === screenshotId)
+    )
+      return;
+    setOperatorFigures((current) => [...current, { screenshot_id: screenshotId, caption }]);
+    setNewOperatorCaption("");
+    setNewOperatorScreenshotId("");
+    setDirty(true);
+  }
+
+  function updateOperatorFigure(screenshotId: string, caption: string) {
+    setOperatorFigures((current) =>
+      current.map((figure) =>
+        figure.screenshot_id === screenshotId ? { ...figure, caption } : figure,
+      ),
+    );
+    setDirty(true);
+  }
+
+  function removeOperatorFigure(screenshotId: string) {
+    setOperatorFigures((current) =>
+      current.filter((figure) => figure.screenshot_id !== screenshotId),
+    );
+    setDirty(true);
   }
 
   function toggleProtocolView(kind: ProtocolDiagramKind) {
@@ -560,6 +619,123 @@ export function AnalystOpinionEditor({
                 </ul>
               </div>
             ) : null}
+            <fieldset disabled={!canEdit || operatorScreenshotsQuery.isPending}>
+              <legend>Captures fournies par l’opérateur · non probantes</legend>
+              {operatorScreenshotsQuery.error ? (
+                <p className="error-message" role="alert">
+                  Les captures ne peuvent pas être chargées : {operatorScreenshotsQuery.error.message}
+                </p>
+              ) : null}
+              {operatorScreenshotsQuery.data?.screenshots.length ? (
+                <>
+                  <label htmlFor="opinion-operator-screenshot">
+                    Capture à ajouter
+                  </label>
+                  <select
+                    id="opinion-operator-screenshot"
+                    value={newOperatorScreenshotId}
+                    onChange={(event) =>
+                      setNewOperatorScreenshotId(event.currentTarget.value)
+                    }
+                  >
+                    {operatorScreenshotsQuery.data.screenshots
+                      .filter(
+                        (screenshot) =>
+                          !operatorFigures.some(
+                            (figure) => figure.screenshot_id === screenshot.id,
+                          ),
+                      )
+                      .map((screenshot) => (
+                        <option key={screenshot.id} value={screenshot.id}>
+                          {screenshot.path} · {screenshot.sha256.slice(0, 12)}
+                        </option>
+                      ))}
+                  </select>
+                  <label htmlFor="opinion-operator-caption">Légende</label>
+                  <input
+                    id="opinion-operator-caption"
+                    value={newOperatorCaption}
+                    maxLength={500}
+                    onChange={(event) =>
+                      setNewOperatorCaption(event.currentTarget.value)
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    disabled={
+                      !newOperatorScreenshotId || !newOperatorCaption.trim()
+                    }
+                    onClick={addOperatorFigure}
+                  >
+                    Ajouter la figure à la prochaine révision
+                  </button>
+                </>
+              ) : operatorScreenshotsQuery.isPending ? (
+                <p role="status">Chargement des captures du workspace…</p>
+              ) : (
+                <p>
+                  Aucune capture disponible. Ajoutez-en dans la section Captures
+                  de l’opérateur du workspace.
+                </p>
+              )}
+              {operatorFigures.length ? (
+                <ul className="opinion-operator-figures">
+                  {operatorFigures.map((figure) => {
+                    const screenshot = operatorScreenshotsQuery.data?.screenshots.find(
+                      (item) => item.id === figure.screenshot_id,
+                    );
+                    const savedFigure = draft?.operator_figures?.find(
+                      (item) => item.screenshot_id === figure.screenshot_id,
+                    );
+                    const author = screenshot?.author_id ?? savedFigure?.author_id;
+                    const uploadedAt =
+                      screenshot?.uploaded_at ?? savedFigure?.uploaded_at;
+                    return (
+                      <li key={figure.screenshot_id}>
+                        <img
+                          src={workspaceScreenshotContentPath(
+                            investigationId,
+                            figure.screenshot_id,
+                          )}
+                          alt={`Capture : ${figure.caption}`}
+                          loading="lazy"
+                        />
+                        <label>
+                          Légende
+                          <input
+                            value={figure.caption}
+                            maxLength={500}
+                            onChange={(event) =>
+                              updateOperatorFigure(
+                                figure.screenshot_id,
+                                event.currentTarget.value,
+                              )
+                            }
+                          />
+                        </label>
+                        <p>
+                          screenshot fourni par l’opérateur · non probant
+                          {author ? ` · ${author}` : ""}
+                          {uploadedAt ? ` · ${uploadedAt}` : ""}
+                        </p>
+                        {canEdit ? (
+                          <button
+                            type="button"
+                            className="button button--secondary"
+                            onClick={() =>
+                              removeOperatorFigure(figure.screenshot_id)
+                            }
+                          >
+                            Retirer
+                          </button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </fieldset>
             {canEdit ? (
               <button
                 type="button"

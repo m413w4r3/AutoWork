@@ -41,6 +41,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import paths
 from .entrypoint import ATTEST_SCHEMA, REQUIRED_BLOCKED_ADDRESSES
 
 BWRAP_BINARY = "/usr/bin/bwrap"
@@ -881,6 +882,7 @@ def build_bwrap_argv(
     argv: tuple[str, ...],
     *,
     workspace_binds: tuple[Path, ...],
+    workspace_root: Path | None = None,
     ipc_directory: Path,
     scratch_directory: Path,
     config_directory: Path,
@@ -905,6 +907,33 @@ def build_bwrap_argv(
     """
     if network_mode not in CLI_NETWORK_MODES:
         raise ValueError("network_mode must be isolated_egress")
+    resolved_workspace_root: Path | None = None
+    if workspace_root is not None:
+        try:
+            resolved_workspace_root = workspace_root.resolve(strict=True)
+        except OSError as exc:
+            if workspace_binds:
+                raise ValueError("workspace root is unavailable for its requested binds") from exc
+    if workspace_binds and resolved_workspace_root is None:
+        raise ValueError("workspace binds require their workspace root")
+    if workspace_binds:
+        assert resolved_workspace_root is not None
+        for path in workspace_binds:
+            resolved_path = path.resolve(strict=True)
+            try:
+                relative = resolved_path.relative_to(resolved_workspace_root)
+            except ValueError as exc:
+                raise ValueError("workspace bind is outside its workspace root") from exc
+            if not relative.parts or paths.is_model_session_forbidden_path(relative.as_posix()):
+                raise ValueError("operator screenshot paths cannot be mounted in a model session")
+    if resolved_workspace_root is not None:
+        for source, _target in (*extra_ro_binds, *extra_rw_binds):
+            try:
+                relative = source.resolve(strict=True).relative_to(resolved_workspace_root)
+            except (OSError, ValueError):
+                continue
+            if paths.is_model_session_forbidden_path(relative.as_posix()):
+                raise ValueError("operator screenshot paths cannot be mounted in a model session")
     executable = str(bwrap if bwrap is not None else default_bwrap_binary())
     command = [executable, *BWRAP_NAMESPACE_ARGV, *BWRAP_ROOT_ARGV]
     etc_directories_created = {Path("/etc")}

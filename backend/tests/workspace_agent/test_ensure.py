@@ -54,6 +54,7 @@ LAYOUT_DIRECTORIES = (
     "scripts",
     "regles",
     "discover_sample",
+    "images",
     "plans",
     "results",
     "notes",

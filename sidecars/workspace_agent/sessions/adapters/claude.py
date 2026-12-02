@@ -837,13 +837,17 @@ class ClaudeProfile:
             session_etc_directory = process.create_session_etc_directory(context.session_directory)
             bwrap_argv = process.build_bwrap_argv(
                 tuple(argv),
-                workspace_binds=self._readonly_binds(binary),
+                workspace_binds=(),
+                workspace_root=context.workspace_directory,
                 ipc_directory=context.ipc_socket_path.parent,
                 scratch_directory=context.scratch_directory,
                 config_directory=context.config_directory,
                 work_directory=context.work_directory,
                 bwrap=self._bwrap_path(),
-                extra_ro_binds=process.tls_trust_anchor_binds(),
+                extra_ro_binds=(
+                    process.tls_trust_anchor_binds()
+                    + tuple((path, path) for path in self._readonly_binds(binary))
+                ),
                 session_etc_directory=session_etc_directory,
                 network_mode=context.network_mode,
             )

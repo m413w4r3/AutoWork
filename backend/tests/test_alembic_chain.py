@@ -50,6 +50,7 @@ EXPECTED_CHAIN = (
     "0030_editorial_text_style_operation",
     "0031_agent_session_termination_summary",
     "0032_context_budget_commit_constraint",
+    "0033_workspace_operator_screenshots",
 )
 
 BAR_CHART_MIGRATION = importlib.import_module(
@@ -240,7 +241,7 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
     revision_ids = [script.revision for script in revisions]
 
     assert scripts.get_heads() == [scripts.get_current_head()]
-    assert scripts.get_current_head() == "0032_context_budget_commit_constraint"
+    assert scripts.get_current_head() == "0033_workspace_operator_screenshots"
     assert all(revision_id for revision_id in revision_ids)
     assert {revision_id for revision_id in revision_ids if len(revision_id) > 32} == {
         "0009_acquisition_strategy_attempts",
@@ -250,6 +251,7 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
         "0030_editorial_text_style_operation",
         "0031_agent_session_termination_summary",
         "0032_context_budget_commit_constraint",
+        "0033_workspace_operator_screenshots",
     }
     assert len(revision_ids) == len(set(revision_ids)), "duplicate Alembic revision IDs"
     assert set(revision_ids) == set(EXPECTED_CHAIN)
@@ -289,16 +291,17 @@ def test_alembic_chain_has_one_short_head_and_exact_revisions() -> None:
         "0030_editorial_text_style_operation": "0029_note_anchor_identity",
         "0031_agent_session_termination_summary": "0030_editorial_text_style_operation",
         "0032_context_budget_commit_constraint": "0031_agent_session_termination_summary",
+        "0033_workspace_operator_screenshots": "0032_context_budget_commit_constraint",
     }
 
 
-def test_expected_chain_ends_with_0032() -> None:
-    """The single Alembic head includes the context budget constraint correction."""
+def test_expected_chain_ends_with_0033() -> None:
+    """The single Alembic head includes canonical operator screenshot storage."""
     config = Config(BACKEND_ROOT / "alembic.ini")
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_current_head() == "0032_context_budget_commit_constraint"
-    assert scripts.get_heads() == ["0032_context_budget_commit_constraint"]
+    assert scripts.get_current_head() == "0033_workspace_operator_screenshots"
+    assert scripts.get_heads() == ["0033_workspace_operator_screenshots"]
 
 
 def test_context_budget_constraint_matches_model_and_migration() -> None:

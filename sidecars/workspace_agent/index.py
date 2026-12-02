@@ -56,7 +56,7 @@ FILE_STATE_FIELDS: tuple[str, ...] = (
 INDEX_FIELDS: frozenset[str] = frozenset({"schema", "workspace_id", "generation", "files"})
 
 _GENERATED_PREFIXES: tuple[str, ...] = ("plans", "vt", "results", "pcaps")
-_HUMAN_PREFIXES: tuple[str, ...] = ("scripts", "regles", "discover_sample")
+_HUMAN_PREFIXES: tuple[str, ...] = ("scripts", "regles", "discover_sample", "images")
 
 
 class ProjectionError(ValueError):

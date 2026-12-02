@@ -65,6 +65,7 @@ from cti_app.domain.analyst_opinion import (
     AnalystOpinionV1,
     NoteCitationReferenceKind,
     OpinionBlockType,
+    OpinionOperatorFigureV1,
     OpinionProtocolFigureV1,
     normalize_opinion_text,
 )
@@ -141,6 +142,9 @@ _RENDER_DATA_SCHEMA_VERSION_ADOPTED_FIGURE = (
     "typst-publication-model-v43-adopted-source-figure-notes"
 )
 _RENDER_DATA_SCHEMA_VERSION_V10 = "typst-publication-model-v44-source-figure-provenance"
+_RENDER_DATA_SCHEMA_VERSION_OPERATOR_FIGURE = (
+    "typst-publication-model-v45-operator-supplied-figures"
+)
 _BRIEF_PUBLICATION_EVENTS_POLICY_VERSION = "brief-assembly-v4-m19-publication-events"
 _BRIEF_MONTH_PRECISION_POLICY_VERSION = "brief-assembly-v5-month-precision-timeline"
 _BRIEF_PUBLICATION_EVENT_POLICIES = frozenset(
@@ -1676,6 +1680,8 @@ def publication_content_section_types(
     has_opinion_figures = bool(
         opinion
         and (
+            opinion.operator_figures
+            or
             any(
                 item.asset_id in attached_figure_ids
                 and item.compiler_policy_version == PROTOCOL_DIAGRAM_FIGURE_POLICY_VERSION
@@ -2795,9 +2801,16 @@ class TypstRenderer:
             for block in section.get("blocks", [])
             if isinstance(block, dict)
         )
+        operator_screenshot_figure_present = any(
+            section.get("operator_figures")
+            for section in model.content_sections
+            if section.get("type") == "analyst_opinion"
+        )
         render_data: dict[str, Any] = {
             "schema_version": (
-                _RENDER_DATA_SCHEMA_VERSION_V10
+                _RENDER_DATA_SCHEMA_VERSION_OPERATOR_FIGURE
+                if operator_screenshot_figure_present
+                else _RENDER_DATA_SCHEMA_VERSION_V10
                 if isinstance(classification_document, PublicationDocumentV10)
                 else _RENDER_DATA_SCHEMA_VERSION_ADOPTED_FIGURE
                 if adopted_source_figure_present
@@ -4800,6 +4813,7 @@ def project_publication_to_typst_model(
             if item.compiler_policy_version == PROTOCOL_DIAGRAM_FIGURE_POLICY_VERSION
             or draft_preview is not None
         )
+        visible_operator_figures = opinion.operator_figures if opinion is not None else ()
         opinion_figure_provenance.extend(
             {
                 "kind_label": _PROTOCOL_FIGURE_TITLES[item.kind.value],
@@ -4820,12 +4834,16 @@ def project_publication_to_typst_model(
         next_figure_number = figure_number
         if investigation_chain_figure is not None:
             investigation_chain_figure["figure_number"] = (
-                next_figure_number + len(visible_opinion_figures) + 1
+                next_figure_number
+                + len(visible_opinion_figures)
+                + len(visible_operator_figures)
+                + 1
             )
         if infrastructure_graph_figure is not None:
             infrastructure_graph_figure["figure_number"] = (
                 next_figure_number
                 + len(visible_opinion_figures)
+                + len(visible_operator_figures)
                 + (1 if investigation_chain_figure is not None else 0)
                 + 1
             )
@@ -4887,6 +4905,30 @@ def project_publication_to_typst_model(
             projected_opinion_section["investigation_chain_figure"] = investigation_chain_figure
         if infrastructure_graph_figure is not None:
             projected_opinion_section["infrastructure_graph_figure"] = infrastructure_graph_figure
+        if visible_operator_figures:
+            projected_opinion_section["operator_figures"] = [
+                {
+                    "type": "figure",
+                    "key": f"operator-screenshot-{figure.screenshot_id}",
+                    "title": "Capture de l’opérateur",
+                    "caption": figure.caption,
+                    "status_label": "Capture fournie par l’opérateur · non probante",
+                    "provenance": figure.provenance,
+                    "probative": False,
+                    "sha256": figure.sha256,
+                    "author_id": figure.author_id,
+                    "uploaded_at": figure.uploaded_at.isoformat(),
+                    "figure_number": next_figure_number + len(visible_opinion_figures) + index,
+                    "media_path": media_ref(
+                        asset_id=figure.asset_id,
+                        expected_kind=MediaAssetKind.OPERATOR_SCREENSHOT,
+                        expected_mime_type=figure.mime_type,
+                        expected_sha256=figure.sha256,
+                        expected_byte_size=figure.byte_size,
+                    ).media_path,
+                }
+                for index, figure in enumerate(visible_operator_figures, start=1)
+            ]
         if visible_opinion_figures:
 
             def project_protocol_figure(
@@ -4942,6 +4984,7 @@ def project_publication_to_typst_model(
             or investigation_chain_figure is not None
             or infrastructure_graph_figure is not None
             or visible_opinion_figures
+            or visible_operator_figures
         ):
             projected_opinion_section = None
     if notes_with_content_blocks:

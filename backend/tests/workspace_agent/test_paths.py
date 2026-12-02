@@ -20,7 +20,15 @@ PACKAGE_DIR = REPOSITORY_ROOT / "sidecars" / "workspace_agent"
 @contextmanager
 def _workspace(tmp_path: Path) -> Iterator[tuple[Path, int]]:
     workspace = tmp_path / "ws"
-    for name in ("base_samples", "notes", "notes/humaines", "notes/agents", "scripts", "vt"):
+    for name in (
+        "base_samples",
+        "notes",
+        "notes/humaines",
+        "notes/agents",
+        "scripts",
+        "images",
+        "vt",
+    ):
         (workspace / name).mkdir(parents=True, exist_ok=True)
     fd = paths.open_pinned_root(workspace)
     try:
@@ -45,6 +53,7 @@ def _reason(path: str) -> str:
         "scripts/run.sh",
         "regles/rule.yar",
         "discover_sample/hint.txt",
+        "images/" + "a" * 64 + ".png",
         "plans/plan.json",
         "results/result.txt",
         "pcaps/capture.pcap",

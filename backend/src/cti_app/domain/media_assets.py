@@ -21,6 +21,7 @@ class MediaAssetKind(StrEnum):
     DIAGRAM_SVG = "diagram_svg"
     CHART_SVG = "chart_svg"
     SOURCE_FIGURE = "source_figure"
+    OPERATOR_SCREENSHOT = "operator_screenshot"
 
 
 def media_asset_id(sha256: str, mime_type: str) -> UUID:
@@ -83,7 +84,7 @@ class MediaAssetManifest:
                 raise ValueError("A compiled editorial asset requires compiler metadata")
             if any(value is not None for value in (self.provenance, self.locator, self.decision)):
                 raise ValueError("Compiled assets cannot carry source figure metadata")
-        elif (
+        elif self.kind is MediaAssetKind.SOURCE_FIGURE and (
             not isinstance(self.provenance, str)
             or not self.provenance.strip()
             or not isinstance(self.locator, dict)
@@ -92,3 +93,15 @@ class MediaAssetManifest:
             or self.compiler_version is not None
         ):
             raise ValueError("A source figure asset requires provenance, locator and decision")
+        elif self.kind is MediaAssetKind.OPERATOR_SCREENSHOT and (
+            self.mime_type not in {"image/png", "image/jpeg", "image/webp"}
+            or self.provenance != "screenshot fourni par l’opérateur"
+            or not isinstance(self.locator, dict)
+            or self.locator.get("evidence_class") != "non_probative"
+            or self.decision != "non_probative"
+            or self.compiler_name is not None
+            or self.compiler_version is not None
+        ):
+            raise ValueError(
+                "An operator screenshot asset must be non-probative PNG, JPEG or WebP media"
+            )

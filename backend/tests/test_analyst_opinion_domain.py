@@ -18,6 +18,7 @@ from cti_app.domain.analyst_opinion import (
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
+    OpinionOperatorFigureV1,
     missing_opinion_annex_references,
     normalize_opinion_text,
     opinion_blocks_with_observations,
@@ -137,6 +138,49 @@ def test_legacy_opinion_hash_omits_empty_protocol_figures() -> None:
     assert opinion.content_sha256 == (
         "2a0b3840fec56e859518abb1b2639f11454dc8d285fc0f288d635d24b62fd6f1"
     )
+
+
+def test_operator_figure_is_hashed_with_non_probative_provenance() -> None:
+    sha256 = "a" * 64
+    figure = OpinionOperatorFigureV1(
+        screenshot_id=UUID(int=10),
+        asset_id=UUID(int=11),
+        path=f"images/{sha256}.webp",
+        sha256=sha256,
+        mime_type="image/webp",
+        byte_size=100,
+        caption="Capture jointe par l’opérateur.",
+        author_id="operator:human",
+        uploaded_at=datetime(2026, 12, 2, tzinfo=UTC),
+    )
+    opinion = AnalystOpinionV1(
+        investigation_id=UUID(int=12),
+        synthesis_artifact_id=UUID(int=13),
+        synthesis_sha256="1" * 64,
+        base_publication_artifact_id=UUID(int=14),
+        base_publication_sha256="2" * 64,
+        blocks=(),
+        author_id="analyst:human",
+        operator_figures=(figure,),
+    )
+
+    payload = opinion.content_payload()["operator_figures"][0]
+    assert payload["provenance"] == "screenshot fourni par l’opérateur"
+    assert payload["probative"] is False
+    assert opinion.content_sha256 == hashlib.sha256(opinion.canonical_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="non-probative"):
+        OpinionOperatorFigureV1(
+            screenshot_id=UUID(int=10),
+            asset_id=UUID(int=11),
+            path=f"images/{sha256}.webp",
+            sha256=sha256,
+            mime_type="image/webp",
+            byte_size=100,
+            caption="Capture jointe par l’opérateur.",
+            author_id="operator:human",
+            uploaded_at=datetime(2026, 12, 2, tzinfo=UTC),
+            probative=True,
+        )
 
 
 def test_nonexistent_citations_are_reported_for_factual_blocks() -> None:

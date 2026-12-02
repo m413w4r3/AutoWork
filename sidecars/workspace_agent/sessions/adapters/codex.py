@@ -53,6 +53,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ... import paths
 from .. import logs, process, shim
 from ..state import (
     CapabilityUnavailableError,
@@ -566,6 +567,7 @@ class CodexProfile:
             argv = process.build_bwrap_argv(
                 tuple(cli_argv),
                 workspace_binds=self._workspace_binds(context),
+                workspace_root=context.workspace_directory,
                 ipc_directory=context.ipc_socket_path.parent,
                 scratch_directory=context.scratch_directory,
                 config_directory=context.config_directory,
@@ -778,6 +780,8 @@ class CodexProfile:
             return ()
         binds: list[Path] = []
         for entry in context.record.allowed_workspace_paths:
+            if paths.is_model_session_forbidden_path(entry):
+                continue
             try:
                 candidate = (root / entry).resolve(strict=True)
             except OSError:

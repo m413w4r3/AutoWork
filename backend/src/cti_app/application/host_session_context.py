@@ -83,6 +83,7 @@ from cti_app.domain.investigation import (
     TLPLevel,
 )
 from cti_app.domain.investigation_task import TaskActorKind, TaskStatus
+from cti_app.domain.workspace_path_policy import is_model_session_forbidden_workspace_path
 
 # Bounds inherited from the host wire contract (§6) and the session defaults.
 DEFAULT_SESSION_WALL_SECONDS = 3600
@@ -506,12 +507,15 @@ def _model_alias(requested_model: str | None) -> str | None:
 
 
 def _allowed_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
-    if len(paths) > HOST_MAX_ALLOWED_PATHS:
+    model_paths = tuple(
+        path for path in paths if not is_model_session_forbidden_workspace_path(path)
+    )
+    if len(model_paths) > HOST_MAX_ALLOWED_PATHS:
         raise HostSessionContextError(
             "the task declares more workspace paths than the host contract accepts",
-            details={"count": str(len(paths))},
+            details={"count": str(len(model_paths))},
         )
-    return tuple(paths)
+    return model_paths
 
 
 def _skill_names(capabilities: tuple[str, ...]) -> tuple[str, ...]:

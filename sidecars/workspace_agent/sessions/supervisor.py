@@ -761,6 +761,8 @@ class PrepareSessionRequest:
             payload["allowed_workspace_paths"], "allowed_workspace_paths"
         )
         for entry in allowed:
+            if paths.is_model_session_forbidden_path(entry):
+                raise SessionRequestError("allowed_workspace_paths", "operator_screenshots")
             try:
                 if "/" not in entry:
                     if entry not in paths.ALLOWED_TOP_LEVEL_DIRECTORIES:

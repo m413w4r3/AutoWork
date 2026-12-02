@@ -32,6 +32,7 @@ from cti_app.application.investigation_handoff_brief import HANDOFF_BRIEF_MAX_BY
 from cti_app.application.workspace_agent import WorkspaceAgentError
 from cti_app.domain.agentic_operator import OperatorAdapterKind
 from cti_app.domain.investigation_handoff import HANDOFF_MAX_CONTENT_BYTES
+from cti_app.domain.workspace_path_policy import is_model_session_forbidden_workspace_path
 
 HOST_SESSIONS_PROTOCOL: Literal["workspace-agent.sessions.v1"] = "workspace-agent.sessions.v1"
 # The workspace agent bounds JSON bodies to 64 KiB and the tool manifest to
@@ -275,6 +276,8 @@ def _relative_workspace_path(value: str, name: str) -> str:
     parts = value.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"{name} must not contain empty, '.' or '..' segments")
+    if is_model_session_forbidden_workspace_path(value):
+        raise ValueError(f"{name} cannot include operator screenshot paths")
     return value
 
 

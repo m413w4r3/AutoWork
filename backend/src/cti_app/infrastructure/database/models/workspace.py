@@ -11,9 +11,11 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     Text,
@@ -211,3 +213,71 @@ class WorkspaceSyncCursorRow(Base):
     generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cursor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     last_scan_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkspaceScreenshotRow(Base):
+    """Canonical attribution for one non-probative operator image in a workspace."""
+
+    __tablename__ = "workspace_operator_screenshots"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "investigation_id"],
+            ["workspace_bindings.workspace_id", "workspace_bindings.investigation_id"],
+            name="fk_workspace_operator_screenshots_binding",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "workspace_id", "sha256", name="uq_workspace_operator_screenshots_workspace_sha256"
+        ),
+        UniqueConstraint(
+            "workspace_id", "path", name="uq_workspace_operator_screenshots_workspace_path"
+        ),
+        CheckConstraint(
+            "char_length(sha256) = 64 AND sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_workspace_operator_screenshots_sha256",
+        ),
+        CheckConstraint(
+            "mime_type IN ('image/png', 'image/jpeg', 'image/webp')",
+            name="ck_workspace_operator_screenshots_mime_type",
+        ),
+        CheckConstraint(
+            "path = 'images/' || sha256 || CASE mime_type "
+            "WHEN 'image/png' THEN '.png' WHEN 'image/jpeg' THEN '.jpg' ELSE '.webp' END",
+            name="ck_workspace_operator_screenshots_content_addressed_path",
+        ),
+        CheckConstraint(
+            "byte_size BETWEEN 1 AND 5242880",
+            name="ck_workspace_operator_screenshots_byte_size",
+        ),
+        CheckConstraint(
+            "length(btrim(author_id)) > 0", name="ck_workspace_operator_screenshots_author"
+        ),
+        CheckConstraint(
+            "provenance = 'operator_supplied_screenshot'",
+            name="ck_workspace_operator_screenshots_provenance",
+        ),
+        CheckConstraint(
+            "probative = false", name="ck_workspace_operator_screenshots_non_probative"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    investigation_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "media_assets.asset_id",
+            name="fk_workspace_operator_screenshots_asset",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    author_id: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    provenance: Mapped[str] = mapped_column(String(64), nullable=False)
+    probative: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

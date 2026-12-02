@@ -23,7 +23,8 @@ class MediaAssetRow(Base):
     __table_args__ = (
         UniqueConstraint("sha256", "mime_type", name="uq_media_assets_sha256_mime_type"),
         CheckConstraint(
-            "kind IN ('diagram_svg', 'chart_svg', 'source_figure')", name="ck_media_assets_kind"
+            "kind IN ('diagram_svg', 'chart_svg', 'source_figure', 'operator_screenshot')",
+            name="ck_media_assets_kind",
         ),
         CheckConstraint("byte_size > 0", name="ck_media_assets_byte_size_positive"),
         CheckConstraint("length(btrim(mime_type)) > 0", name="ck_media_assets_mime_type_nonempty"),
@@ -41,7 +42,10 @@ class MediaAssetRow(Base):
             "AND compiler_name IS NOT NULL AND compiler_version IS NOT NULL "
             "AND provenance IS NULL AND locator IS NULL AND decision IS NULL) OR "
             "(kind = 'source_figure' AND provenance IS NOT NULL AND locator IS NOT NULL "
-            "AND decision IS NOT NULL AND compiler_name IS NULL AND compiler_version IS NULL))",
+            "AND decision IS NOT NULL AND compiler_name IS NULL AND compiler_version IS NULL) OR "
+            "(kind = 'operator_screenshot' AND mime_type IN ('image/png', 'image/jpeg', 'image/webp') "
+            "AND provenance = 'screenshot fourni par l’opérateur' AND locator IS NOT NULL "
+            "AND decision = 'non_probative' AND compiler_name IS NULL AND compiler_version IS NULL))",
             name="ck_media_assets_kind_metadata",
         ),
     )

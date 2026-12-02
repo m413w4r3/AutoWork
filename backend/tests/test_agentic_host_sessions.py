@@ -943,6 +943,15 @@ def test_responses_and_requests_reject_host_paths() -> None:
         )
 
 
+@pytest.mark.parametrize("screenshot_path", ("images", "images/operator/capture.png"))
+def test_prepare_wire_rejects_human_screenshot_grants(screenshot_path: str) -> None:
+    payload = _prepare_wire().model_dump()
+    payload["allowed_workspace_paths"] = (screenshot_path, "notes/humaines")
+
+    with pytest.raises(ValidationError):
+        HostPrepareSessionRequestV1.model_validate(payload)
+
+
 def test_infrastructure_agentic_contains_no_argv_flag_or_home_path_literals() -> None:
     backend_src = Path(__file__).resolve().parents[1] / "src" / "cti_app"
     paths = [backend_src / "application" / "agentic_host_sessions.py"]

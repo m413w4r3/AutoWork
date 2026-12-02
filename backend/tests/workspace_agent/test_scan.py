@@ -86,6 +86,7 @@ def seed_system_generated_entry(
         ("scripts/run.sh", index.POLICY_HUMAN_EDITABLE),
         ("regles/rule.yar", index.POLICY_HUMAN_EDITABLE),
         ("discover_sample/sample.bin", index.POLICY_HUMAN_EDITABLE),
+        ("images/screenshot.png", index.POLICY_HUMAN_EDITABLE),
         ("plans/initial-v0001.md", index.POLICY_GENERATED_IMMUTABLE),
         ("vt/files/report.json", index.POLICY_GENERATED_IMMUTABLE),
         ("results/output.txt", index.POLICY_GENERATED_IMMUTABLE),

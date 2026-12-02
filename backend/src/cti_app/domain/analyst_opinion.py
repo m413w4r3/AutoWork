@@ -20,6 +20,7 @@ from cti_app.domain.investigation import (
     is_advisory_observation,
 )
 from cti_app.domain.network_protocol import StreamDirection
+from cti_app.domain.operator_screenshot import WorkspaceScreenshot
 from cti_app.domain.protocol_model import (
     ProtocolDiagramKind,
     ProtocolEvidenceRefV1,
@@ -1194,6 +1195,107 @@ class OpinionProtocolFigureV1:
 
 
 @dataclass(frozen=True, slots=True)
+class OpinionOperatorFigureV1:
+    """A human supplied, explicitly non-probative screenshot attached to an opinion."""
+
+    screenshot_id: UUID
+    asset_id: UUID
+    path: str
+    sha256: str
+    mime_type: str
+    byte_size: int
+    caption: str
+    author_id: str
+    uploaded_at: datetime
+    provenance: str = "screenshot fourni par l’opérateur"
+    probative: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.screenshot_id, UUID) or not isinstance(self.asset_id, UUID):
+            raise TypeError("Operator figure identities must be UUID values")
+        _validate_sha256(self.sha256, "operator figure sha256")
+        extensions = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+        extension = extensions.get(self.mime_type)
+        if extension is None or self.path != f"images/{self.sha256}.{extension}":
+            raise ValueError("Operator figure must reference a supported workspace image")
+        if type(self.byte_size) is not int or not 1 <= self.byte_size <= 5 * 1024 * 1024:
+            raise ValueError("Operator figure byte size is invalid")
+        if not isinstance(self.caption, str) or not self.caption.strip() or len(self.caption) > 500:
+            raise ValueError("Operator figure caption must contain 1 to 500 characters")
+        if (
+            not isinstance(self.author_id, str)
+            or not self.author_id.strip()
+            or self.author_id.strip().casefold().startswith(("system:", "agent:", "bridge:"))
+        ):
+            raise ValueError("Operator figure author must be human")
+        if (
+            not isinstance(self.uploaded_at, datetime)
+            or self.uploaded_at.tzinfo is None
+            or self.uploaded_at.utcoffset() is None
+        ):
+            raise ValueError("Operator figure timestamp must be timezone-aware")
+        if self.provenance != "screenshot fourni par l’opérateur" or self.probative is not False:
+            raise ValueError("Operator figures must retain non-probative operator provenance")
+
+    @classmethod
+    def from_screenshot(
+        cls, screenshot: WorkspaceScreenshot, caption: str
+    ) -> OpinionOperatorFigureV1:
+        return cls(
+            screenshot_id=screenshot.id,
+            asset_id=screenshot.asset_id,
+            path=screenshot.path,
+            sha256=screenshot.sha256,
+            mime_type=screenshot.mime_type,
+            byte_size=screenshot.byte_size,
+            caption=caption,
+            author_id=screenshot.author_id,
+            uploaded_at=screenshot.uploaded_at,
+        )
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "screenshot_id": str(self.screenshot_id),
+            "asset_id": str(self.asset_id),
+            "path": self.path,
+            "sha256": self.sha256,
+            "mime_type": self.mime_type,
+            "byte_size": self.byte_size,
+            "caption": self.caption,
+            "author_id": self.author_id,
+            "uploaded_at": self.uploaded_at.isoformat(),
+            "provenance": self.provenance,
+            "probative": self.probative,
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> OpinionOperatorFigureV1:
+        expected = {
+            "screenshot_id", "asset_id", "path", "sha256", "mime_type", "byte_size",
+            "caption", "author_id", "uploaded_at", "provenance", "probative",
+        }
+        if not isinstance(value, Mapping) or frozenset(value) != frozenset(expected):
+            raise ValueError("Operator figure payload has missing or unknown fields")
+        byte_size = value.get("byte_size")
+        probative = value.get("probative")
+        if type(byte_size) is not int or type(probative) is not bool:
+            raise ValueError("Operator figure payload types are invalid")
+        return cls(
+            screenshot_id=UUID(_payload_text(value, "screenshot_id")),
+            asset_id=UUID(_payload_text(value, "asset_id")),
+            path=_payload_text(value, "path"),
+            sha256=_payload_text(value, "sha256"),
+            mime_type=_payload_text(value, "mime_type"),
+            byte_size=byte_size,
+            caption=_payload_text(value, "caption"),
+            author_id=_payload_text(value, "author_id"),
+            uploaded_at=datetime.fromisoformat(_payload_text(value, "uploaded_at")),
+            provenance=_payload_text(value, "provenance"),
+            probative=probative,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CitationViolation:
     code: CitationViolationCode
     block_type: OpinionBlockType
@@ -1349,6 +1451,7 @@ class AnalystOpinionV1:
     status: AnalystOpinionStatus = AnalystOpinionStatus.DRAFT
     unresolved_points: tuple[str, ...] = ()
     protocol_figures: tuple[OpinionProtocolFigureV1, ...] = ()
+    operator_figures: tuple[OpinionOperatorFigureV1, ...] = ()
     reviewer_id: str | None = None
     id: UUID = field(default_factory=uuid4)
     version: int = 1
@@ -1384,6 +1487,15 @@ class AnalystOpinionV1:
             raise ValueError("An opinion must attach all three protocol views together")
         if len(figure_kinds) != len(set(figure_kinds)):
             raise ValueError("An opinion must not repeat a protocol figure kind")
+        object.__setattr__(self, "operator_figures", tuple(self.operator_figures))
+        if any(not isinstance(item, OpinionOperatorFigureV1) for item in self.operator_figures):
+            raise TypeError("Opinion operator figures must contain OpinionOperatorFigureV1 values")
+        if len(self.operator_figures) > 20:
+            raise ValueError("An opinion may attach at most 20 operator screenshots")
+        if len({item.screenshot_id for item in self.operator_figures}) != len(
+            self.operator_figures
+        ):
+            raise ValueError("An opinion must not repeat an operator screenshot")
         notes = self.observations
         materials = self.implant_materials
         _ = self.implant_materials_section
@@ -1605,6 +1717,8 @@ class AnalystOpinionV1:
         }
         if self.protocol_figures:
             payload["protocol_figures"] = [item.to_payload() for item in self.protocol_figures]
+        if self.operator_figures:
+            payload["operator_figures"] = [item.to_payload() for item in self.operator_figures]
         if self.bridge_drafting_gap_acknowledged:
             payload["bridge_drafting_gap_acknowledged"] = True
         return payload
@@ -1655,6 +1769,7 @@ def validate_analyst_opinion_rebase(previous: AnalystOpinionV1, rebased: Analyst
         )
         or previous.unresolved_points != rebased.unresolved_points
         or previous.protocol_figures != rebased.protocol_figures
+        or previous.operator_figures != rebased.operator_figures
         or previous.bridge_drafting_gap_acknowledged != rebased.bridge_drafting_gap_acknowledged
     ):
         raise ValueError("Opinion rebase must preserve content and reset review state")

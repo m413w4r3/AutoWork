@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { useWorkspaceFiles, type WorkspaceFileViewV1 } from "../api";
+import { WorkspaceScreenshotsPanel } from "./WorkspaceScreenshotsPanel";
 import {
   IMPORT_STATUS_LABELS,
   ORIGIN_LABELS,
@@ -64,10 +65,12 @@ export function WorkspaceFilesPanel({
   }
 
   return (
-    <section
-      className="workspace-notes__section workspace-notes__browser"
-      aria-label="Dossiers et fichiers"
-    >
+    <>
+      <WorkspaceScreenshotsPanel investigationId={investigationId} />
+      <section
+        className="workspace-notes__section workspace-notes__browser"
+        aria-label="Dossiers et fichiers"
+      >
       <h2>Dossiers / fichiers</h2>
       <nav aria-label="Dossiers" className="workspace-notes__directories">
         {DIRECTORY_FILTERS.map((directory) => (
@@ -168,6 +171,7 @@ export function WorkspaceFilesPanel({
           </button>
         )}
       </div>
-    </section>
+      </section>
+    </>
   );
 }

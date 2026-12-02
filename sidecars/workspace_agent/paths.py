@@ -34,10 +34,12 @@ ALLOWED_TOP_LEVEL_DIRECTORIES: frozenset[str] = frozenset(
         "plans",
         "results",
         "notes",
+        "images",
         "vt",
     }
 )
 NOTES_CHILD_DIRECTORIES: frozenset[str] = frozenset({"humaines", "bridge", "agents"})
+MODEL_SESSION_FORBIDDEN_TOP_LEVEL_DIRECTORIES: frozenset[str] = frozenset({"images"})
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -90,6 +92,12 @@ class WalkHooks:
 
 def _reject(reason: str) -> NoReturn:
     raise PathValidationError(reason)
+
+
+def is_model_session_forbidden_path(path: str) -> bool:
+    """Whether a grant exposes a top-level directory reserved for humans."""
+    top_level = path.replace("\\", "/").partition("/")[0]
+    return top_level in MODEL_SESSION_FORBIDDEN_TOP_LEVEL_DIRECTORIES
 
 
 def validate_component(name: str) -> str:
