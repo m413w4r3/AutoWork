@@ -17,6 +17,45 @@
   margin-top: 0;
 }
 
+.workspace-screenshots__list,
+.opinion-operator-figures {
+  display: grid;
+  gap: 1rem;
+  padding: 0;
+  list-style: none;
+}
+
+.workspace-screenshots__item,
+.opinion-operator-figures li {
+  display: grid;
+  grid-template-columns: minmax(7rem, 12rem) minmax(0, 1fr);
+  gap: 0.8rem;
+  align-items: start;
+  padding: 0.75rem;
+  border: 1px solid #d4ded7;
+  border-radius: 0.7rem;
+  background: #fff;
+}
+
+.workspace-screenshots__item img,
+.opinion-operator-figures img {
+  width: 100%;
+  max-height: 12rem;
+  object-fit: contain;
+  background: #f3f5f3;
+}
+
+.workspace-screenshots__item code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 40rem) {
+  .workspace-screenshots__item,
+  .opinion-operator-figures li {
+    grid-template-columns: 1fr;
+  }
+}
+
 .workspace-notes__badges {
   display: flex;
   flex-wrap: wrap;

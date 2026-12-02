@@ -123,6 +123,22 @@ export function postEmpty<T>(
   return call<T>(url, buildInit("POST", undefined, idempotencyKey, signal));
 }
 
+export function postBinary<T>(
+  url: string,
+  body: Blob,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey };
+  if (body.type !== "") headers["Content-Type"] = body.type;
+  return call<T>(url, {
+    method: "POST",
+    headers,
+    body,
+    signal,
+  });
+}
+
 export function putJson<T>(
   url: string,
   body: unknown,

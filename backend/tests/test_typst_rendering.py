@@ -86,6 +86,7 @@ from cti_app.domain.analyst_opinion import (
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
+    OpinionOperatorFigureV1,
     OpinionProtocolFigureV1,
     ProtocolFigureNoteBlockV1,
     note_ioc_table_title,
@@ -1797,6 +1798,47 @@ def test_hidden_timeline_figure_does_not_consume_reader_figure_number(
     )
 
     assert [f["figure_number"] for f in opinion_section["protocol_figures"]] == [1, 2, 3]
+
+
+def test_operator_screenshot_projects_as_non_probative_typst_media() -> None:
+    publication, *_ = _frontmatter_v6_case()
+    opinion, _citation_context = _approved_opinion(publication)
+    screenshot_sha256 = "f" * 64
+    screenshot = OpinionOperatorFigureV1(
+        screenshot_id=UUID(int=8801),
+        asset_id=media_asset_id(screenshot_sha256, "image/png"),
+        path=f"images/{screenshot_sha256}.png",
+        sha256=screenshot_sha256,
+        mime_type="image/png",
+        byte_size=24,
+        caption="Vue fournie pour illustrer le comportement observé.",
+        author_id="operator:static-token",
+        uploaded_at=datetime(2026, 12, 2, tzinfo=UTC),
+    )
+    opinion = replace(
+        opinion,
+        status=AnalystOpinionStatus.DRAFT,
+        reviewer_id=None,
+        operator_figures=(screenshot,),
+        content_sha256="",
+    )
+
+    model = project_publication_to_typst_model(
+        TypstDraftPreviewDocument(base_publication=publication, analyst_opinion=opinion)
+    )
+    opinion_section = next(
+        section for section in model.content_sections if section["type"] == "analyst_opinion"
+    )
+    projected = opinion_section["operator_figures"][0]
+    media = next(item for item in model.media_refs if item.asset_id == screenshot.asset_id)
+
+    assert projected["caption"] == screenshot.caption
+    assert projected["status_label"] == "Capture fournie par l’opérateur · non probante"
+    assert projected["provenance"] == "screenshot fourni par l’opérateur"
+    assert projected["probative"] is False
+    assert projected["media_path"] == f"media/{screenshot.asset_id}.png"
+    assert media.expected_kind is MediaAssetKind.OPERATOR_SCREENSHOT
+    assert media.expected_sha256 == screenshot_sha256
 
 
 def test_french_publication_dates_use_first_day_typography() -> None:

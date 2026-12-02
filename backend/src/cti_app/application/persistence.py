@@ -24,6 +24,7 @@ from cti_app.application.investigation_persistence import (
     WorkspaceFileEventRepository,
     WorkspaceFileRevisionRepository,
     WorkspaceNoteAnnotationRepository,
+    WorkspaceScreenshotRepository,
     WorkspaceSyncCursorRepository,
 )
 from cti_app.application.investigation_persistence import (
@@ -1257,6 +1258,7 @@ class UnitOfWork(Protocol):
     investigation_states: InvestigationStateRepository
     workspace_bindings: WorkspaceBindingRepository
     workspace_file_revisions: WorkspaceFileRevisionRepository
+    workspace_screenshots: WorkspaceScreenshotRepository
     workspace_file_events: WorkspaceFileEventRepository
     workspace_sync_cursors: WorkspaceSyncCursorRepository
     investigation_plans: InvestigationPlanRepository

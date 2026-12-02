@@ -4666,6 +4666,7 @@ class InvestigationService:
                 author_id=self._author_id,
                 status=AnalystOpinionStatus.DRAFT,
                 unresolved_points=tuple(unresolved),
+                operator_figures=current.operator_figures if current is not None else (),
             )
             violations = verify_opinion_citations(trial, findings, observations)
             block_violations = tuple(
@@ -4750,6 +4751,7 @@ class InvestigationService:
                 author_id=self._author_id,
                 status=AnalystOpinionStatus.DRAFT,
                 unresolved_points=tuple(unresolved),
+                operator_figures=current.operator_figures if current is not None else (),
             )
             note_violations = tuple(
                 violation
@@ -4795,6 +4797,7 @@ class InvestigationService:
             author_id=self._author_id,
             status=AnalystOpinionStatus.DRAFT,
             unresolved_points=tuple(dict.fromkeys(unresolved)),
+            operator_figures=current.operator_figures if current is not None else (),
         )
         if verify_opinion_citations(opinion, findings, observations):
             rejections.append(

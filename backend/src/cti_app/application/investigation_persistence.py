@@ -53,6 +53,7 @@ from cti_app.domain.opinion_note_proposal import (
     NoteProposalStatus,
     NoteProposalV1,
 )
+from cti_app.domain.operator_screenshot import WorkspaceScreenshot
 from cti_app.domain.work_contribution import (
     WorkContributionCategory,
     WorkContributionImportStatus,
@@ -434,6 +435,26 @@ class WorkspaceSyncCursorRepository(Protocol):
     async def get(self, workspace_id: str) -> WorkspaceSyncCursorV1 | None: ...
 
     async def save(self, cursor: WorkspaceSyncCursorV1) -> WorkspaceSyncCursorV1: ...
+
+
+class WorkspaceScreenshotRepository(Protocol):
+    """Canonical non-probative human image contributions for one workspace."""
+
+    async def get_for_investigation(
+        self, investigation_id: UUID, screenshot_id: UUID
+    ) -> WorkspaceScreenshot | None: ...
+
+    async def get_by_sha256(
+        self, workspace_id: str, sha256: str
+    ) -> WorkspaceScreenshot | None: ...
+
+    async def list_for_investigation(
+        self, investigation_id: UUID
+    ) -> tuple[WorkspaceScreenshot, ...]: ...
+
+    async def add_if_absent(
+        self, screenshot: WorkspaceScreenshot
+    ) -> tuple[WorkspaceScreenshot, bool]: ...
 
 
 class InvestigationPlanRepository(Protocol):

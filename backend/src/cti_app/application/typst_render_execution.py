@@ -152,6 +152,20 @@ class TypstRenderExecutor:
                         "Figure media asset "
                         f"{media_ref.asset_id} does not match its canonical reference"
                     )
+            elif media_ref.expected_kind is MediaAssetKind.OPERATOR_SCREENSHOT:
+                if (
+                    manifest.asset_id != media_ref.asset_id
+                    or manifest.kind is not MediaAssetKind.OPERATOR_SCREENSHOT
+                    or manifest.sha256 != media_ref.expected_sha256
+                    or manifest.mime_type != media_ref.expected_mime_type
+                    or manifest.byte_size != media_ref.expected_byte_size
+                    or manifest.decision != "non_probative"
+                    or manifest.provenance != "screenshot fourni par l’opérateur"
+                    or (manifest.locator or {}).get("evidence_class") != "non_probative"
+                ):
+                    raise TypstRenderMediaIntegrityMismatchError(
+                        "Operator screenshot media does not match its non-probative reference"
+                    )
             try:
                 canonical_media = await self._media_asset_store.read(media_ref.asset_id)
                 if media_ref.expected_kind in {

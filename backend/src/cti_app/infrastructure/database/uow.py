@@ -23,6 +23,7 @@ from cti_app.application.investigation_persistence import (
     WorkspaceFileEventRepository,
     WorkspaceFileRevisionRepository,
     WorkspaceNoteAnnotationRepository,
+    WorkspaceScreenshotRepository,
     WorkspaceSyncCursorRepository,
 )
 from cti_app.application.investigation_persistence import (
@@ -293,6 +294,9 @@ from cti_app.infrastructure.database.repositories.workspace import (
 from cti_app.infrastructure.database.repositories.workspace_note_annotations import (
     SqlAlchemyWorkspaceNoteAnnotationRepository,
 )
+from cti_app.infrastructure.database.repositories.workspace_screenshots import (
+    SqlAlchemyWorkspaceScreenshotRepository,
+)
 
 
 class SqlAlchemyUnitOfWork:
@@ -356,6 +360,7 @@ class SqlAlchemyUnitOfWork:
     investigation_states: InvestigationStateRepository
     workspace_bindings: WorkspaceBindingRepository
     workspace_file_revisions: WorkspaceFileRevisionRepository
+    workspace_screenshots: WorkspaceScreenshotRepository
     workspace_file_events: WorkspaceFileEventRepository
     workspace_sync_cursors: WorkspaceSyncCursorRepository
     investigation_plans: InvestigationPlanRepository
@@ -474,6 +479,7 @@ class SqlAlchemyUnitOfWork:
         self.investigation_states = SqlAlchemyInvestigationStateRepository(self._session)
         self.workspace_bindings = SqlAlchemyWorkspaceBindingRepository(self._session)
         self.workspace_file_revisions = SqlAlchemyWorkspaceFileRevisionRepository(self._session)
+        self.workspace_screenshots = SqlAlchemyWorkspaceScreenshotRepository(self._session)
         self.workspace_file_events = SqlAlchemyWorkspaceFileEventRepository(self._session)
         self.workspace_sync_cursors = SqlAlchemyWorkspaceSyncCursorRepository(self._session)
         self.investigation_plans = SqlAlchemyInvestigationPlanRepository(self._session)

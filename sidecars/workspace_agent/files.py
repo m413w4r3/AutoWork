@@ -215,6 +215,13 @@ def write_file(
     components = paths.validate_relative_path(path)
     policies.require_route_access(route, path)
     validated_origin = _require_origin(route, origin)
+    if components[0] == "images" and validated_origin != "ui":
+        raise policies.PolicyDeniedError(
+            path,
+            policies.policy_for(path),
+            str(route),
+            reason="operator_image_requires_human_origin",
+        )
     expected = _parse_expected_sha256(expected_sha256)
     if task_id is not None and paths.TASK_ID_PATTERN.fullmatch(task_id) is None:
         raise FileRequestError("task_id", "invalid")

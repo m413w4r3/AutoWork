@@ -6,11 +6,14 @@ import {
   getWorkspaceStatus,
   listWorkspaceConflicts,
   listWorkspaceFiles,
+  listWorkspaceScreenshots,
   readWorkspaceFile,
   resolveWorkspaceConflict,
   syncWorkspace,
   workspaceKeys,
   writeWorkspaceNote,
+  uploadWorkspaceScreenshot,
+  workspaceScreenshotContentPath,
 } from "./workspace";
 import {
   bodyOf,
@@ -54,6 +57,19 @@ describe("workspace reads", () => {
     await listWorkspaceConflicts("inv-1");
     expect(lastRequest(recorder).url).toBe(
       "/api/investigations/inv-1/workspace/conflicts",
+    );
+  });
+
+  it("lists operator screenshots and builds their protected content path", async () => {
+    const recorder = installFetch(() => jsonResponse({ screenshots: [] }));
+
+    await listWorkspaceScreenshots("inv-1");
+
+    expect(lastRequest(recorder).url).toBe(
+      "/api/investigations/inv-1/workspace/images",
+    );
+    expect(workspaceScreenshotContentPath("inv-1", "image/1")).toBe(
+      "/api/investigations/inv-1/workspace/images/image%2F1/content",
     );
   });
 });
@@ -106,6 +122,22 @@ describe("workspace actions", () => {
       path: "notes/humaines/a.md",
       expected_sha256: "new",
       text: "Observation locale",
+    });
+  });
+
+  it("uploads raw image bytes with the Idempotency-Key", async () => {
+    const recorder = installFetch(() => jsonResponse({ id: "screenshot-1" }, 201));
+    const image = new File(["png bytes"], "capture.png", { type: "image/png" });
+
+    await uploadWorkspaceScreenshot("inv-1", image, "idem-image-upload-1");
+
+    const request = lastRequest(recorder);
+    expect(request.url).toBe("/api/investigations/inv-1/workspace/images");
+    expect(request.init?.method).toBe("POST");
+    expect(request.init?.body).toBe(image);
+    expect(headersOf(request.init)).toEqual({
+      "Content-Type": "image/png",
+      "Idempotency-Key": "idem-image-upload-1",
     });
   });
 
@@ -191,6 +223,12 @@ describe("workspace query keys", () => {
       "inv-1",
       "workspace",
       "conflicts",
+    ]);
+    expect(workspaceKeys.screenshots("inv-1")).toEqual([
+      "investigation",
+      "inv-1",
+      "workspace",
+      "screenshots",
     ]);
   });
 });

@@ -22,6 +22,7 @@ from cti_app.application.analyst_opinion_service import (
     OpinionCompositionSelection,
     OpinionError,
     OpinionErrorCode,
+    OpinionOperatorFigureSelection,
     OpinionRevisionEdits,
 )
 from cti_app.application.analyst_publication_service import AnalystPublicationService
@@ -252,6 +253,13 @@ class OpinionObservationEdit(BaseModel):
         )
 
 
+class OperatorFigureSelectionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    screenshot_id: UUID
+    caption: str = Field(min_length=1, max_length=500)
+
+
 class ReviseOpinionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -263,6 +271,9 @@ class ReviseOpinionPayload(BaseModel):
     implant_materials: tuple[ImplantMaterialEdit, ...] | None = Field(default=None, max_length=100)
     protocol_model_blob_id: UUID | None = None
     protocol_views: tuple[ProtocolDiagramKind, ...] | None = Field(default=None, max_length=3)
+    operator_figures: tuple[OperatorFigureSelectionPayload, ...] | None = Field(
+        default=None, max_length=20
+    )
 
 
 class HumanNoteEditPayload(BaseModel):
@@ -414,6 +425,11 @@ def _raise_opinion_error(exc: OpinionError) -> None:
             status.HTTP_422_UNPROCESSABLE_CONTENT
         ),
         OpinionErrorCode.PROTOCOL_FIGURES_UNAVAILABLE: status.HTTP_422_UNPROCESSABLE_CONTENT,
+        OpinionErrorCode.OPERATOR_FIGURES_INVALID: status.HTTP_422_UNPROCESSABLE_CONTENT,
+        OpinionErrorCode.OPERATOR_FIGURES_NOT_IN_INVESTIGATION: (
+            status.HTTP_422_UNPROCESSABLE_CONTENT
+        ),
+        OpinionErrorCode.OPERATOR_FIGURES_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
         OpinionErrorCode.NOTE_PROPOSAL_NOT_FOUND: status.HTTP_404_NOT_FOUND,
         OpinionErrorCode.NOTE_NOT_FOUND: status.HTTP_404_NOT_FOUND,
         OpinionErrorCode.STALE_NOTE_PROPOSAL: status.HTTP_409_CONFLICT,
@@ -678,7 +694,11 @@ async def revise_opinion(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "expected_opinion_sha256_required_for_observation_edits"},
         )
-    actor_id = await _actor_id(request)
+    actor_id = (
+        (await _require_verified_human_operator(request)).actor_id
+        if payload.operator_figures is not None
+        else await _actor_id(request)
+    )
     protocol_figures = None
     if payload.protocol_model_blob_id is not None:
         selected_views = payload.protocol_views
@@ -712,6 +732,17 @@ async def revise_opinion(
             else None
         ),
         protocol_figures=protocol_figures,
+        operator_figures=(
+            tuple(
+                OpinionOperatorFigureSelection(
+                    screenshot_id=item.screenshot_id,
+                    caption=item.caption,
+                )
+                for item in payload.operator_figures
+            )
+            if payload.operator_figures is not None
+            else None
+        ),
     )
     try:
         opinion = await _opinion_service(request).revise(

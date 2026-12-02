@@ -957,6 +957,26 @@ async def test_internal_projection_is_skipped_without_reading_bytes() -> None:
     assert harness.artifact_store.puts == []
 
 
+async def test_operator_screenshot_is_skipped_without_reading_or_importing_bytes() -> None:
+    harness = _Harness()
+    await harness.bind()
+    revision = await harness.add_revision("images/" + "d" * 64 + ".png", b"png")
+
+    contribution = await harness.import_revision(
+        revision,
+        _work_declaration(),
+        idempotency_key="operator-image-skip-0001",
+    )
+
+    assert contribution.import_status is WorkContributionImportStatus.SKIPPED
+    assert (
+        contribution.validation_error_code is WorkContributionValidationCode.INTERNAL_WORKSPACE_PATH
+    )
+    assert contribution.content_blob_id is None
+    assert harness.agent.reads == []
+    assert harness.artifact_store.puts == []
+
+
 async def test_changed_file_creates_new_revision_and_new_row() -> None:
     harness = _Harness()
     await harness.bind()

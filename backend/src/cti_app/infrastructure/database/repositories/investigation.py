@@ -33,6 +33,7 @@ from cti_app.domain.analyst_opinion import (
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
+    OpinionOperatorFigureV1,
     OpinionProtocolFigureV1,
     validate_analyst_opinion_rebase,
 )
@@ -1548,6 +1549,10 @@ def _opinion_from_row(row: AnalystOpinionVersionRow) -> AnalystOpinionV1:
         protocol_figures=tuple(
             OpinionProtocolFigureV1.from_payload(item)
             for item in content.get("protocol_figures", [])
+        ),
+        operator_figures=tuple(
+            OpinionOperatorFigureV1.from_payload(item)
+            for item in content.get("operator_figures", [])
         ),
         author_id=str(content["author_id"]),
         reviewer_id=(str(content["reviewer_id"]) if content["reviewer_id"] is not None else None),

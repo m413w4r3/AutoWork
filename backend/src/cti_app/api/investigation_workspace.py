@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from cti_app.api.investigation import (
@@ -46,11 +46,19 @@ from cti_app.application.investigation_workspace import (
     WorkspaceSyncReportV1,
     WorkspaceUnitOfWorkFactory,
 )
+from cti_app.application.media_assets import MediaAssetStore
+from cti_app.application.operator_screenshots import (
+    MAX_OPERATOR_SCREENSHOT_BYTES,
+    OPERATOR_SCREENSHOT_PROVENANCE,
+    OperatorScreenshotError,
+    OperatorScreenshotService,
+)
 from cti_app.application.workspace_agent import (
     IDEMPOTENCY_KEY_PATTERN,
     WorkspaceAgentError,
     WorkspaceAgentPort,
 )
+from cti_app.domain.errors import BlobIntegrityError
 from cti_app.config import Settings, get_settings
 from cti_app.infrastructure.workspace_agent import HttpWorkspaceAgentClient
 
@@ -77,6 +85,24 @@ class ConflictResolveRequest(BaseModel):
         min_length=1,
         max_length=4_000,
     )
+
+
+class WorkspaceScreenshotViewV1(BaseModel):
+    id: UUID
+    asset_id: UUID
+    path: str
+    sha256: str
+    mime_type: str
+    byte_size: int
+    author_id: str
+    uploaded_at: str
+    provenance: str = OPERATOR_SCREENSHOT_PROVENANCE
+    probative: bool = False
+
+
+class WorkspaceScreenshotListV1(BaseModel):
+    investigation_id: UUID
+    screenshots: tuple[WorkspaceScreenshotViewV1, ...]
 
 
 IdempotencyKey = Annotated[
@@ -138,6 +164,31 @@ async def workspace_service_scope(
     agent, owns_agent = _workspace_agent(request)
     try:
         yield _build_service(request, agent)
+    finally:
+        if owns_agent:
+            await agent.aclose()
+
+
+@asynccontextmanager
+async def operator_screenshot_service_scope(
+    request: Request,
+) -> AsyncIterator[OperatorScreenshotService]:
+    injected = getattr(request.app.state, "operator_screenshot_service", None)
+    if injected is not None:
+        yield cast(OperatorScreenshotService, injected)
+        return
+    agent, owns_agent = _workspace_agent(request)
+    factory = _composition_factory(request)
+    uow_factory = _uow_factory(request)
+    media_asset_store = getattr(request.app.state, "media_asset_store", None)
+    if media_asset_store is None:
+        media_asset_store = MediaAssetStore(factory.artifact_store, uow_factory)
+    try:
+        yield OperatorScreenshotService(
+            uow_factory=cast(Any, uow_factory),
+            workspace_agent=agent,
+            media_asset_store=cast(MediaAssetStore, media_asset_store),
+        )
     finally:
         if owns_agent:
             await agent.aclose()
@@ -284,6 +335,122 @@ async def write_workspace_note(
             raise _workspace_error(exc) from exc
         except WorkspaceAgentError as exc:
             raise _agent_error(exc) from exc
+
+
+@router.get(
+    "/{investigation_id}/workspace/images",
+    response_model=WorkspaceScreenshotListV1,
+)
+async def list_workspace_screenshots(
+    investigation_id: UUID, request: Request
+) -> WorkspaceScreenshotListV1:
+    await _require_verified_human_operator(request)
+    async with operator_screenshot_service_scope(request) as service:
+        try:
+            screenshots = await service.list_for_investigation(investigation_id)
+        except OperatorScreenshotError as exc:
+            raise _http_error(exc.status_code, exc.code, str(exc)) from exc
+    return WorkspaceScreenshotListV1(
+        investigation_id=investigation_id,
+        screenshots=tuple(
+            WorkspaceScreenshotViewV1(
+                id=item.id,
+                asset_id=item.asset_id,
+                path=item.path,
+                sha256=item.sha256,
+                mime_type=item.mime_type,
+                byte_size=item.byte_size,
+                author_id=item.author_id,
+                uploaded_at=item.uploaded_at.isoformat(),
+            )
+            for item in screenshots
+        ),
+    )
+
+
+@router.post(
+    "/{investigation_id}/workspace/images",
+    response_model=WorkspaceScreenshotViewV1,
+    status_code=201,
+)
+async def upload_workspace_screenshot(
+    investigation_id: UUID,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+    response: Response,
+) -> WorkspaceScreenshotViewV1:
+    identity = await _require_verified_human_operator(request)
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > MAX_OPERATOR_SCREENSHOT_BYTES:
+            raise _http_error(
+                413,
+                "operator_screenshot_too_large",
+                "The image exceeds the 5 MiB limit.",
+            )
+        content.extend(chunk)
+    async with operator_screenshot_service_scope(request) as service:
+        try:
+            result = await service.upload(
+                investigation_id,
+                content=bytes(content),
+                actor_id=identity.actor_id,
+                idempotency_key=idempotency_key,
+            )
+        except OperatorScreenshotError as exc:
+            raise _http_error(exc.status_code, exc.code, str(exc)) from exc
+        except WorkspaceAgentError as exc:
+            raise _agent_error(exc) from exc
+        except BlobIntegrityError as exc:
+            raise _http_error(
+                500,
+                "operator_screenshot_integrity_error",
+                "Canonical screenshot media failed its integrity check.",
+            ) from exc
+    if result.already_present:
+        response.status_code = 200
+    return WorkspaceScreenshotViewV1(
+        id=result.screenshot.id,
+        asset_id=result.screenshot.asset_id,
+        path=result.screenshot.path,
+        sha256=result.screenshot.sha256,
+        mime_type=result.screenshot.mime_type,
+        byte_size=result.screenshot.byte_size,
+        author_id=result.screenshot.author_id,
+        uploaded_at=result.screenshot.uploaded_at.isoformat(),
+    )
+
+
+@router.get(
+    "/{investigation_id}/workspace/images/{screenshot_id}/content",
+    response_class=Response,
+)
+async def read_workspace_screenshot(
+    investigation_id: UUID,
+    screenshot_id: UUID,
+    request: Request,
+) -> Response:
+    await _require_verified_human_operator(request)
+    async with operator_screenshot_service_scope(request) as service:
+        try:
+            screenshot, content = await service.read_content(investigation_id, screenshot_id)
+        except OperatorScreenshotError as exc:
+            raise _http_error(exc.status_code, exc.code, str(exc)) from exc
+        except BlobIntegrityError as exc:
+            raise _http_error(
+                500,
+                "operator_screenshot_integrity_error",
+                "Canonical screenshot media failed its integrity check.",
+            ) from exc
+    return Response(
+        content=content,
+        media_type=screenshot.mime_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Content-SHA256": screenshot.sha256,
+        },
+    )
 
 
 @router.get(

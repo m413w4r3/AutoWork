@@ -64,6 +64,7 @@ from cti_app.domain.analyst_opinion import (
     OpinionBlock,
     OpinionBlockType,
     OpinionClaimQualification,
+    OpinionOperatorFigureV1,
     OpinionProtocolFigureV1,
     OpinionWriterKind,
     opinion_blocks_with_implant_materials,
@@ -105,6 +106,7 @@ from cti_app.domain.production import (
     ProseAuthority,
 )
 from cti_app.domain.protocol_model import ProtocolDiagramKind
+from cti_app.domain.media_assets import MediaAssetKind
 from cti_app.domain.publication_document import (
     publication_document_article_v5_body,
     publication_document_from_json,
@@ -189,6 +191,9 @@ class OpinionErrorCode(StrEnum):
     PROTOCOL_FIGURES_INVALID = "invalid_protocol_figures"
     PROTOCOL_FIGURES_NOT_IN_INVESTIGATION = "protocol_figures_not_in_investigation"
     PROTOCOL_FIGURES_UNAVAILABLE = "protocol_figures_unavailable"
+    OPERATOR_FIGURES_INVALID = "invalid_operator_figures"
+    OPERATOR_FIGURES_NOT_IN_INVESTIGATION = "operator_figures_not_in_investigation"
+    OPERATOR_FIGURES_UNAVAILABLE = "operator_figures_unavailable"
     BRIDGE_AUTHORSHIP_REQUIRED = "bridge_authorship_required"
     BRIDGE_PROSE_FORBIDDEN = "bridge_prose_forbidden"
     BRIDGE_MODIFIED_PROSE_FORBIDDEN = "bridge_modified_prose_forbidden"
@@ -406,10 +411,23 @@ class OpinionCompositionSelection:
 
 
 @dataclass(frozen=True, slots=True)
+class OpinionOperatorFigureSelection:
+    screenshot_id: UUID
+    caption: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.screenshot_id, UUID):
+            raise TypeError("Operator screenshot selections require UUID identities")
+        if not isinstance(self.caption, str) or not self.caption.strip() or len(self.caption) > 500:
+            raise ValueError("Operator screenshot captions must contain 1 to 500 characters")
+
+
+@dataclass(frozen=True, slots=True)
 class OpinionRevisionEdits:
     blocks: tuple[OpinionBlock, ...]
     unresolved_points: tuple[str, ...] = ()
     protocol_figures: tuple[OpinionProtocolFigureV1, ...] | None = None
+    operator_figures: tuple[OpinionOperatorFigureSelection, ...] | None = None
     observations: tuple[AnalystObservationV1, ...] | None = None
     implant_materials: tuple[ImplantMaterialEditorialV1, ...] | None = None
 
@@ -422,6 +440,17 @@ class OpinionRevisionEdits:
             object.__setattr__(self, "protocol_figures", tuple(self.protocol_figures))
             if any(not isinstance(item, OpinionProtocolFigureV1) for item in self.protocol_figures):
                 raise TypeError("Opinion edits must contain OpinionProtocolFigureV1 values")
+        if self.operator_figures is not None:
+            object.__setattr__(self, "operator_figures", tuple(self.operator_figures))
+            if any(
+                not isinstance(item, OpinionOperatorFigureSelection)
+                for item in self.operator_figures
+            ):
+                raise TypeError("Opinion edits must contain operator screenshot selections")
+            if len({item.screenshot_id for item in self.operator_figures}) != len(
+                self.operator_figures
+            ):
+                raise ValueError("Opinion edits must not repeat operator screenshots")
         if self.observations is not None:
             object.__setattr__(self, "observations", tuple(self.observations))
             if any(not isinstance(item, AnalystObservationV1) for item in self.observations):
@@ -432,6 +461,39 @@ class OpinionRevisionEdits:
                 not isinstance(item, ImplantMaterialEditorialV1) for item in self.implant_materials
             ):
                 raise TypeError("Opinion edits must contain ImplantMaterialEditorialV1 values")
+
+
+async def _resolve_operator_figure_selections(
+    uow: UnitOfWork,
+    investigation_id: UUID,
+    selections: tuple[OpinionOperatorFigureSelection, ...],
+) -> tuple[OpinionOperatorFigureV1, ...]:
+    figures: list[OpinionOperatorFigureV1] = []
+    for selection in selections:
+        screenshot = await uow.workspace_screenshots.get_for_investigation(
+            investigation_id, selection.screenshot_id
+        )
+        if screenshot is None:
+            raise OpinionError(OpinionErrorCode.OPERATOR_FIGURES_NOT_IN_INVESTIGATION)
+        manifest = await uow.media_assets.get(screenshot.asset_id)
+        if (
+            manifest is None
+            or manifest.kind is not MediaAssetKind.OPERATOR_SCREENSHOT
+            or manifest.sha256 != screenshot.sha256
+            or manifest.mime_type != screenshot.mime_type
+            or manifest.byte_size != screenshot.byte_size
+            or manifest.decision != "non_probative"
+            or manifest.provenance != "screenshot fourni par l’opérateur"
+            or (manifest.locator or {}).get("evidence_class") != "non_probative"
+        ):
+            raise OpinionError(OpinionErrorCode.OPERATOR_FIGURES_UNAVAILABLE)
+        try:
+            figures.append(
+                OpinionOperatorFigureV1.from_screenshot(screenshot, selection.caption.strip())
+            )
+        except (TypeError, ValueError) as exc:
+            raise OpinionError(OpinionErrorCode.OPERATOR_FIGURES_INVALID) from exc
+    return tuple(figures)
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +647,7 @@ class AnalystOpinionService:
                     if current is not None
                     else ()
                 ),
+                operator_figures=current.operator_figures if current is not None else (),
                 author_id=current.author_id if current is not None else self._author_id,
                 status=AnalystOpinionStatus.DRAFT,
             )
@@ -593,6 +656,7 @@ class AnalystOpinionService:
                 and current.blocks == opinion.blocks
                 and current.unresolved_points == opinion.unresolved_points
                 and current.protocol_figures == opinion.protocol_figures
+                and current.operator_figures == opinion.operator_figures
             ):
                 return current
             await self._validate_bridge_provenance(uow, opinion)
@@ -630,6 +694,13 @@ class AnalystOpinionService:
                 if revision.implant_materials is not None
                 else current.implant_materials
             )
+            edited_operator_figures = (
+                await _resolve_operator_figure_selections(
+                    uow, current.investigation_id, revision.operator_figures
+                )
+                if revision.operator_figures is not None
+                else current.operator_figures
+            )
             revised_material_section = next(
                 (
                     block
@@ -661,6 +732,7 @@ class AnalystOpinionService:
                         if revision.protocol_figures is not None
                         else current.protocol_figures
                     )
+                    and replay.operator_figures == edited_operator_figures
                 ):
                     return replay
                 raise OpinionError(OpinionErrorCode.STALE_VERSION)
@@ -681,6 +753,7 @@ class AnalystOpinionService:
                     if revision.protocol_figures is not None
                     else current.protocol_figures
                 ),
+                operator_figures=edited_operator_figures,
                 author_id=actor_id,
                 status=AnalystOpinionStatus.DRAFT,
             )
@@ -701,6 +774,7 @@ class AnalystOpinionService:
                     and concurrent.blocks == candidate.blocks
                     and concurrent.unresolved_points == candidate.unresolved_points
                     and concurrent.protocol_figures == candidate.protocol_figures
+                    and concurrent.operator_figures == candidate.operator_figures
                 ):
                     return concurrent
                 if type(exc).__name__ in {"VersionConflictError", "IntegrityError"}:
@@ -887,6 +961,7 @@ class AnalystOpinionService:
                 blocks=current.blocks,
                 unresolved_points=current.unresolved_points,
                 protocol_figures=current.protocol_figures,
+                operator_figures=current.operator_figures,
                 author_id=actor_id,
                 status=AnalystOpinionStatus.DRAFT,
                 reviewer_id=None,
@@ -945,6 +1020,7 @@ class AnalystOpinionService:
             blocks=opinion_blocks_with_observations(source.blocks, observations),
             unresolved_points=source.unresolved_points,
             protocol_figures=source.protocol_figures,
+            operator_figures=source.operator_figures,
             author_id=actor_id,
             status=AnalystOpinionStatus.DRAFT,
             reviewer_id=None,
@@ -1175,6 +1251,7 @@ class AnalystOpinionService:
                 blocks=reviewed.blocks,
                 unresolved_points=reviewed.unresolved_points,
                 protocol_figures=reviewed.protocol_figures,
+                operator_figures=reviewed.operator_figures,
                 author_id=reviewed.author_id,
                 reviewer_id=actor_id,
                 status=AnalystOpinionStatus.APPROVED,
@@ -1256,6 +1333,7 @@ class AnalystOpinionService:
                 blocks=reviewed.blocks,
                 unresolved_points=reviewed.unresolved_points,
                 protocol_figures=reviewed.protocol_figures,
+                operator_figures=reviewed.operator_figures,
                 author_id=reviewed.author_id,
                 reviewer_id=actor_id,
                 status=AnalystOpinionStatus.REJECTED,
@@ -1517,6 +1595,7 @@ class AnalystOpinionService:
                 base_material_section: OpinionBlock | None = None
                 unresolved: tuple[str, ...] = ()
                 figures: tuple[OpinionProtocolFigureV1, ...] = ()
+                operator_figures: tuple[OpinionOperatorFigureV1, ...] = ()
                 expected_version = 0
                 opinion_id = proposal.opinion_id
             else:
@@ -1541,6 +1620,7 @@ class AnalystOpinionService:
                 base_material_section = head.implant_materials_section
                 unresolved = head.unresolved_points
                 figures = head.protocol_figures
+                operator_figures = head.operator_figures
                 expected_version = head.version
                 opinion_id = head.id
 
@@ -1712,6 +1792,7 @@ class AnalystOpinionService:
                 blocks=blocks,
                 unresolved_points=unresolved,
                 protocol_figures=figures,
+                operator_figures=operator_figures,
                 author_id=_NOTE_ACCEPTANCE_AUTHOR,
                 status=AnalystOpinionStatus.DRAFT,
             )
@@ -1945,6 +2026,7 @@ class AnalystOpinionService:
                 blocks=blocks,
                 unresolved_points=current.unresolved_points,
                 protocol_figures=current.protocol_figures,
+                operator_figures=current.operator_figures,
                 author_id=actor_id,
                 status=AnalystOpinionStatus.DRAFT,
                 created_at=edited_at,
@@ -2995,6 +3077,7 @@ class AnalystOpinionService:
             and left.blocks == right.blocks
             and left.unresolved_points == right.unresolved_points
             and left.protocol_figures == right.protocol_figures
+            and left.operator_figures == right.operator_figures
             and left.author_id == right.author_id
         )
 

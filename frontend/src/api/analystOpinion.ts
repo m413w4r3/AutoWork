@@ -30,6 +30,7 @@ export interface AnalystOpinionVersion {
   base_publication_sha256: string;
   blocks: InvestigationOpinionBlock[];
   protocol_figures?: OpinionProtocolFigure[];
+  operator_figures?: OpinionOperatorFigure[];
   unresolved_points: string[];
   author_id: string;
   reviewer_id: string | null;
@@ -114,6 +115,20 @@ export interface OpinionProtocolFigure {
   caption: string;
 }
 
+export interface OpinionOperatorFigure {
+  screenshot_id: string;
+  asset_id: string;
+  path: string;
+  sha256: string;
+  mime_type: "image/png" | "image/jpeg" | "image/webp";
+  byte_size: number;
+  caption: string;
+  author_id: string;
+  uploaded_at: string;
+  provenance: "screenshot fourni par l’opérateur";
+  probative: false;
+}
+
 export interface AnalystOpinionResponse {
   draft: AnalystOpinionVersion | null;
   history: AnalystOpinionVersion[];
@@ -151,6 +166,7 @@ export interface ReviseOpinionInput {
   implant_materials?: ImplantMaterialEdit[];
   protocol_model_blob_id?: string;
   protocol_views?: ProtocolDiagramKind[];
+  operator_figures?: { screenshot_id: string; caption: string }[];
 }
 
 export interface ReviewOpinionInput {
@@ -551,6 +567,7 @@ export function useReviseAnalystOpinion(investigationId: string) {
         unresolved_points: input.unresolved_points,
         protocol_model_blob_id: input.protocol_model_blob_id,
         protocol_views: input.protocol_views,
+        operator_figures: input.operator_figures,
       }),
     investigationId,
   );

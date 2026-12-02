@@ -260,6 +260,40 @@ def test_origin_comes_from_the_header_not_the_folder(
     assert states[ui_path]["origin"] == "ui"
 
 
+def test_images_accept_only_ui_origin(
+    scanning_client: httpx.Client, scanning_agent: AgentHandle
+) -> None:
+    workspace_id = ensure_workspace(scanning_client, scanning_agent)
+    path = "images/" + "a" * 64 + ".png"
+    tree = workspace_tree(scanning_agent)
+
+    agent_write = put_file(
+        scanning_client,
+        scanning_agent,
+        workspace_id,
+        path,
+        b"image bytes",
+        key="m25-1-image-agent-denied",
+        origin="agent",
+    )
+    assert agent_write.status_code == 403
+    assert agent_write.json()["error"] == "policy_denied"
+    assert not (tree / path).exists()
+
+    human_write = put_file(
+        scanning_client,
+        scanning_agent,
+        workspace_id,
+        path,
+        b"image bytes",
+        key="m25-1-image-human-accepted",
+        origin="ui",
+    )
+    assert human_write.status_code == 201, human_write.text
+    assert (tree / path).read_bytes() == b"image bytes"
+    assert human_write.json()["revision"]["origin"] == "ui"
+
+
 def test_route_prefix_mismatches_are_policy_denied(
     scanning_client: httpx.Client, scanning_agent: AgentHandle
 ) -> None:

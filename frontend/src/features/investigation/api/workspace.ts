@@ -18,6 +18,7 @@ import {
   getJson,
   investigationPath,
   postEmpty,
+  postBinary,
   postJson,
   putJson,
   queryString,
@@ -170,6 +171,24 @@ export interface WorkspaceNoteWriteResultV1 {
   already_present: boolean;
 }
 
+export interface WorkspaceScreenshotV1 {
+  id: Uuid;
+  asset_id: Uuid;
+  path: string;
+  sha256: string;
+  mime_type: "image/png" | "image/jpeg" | "image/webp";
+  byte_size: number;
+  author_id: string;
+  uploaded_at: IsoTimestamp;
+  provenance: "screenshot fourni par l’opérateur";
+  probative: false;
+}
+
+export interface WorkspaceScreenshotListV1 {
+  investigation_id: Uuid;
+  screenshots: WorkspaceScreenshotV1[];
+}
+
 export interface WorkspaceConflictVersionV1 {
   path: string;
   sha256: string | null;
@@ -319,6 +338,8 @@ export const workspaceKeys = {
     ] as const,
   conflicts: (investigationId: string) =>
     [...workspaceKeys.all(investigationId), "conflicts"] as const,
+  screenshots: (investigationId: string) =>
+    [...workspaceKeys.all(investigationId), "screenshots"] as const,
 };
 
 export function getWorkspaceStatus(
@@ -376,6 +397,40 @@ export function listWorkspaceFiles(
         page_token: params.page_token,
         limit: params.limit,
       }),
+    signal,
+  );
+}
+
+export function listWorkspaceScreenshots(
+  investigationId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceScreenshotListV1> {
+  return getJson<WorkspaceScreenshotListV1>(
+    investigationPath(investigationId, "/workspace/images"),
+    signal,
+  );
+}
+
+export function workspaceScreenshotContentPath(
+  investigationId: string,
+  screenshotId: string,
+): string {
+  return investigationPath(
+    investigationId,
+    `/workspace/images/${encodeURIComponent(screenshotId)}/content`,
+  );
+}
+
+export function uploadWorkspaceScreenshot(
+  investigationId: string,
+  file: File,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceScreenshotV1> {
+  return postBinary<WorkspaceScreenshotV1>(
+    investigationPath(investigationId, "/workspace/images"),
+    file,
+    idempotencyKey,
     signal,
   );
 }
@@ -456,6 +511,36 @@ export function useWorkspaceFiles(
     queryFn: ({ signal }) =>
       listWorkspaceFiles(investigationId, params, signal),
     enabled: options.enabled ?? investigationId !== "",
+  });
+}
+
+export function useWorkspaceScreenshots(
+  investigationId: string,
+  options: { enabled?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: workspaceKeys.screenshots(investigationId),
+    queryFn: ({ signal }) => listWorkspaceScreenshots(investigationId, signal),
+    enabled: options.enabled ?? investigationId !== "",
+  });
+}
+
+export function useUploadWorkspaceScreenshot(investigationId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ file, idempotencyKey }: { file: File; idempotencyKey: string }) =>
+      uploadWorkspaceScreenshot(investigationId, file, idempotencyKey),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.screenshots(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [...workspaceKeys.all(investigationId), "files"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.status(investigationId),
+      });
+    },
   });
 }
 

@@ -197,7 +197,7 @@ manifest). `ensure` is idempotent and concurrent-safe under the instance and wor
 ```
 <root>/<DELIVERY_CODE>/<article-slug>/
   .autowork/{manifest.json,file-index.json,sync-state.json,incoming/}
-  base_samples/  pcaps/  scripts/  regles/  discover_sample/  plans/  results/
+  base_samples/  pcaps/  scripts/  regles/  discover_sample/  images/  plans/  results/
   notes/{humaines/,bridge/,agents/<task_id>/}
   vt/{files/,ips/,domains/,urls/,behaviours/,relationships/}
 ```
@@ -208,7 +208,7 @@ manifest). `ensure` is idempotent and concurrent-safe under the instance and wor
 
 | Prefix | `policy_class` | Writable through | Mode |
 |---|---|---|---|
-| `notes/humaines/**`, `scripts/**`, `regles/**`, `discover_sample/**` | `human_editable` | `PUT files` | 0640 |
+| `notes/humaines/**`, `scripts/**`, `regles/**`, `discover_sample/**`, `images/**` | `human_editable` | `PUT files` (`images/**` requires origin `ui`) | 0640 |
 | `notes/agents/<task_id>/**` | `agent_owned` | `PUT files`, header task id must equal the path component | 0640 |
 | `notes/bridge/**`, `plans/**`, `vt/**`, `results/**`, `pcaps/**` | `generated_immutable` | `PUT generated` only | 0440 |
 | `base_samples/**` | `read_only` | `POST base-samples` only | 0440 |

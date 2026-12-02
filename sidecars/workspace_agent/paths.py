@@ -34,6 +34,7 @@ ALLOWED_TOP_LEVEL_DIRECTORIES: frozenset[str] = frozenset(
         "plans",
         "results",
         "notes",
+        "images",
         "vt",
     }
 )
