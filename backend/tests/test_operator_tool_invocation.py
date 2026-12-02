@@ -48,6 +48,7 @@ from cti_app.application.investigation_findings import (
     OPERATOR_FINDING_SCHEMA_VERSION,
     register_operator_finding_tools,
 )
+from cti_app.application.investigation_office_tools import OFFICE_INSPECT_TOOL
 from cti_app.application.investigation_persistence import (
     InMemoryInvestigationBudgetRepository,
     VersionConflictError,
@@ -909,6 +910,48 @@ async def test_result_omits_unverified_observation_refs_without_changing_the_404
     }
     assert len(result.output["data"]["observations"]) == 1
     assert result.output["data"]["result"]["summary"] == ("The analysis remains a candidate.")
+
+
+@pytest.mark.asyncio
+async def test_office_inspect_redacts_other_restricted_sample_aliases_before_model_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture, state, service = await _fixture()
+    restricted_hash = "b" * 64
+
+    async def current_restricted_state(_investigation_id, *, envelope):
+        assert envelope is not None
+        return (restricted_hash,), True
+
+    monkeypatch.setattr(
+        fixture.context_builder,
+        "current_restricted_sample_state",
+        current_restricted_state,
+    )
+    invocation = ToolInvocation(
+        investigation_id=fixture.investigation_id,
+        operation_key="operator-write:office-result-redaction",
+        tool_name=OFFICE_INSPECT_TOOL,
+        schema_version="1",
+        normalized_parameters={"sample_sha256": "a" * 64},
+        purpose="Inspect a synthetic Office result.",
+        status=ToolInvocationStatus.SUCCEEDED,
+    )
+
+    result = await service._result(
+        invocation,
+        state.version,
+        state.sha256,
+        replay=False,
+        tool_result=ToolResult(
+            ToolInvocationStatus.SUCCEEDED,
+            output={"target": f"https://example.invalid/{restricted_hash}"},
+        ),
+    )
+
+    serialized = json.dumps(result.output, sort_keys=True)
+    assert restricted_hash not in serialized
+    assert "[restricted sample reference redacted]" in serialized
 
 
 @pytest.mark.asyncio

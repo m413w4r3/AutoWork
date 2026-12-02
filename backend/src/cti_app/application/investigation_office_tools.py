@@ -19,6 +19,10 @@ from cti_app.application.confined_analysis import (
     confined_analysis_operation_cache_identity,
 )
 from cti_app.application.evidence_recorder import EvidenceRecorder, sanitize_evidence_text
+from cti_app.application.external_effects import (
+    external_effect_source_restriction_reason,
+    sample_disclosure_restriction_sources,
+)
 from cti_app.application.investigation_persistence import SampleAssociationRepository
 from cti_app.application.investigation_tools import (
     ToolAdapter,
@@ -194,7 +198,19 @@ class _OfficeInspectAdapter(ToolAdapter):
                 else ToolInvocationStatus.POLICY_DENIED,
                 message=identity,
             )
-        association_id, sample_id, blob_id, sample_size = identity
+        association_id, sample_id, blob_id, sample_size, sample, subject_id = identity
+        disclosure_denial = _external_sample_disclosure_denial(
+            sample,
+            subject_id=subject_id,
+            envelope=context.envelope,
+            disclosure_profile=getattr(self._settings, "advisor_disclosure_profile", None),
+        )
+        if disclosure_denial is not None:
+            return ToolResult(
+                ToolInvocationStatus.POLICY_DENIED,
+                output={"reason": disclosure_denial},
+                message=disclosure_denial,
+            )
         sample_limit = min(
             MAX_SAMPLE_BYTES,
             int(getattr(self._settings, "analysis_max_sample_bytes", MAX_SAMPLE_BYTES)),
@@ -359,7 +375,7 @@ class _OfficeInspectAdapter(ToolAdapter):
 
     async def _canonical_sample(
         self, investigation_id: UUID, sample_sha256: str
-    ) -> tuple[UUID, UUID, UUID, int] | str:
+    ) -> tuple[UUID, UUID, UUID, int, Any, UUID] | str:
         sample_associations = self._sample_associations
         if sample_associations is None:
             return "sample_association_repository_unavailable"
@@ -385,9 +401,51 @@ class _OfficeInspectAdapter(ToolAdapter):
                     or blob.descriptor.sha256 != sample_sha256
                 ):
                     return "sample_not_quarantined"
-                return association.id, sample.id, blob.id, blob.descriptor.size
+                return (
+                    association.id,
+                    sample.id,
+                    blob.id,
+                    blob.descriptor.size,
+                    sample,
+                    investigation.subject_id,
+                )
         except Exception:
             return "sample_identity_unavailable"
+
+
+def _external_sample_disclosure_denial(
+    sample: Any,
+    *,
+    subject_id: UUID,
+    envelope: Any | None,
+    disclosure_profile: str | None,
+) -> str | None:
+    """Block analysis results that could reach an external model under restricted labels."""
+    disclosure = getattr(envelope, "disclosure", None) if envelope is not None else None
+    if getattr(disclosure, "external_llm_allowed", False) is not True:
+        return None
+    if (
+        getattr(sample, "subject_id", None) != subject_id
+        or getattr(sample, "tlp", None) is None
+        or type(getattr(sample, "external_llm_allowed", None)) is not bool
+        or not hasattr(sample, "license_restriction")
+        or type(getattr(sample, "do_not_submit", None)) is not bool
+    ):
+        return "sample_disclosure_policy_unavailable"
+    restrictions = sample_disclosure_restriction_sources(
+        sample,
+        envelope,
+        disclosure_profile=disclosure_profile,
+    )
+    source_reason = external_effect_source_restriction_reason(
+        source_kind="sample",
+        source=sample,
+        subject_id=subject_id,
+        family=OFFICE_INSPECT_TOOL,
+        is_model_submission=True,
+        disclosure_profile=disclosure_profile,
+    )
+    return "sample_disclosure_restricted" if restrictions or source_reason is not None else None
 
 
 def _valid_worker_result(result: Mapping[str, Any], *, sample_sha256: str) -> bool:

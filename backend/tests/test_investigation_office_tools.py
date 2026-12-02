@@ -142,7 +142,16 @@ def _sample_fixture() -> tuple[SimpleNamespace, Any, Any]:
         id=blob_id,
         descriptor=SimpleNamespace(sha256=SAMPLE_SHA256, size=4096),
     )
-    sample = SimpleNamespace(id=sample_id, blob_id=blob_id, state=SampleState.QUARANTINED)
+    sample = SimpleNamespace(
+        id=sample_id,
+        blob_id=blob_id,
+        subject_id=subject_id,
+        state=SampleState.QUARANTINED,
+        tlp="green",
+        do_not_submit=False,
+        external_llm_allowed=True,
+        license_restriction=None,
+    )
 
     async def get_blob(_bucket, _sha):
         return blob
@@ -160,6 +169,7 @@ def _sample_fixture() -> tuple[SimpleNamespace, Any, Any]:
         association_id=association_id,
         sample_id=sample_id,
         blob_id=blob_id,
+        sample=sample,
     )
     associations = SimpleNamespace(list_for_investigation=list_associations)
     return fixture, associations, uow
@@ -209,6 +219,46 @@ async def test_office_inspect_registers_confined_tool_and_records_derived_observ
     assert recorder.calls[0]["kind"] is EvidenceKind.BINARY_ANALYSIS
     assert recorder.calls[0]["payload"]["schema_version"] == "office-analysis-observation.v1"
     assert recorder.calls[0]["payload"]["result"]["module_names"] == ["Module1"]
+
+
+@pytest.mark.asyncio
+async def test_office_inspect_denies_restricted_sample_before_worker_dispatch() -> None:
+    fixture, associations, uow = _sample_fixture()
+    fixture.sample.external_llm_allowed = False
+    execution = _Execution()
+    recorder = _Recorder()
+    registry = InMemoryToolRegistry()
+    register_office_tools(
+        registry,
+        execution=execution,
+        sample_associations=associations,
+        recorder=recorder,
+        uow_factory=lambda: _UowContext(uow),
+        settings=Settings(_env_file=None),
+    )
+    registered = registry.get(OFFICE_INSPECT_TOOL, "1")
+    assert registered is not None
+    _definition, adapter = registered
+    budget = InvestigationBudget()
+    envelope = SimpleNamespace(
+        investigation_id=fixture.investigation_id,
+        budget=budget,
+        disclosure=SimpleNamespace(tlp="green", external_llm_allowed=True),
+    )
+    context = ToolExecutionContext(
+        investigation_id=fixture.investigation_id,
+        envelope=envelope,
+        budget=budget,
+        idempotency_key="office-tool-restricted-sample",
+        available_capabilities=frozenset({OFFICE_INSPECT_CAPABILITY}),
+    )
+
+    result = await adapter.execute({"sample_sha256": SAMPLE_SHA256}, context)
+
+    assert result.status is ToolInvocationStatus.POLICY_DENIED
+    assert result.output == {"reason": "sample_disclosure_restricted"}
+    assert execution.requests == []
+    assert recorder.calls == []
 
 
 def test_office_inspect_does_not_publish_capability_without_attested_family() -> None:

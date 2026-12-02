@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 OFFICE_INSPECTION_VERSION = "autowork-office-inspect-v1"
 OFFICE_INSPECTION_RESULT_SCHEMA = "office-inspection-result.v1"
@@ -33,6 +34,8 @@ MAX_VBA_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_OFFICE_OBJECTS = 128
 MAX_RELATIONSHIPS = 256
 MAX_MODULES = 256
+MAX_XML_DEPTH = 64
+MAX_XML_ELEMENTS = 100_000
 MAX_TEXT_SCAN_BYTES = 12 * 1024 * 1024
 MAX_RESULT_TEXT_CHARS = 2_048
 
@@ -78,7 +81,8 @@ _SUSPICIOUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 _DDE_PATTERN = re.compile(r"\bDDE(?:AUTO)?\b", re.I)
 _INCLUDE_PICTURE_PATTERN = re.compile(r"\bINCLUDEPICTURE\b", re.I)
 _PROJECT_MODULE_PATTERN = re.compile(
-    r"^(?:Module|Class|Document|BaseClass)\s*=\s*([^/\r\n]+)", re.I | re.M
+    r"^(?:Module|Class|Document|BaseClass)\s*=\s*([^/\r\n]{1,256})(?=[/\r\n]|\Z)",
+    re.I | re.M,
 )
 _VBA_MODULE_RECORDS = {0x0019: "module_name", 0x001A: "stream_name"}
 
@@ -735,7 +739,14 @@ def _properties_from_cfb(cfb: _CompoundFile) -> dict[str, str]:
         elif variant_type == 64 and absolute + 12 <= len(data):
             ticks = struct.unpack_from("<Q", data, absolute + 4)[0]
             if ticks:
-                instant = datetime(1601, 1, 1, tzinfo=UTC) + timedelta(microseconds=ticks // 10)
+                try:
+                    instant = datetime(1601, 1, 1, tzinfo=UTC) + timedelta(
+                        microseconds=ticks // 10
+                    )
+                except (OverflowError, ValueError) as exc:
+                    raise _OfficeParseError(
+                        OfficeInspectionStatus.INVALID, "cfb_filetime_invalid"
+                    ) from exc
                 properties[name] = instant.isoformat().replace("+00:00", "Z")
     return properties
 
@@ -794,16 +805,124 @@ def _read_core_properties(xml_files: tuple[tuple[str, bytes], ...]) -> dict[str,
 
 
 def _safe_xml(data: bytes) -> ElementTree.Element:
-    if (
-        len(data) > MAX_ZIP_MEMBER_BYTES
-        or b"<!DOCTYPE" in data.upper()
-        or b"<!ENTITY" in data.upper()
+    if len(data) > MAX_ZIP_MEMBER_BYTES:
+        raise _OfficeParseError(OfficeInspectionStatus.LIMIT, "xml_size_limit")
+    if data.startswith(
+        (
+            b"\x00\x00\xfe\xff",
+            b"\xff\xfe\x00\x00",
+            b"\x00\x00\x00<",
+            b"<\x00\x00\x00",
+        )
     ):
-        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_doctype_or_size_invalid")
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_encoding_unsupported")
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    elements: list[ElementTree.Element] = []
+    text_chunks: list[list[str]] = []
+    has_children: list[bool] = []
+    last_children: list[ElementTree.Element | None] = []
+    root: ElementTree.Element | None = None
+    element_count = 0
+
+    def reject_doctype(*_args: object) -> None:
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_doctype_forbidden")
+
+    def reject_entity(*_args: object) -> None:
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_entity_forbidden")
+
+    def validate_declaration(
+        _version: str, encoding: str | None, _standalone: int
+    ) -> None:
+        if encoding is not None and encoding.casefold().replace("_", "-") not in {
+            "utf-8",
+            "utf8",
+            "utf-16",
+            "utf-16le",
+            "utf-16be",
+        }:
+            raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_encoding_unsupported")
+
+    def flush_text() -> None:
+        if not text_chunks or not text_chunks[-1]:
+            return
+        content = "".join(text_chunks[-1])
+        text_chunks[-1].clear()
+        target = last_children[-1] if has_children[-1] else elements[-1]
+        if target is None:
+            return
+        attribute = "tail" if has_children[-1] else "text"
+        previous = getattr(target, attribute)
+        setattr(target, attribute, (previous or "") + content)
+
+    def expanded_name(name: str) -> str:
+        if "}" not in name:
+            return name
+        namespace, local_name = name.split("}", 1)
+        return f"{{{namespace}}}{local_name}"
+
+    def start_element(name: str, attributes: dict[str, str]) -> None:
+        nonlocal root, element_count
+        depth = len(elements) + 1
+        element_count += 1
+        if depth > MAX_XML_DEPTH:
+            raise _OfficeParseError(OfficeInspectionStatus.LIMIT, "xml_depth_limit")
+        if element_count > MAX_XML_ELEMENTS:
+            raise _OfficeParseError(OfficeInspectionStatus.LIMIT, "xml_element_limit")
+        if elements:
+            flush_text()
+        element = ElementTree.Element(
+            expanded_name(name),
+            {expanded_name(key): value for key, value in attributes.items()},
+        )
+        if elements:
+            elements[-1].append(element)
+            has_children[-1] = True
+            last_children[-1] = element
+        else:
+            root = element
+        elements.append(element)
+        text_chunks.append([])
+        has_children.append(False)
+        last_children.append(None)
+
+    def end_element(_name: str) -> None:
+        flush_text()
+        elements.pop()
+        text_chunks.pop()
+        has_children.pop()
+        last_children.pop()
+
+    def character_data(value: str) -> None:
+        if elements and value:
+            text_chunks[-1].append(value)
+
+    def reject_external_entity(*_args: object) -> int:
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_external_entity_forbidden")
+
+    parser.StartDoctypeDeclHandler = reject_doctype
+    parser.EntityDeclHandler = reject_entity
+    parser.ExternalEntityRefHandler = reject_external_entity
+    parser.XmlDeclHandler = validate_declaration
+    parser.StartElementHandler = start_element
+    parser.EndElementHandler = end_element
+    parser.CharacterDataHandler = character_data
     try:
-        return ElementTree.fromstring(data)
-    except ElementTree.ParseError as exc:
-        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_document_invalid") from exc
+        parser.Parse(data, True)
+    except _OfficeParseError:
+        raise
+    except expat.ExpatError as exc:
+        unknown_encoding = getattr(expat.errors, "XML_ERROR_UNKNOWN_ENCODING", None)
+        reason = (
+            "xml_encoding_unsupported"
+            if unknown_encoding is not None and exc.code == unknown_encoding
+            else "xml_document_invalid"
+        )
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, reason) from exc
+    if root is None:
+        raise _OfficeParseError(OfficeInspectionStatus.INVALID, "xml_document_invalid")
+    return root
 
 
 def _read_external_relationships(
@@ -861,9 +980,13 @@ def _module_results(
     for entry in project_entries[:4]:
         raw = cfb.stream(entry)
         text = raw.decode("cp1252", errors="replace")
-        project_names.extend(
-            match.group(1).strip() for match in _PROJECT_MODULE_PATTERN.finditer(text)
-        )
+        for match in _PROJECT_MODULE_PATTERN.finditer(text):
+            name = match.group(1).strip()
+            if not _safe_module_name(name):
+                continue
+            if len(project_names) >= MAX_MODULES:
+                raise _OfficeParseError(OfficeInspectionStatus.LIMIT, "office_module_count_limit")
+            project_names.append(name)
     dir_records: tuple[dict[str, int | str], ...] = ()
     detail_code: str | None = None
     for entry in dir_entries[:2]:
