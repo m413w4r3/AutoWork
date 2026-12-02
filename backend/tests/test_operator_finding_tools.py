@@ -23,7 +23,9 @@ from cti_app.domain.investigation import (
     EvidenceKind,
     EvidenceObservation,
     FindingAssessment,
+    FindingKind,
     InvestigationBudget,
+    InvestigationFinding,
 )
 
 
@@ -133,6 +135,55 @@ async def test_operator_finding_rejects_absent_and_cross_investigation_evidence(
 
     assert missing.error_code == "finding_observation_not_found"
     assert mismatched.error_code == "finding_observation_investigation_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_finding_and_advisor_material_cannot_be_cited_as_finding_evidence() -> None:
+    investigation_id = uuid4()
+    findings, observations, adapter = make_adapter(investigation_id)
+    bridge_finding = InvestigationFinding(
+        investigation_id=investigation_id,
+        kind=FindingKind.CAPABILITY,
+        assessment=FindingAssessment.INCONCLUSIVE,
+        statement="Bridge suggested an unverified capability.",
+        observation_refs=(),
+    )
+    await findings.append_version(bridge_finding, expected_previous_id=None)
+    colliding_observation = EvidenceObservation(
+        id=bridge_finding.id,
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256=hashlib.sha256(b"finding-id-collision").hexdigest(),
+        source="synthetic-test",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="test_observation",
+        object_id=str(uuid4()),
+    )
+    await observations.append_if_absent(colliding_observation)
+    advisor_observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256=hashlib.sha256(b"advisor-result").hexdigest(),
+        source="advisor.consult",
+        source_version="advisor-consult.v1",
+        observed_at=datetime.now(UTC),
+        object_type="advisor_call",
+        object_id=str(uuid4()),
+    )
+    await observations.append_if_absent(advisor_observation)
+
+    cited_finding = await adapter.execute(
+        proposal(observation_refs=[str(bridge_finding.id)]), context(investigation_id)
+    )
+    cited_advice = await adapter.execute(
+        proposal(observation_refs=[str(advisor_observation.id)]), context(investigation_id)
+    )
+
+    assert cited_finding.error_code == "finding_observation_not_found"
+    assert cited_advice.error_code == "advisory_observation_not_evidence"
 
 
 @pytest.mark.asyncio

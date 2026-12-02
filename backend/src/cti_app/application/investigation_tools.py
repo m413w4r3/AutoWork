@@ -34,6 +34,7 @@ from cti_app.domain.investigation import (
     InvestigationBudget,
     InvestigationEnvelope,
     TLPLevel,
+    ToolInvocationActorKind,
     ToolInvocationStatus,
     canonical_json_bytes,
     freeze_json,
@@ -320,6 +321,7 @@ class ToolExecutionContext:
     osint_policy_authorized: bool | None = None
     external_effect_evidence_refs: tuple[EvidenceReference, ...] = ()
     actor_id: str | None = None
+    actor_kind: ToolInvocationActorKind | None = None
     purpose: str | None = None
     pre_transport_check: (
         Callable[[ToolExecutionContext], Awaitable[FrameworkPreSubmissionProof | None]] | None
@@ -330,6 +332,12 @@ class ToolExecutionContext:
             raise ValueError("Tool execution context requires an idempotency key")
         if self.actor_id is not None and not self.actor_id.strip():
             raise ValueError("Tool execution actor identity must not be empty")
+        if self.actor_kind is not None and not isinstance(
+            self.actor_kind, ToolInvocationActorKind
+        ):
+            raise TypeError("Tool execution actor kind must use ToolInvocationActorKind")
+        if self.actor_kind is not None and self.actor_id is None:
+            raise ValueError("Tool execution actor kind requires an actor identity")
         if self.envelope is not None:
             if self.investigation_id != self.envelope.investigation_id:
                 raise ValueError("Tool execution context and envelope investigations must match")

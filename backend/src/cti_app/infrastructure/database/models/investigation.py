@@ -230,6 +230,15 @@ class InvestigationFindingVersionRow(Base):
             name="ck_finding_versions_lineage",
         ),
         CheckConstraint(
+            "author_actor_id IS NULL OR ("
+            "char_length(btrim(author_actor_id)) > 0 AND "
+            "author_actor_id = btrim(author_actor_id) AND "
+            "lower(btrim(author_actor_id)) NOT LIKE 'system:%' AND "
+            "lower(btrim(author_actor_id)) NOT LIKE 'agent:%' AND "
+            "lower(btrim(author_actor_id)) NOT LIKE 'bridge:%')",
+            name="ck_finding_versions_human_author",
+        ),
+        CheckConstraint(
             "assessment <> 'supported' OR jsonb_array_length(observation_ids) > 0",
             name="ck_finding_versions_supported_evidence",
         ),
@@ -255,6 +264,7 @@ class InvestigationFindingVersionRow(Base):
     novelty: Mapped[str | None] = mapped_column(String(64))
     scope: Mapped[str] = mapped_column(Text, nullable=False)
     limitations: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    author_actor_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     version: Mapped[int] = mapped_column(BigInteger, nullable=False)
     supersedes_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

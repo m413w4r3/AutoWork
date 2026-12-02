@@ -15,6 +15,7 @@ from cti_app.application.article_novelty import (
     NoveltyCandidate,
     NoveltyCandidateKind,
 )
+from cti_app.application.identity import is_human_actor_id
 from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
     FindingRepository,
@@ -36,6 +37,7 @@ from cti_app.domain.investigation import (
     FindingKind,
     InvestigationFinding,
     NoveltyClass,
+    ToolInvocationActorKind,
     ToolInvocationStatus,
     canonical_json_bytes,
     is_advisory_observation,
@@ -194,6 +196,11 @@ class OperatorFindingToolAdapter:
                 novelty=novelty,
                 scope=scope,
                 limitations=limitations,
+                author_actor_id=(
+                    context.actor_id
+                    if context.actor_kind is ToolInvocationActorKind.HUMAN
+                    else None
+                ),
             )
         else:
             assert previous is not None
@@ -206,6 +213,11 @@ class OperatorFindingToolAdapter:
                 novelty=novelty,
                 scope=scope,
                 limitations=limitations,
+                author_actor_id=(
+                    context.actor_id
+                    if context.actor_kind is ToolInvocationActorKind.HUMAN
+                    else None
+                ),
             )
         if finding.assessment is not requested_assessment and downgrade_code is None:
             downgrade_code, prewrite_message = _finding_downgrade_guidance(
@@ -240,7 +252,11 @@ class OperatorFindingToolAdapter:
         )
 
     async def result_for_replay(
-        self, arguments: Mapping[str, Any], investigation_id: UUID
+        self,
+        arguments: Mapping[str, Any],
+        investigation_id: UUID,
+        *,
+        author_actor_id: str | None = None,
     ) -> Mapping[str, Any] | None:
         """Rebuild the bounded finding result from its canonical saved version."""
         try:
@@ -283,6 +299,7 @@ class OperatorFindingToolAdapter:
             and item.scope == expected_scope
             and item.observation_refs == expected_refs
             and item.claim_refs == expected_claims
+            and item.author_actor_id == author_actor_id
             and (
                 (previous_id is None and item.version == 1 and item.supersedes is None)
                 or (
@@ -590,8 +607,10 @@ class FindingService:
         novelty: NoveltyClass | None = None,
         scope: str = "",
         limitations: tuple[str, ...] = (),
+        author_actor_id: str | None = None,
         created_at: datetime | None = None,
     ) -> InvestigationFinding:
+        author = _validated_finding_author(author_actor_id)
         refs = await self._validated_observation_refs(investigation_id, observation_refs)
         claims = await self._validated_claim_refs(investigation_id, claim_refs)
         validated_assessment, validated_limits = self._assessment_and_limits(
@@ -607,6 +626,7 @@ class FindingService:
             novelty=novelty,
             scope=scope,
             limitations=validated_limits,
+            author_actor_id=author,
         )
         finding_id = uuid5(
             _FINDING_NAMESPACE,
@@ -626,6 +646,7 @@ class FindingService:
             novelty=novelty,
             scope=scope,
             limitations=validated_limits,
+            author_actor_id=author,
             created_at=created_at or datetime.now(UTC),
         )
         return await self._findings.append_version(finding, expected_previous_id=None)
@@ -641,8 +662,10 @@ class FindingService:
         novelty: object = _NO_VALUE,
         scope: str | None = None,
         limitations: tuple[str, ...] | None = None,
+        author_actor_id: str | None = None,
         created_at: datetime | None = None,
     ) -> InvestigationFinding:
+        author = _validated_finding_author(author_actor_id)
         previous = await self._findings.get(finding_id)
         if previous is None:
             raise ValueError("Finding version does not exist")
@@ -673,6 +696,7 @@ class FindingService:
             novelty=next_novelty,
             scope=next_scope,
             limitations=validated_limits,
+            author_actor_id=author,
         )
         revised_id = uuid5(
             _FINDING_NAMESPACE,
@@ -698,6 +722,7 @@ class FindingService:
             novelty=next_novelty,
             scope=next_scope,
             limitations=validated_limits,
+            author_actor_id=author,
             version=previous.version + 1,
             supersedes=previous.id,
             created_at=created_at or datetime.now(UTC),
@@ -794,6 +819,11 @@ class FindingService:
     ) -> tuple[UUID, ...]:
         result: list[UUID] = []
         for ref in refs:
+            if await self._findings.get(ref) is not None:
+                raise ValueError(
+                    f"Observation {ref} does not exist as evidence; "
+                    "finding versions are not evidence"
+                )
             observation = await self._observations.get(ref)
             if observation is None:
                 raise ValueError(f"Observation {ref} does not exist")
@@ -847,8 +877,9 @@ class FindingService:
         novelty: NoveltyClass | None,
         scope: str,
         limitations: tuple[str, ...],
+        author_actor_id: str | None,
     ) -> dict[str, Any]:
-        return {
+        identity: dict[str, Any] = {
             "investigation_id": str(investigation_id),
             "kind": kind.value,
             "assessment": assessment.value,
@@ -859,6 +890,9 @@ class FindingService:
             "scope": scope,
             "limitations": list(limitations),
         }
+        if author_actor_id is not None:
+            identity["author_actor_id"] = author_actor_id
+        return identity
 
     @staticmethod
     def _same_revision(
@@ -878,9 +912,22 @@ class FindingService:
             == identity["novelty"]
             and finding.scope == identity["scope"]
             and finding.limitations == tuple(identity["limitations"])
+            and finding.author_actor_id == identity.get("author_actor_id")
             and finding.version == previous.version + 1
             and finding.supersedes == previous.id
         )
+
+
+def _validated_finding_author(author_actor_id: str | None) -> str | None:
+    if author_actor_id is None:
+        return None
+    if (
+        not isinstance(author_actor_id, str)
+        or author_actor_id != author_actor_id.strip()
+        or not is_human_actor_id(author_actor_id)
+    ):
+        raise ValueError("Finding author must be a canonical human actor identity")
+    return author_actor_id
 
 
 def _finding_downgrade_guidance(

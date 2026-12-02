@@ -67,6 +67,7 @@ from cti_app.application.investigation_experiments import (
     build_investigation_strategy_projection,
     project_safe_investigation_experiment_timeline,
 )
+from cti_app.application.investigation_findings import OPERATOR_FINDING_SCHEMA_VERSION
 from cti_app.application.investigation_governance import (
     EnvelopeDecisionConflictError,
     EnvelopeNotFoundError,
@@ -95,11 +96,11 @@ from cti_app.application.investigation_pivot_frontier import (
     build_pivot_frontier,
     frontier_to_dict,
 )
-from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_sample_sheet import (
     InvestigationSampleSheetEntryV1,
     build_investigation_sample_sheet,
 )
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_state import InvestigationStateVersionConflict
 from cti_app.application.investigation_tools import (
     ToolEffect,
@@ -109,8 +110,8 @@ from cti_app.application.investigation_tools import (
 from cti_app.application.investigation_vt_tools import VT_PASSIVE_RETRY_TOOL_NAMES
 from cti_app.application.jobs import DuplicateJobError
 from cti_app.application.model_conversations import ModelConversationReconciliationError
-from cti_app.application.network_protocol_model import render_protocol_model
 from cti_app.application.native_analysis import project_native_analysis_guidance
+from cti_app.application.network_protocol_model import render_protocol_model
 from cti_app.application.operator_advisor_guidance import build_advisor_guidance
 from cti_app.application.operator_context_summary import (
     InvestigationOperatorContextSummaryV1,
@@ -143,13 +144,16 @@ from cti_app.domain.investigation import (
     EnvelopeAuthorityKind,
     EvidenceKind,
     FindingAssessment,
+    FindingKind,
     InvestigationBudget,
     InvestigationExecutionMode,
     InvocationReconciliationOutcome,
+    NoveltyClass,
     QualificationActorKind,
     SampleQualification,
     TLPLevel,
     ToolInvocation,
+    ToolInvocationActorKind,
     ToolInvocationStatus,
 )
 from cti_app.domain.investigation_experiment import (
@@ -280,6 +284,40 @@ class InvestigationUserRequestBody(BaseModel):
     text: str = Field(min_length=1, max_length=2_000)
     target: InvestigationRequestTarget | None = None
     expected_version: int | None = Field(default=None, ge=1)
+
+
+class _AnalystFindingContentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    assessment: FindingAssessment
+    statement: str = Field(min_length=1, max_length=8_000)
+    subject_ref: str | None = Field(default=None, min_length=1, max_length=256)
+    observation_refs: tuple[UUID, ...] = Field(max_length=128)
+    claim_refs: tuple[str, ...] = Field(max_length=128)
+    novelty: NoveltyClass | None
+    scope: str = Field(max_length=2_000)
+    limitations: tuple[str, ...] = Field(max_length=128)
+
+
+class AnalystFindingProposeRequest(_AnalystFindingContentRequest):
+    action: Literal["propose"]
+    expected_version: int = Field(ge=1)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    kind: FindingKind
+
+
+class AnalystFindingReviseRequest(_AnalystFindingContentRequest):
+    action: Literal["revise"]
+    expected_version: int = Field(ge=1)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    finding_id: UUID
+    expected_finding_version: int = Field(ge=1)
+
+
+AnalystFindingWriteRequest = Annotated[
+    AnalystFindingProposeRequest | AnalystFindingReviseRequest,
+    Field(discriminator="action"),
+]
 
 
 class SampleQualificationRequest(BaseModel):
@@ -2103,6 +2141,84 @@ async def _operator_invocation_reconciliation_summary(
             "other_pivots_allowed": True,
             "requires_verified_human_operator": not advisor_action,
         },
+    )
+
+
+@router.post(
+    "/investigations/{investigation_id}/findings",
+    response_model=OperatorToolInvocationApiResponseV1,
+)
+async def write_human_investigation_finding(
+    investigation_id: UUID,
+    payload: AnalystFindingWriteRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
+) -> OperatorToolInvocationApiResponseV1:
+    """Write a finding under a verified human identity and the canonical tool path."""
+    identity = await _require_verified_human_operator(request)
+    tool_name = "finding.propose" if payload.action == "propose" else "finding.revise"
+    arguments = payload.model_dump(
+        mode="json",
+        exclude={"action", "expected_version", "expected_sha256"},
+    )
+    arguments["action"] = payload.action
+    async with _uow_factory(request)() as uow:
+        if await uow.analyst_investigations.get(investigation_id) is None:
+            raise _http_error(404, "investigation_not_found")
+        composition = _composition_factory(request).build(uow, investigation_id, operator_mode=True)
+        try:
+            result = await composition.operator_tool_invocations.invoke(
+                tool_name=tool_name,
+                schema_version=OPERATOR_FINDING_SCHEMA_VERSION,
+                arguments=arguments,
+                purpose="Write a finding as a verified human analyst.",
+                expected_version=payload.expected_version,
+                expected_sha256=payload.expected_sha256,
+                idempotency_key=idempotency_key,
+                actor_id=identity.actor_id,
+                requester_actor_kind=ToolInvocationActorKind.HUMAN,
+            )
+        except OperatorToolInvocationError as exc:
+            raise _http_error(
+                exc.status_code,
+                exc.code,
+                details=exc.details,
+            ) from exc
+        except (VersionConflictError, InvestigationStateVersionConflict) as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "stale_working_state",
+                "Reload the current investigation state and retry with its latest "
+                "expected_version.",
+            ) from exc
+
+    output = dict(result.output)
+    data = output.get("data")
+    if isinstance(data, Mapping):
+        safe_data = dict(data)
+        # Finding citations are already in the request; do not make this write
+        # route a new channel for returning canonical observation summaries.
+        safe_data.pop("observations", None)
+        output["data"] = safe_data
+    return OperatorToolInvocationApiResponseV1(
+        investigation_id=result.investigation_id,
+        working_state_version=result.working_state_version,
+        working_state_sha256=result.working_state_sha256,
+        idempotent_replay=result.idempotent_replay,
+        invocation=OperatorToolInvocationViewV1(
+            id=result.invocation.id,
+            tool_name=result.invocation.tool_name,
+            schema_version=result.invocation.schema_version,
+            status=result.invocation.status,
+            version=result.invocation.version,
+            response_refs=result.invocation.response_refs,
+            error_code=result.error_code,
+        ),
+        job_id=result.job_id,
+        advisor_output=None,
+        advisor_output_not_replayed=False,
+        output=output,
+        reconciliation=None,
     )
 
 
@@ -4789,7 +4905,12 @@ async def _require_verified_human_operator(request: Request) -> Any:
         or not identity.has_scope(IdentityScope.HUMAN_OPERATOR)
         or not is_human_actor_id(identity.actor_id)
     ):
-        raise _http_error(403, "verified_human_operator_required")
+        raise _http_error(
+            403,
+            "verified_human_operator_required",
+            "Authenticate as a verified human operator; operator-client, agent, and Bridge "
+            "identities are not accepted for this action.",
+        )
     provider = getattr(request.app.state, "identity_provider", None)
     provider_mode = getattr(provider, "mode", None)
     if provider_mode == "authenticated" and getattr(provider, "verified", False) is True:
@@ -4817,7 +4938,11 @@ async def _require_verified_human_operator(request: Request) -> Any:
         bind_host = server_host or str(getattr(settings, "api_bind_host", ""))
         if app_env not in PROTECTED_APP_ENVIRONMENTS and is_loopback_bind_host(bind_host):
             return identity
-    raise _http_error(403, "verified_human_operator_required")
+    raise _http_error(
+        403,
+        "verified_human_operator_required",
+        "Authenticate as a verified human operator before retrying this action.",
+    )
 
 
 async def _dispatch(request: Request, job: Job) -> None:
