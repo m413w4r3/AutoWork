@@ -20,3 +20,8 @@ Known pre-existing defects (not from M25.1): `make lint-backend` 11 findings, `m
 
 ## Update 2026-12-01 (late)
 Integration m25-1/integration @314b793d contains L0a, L0b, L1a, L1b, L1c, L2b + 2 integration fix commits (see HANDOFF.md). Scouts done: S-L2c, S-L5a, S-L3a. In flight: L5a (m25-1/l5a-p09-feature-id). Queue: L2c-1 (explicit irrecoverable decision + label coherence), L2c-2 (pre-send context visibility UI-50), L3 PCAP phase, L3 sample sheet (re-scout), L4, L6, L7, L8.
+
+## Update 2026-12-02 (orchestrateur #2)
+| R3 | perf contexte opérateur + ordre transaction/verrou | m25-1/integration 7906cdc6 -> main a4d7e98b (merge), déployé | DONE : tests rejoués (unit 9901 pass + 1 flaky connu ; PG 205 pass), revue Luna xhigh 1 tour (3 réserves traitées), rejeu réel R4 PASS (35 renouvellements, 74 appels, soumission sans correction) |
+Reste (priorité) : second tour « Demander une modification » (décision propriétaire), L2c-3, L2.4 UI-50, L2.5, L3.5, L4, L5, L6, L7, L8, docs ACCEPTANCE_MATRIX / QUALITY_COMPARISON / FINAL_REPORT / OPERATOR_GUIDE. Aucun verdict GO acquis.
+Scratch : Chrome Playwright orphelin (PID 586126, profil mcp-chrome-3e318b4) bloque l'outil playwright ; utiliser chrome-devtools. main a 5bd661b1/0e94e462 (docs) au-dessus de a4d7e98b. Non poussé.
