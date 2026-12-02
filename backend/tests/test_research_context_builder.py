@@ -2803,15 +2803,42 @@ async def test_missing_sample_inventory_reader_is_incomplete_when_associations_e
 
 @pytest.mark.asyncio
 async def test_prompt_identifier_aliases_are_redacted_from_article_text() -> None:
-    """Aliases expanded late (compact UUID) must reach the redactor, not only the filters."""
+    """Aliases discovered from restricted observation strings reach article and notes."""
     investigation_id = uuid4()
     synthesis_artifact_id = uuid4()
     association_id = uuid4()
+    late_alias = uuid4()
     sample_hash = "c" * 64
 
     class Associations:
         async def list_for_investigation(self, requested_investigation_id):
             return (SimpleNamespace(id=association_id, sample_sha256=sample_hash),)
+
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256=sample_hash,
+        source="ghidra.decompile_function",
+        source_version="ghidra-v1",
+        observed_at=datetime.now(UTC),
+        object_type="network",
+        object_id="flow-1",
+    )
+    note = SimpleNamespace(
+        id=uuid4(),
+        anchor="lead:late-alias",
+        state=AnalystObservationState.UNRESOLVED,
+        relation=AnalystObservationRelation.UNRESOLVED,
+        text=f"Late alias {late_alias.hex} in opinion note.",
+        finding_refs=(),
+        evidence_refs=(),
+    )
+    observations = InMemoryEvidenceObservationRepository()
+    await observations.append_if_absent(observation)
+
+    async def summary(_observation):
+        return {"sample_sha256": sample_hash, "association_id": str(late_alias)}
 
     builder = ResearchContextBuilder(
         article_snapshots=_SnapshotPort(
@@ -2821,7 +2848,7 @@ async def test_prompt_identifier_aliases_are_redacted_from_article_text() -> Non
                 synthesis_artifact_id=synthesis_artifact_id,
                 synthesis_sha256="1" * 64,
                 article=ArticleContextV1(
-                    short_summary=f"Compact alias {association_id.hex} leaked here.",
+                    short_summary=f"Late alias {late_alias.hex} leaked here.",
                     claims=(),
                     documented_samples=(),
                     known_chain=(),
@@ -2829,10 +2856,11 @@ async def test_prompt_identifier_aliases_are_redacted_from_article_text() -> Non
                 ),
             )
         ),
-        observations=InMemoryEvidenceObservationRepository(),
+        observations=observations,
         findings=InMemoryFindingRepository(),
-        evidence_summaries=SimpleNamespace(),
+        evidence_summaries=SimpleNamespace(summary=summary),
         sample_associations=Associations(),
+        opinions=_OpinionPort(SimpleNamespace(observations=(note,))),
     )
     context = await builder.build(
         investigation_id=investigation_id,
@@ -2847,17 +2875,19 @@ async def test_prompt_identifier_aliases_are_redacted_from_article_text() -> Non
         budget_remaining={},
     )
 
-    assert association_id.hex in context.restricted_sample_identifiers
-    assert association_id.hex not in context.article.short_summary
-    assert association_id.hex not in render_investigation_prompt(context)
+    assert late_alias.hex in context.restricted_sample_identifiers
+    assert late_alias.hex not in context.article.short_summary
+    assert late_alias.hex not in context.investigation.opinion_notes[0].text
+    assert late_alias.hex not in render_investigation_prompt(context)
 
 
 @pytest.mark.asyncio
 async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
-    """Aliases expanded late (compact UUID) must reach the redactor, not only the filters."""
+    """Aliases discovered from restricted observation strings filter finding claim refs."""
     investigation_id = uuid4()
     synthesis_artifact_id = uuid4()
     association_id = uuid4()
+    late_alias = uuid4()
     sample_hash = "c" * 64
 
     class Associations:
@@ -2872,10 +2902,27 @@ async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
             assessment=FindingAssessment.INCONCLUSIVE,
             statement="Neutral statement.",
             observation_refs=(),
-            claim_refs=(association_id.hex,),
+            claim_refs=(late_alias.hex,),
         ),
         expected_previous_id=None,
     )
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256=sample_hash,
+        source="ghidra.decompile_function",
+        source_version="ghidra-v1",
+        observed_at=datetime.now(UTC),
+        object_type="network",
+        object_id="flow-1",
+    )
+    observations = InMemoryEvidenceObservationRepository()
+    await observations.append_if_absent(observation)
+
+    async def summary(_observation):
+        return {"sample_sha256": sample_hash, "association_id": str(late_alias)}
+
     builder = ResearchContextBuilder(
         article_snapshots=_SnapshotPort(
             ArticleSnapshot(
@@ -2884,7 +2931,7 @@ async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
                 synthesis_artifact_id=synthesis_artifact_id,
                 synthesis_sha256="1" * 64,
                 article=ArticleContextV1(
-                    short_summary=f"Compact alias {association_id.hex} leaked here.",
+                    short_summary=f"Late alias {late_alias.hex} leaked here.",
                     claims=(),
                     documented_samples=(),
                     known_chain=(),
@@ -2892,9 +2939,9 @@ async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
                 ),
             )
         ),
-        observations=InMemoryEvidenceObservationRepository(),
+        observations=observations,
         findings=findings,
-        evidence_summaries=SimpleNamespace(),
+        evidence_summaries=SimpleNamespace(summary=summary),
         sample_associations=Associations(),
     )
     context = await builder.build(
@@ -2910,8 +2957,8 @@ async def test_late_alias_in_claim_ref_drops_finding_from_context() -> None:
         budget_remaining={},
     )
 
-    assert association_id.hex in context.restricted_sample_identifiers
-    assert association_id.hex not in context.model_dump_json()
+    assert late_alias.hex in context.restricted_sample_identifiers
+    assert context.investigation.findings == ()
 
 
 @pytest.mark.asyncio
