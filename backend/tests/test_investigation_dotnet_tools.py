@@ -100,6 +100,94 @@ class _Recorder:
         return SimpleNamespace(id=self.record_id, sha256=hashlib.sha256(encoded).hexdigest())
 
 
+def _native_recommendation_fixture():
+    investigation_id = uuid4()
+    subject_id = uuid4()
+    association = SimpleNamespace(id=uuid4(), sample_sha256=SAMPLE_SHA256)
+    associations = SimpleNamespace(
+        list_for_investigation=lambda requested_id: _list_associations(
+            requested_id, investigation_id, association
+        )
+    )
+    blob = SimpleNamespace(
+        id=uuid4(),
+        descriptor=SimpleNamespace(sha256=SAMPLE_SHA256, size=len(MINIMAL_DOTNET_ASSEMBLY)),
+    )
+    sample = SimpleNamespace(id=uuid4(), blob_id=blob.id, state=SampleState.QUARANTINED)
+    uow = SimpleNamespace(
+        analyst_investigations=SimpleNamespace(
+            get=lambda requested_id: _get_investigation(requested_id, investigation_id, subject_id)
+        ),
+        blobs=SimpleNamespace(get_by_address=lambda _bucket, _sha: _return(blob)),
+        samples=SimpleNamespace(get_by_subject_and_blob=lambda _subject, _blob: _return(sample)),
+    )
+    execution = _Execution()
+    execution.result = {
+        "status": "POLICY_DENIED",
+        "available_reason": "dotnet_metadata_not_found",
+        "recommended_native_tool": "native.inspect",
+        "native_analysis_path": "native.inspect (configured Ghidra/native path) for native PE content",
+    }
+    recorder = _Recorder()
+    registry = InMemoryToolRegistry()
+    register_dotnet_tools(
+        registry,
+        execution=execution,
+        sample_associations=associations,
+        recorder=recorder,
+        uow_factory=lambda: _UowContext(uow),
+        settings=Settings(_env_file=None),
+    )
+    found = registry.get("assembly.inspect", "1")
+    assert found is not None
+    _, adapter = found
+    return investigation_id, adapter, execution, recorder
+
+
+def _tool_context(investigation_id, *, native_available: bool) -> ToolExecutionContext:
+    capabilities = {"investigation.dotnet"}
+    if native_available:
+        capabilities.add("native.inspect")
+    return ToolExecutionContext(
+        investigation_id=investigation_id,
+        envelope=None,
+        budget=InvestigationBudget(),
+        idempotency_key="dotnet-native-recommendation",
+        available_capabilities=frozenset(capabilities),
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_tool_recommendation_is_omitted_when_native_capability_is_unavailable() -> None:
+    investigation_id, adapter, _execution, _recorder = _native_recommendation_fixture()
+
+    result = await adapter.execute(
+        {"sample_sha256": SAMPLE_SHA256},
+        _tool_context(investigation_id, native_available=False),
+    )
+
+    assert result.status is ToolInvocationStatus.POLICY_DENIED
+    assert "recommended_native_tool" not in result.output["result"]
+    assert result.output["result"].get("native_analysis_path") is None
+    assert "native.inspect" not in " ".join(result.output["limitations"])
+    assert "indisponible sur cette instance" in " ".join(result.output["limitations"])
+
+
+@pytest.mark.asyncio
+async def test_native_tool_recommendation_remains_when_native_capability_is_available() -> None:
+    investigation_id, adapter, _execution, _recorder = _native_recommendation_fixture()
+
+    result = await adapter.execute(
+        {"sample_sha256": SAMPLE_SHA256},
+        _tool_context(investigation_id, native_available=True),
+    )
+
+    assert result.status is ToolInvocationStatus.POLICY_DENIED
+    assert result.output["result"]["recommended_native_tool"] == "native.inspect"
+    assert result.output["result"]["native_analysis_path"].startswith("native.inspect")
+    assert any("chemin natif" in item for item in result.output["limitations"])
+
+
 @pytest.mark.asyncio
 async def test_dotnet_tools_use_canonical_blob_and_report_the_actual_engine() -> None:
     investigation_id = uuid4()

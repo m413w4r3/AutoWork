@@ -81,6 +81,7 @@ from cti_app.application.operator_advisor_guidance import (
     ADVISOR_CONSULTATION_TYPES,
     build_advisor_guidance,
 )
+from cti_app.application.native_analysis import project_native_analysis_guidance
 from cti_app.config import get_settings
 from cti_app.domain.analyst_opinion import (
     AnalystOpinionV1,
@@ -1504,7 +1505,10 @@ class ResearchContextBuilder:
         all_finding_ids = {item.id for item in findings}
         # Every Bridge turn is an independent Temporary Chat. Include the newest
         # bounded evidence on every turn so the prompt remains self-contained.
-        evidence_summary = await self._evidence_context(tuple(reversed(observations)))
+        evidence_summary = await self._evidence_context(
+            tuple(reversed(observations)),
+            available_capabilities=tool_context.available_capabilities,
+        )
         tool_coverage, tool_coverage_truncated = await self._tool_coverage(
             tool_invocations, observations
         )
@@ -2622,7 +2626,10 @@ class ResearchContextBuilder:
 
         if section == "new_evidence":
             new_evidence_observations = observations[page_slice]
-            new_evidence_items = await self._evidence_context(new_evidence_observations)
+            new_evidence_items = await self._evidence_context(
+                new_evidence_observations,
+                available_capabilities=tool_context.available_capabilities,
+            )
             return len(observations), tuple(
                 evidence_item.model_dump(mode="json") for evidence_item in new_evidence_items
             )
@@ -2793,6 +2800,7 @@ class ResearchContextBuilder:
         limit: int,
         offset: int = 0,
         context_sha256: str | None = None,
+        available_capabilities: frozenset[str] = frozenset(),
     ) -> KeysetPageV1[dict[str, Any]]:
         """Read a source-bounded context section and return its recoverable page CAS."""
         if state.investigation_id != investigation_id:
@@ -2820,6 +2828,7 @@ class ResearchContextBuilder:
                     cursor=seek_cursor,
                     limit=min(remaining, 20),
                     context_sha256=context_sha256,
+                    available_capabilities=available_capabilities,
                 )
                 if not skipped.items:
                     return skipped
@@ -2847,6 +2856,7 @@ class ResearchContextBuilder:
                 cursor=seek_cursor,
                 limit=limit,
                 context_sha256=context_sha256,
+                available_capabilities=available_capabilities,
             )
         if section in {"new_evidence", "evidence_index"}:
             evidence_index_descending = section == "new_evidence"
@@ -2863,7 +2873,9 @@ class ResearchContextBuilder:
             if section == "new_evidence":
                 serialized_items: list[dict[str, Any]] = []
                 for observation in source_page.items:
-                    summaries = await self._evidence_context((observation,))
+                    summaries = await self._evidence_context(
+                        (observation,), available_capabilities=available_capabilities
+                    )
                     serialized_items.extend(item.model_dump(mode="json") for item in summaries)
                 items = tuple(serialized_items)
             else:
@@ -3451,7 +3463,10 @@ class ResearchContextBuilder:
         return IndicatorInventoryV1(items=tuple(items), truncated=truncated)
 
     async def _evidence_context(
-        self, observations: tuple[EvidenceObservation, ...]
+        self,
+        observations: tuple[EvidenceObservation, ...],
+        *,
+        available_capabilities: frozenset[str] = frozenset(),
     ) -> tuple[EvidenceSummaryV1, ...]:
         result = []
         for observation in observations[:MAX_CONTEXT_EVIDENCE]:
@@ -3469,6 +3484,11 @@ class ResearchContextBuilder:
                 )
             if isinstance(summary, Mapping):
                 summary = _advisor_sample_refusal_context_summary(observation, summary)
+            if isinstance(summary, Mapping) and observation.object_type == "dotnet_analysis":
+                summary = project_native_analysis_guidance(
+                    summary,
+                    available_capabilities=available_capabilities,
+                )
             if isinstance(summary, Mapping):
                 raw_text = json.dumps(_sanitize(summary), ensure_ascii=False)
             elif isinstance(summary, str):

@@ -17,6 +17,64 @@ from cti_app.domain.native_analysis import (
 
 NATIVE_ANALYSIS_CATALOG_VERSION = "autowork-native-read.v1"
 NATIVE_ANALYSIS_CAPABILITY = "native.inspect"
+
+
+def project_native_analysis_guidance(
+    value: Mapping[str, Any], *, available_capabilities: frozenset[str]
+) -> dict[str, Any]:
+    """Hide native-inspection recommendations from projections when the tool is unavailable."""
+    if NATIVE_ANALYSIS_CAPABILITY in available_capabilities:
+        return dict(value)
+
+    def project(item: Any) -> Any:
+        if isinstance(item, Mapping):
+            projected: dict[str, Any] = {}
+            for key, child in item.items():
+                if key == "recommended_native_tool" and child == NATIVE_ANALYSIS_CAPABILITY:
+                    continue
+                if (
+                    key == "native_analysis_path"
+                    and isinstance(child, str)
+                    and NATIVE_ANALYSIS_CAPABILITY in child
+                ):
+                    projected[key] = None
+                elif key == "result_json_chunks" and isinstance(child, (tuple, list)):
+                    serialized = "".join(item for item in child if isinstance(item, str))
+                    mentions_unavailable_tool = (
+                        '"recommended_native_tool"' in serialized
+                        and NATIVE_ANALYSIS_CAPABILITY in serialized
+                    ) or (
+                        '"native_analysis_path"' in serialized
+                        and NATIVE_ANALYSIS_CAPABILITY in serialized
+                    )
+                    if mentions_unavailable_tool:
+                        projected[key] = []
+                        projected["result_json_chunks_omitted"] = (
+                            "native_inspection_unavailable"
+                        )
+                    else:
+                        projected[key] = project(child)
+                elif key == "limitations" and isinstance(child, tuple | list):
+                    projected[key] = [
+                        (
+                            "Inspection native indisponible sur cette instance; "
+                            "les métadonnées gérées restent analysées par .NET."
+                            if isinstance(limitation, str)
+                            and limitation.startswith(
+                                "Un PE mixte suit aussi le chemin natif pour ses sections natives;"
+                            )
+                            else project(limitation)
+                        )
+                        for limitation in child
+                    ]
+                else:
+                    projected[key] = project(child)
+            return projected
+        if isinstance(item, tuple | list):
+            return [project(child) for child in item]
+        return item
+
+    return project(value)
 MAX_NATIVE_RESULT_ITEMS = 100
 MAX_NATIVE_OUTPUT_BYTES = 32 * 1024
 

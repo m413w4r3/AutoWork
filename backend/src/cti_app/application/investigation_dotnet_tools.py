@@ -36,7 +36,11 @@ from cti_app.application.investigation_tools import (
     ToolRegistry,
     ToolResult,
 )
-from cti_app.application.native_analysis import MAX_NATIVE_RESULT_ITEMS, normalize_native_data
+from cti_app.application.native_analysis import (
+    MAX_NATIVE_RESULT_ITEMS,
+    normalize_native_data,
+    project_native_analysis_guidance,
+)
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.sample_acquisition import SAMPLES_QUARANTINE_BUCKET
 from cti_app.config import Settings
@@ -438,6 +442,15 @@ class _DotnetToolAdapter(ToolAdapter):
             or normalized_truncated
             or (raw_result.get("truncated") is True and not unknown_field_completeness)
         )
+        if isinstance(operator_result, Mapping):
+            operator_result = project_native_analysis_guidance(
+                operator_result,
+                available_capabilities=context.available_capabilities,
+            )
+        projected_limitations = project_native_analysis_guidance(
+            {"limitations": _LIMITATIONS},
+            available_capabilities=context.available_capabilities,
+        )["limitations"]
         result_json = json.dumps(
             persisted_result,
             ensure_ascii=False,
@@ -499,7 +512,7 @@ class _DotnetToolAdapter(ToolAdapter):
             "result_json_chunks": result_json_chunks,
             "result_truncated_by_tool_boundary": result_truncated_by_tool,
             "result_truncated_by_operator_response": response_truncated or result_truncated_by_tool,
-            "limitations": list(_LIMITATIONS),
+            "limitations": projected_limitations,
         }
         if self._operation == "field_data":
             observation["invocation_ref"] = context.idempotency_key
@@ -556,7 +569,7 @@ class _DotnetToolAdapter(ToolAdapter):
                 f"/api/investigations/{context.investigation_id}/operator/observations/"
                 f"{recorded.id}?offset=0&length={_OBSERVATION_PAGE_LENGTH}"
             ),
-            "limitations": list(_LIMITATIONS),
+            "limitations": projected_limitations,
         }
         invocation_status = (
             ToolInvocationStatus.UNAVAILABLE

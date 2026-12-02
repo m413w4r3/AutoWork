@@ -1024,6 +1024,7 @@ class OperatorToolInvocationService:
                     offset=offset if cursor is None else 0,
                     limit=limit,
                     context_sha256=context_sha256,
+                    available_capabilities=self._available_capabilities,
                 )
             except StaleContextCursorError:
                 raise OperatorToolInvocationError("operator_context_cursor_stale", 409) from None

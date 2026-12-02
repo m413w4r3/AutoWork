@@ -106,6 +106,7 @@ from cti_app.application.investigation_vt_tools import VT_PASSIVE_RETRY_TOOL_NAM
 from cti_app.application.jobs import DuplicateJobError
 from cti_app.application.model_conversations import ModelConversationReconciliationError
 from cti_app.application.network_protocol_model import render_protocol_model
+from cti_app.application.native_analysis import project_native_analysis_guidance
 from cti_app.application.operator_advisor_guidance import build_advisor_guidance
 from cti_app.application.operator_context_summary import (
     InvestigationOperatorContextSummaryV1,
@@ -2147,6 +2148,20 @@ async def get_investigation_operator_observation(
             )
         except _SensitiveObservationTextError as exc:
             raise _http_error(422, "operator_observation_sensitive_text") from exc
+        if (
+            isinstance(sanitized, dict)
+            and sanitized.get("schema_version") == "dotnet-analysis-observation.v1"
+            and isinstance(sanitized.get("result"), Mapping)
+        ):
+            composition = _composition_factory(request).build(
+                uow, investigation_id, operator_mode=True
+            )
+            sanitized = project_native_analysis_guidance(
+                sanitized,
+                available_capabilities=frozenset(
+                    getattr(composition, "available_capabilities", frozenset())
+                ),
+            )
         payload_json = json.dumps(
             sanitized, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )

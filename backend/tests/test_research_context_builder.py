@@ -277,6 +277,72 @@ class _CoverageSummaryPort:
         }
 
 
+class _NativeRecommendationSummaryPort:
+    async def summary(self, _observation):
+        return {
+            "recommended_native_tool": "native.inspect",
+            "result_json_chunks": [
+                '{"recommended_native_tool":"native.inspect","status":"POLICY_DENIED"}'
+            ],
+            "metadata": {
+                "native_analysis_path": (
+                    "native.inspect (configured Ghidra/native path) for native PE content"
+                )
+            },
+            "limitations": [
+                "Un PE mixte suit aussi le chemin natif pour ses sections natives; les metadonnees gerees restent sur .NET."
+            ],
+        }
+
+
+def _native_recommendation_context_builder() -> tuple[ResearchContextBuilder, EvidenceObservation]:
+    investigation_id = uuid4()
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.BINARY_ANALYSIS,
+        blob_id=uuid4(),
+        sha256="a" * 64,
+        source="dotnet.monodis",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="dotnet_analysis",
+        object_id="native-result",
+    )
+    builder = ResearchContextBuilder(
+        article_snapshots=None,
+        observations=None,
+        findings=None,
+        evidence_summaries=_NativeRecommendationSummaryPort(),
+    )
+    return builder, observation
+
+
+@pytest.mark.asyncio
+async def test_context_projection_hides_unavailable_native_recommendation() -> None:
+    builder, observation = _native_recommendation_context_builder()
+
+    (summary,) = await builder._evidence_context((observation,))
+
+    assert "native.inspect" not in summary.summary
+    assert "recommended_native_tool" not in summary.summary
+    assert "indisponible sur cette instance" in summary.summary
+    assert "result_json_chunks_omitted" in summary.summary
+
+
+@pytest.mark.asyncio
+async def test_context_projection_keeps_available_native_recommendation() -> None:
+    builder, observation = _native_recommendation_context_builder()
+
+    (summary,) = await builder._evidence_context(
+        (observation,), available_capabilities=frozenset({"native.inspect"})
+    )
+
+    assert "recommended_native_tool" in summary.summary
+    assert "result_json_chunks" in summary.summary
+    assert "native.inspect" in summary.summary
+    assert "chemin natif pour ses sections natives" in summary.summary
+
+
 @pytest.mark.asyncio
 async def test_canonical_evidence_summary_reads_only_sha_verified_bounded_facts() -> None:
     store = _MemoryCanonicalArtifactStore()
