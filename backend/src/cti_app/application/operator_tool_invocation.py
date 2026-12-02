@@ -29,7 +29,11 @@ from cti_app.application.context_pagination import (
     encode_offset_cursor,
 )
 from cti_app.application.evidence_recorder import _sanitize_json
-from cti_app.application.external_effects import advisor_disclosure_policy
+from cti_app.application.external_effects import (
+    advisor_disclosure_policy,
+    redact_restricted_prompt,
+    restricted_sample_identifiers,
+)
 from cti_app.application.investigation_contracts import (
     InvestigationContextV1,
     InvestigationOperatorContextV1,
@@ -39,6 +43,7 @@ from cti_app.application.investigation_experiments import (
     EXPERIMENT_PUBLIC_DIAGNOSTICS,
     HYPOTHESIS_DECLARE_TOOL,
 )
+from cti_app.application.investigation_office_tools import OFFICE_INSPECT_TOOL
 from cti_app.application.investigation_persistence import (
     InvestigationEnvelopeRepository,
     ToolInvocationRepository,
@@ -1573,6 +1578,14 @@ class OperatorToolInvocationService:
         ):
             raise OperatorToolInvocationError("external_disclosure_denied", 403)
 
+        if (
+            tool_name == OFFICE_INSPECT_TOOL
+            and InvestigationService.external_llm_allowed(snapshot, envelope)
+        ):
+            await self._office_inspect_restricted_aliases(
+                arguments.get("sample_sha256"), envelope
+            )
+
         prior = tuple(
             item
             for item in await self._invocations.list_for_investigation(self._investigation_id)
@@ -2397,6 +2410,32 @@ class OperatorToolInvocationService:
         safe_data = _sanitize_json(output_data or {})
         if invocation.tool_name not in {"advisor.consult", "advisor.reparse"}:
             safe_data = _bounded_json_value(safe_data)
+        if invocation.tool_name == OFFICE_INSPECT_TOOL:
+            investigation = await self._investigations.get(self._investigation_id)
+            if investigation is None:
+                raise OperatorToolInvocationError("sample_disclosure_policy_unavailable", 403)
+            envelope = await self._envelopes.get(self._investigation_id)
+            snapshot = await self._context_builder.article_snapshots.resolve(
+                investigation.synthesis_artifact_id
+            )
+            if InvestigationService.external_llm_allowed(snapshot, envelope):
+                office_restricted_aliases = await self._office_inspect_restricted_aliases(
+                    invocation.normalized_parameters.get("sample_sha256"),
+                    envelope,
+                )
+                if office_restricted_aliases:
+                    serialized = json.dumps(
+                        safe_data,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                    redacted, redaction_count = redact_restricted_prompt(
+                        serialized, office_restricted_aliases
+                    )
+                    if redaction_count:
+                        safe_data = _bounded_json_value(json.loads(redacted))
         registered = (
             self._registry.get(invocation.tool_name, invocation.schema_version)
             if invocation.status is ToolInvocationStatus.NEEDS_REVIEW
@@ -2551,6 +2590,32 @@ class OperatorToolInvocationService:
             idempotent_replay=replay,
             output=output,
         )
+
+    async def _office_inspect_restricted_aliases(
+        self, sample_sha256: Any, envelope: Any | None
+    ) -> tuple[str, ...]:
+        """Refresh sample restrictions before analysis and again before model handoff."""
+        if (
+            not isinstance(sample_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", sample_sha256) is None
+        ):
+            raise OperatorToolInvocationError("sample_disclosure_policy_unavailable", 403)
+        try:
+            identifiers, complete = await self._context_builder.current_restricted_sample_state(
+                self._investigation_id,
+                envelope=envelope,
+            )
+        except Exception:
+            raise OperatorToolInvocationError("sample_disclosure_policy_unavailable", 403) from None
+        if not complete:
+            raise OperatorToolInvocationError("sample_disclosure_policy_unavailable", 403)
+        aliases = restricted_sample_identifiers(
+            {"restricted": True, "identifiers": identifiers}
+        )
+        restricted = {item.casefold() for item in aliases}
+        if sample_sha256.casefold() in restricted:
+            raise OperatorToolInvocationError("sample_disclosure_restricted", 403)
+        return aliases
 
 
 def _safe_operator_error_code(value: object, parameters: Mapping[str, Any]) -> str | None:

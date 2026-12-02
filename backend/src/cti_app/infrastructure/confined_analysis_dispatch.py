@@ -34,6 +34,7 @@ from cti_app.application.confined_analysis import (
 )
 from cti_app.application.dotnet_analysis import ILSPYCMD_PACKAGE_SHA512, ILSPYCMD_VERSION
 from cti_app.application.jobs import DuplicateJobError, JobService
+from cti_app.application.office_analysis import OFFICE_INSPECTION_VERSION
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.config import Settings
 from cti_app.domain.investigation import ToolInvocationStatus
@@ -107,7 +108,9 @@ class DramatiqConfinedAnalysisExecutionPort(ConfinedAnalysisExecutionPort):
             worker_resource_limits=self._attestation.resource_limits,
         )
         family = (
-            "apk"
+            "office"
+            if request.tool is ConfinedAnalysisTool.OFFICE_INSPECT
+            else "apk"
             if request.tool is ConfinedAnalysisTool.APK_JADX
             else "dotnet"
             if request.tool is ConfinedAnalysisTool.DOTNET_ILSPY
@@ -595,6 +598,7 @@ def _family_statuses(
         apk = ConfinedAnalysisFamilyStatus(
             "apk", False, apk.version, f"jadx_jre_version_unattested_{JADX_JRE_VERSION}"
         )
+    office = status("office", versions.get("office"), OFFICE_INSPECTION_VERSION)
     mwcp_parser_families: dict[str, ConfinedAnalysisFamilyStatus] = {}
     for parser_id, configured_version in settings.mwcp_parser_versions.items():
         family_name = f"mwcp_parser:{parser_id}"
@@ -711,6 +715,7 @@ def _family_statuses(
             sample,
             dotnet,
             apk,
+            office,
             script,
         )
     }
@@ -764,6 +769,7 @@ def _unavailable_families(reason: str) -> dict[str, ConfinedAnalysisFamilyStatus
         "sample_analysis",
         "dotnet",
         "apk",
+        "office",
         "script",
     )
     return {

@@ -74,6 +74,27 @@ outils ni l'avis de l'analyste.
 Pour l’analyse statique d’APK avec jadx et ses limites de confinement, voir
 [les outils APK de l’enquête](investigation_local_tools.md#rétro-conception-dapk-jadx).
 
+## Inspection statique Office et RTF
+
+`office.inspect` accepte uniquement le SHA-256 d’un sample associé à
+l’enquête et encore en quarantaine/revue. Le service résout les octets
+canoniques, puis `analysis-worker` appelle un parseur Python sans dépendance
+externe ni sous-processus. Il reconnaît les conteneurs CFB/OLE, OOXML ZIP et
+RTF. Il ne lance jamais de macro, d’objet embarqué, de binaire ou de lien.
+
+Le parseur borne les samples à 64 MiB, les ZIP à 2 000 entrées, chaque membre
+à 4 MiB, la décompression cumulée à 24 MiB et le ratio à 200:1. Le lecteur CFB
+borne l’entrée à 131 072 secteurs, le répertoire à 2 000 flux et chaque flux à
+8 MiB. Il n’extrait aucun chemin sur disque. Le résultat indique les marqueurs
+VBA, les noms et texte décompressé des modules quand ils sont disponibles, les
+auto-exécutions et appels recherchés, relations OOXML externes, propriétés,
+objets intégrés avec taille/hash, DDE/INCLUDEPICTURE et marqueurs de protection.
+`UNSUPPORTED`, `INVALID`, `LIMIT` et `PARTIAL` restent des statuts explicites.
+
+Le résultat est enregistré comme observation `BINARY_ANALYSIS` référencée au
+sample source; il ne remplace jamais les octets canoniques ni une preuve
+primaire. Les chaînes et cibles extraites sont des données non fiables.
+
 ## GhidraMCP derrière un port lecture seule
 
 Le seul contrat applicatif est `GhidraAnalysisPort`. Il accepte les opérations

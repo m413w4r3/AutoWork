@@ -83,6 +83,12 @@ from cti_app.application.investigation_network_tools import (
     network_tool_capabilities,
     register_network_tools,
 )
+from cti_app.application.investigation_office_tools import (
+    OFFICE_INSPECT_CAPABILITY,
+    OFFICE_INSPECT_TOOL,
+    office_tool_capabilities,
+    register_office_tools,
+)
 from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
     FindingRepository,
@@ -233,6 +239,7 @@ OPTIONAL_CAPABILITIES = {
     "acquisition": "investigation.acquisition",
     "dotnet": "investigation.dotnet",
     "apk": "investigation.apk",
+    "office": OFFICE_INSPECT_CAPABILITY,
 }
 OPTIONAL_TOOL_NAMES = (
     "finding.propose",
@@ -293,6 +300,7 @@ OPTIONAL_TOOL_NAMES = (
     "network.protocol.document",
     *DOTNET_TOOL_NAMES,
     *APK_TOOL_NAMES,
+    OFFICE_INSPECT_TOOL,
     NATIVE_TOOL_NAME,
 )
 _CONFINEMENT_UNAVAILABLE_REASONS = frozenset(
@@ -320,8 +328,10 @@ FAMILY_CAPABILITY_KEYS = frozenset(
         "network.protocol.document",
         "investigation.dotnet",
         "investigation.apk",
+        OFFICE_INSPECT_CAPABILITY,
         *DOTNET_TOOL_NAMES,
         *APK_TOOL_NAMES,
+        OFFICE_INSPECT_TOOL,
         NATIVE_TOOL_NAME,
     }
 )
@@ -778,6 +788,21 @@ def _register_native_tool_family(
     )
     enabled.update(
         apk_tool_capabilities(
+            execution=dependencies.confined_analysis_execution,
+            sample_associations=dependencies.sample_associations,
+            recorder=recorder,
+        )
+    )
+    register_office_tools(
+        registry,
+        execution=dependencies.confined_analysis_execution,
+        sample_associations=dependencies.sample_associations,
+        recorder=recorder,
+        uow_factory=uow_factory,
+        settings=settings,
+    )
+    enabled.update(
+        office_tool_capabilities(
             execution=dependencies.confined_analysis_execution,
             sample_associations=dependencies.sample_associations,
             recorder=recorder,
@@ -1915,6 +1940,12 @@ def _unavailable_tool_reasons(
                 "sample_associations_unavailable"
                 if dependencies.sample_associations is None
                 else worker_reason("apk", "apk_jadx_unavailable")
+            )
+        elif name == OFFICE_INSPECT_TOOL:
+            reason = (
+                "sample_associations_unavailable"
+                if dependencies.sample_associations is None
+                else worker_reason("office", "office_inspection_unavailable")
             )
         elif name == "sandbox.report.import":
             reason = "behavior_report_import_unavailable"

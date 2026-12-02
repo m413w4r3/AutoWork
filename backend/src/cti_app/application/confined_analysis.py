@@ -136,6 +136,7 @@ class ConfinedAnalysisTool(StrEnum):
     SURICATA_REPLAY = "suricata_replay"
     DOTNET_ILSPY = "dotnet_ilspy"
     APK_JADX = "apk_jadx"
+    OFFICE_INSPECT = "office.inspect"
     SCRIPT = "script"
 
 
@@ -265,6 +266,12 @@ class ConfinedAnalysisRequest:
                 raise ValueError("script job budget must cover the wall limit and grace")
         elif self.script is not None:
             raise ValueError("only the script tool accepts a script specification")
+        if self.tool is ConfinedAnalysisTool.OFFICE_INSPECT and (
+            self.artifact_kind is not ConfinedAnalysisArtifactKind.SAMPLE
+            or self.arguments
+            or self.analysis_parameters
+        ):
+            raise ValueError("office inspection requires one canonical sample and no parameters")
         if self.artifact_kind is ConfinedAnalysisArtifactKind.SAMPLE and (
             self.association_id is None or self.sample_id is None
         ):
@@ -819,6 +826,12 @@ class ConfinedAnalysisJobParameters(JobParameters):
 
     @model_validator(mode="after")
     def _validate_script_contract(self) -> ConfinedAnalysisJobParameters:
+        if self.tool is ConfinedAnalysisTool.OFFICE_INSPECT and (
+            self.artifact_kind is not ConfinedAnalysisArtifactKind.SAMPLE
+            or self.arguments
+            or self.analysis_parameters
+        ):
+            raise ValueError("office inspection requires one canonical sample and no parameters")
         if self.tool is ConfinedAnalysisTool.SCRIPT:
             if self.script is None:
                 raise ValueError("script execution requires a script specification")
