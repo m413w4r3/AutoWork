@@ -749,6 +749,36 @@ def test_task_api_requires_idempotency_and_expected_version() -> None:
     assert no_version.status_code == 422
 
 
+def test_task_creation_refuses_human_screenshot_grants_but_keeps_notes() -> None:
+    app = _TaskClient()
+    path = f"/api/investigations/{TASK_INVESTIGATION_ID}/tasks"
+
+    for index, screenshot_path in enumerate(("images", "images/operator/capture.png")):
+        refused = app.client.post(
+            path,
+            json={
+                "task_key": f"screenshot-grant-{index}",
+                "title": "Inspect task inputs",
+                "allowed_workspace_paths": [screenshot_path, "notes/humaines"],
+            },
+            headers={"Idempotency-Key": f"screenshot-grant-{index}"},
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["detail"]["code"] == "workspace_path_forbidden"
+
+    accepted = app.client.post(
+        path,
+        json={
+            "task_key": "notes-grant",
+            "title": "Inspect task notes",
+            "allowed_workspace_paths": ["notes/humaines"],
+        },
+        headers={"Idempotency-Key": "notes-grant"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["task"]["allowed_workspace_paths"] == ["notes/humaines"]
+
+
 def test_operator_session_is_bound_to_its_task() -> None:
     verifier = InMemoryAgentSessionVerifier()
     app = _TaskClient(verifier=verifier, human=False)

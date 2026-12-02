@@ -244,6 +244,36 @@ def test_build_bwrap_argv_rejects_an_unknown_network_mode(tmp_path: Path) -> Non
         )
 
 
+def test_build_bwrap_argv_rejects_human_screenshot_workspace_mounts(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    screenshot_directory = workspace / "images"
+    screenshot_directory.mkdir(parents=True)
+    dirs = _session_dirs(tmp_path / "session")
+
+    with pytest.raises(ValueError, match="operator screenshot paths"):
+        process.build_bwrap_argv(
+            ("/usr/bin/codex",),
+            workspace_binds=(screenshot_directory,),
+            workspace_root=workspace,
+            ipc_directory=dirs["ipc"],
+            scratch_directory=dirs["scratch"],
+            config_directory=dirs["config"],
+            work_directory=dirs["work"],
+        )
+
+    with pytest.raises(ValueError, match="operator screenshot paths"):
+        process.build_bwrap_argv(
+            ("/usr/bin/claude",),
+            workspace_binds=(),
+            workspace_root=workspace,
+            ipc_directory=dirs["ipc"],
+            scratch_directory=dirs["scratch"],
+            config_directory=dirs["config"],
+            work_directory=dirs["work"],
+            extra_ro_binds=((screenshot_directory, screenshot_directory),),
+        )
+
+
 def test_cli_environment_deny_list_covers_autowork_credentials() -> None:
     for key in (
         "OPERATOR_API_TOKEN",

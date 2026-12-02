@@ -19,6 +19,7 @@ import socket
 import stat
 import tempfile
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -280,6 +281,33 @@ def _argv_flags(argv: list[str]) -> set[str]:
 # ---------------------------------------------------------------------------
 # Red oracles named by the H4 lot
 # ---------------------------------------------------------------------------
+
+
+def test_codex_workspace_binds_exclude_human_screenshot_paths(tmp_path: Path) -> None:
+    context = _make_context(tmp_path)
+    workspace = context.workspace_directory
+    assert workspace is not None
+    (workspace / "images" / "operator").mkdir(parents=True)
+    (workspace / "images" / "operator" / "capture.png").write_bytes(b"human screenshot")
+    context = replace(
+        context,
+        record=replace(
+            context.record,
+            allowed_workspace_paths=(
+                "images",
+                "images/operator/capture.png",
+                "notes/humaines",
+                "results",
+            ),
+        ),
+    )
+
+    binds = CodexProfile()._workspace_binds(context)
+
+    assert tuple(path.relative_to(workspace).as_posix() for path in binds) == (
+        "notes/humaines",
+        "results",
+    )
 
 
 def test_codex_argv_uses_probed_modes_only(tmp_path: Path) -> None:

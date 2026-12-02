@@ -19,7 +19,10 @@ from pathlib import Path
 
 import pytest
 from sidecars.workspace_agent.sessions import fake_cli as fake_cli_module
-from sidecars.workspace_agent.sessions.state import SecretUnavailableError
+from sidecars.workspace_agent.sessions.state import (
+    SecretUnavailableError,
+    SessionRequestError,
+)
 from sidecars.workspace_agent.sessions.supervisor import (
     AF_UNIX_SUN_PATH_MAX,
     IPC_DIRECTORY,
@@ -75,6 +78,22 @@ def _start(client, running, body: dict[str, object] | None = None):
     return post_session(
         client, running, f"/v1/sessions/{SESSION_ID}/start", {} if body is None else body, START_KEY
     )
+
+
+@pytest.mark.parametrize("screenshot_path", ("images", "images/operator/capture.png"))
+def test_prepare_refuses_human_screenshot_grants(screenshot_path: str) -> None:
+    payload = prepare_payload(
+        "ws-" + "1" * 32,
+        allowed_workspace_paths=[screenshot_path, "notes/humaines"],
+    )
+
+    with pytest.raises(SessionRequestError) as refused:
+        PrepareSessionRequest.from_payload(payload)
+
+    assert refused.value.details == {
+        "field": "allowed_workspace_paths",
+        "reason": "operator_screenshots",
+    }
 
 
 def test_start_once_and_replay_is_idempotent(session_base: Path) -> None:

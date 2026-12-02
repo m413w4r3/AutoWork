@@ -90,6 +90,7 @@ from cti_app.domain.investigation_task import (
     TaskTransitionError,
     validate_transition,
 )
+from cti_app.domain.workspace_path_policy import is_model_session_forbidden_workspace_path
 
 # "Active" bounds concurrent work, not the backlog: proposed/ready/blocked
 # tasks wait without occupying an operator or a review slot.
@@ -120,6 +121,12 @@ class TaskCommandError(ValueError):
 
     code = "task_command_invalid"
     status_code = 400
+
+
+class TaskWorkspacePathError(TaskCommandError):
+    """A task grant would expose human-only workspace material to a model."""
+
+    code = "workspace_path_forbidden"
 
 
 class TaskNotFoundCommandError(TaskCommandError):
@@ -398,6 +405,10 @@ def _validate_workspace_path(path: object) -> str:
     candidate = candidate.rstrip("/")
     if not candidate:
         raise TaskCommandError("allowed workspace paths must not be the workspace root")
+    if is_model_session_forbidden_workspace_path(candidate):
+        raise TaskWorkspacePathError(
+            "operator screenshot paths cannot be granted to a model session"
+        )
     parts = candidate.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise TaskCommandError("allowed workspace paths must not contain '.', '..' or empty parts")

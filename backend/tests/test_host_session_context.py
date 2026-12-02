@@ -25,6 +25,7 @@ from cti_app.application.host_session_context import (
     HostSessionContextForbiddenError,
     HostSessionContextUnavailableError,
     HostSessionContextUnitOfWork,
+    _allowed_paths,
 )
 from cti_app.application.investigation_persistence import (
     HandoffRecord,
@@ -522,6 +523,22 @@ async def test_context_reads_only_canonical_records() -> None:
     assert context.model == "claude-sonnet-5-5"
     rendered = context.model_dump_json()
     assert "/home" not in rendered and "auth_secret" not in rendered
+
+
+async def test_context_filters_human_screenshot_paths_and_keeps_other_grants() -> None:
+    harness, _task = await _ready_harness(
+        paths=("images", "images/operator/capture.png", "notes/humaines", "results")
+    )
+
+    context = await harness.context()
+
+    assert context.allowed_workspace_paths == ("notes/humaines", "results")
+
+
+def test_host_session_path_filter_drops_only_operator_screenshots() -> None:
+    assert _allowed_paths(
+        ("images", "images/operator/capture.png", "notes/humaines", "results")
+    ) == ("notes/humaines", "results")
 
 
 async def test_context_delivers_canonical_handoff_content_and_a_compact_brief() -> None:
