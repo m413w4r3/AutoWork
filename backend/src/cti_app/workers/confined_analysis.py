@@ -44,6 +44,11 @@ from cti_app.application.confined_analysis import (
 )
 from cti_app.application.evidence_recorder import sanitize_evidence_text
 from cti_app.application.local_analysis import detect_file_type
+from cti_app.application.office_analysis import (
+    OFFICE_INSPECTION_RESULT_SCHEMA,
+    OFFICE_INSPECTION_VERSION,
+    inspect_office,
+)
 from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.rule_workbench import YaraSampleInput, _extract_yara_string_hits
 from cti_app.application.sample_acquisition import SAMPLES_QUARANTINE_BUCKET
@@ -397,6 +402,7 @@ async def _execute_tool(
             ConfinedAnalysisTool.STATIC,
             ConfinedAnalysisTool.CAPA,
             ConfinedAnalysisTool.SMDA,
+            ConfinedAnalysisTool.OFFICE_INSPECT,
         }
         and sample is None
     ):
@@ -483,12 +489,29 @@ async def _execute_tool(
         if sample is None:
             raise ConfinedAnalysisArtifactMismatch("analysis_tool_requires_sample_artifact")
         return await run_apk_analysis(parameters, payload, settings)
+    if tool is ConfinedAnalysisTool.OFFICE_INSPECT:
+        return _run_office_inspect(parameters, payload)
     if tool in {
         ConfinedAnalysisTool.SURICATA_VALIDATE_RULES,
         ConfinedAnalysisTool.SURICATA_REPLAY,
     }:
         return await _run_suricata(parameters, payload, blobs=blobs, settings=settings)
     return {"status": "UNAVAILABLE", "available_reason": "analysis_tool_unavailable"}
+
+
+def _run_office_inspect(
+    parameters: ConfinedAnalysisJobParameters,
+    payload: bytes,
+) -> dict[str, Any]:
+    """Run the pure Office parser over the verified bytes in analysis-worker."""
+    result = inspect_office(payload)
+    return {
+        **result.as_json(),
+        "schema_version": OFFICE_INSPECTION_RESULT_SCHEMA,
+        "sample_sha256": parameters.artifact_sha256,
+        "engine": "autowork-office-inspect",
+        "engine_version": OFFICE_INSPECTION_VERSION,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -2795,6 +2818,30 @@ def _combined_status(*results: Mapping[str, Any]) -> str:
 
 
 def _reduce_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    if result.get("schema_version") == OFFICE_INSPECTION_RESULT_SCHEMA:
+        return {
+            "schema_version": OFFICE_INSPECTION_RESULT_SCHEMA,
+            "status": "PARTIAL",
+            "container_magic": result.get("container_magic", "unknown"),
+            "format": result.get("format", "unknown"),
+            "vba_present": bool(result.get("vba_present")),
+            "sample_sha256": result.get("sample_sha256"),
+            "engine": "autowork-office-inspect",
+            "engine_version": OFFICE_INSPECTION_VERSION,
+            "module_names": [],
+            "autoexec_indicators": [],
+            "suspicious_calls": [],
+            "external_relationships": [],
+            "remote_templates": [],
+            "embedded_objects": [],
+            "properties": {},
+            "dde_present": bool(result.get("dde_present")),
+            "includepicture_present": bool(result.get("includepicture_present")),
+            "encrypted_or_protected": bool(result.get("encrypted_or_protected")),
+            "protection_indicators": [],
+            "truncated": True,
+            "detail_code": "analysis_worker_output_limit",
+        }
     if "families" in result and isinstance(result["families"], Mapping):
         return {
             "status": result.get("status", "PARTIAL"),
@@ -2969,6 +3016,7 @@ def build_analysis_worker_probe_payload(settings: Settings) -> dict[str, Any]:
         ),
         "mwcp": _distribution_version("mwcp"),
         "yara": _distribution_version("yara-python"),
+        "office": OFFICE_INSPECTION_VERSION,
         "script_interpreter": _python_interpreter_version(python3) if python3 else None,
         "script_sandbox": _attested_script_sandbox_kind(),
     }
@@ -3003,6 +3051,7 @@ def build_analysis_worker_probe_payload(settings: Settings) -> dict[str, Any]:
             "yara",
             "dotnet",
             "apk",
+            "office",
             "script",
         ],
         "versions": versions,
