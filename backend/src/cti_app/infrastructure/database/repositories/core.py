@@ -1163,6 +1163,25 @@ class SqlAlchemySampleRepository:
         row = await self._session.get(SampleRow, sample_id)
         return _sample_from_row(row) if row else None
 
+    async def list_by_ids(self, sample_ids: Sequence[UUID]) -> Sequence[Sample]:
+        requested = tuple(dict.fromkeys(sample_ids))
+        if not requested:
+            return ()
+        samples_by_id: dict[UUID, Sample] = {}
+        for offset in range(0, len(requested), 500):
+            batch = requested[offset : offset + 500]
+            rows = await self._session.scalars(
+                select(SampleRow)
+                .where(SampleRow.id.in_(batch))
+                .order_by(SampleRow.id)
+            )
+            samples_by_id.update((row.id, _sample_from_row(row)) for row in rows)
+        return tuple(
+            samples_by_id[sample_id]
+            for sample_id in requested
+            if sample_id in samples_by_id
+        )
+
     async def list_for_subject(self, subject_id: UUID) -> Sequence[Sample]:
         rows = await self._session.scalars(
             select(SampleRow)

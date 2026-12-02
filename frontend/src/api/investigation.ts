@@ -174,6 +174,50 @@ export interface InvestigationSampleAssociation {
   version: number;
 }
 
+export interface InvestigationSampleSheetObservationRef {
+  observation_id: string;
+  kind: EvidenceKind;
+  source: string;
+}
+
+export interface InvestigationSampleSheetFindingRef {
+  finding_id: string;
+  version: number;
+  kind: FindingKind;
+  assessment: FindingAssessment;
+}
+
+export interface InvestigationSampleSheetOperation {
+  invocation_id: string;
+  status: ToolInvocationStatus;
+  observation_refs: string[];
+}
+
+export interface InvestigationSampleSheetEntry {
+  sample_sha256: string;
+  sample_type: "sample";
+  display_name: string | null;
+  file_extension: string | null;
+  hash_aliases: Array<{
+    hash_type: "md5" | "sha1" | "sha256";
+    value: string;
+  }>;
+  identity_details_visible: boolean;
+  acquisition_status: string;
+  archive_status: string;
+  associations: Array<{
+    association_id: string;
+    qualification: SampleQualification;
+    version: number;
+  }>;
+  static_observations: InvestigationSampleSheetObservationRef[];
+  yara_observations: InvestigationSampleSheetObservationRef[];
+  vt_observations: InvestigationSampleSheetObservationRef[];
+  findings: InvestigationSampleSheetFindingRef[];
+  pcap_status: string;
+  pcap_operations: InvestigationSampleSheetOperation[];
+}
+
 export type OpinionBlockType =
   | "key_findings"
   | "additional_samples"
@@ -231,6 +275,7 @@ export interface InvestigationView {
   findings: InvestigationFinding[];
   observations: InvestigationObservation[];
   sample_associations: InvestigationSampleAssociation[];
+  sample_sheet?: InvestigationSampleSheetEntry[];
   opinion_draft: InvestigationOpinionDraft | null;
   budget: Record<BudgetDimension, BudgetDimensionView>;
   blocked_decisions: BlockedInvestigationDecision[];

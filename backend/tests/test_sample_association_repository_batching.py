@@ -35,12 +35,14 @@ async def test_sample_association_listing_batches_versions_and_history() -> None
     first = SimpleNamespace(
         id=first_id,
         investigation_id=investigation_id,
+        sample_id=None,
         sample_sha256="a" * 64,
         origin="vt_pivot",
     )
     second = SimpleNamespace(
         id=second_id,
         investigation_id=investigation_id,
+        sample_id=None,
         sample_sha256="b" * 64,
         origin="manual",
     )

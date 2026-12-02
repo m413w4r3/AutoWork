@@ -13,6 +13,7 @@ import {
   type BootstrapDownloadOutcomeV1,
   type BootstrapIocV1,
   type BootstrapPlanV1,
+  type BootstrapPcapPhaseV1,
   type BootstrapQuarantinedSampleV1,
   type BootstrapSnapshotIocV1,
   type BootstrapSnapshotV1,
@@ -32,6 +33,7 @@ import {
   useInvestigation,
   type InvestigationFinding,
   type InvestigationObservation,
+  type InvestigationSampleSheetEntry,
 } from "../../../api/investigation";
 import {
   useInvestigationSamples,
@@ -114,6 +116,50 @@ const SESSION_STATE_LABELS: Record<string, string> = {
   interrupted: "Interrompue",
   closed: "Terminée",
   failed: "Échec",
+};
+
+const SAMPLE_ACQUISITION_LABELS: Record<string, string> = {
+  archived: "Échantillon archivé",
+  downloaded_not_archived: "Téléchargement réussi, archive absente",
+  not_recorded: "Aucune tentative d’acquisition persistée",
+  succeeded: "Acquisition réussie",
+  failed: "Échec d’acquisition",
+  partial: "Acquisition partielle",
+  unavailable: "Acquisition indisponible",
+  policy_denied: "Acquisition refusée par la politique",
+  needs_review: "Acquisition à vérifier",
+  running: "Acquisition en cours",
+  pending: "Acquisition en attente",
+};
+
+const SAMPLE_ARCHIVE_LABELS: Record<string, string> = {
+  not_archived: "Non archivé",
+  quarantined: "En quarantaine",
+  review_candidate: "Candidat à revue",
+  validated: "Archivé et validé",
+  rejected: "Archivé et rejeté",
+};
+
+const SAMPLE_PCAP_STATUS_LABELS: Record<string, string> = {
+  no_sample_operation: "Aucune opération PCAP persistée pour cet échantillon",
+  completed: "Au moins une opération PCAP terminée",
+  attention_required: "Une opération PCAP nécessite une revue",
+  pending: "Opération PCAP en attente ou en cours",
+};
+
+const PCAP_OUTCOME_LABELS: Record<
+  keyof BootstrapPcapPhaseV1["outcomes"],
+  string
+> = {
+  no_capture: "Non applicable / aucun PCAP annoncé",
+  evidence_unavailable: "Preuve comportementale indisponible",
+  capability_disabled: "Capability désactivée",
+  route_unavailable: "Route indisponible",
+  quota: "Quota atteint",
+  policy_denied: "Refus de politique",
+  fetch_failed: "Échec de lecture",
+  sandbox_not_found: "Sandbox introuvable (lecture échouée)",
+  acquired: "PCAP acquis",
 };
 
 interface SampleRow {
@@ -709,6 +755,247 @@ function FindingSection({ findings }: { findings: InvestigationFinding[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+function SampleSheetReferenceList({
+  title,
+  items,
+  onOpenSources,
+}: {
+  title: string;
+  items: Array<{ id: string; label: string }>;
+  onOpenSources: () => void;
+}) {
+  return (
+    <div>
+      <strong>{title}</strong>
+      {items.length === 0 ? (
+        <span> — Aucun résultat canonique relié.</span>
+      ) : (
+        <ul className="samples-results__list">
+          {items.map((item) => (
+            <li key={item.id}>
+              <button
+                className="button button--secondary"
+                type="button"
+                onClick={onOpenSources}
+              >
+                {item.label} · {item.id}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function sampleSheetAliases(
+  entry: InvestigationSampleSheetEntry,
+  inventory: IOCInventoryV1 | undefined,
+): InvestigationSampleSheetEntry["hash_aliases"] {
+  if (!entry.identity_details_visible) return [];
+  const aliases = new Map<string, { hash_type: "md5" | "sha1" | "sha256"; value: string }>();
+  const add = (hash_type: "md5" | "sha1" | "sha256", value: string) => {
+    if (value !== entry.sample_sha256) aliases.set(`${hash_type}:${value}`, { hash_type, value });
+  };
+  for (const alias of entry.hash_aliases) add(alias.hash_type, alias.value);
+  for (const ioc of [...(inventory?.seeds ?? []), ...(inventory?.discovered ?? [])]) {
+    if (
+      ioc.kind !== "sample" ||
+      (ioc.value !== entry.sample_sha256 &&
+        !ioc.associations.some(
+          (association) =>
+            association.sample_sha256 === entry.sample_sha256 ||
+            entry.associations.some(
+              (sheetAssociation) =>
+                sheetAssociation.association_id === association.association_id,
+            ),
+        ))
+    ) {
+      continue;
+    }
+    if (ioc.hash_type !== null) add(ioc.hash_type, ioc.value);
+    for (const alias of ioc.hashes) add(alias.hash_type, alias.value);
+  }
+  return [...aliases.values()];
+}
+
+function SampleSheetSection({
+  entries,
+  inventory,
+  pcapPhase,
+  hasSnapshot,
+  onOpenObject,
+}: {
+  entries: InvestigationSampleSheetEntry[];
+  inventory: IOCInventoryV1 | undefined;
+  pcapPhase: BootstrapPcapPhaseV1 | null;
+  hasSnapshot: boolean;
+  onOpenObject: (sha256: string) => void;
+}) {
+  return (
+    <section
+      className="samples-results__section"
+      aria-label="Fiche par échantillon"
+    >
+      <h3>Fiche par échantillon</h3>
+      <section aria-label="Résultats et compteurs de la phase PCAP">
+        <h4>Phase PCAP — compteurs de l’enquête</h4>
+        {pcapPhase === null ? (
+          <p>
+            {hasSnapshot
+              ? "Aucune phase PCAP n’est déclarée dans ce snapshot. Aucun résultat n’est déduit."
+              : "Phase PCAP non exécutée ou non enregistrée. " +
+                "Non applicable / aucun PCAP : état non établi."}
+          </p>
+        ) : (
+          <>
+            <p>
+              Présents : {pcapPhase.present} · éligibles : {pcapPhase.eligible} ·
+              planifiés : {pcapPhase.planned} · traités : {pcapPhase.processed}
+            </p>
+            <ul className="samples-results__list">
+              {(
+                Object.keys(PCAP_OUTCOME_LABELS) as Array<
+                  keyof BootstrapPcapPhaseV1["outcomes"]
+                >
+              ).map((outcome) => (
+                <li key={outcome}>
+                  {PCAP_OUTCOME_LABELS[outcome]} : {pcapPhase.outcomes[outcome]}
+                </li>
+              ))}
+            </ul>
+            {pcapPhase.limitations.length === 0 ? null : (
+              <p className="samples-results__meta">
+                {pcapPhase.limitations.join(" · ")}
+              </p>
+            )}
+          </>
+        )}
+      </section>
+      {entries.length === 0 ? (
+        <p>Aucune association canonique ne fournit de fiche d’échantillon.</p>
+      ) : (
+        <div className="samples-results__groups">
+          {entries.map((entry) => {
+            const aliases = sampleSheetAliases(entry, inventory);
+            return <article
+              className="samples-results__result-group"
+              key={entry.sample_sha256}
+              aria-label={`Fiche de l’échantillon ${entry.sample_sha256}`}
+            >
+              <h4>
+                Échantillon · <code>{entry.sample_sha256}</code>
+              </h4>
+              <dl className="samples-results__sample-facts">
+                <dt>Nom</dt>
+                <dd>
+                  {entry.display_name ??
+                    "Non exposé par la politique de vérification ou indisponible"}
+                </dd>
+                <dt>Type</dt>
+                <dd>
+                  {entry.file_extension === null
+                    ? "Échantillon — type de fichier non établi"
+                    : `Échantillon — extension ${entry.file_extension}`}
+                </dd>
+                <dt>Hash aliases</dt>
+                <dd>
+                  {aliases.length === 0 ? (
+                    "Aucun alias exposé"
+                  ) : (
+                    <ul className="samples-results__list">
+                      {aliases.map((alias) => (
+                        <li key={`${alias.hash_type}:${alias.value}`}>
+                          {alias.hash_type} · <code>{alias.value}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </dd>
+                <dt>Acquisition / archive</dt>
+                <dd>
+                  {SAMPLE_ACQUISITION_LABELS[entry.acquisition_status] ??
+                    entry.acquisition_status}{" "}
+                  · {SAMPLE_ARCHIVE_LABELS[entry.archive_status] ?? entry.archive_status}
+                </dd>
+                <dt>Vérification G3</dt>
+                <dd>
+                  {entry.associations
+                    .map(
+                      (association) =>
+                        `${SAMPLE_QUALIFICATION_LABELS[association.qualification]} · ` +
+                        association.association_id,
+                    )
+                    .join(" ; ")}
+                </dd>
+                <dt>Phase PCAP pour cet échantillon</dt>
+                <dd>
+                  {SAMPLE_PCAP_STATUS_LABELS[entry.pcap_status] ??
+                    entry.pcap_status}
+                  {entry.pcap_operations.length === 0 ? null : (
+                    <ul className="samples-results__list">
+                      {entry.pcap_operations.map((operation) => (
+                        <li key={operation.invocation_id}>
+                          {INVOCATION_STATUS_LABELS[operation.status]} · invocation{" "}
+                          <code>{operation.invocation_id}</code>
+                          {operation.observation_refs.length === 0
+                            ? ""
+                            : ` · observation(s) ${operation.observation_refs.join(", ")}`}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </dd>
+              </dl>
+              <SampleSheetReferenceList
+                title="Analyse statique"
+                items={entry.static_observations.map((item) => ({
+                  id: item.observation_id,
+                  label: `${item.kind} · ${item.source}`,
+                }))}
+                onOpenSources={() => onOpenObject(entry.sample_sha256)}
+              />
+              <SampleSheetReferenceList
+                title="YARA"
+                items={entry.yara_observations.map((item) => ({
+                  id: item.observation_id,
+                  label: `${item.kind} · ${item.source}`,
+                }))}
+                onOpenSources={() => onOpenObject(entry.sample_sha256)}
+              />
+              <SampleSheetReferenceList
+                title="VirusTotal"
+                items={entry.vt_observations.map((item) => ({
+                  id: item.observation_id,
+                  label: `${item.kind} · ${item.source}`,
+                }))}
+                onOpenSources={() => onOpenObject(entry.sample_sha256)}
+              />
+              <SampleSheetReferenceList
+                title="Findings"
+                items={entry.findings.map((item) => ({
+                  id: item.finding_id,
+                  label:
+                    `${item.kind} · ${FINDING_ASSESSMENT_LABELS[item.assessment] ?? item.assessment} · ` +
+                    `v${item.version}`,
+                }))}
+                onOpenSources={() => onOpenObject(entry.sample_sha256)}
+              />
+              <button
+                className="button button--secondary"
+                type="button"
+                onClick={() => onOpenObject(entry.sample_sha256)}
+              >
+                Ouvrir les sources dans le détail existant
+              </button>
+            </article>;
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -1380,6 +1667,14 @@ export function SamplesResultsView({
 
   const planData = plan.data;
   const planReady = planData?.state === "ready";
+  const sampleSheet = investigation.data?.sample_sheet ?? [];
+
+  function openSampleObject(sha256: string) {
+    const row = allRows.find((candidate) => candidate.sha256 === sha256);
+    if (row === undefined) return;
+    setActiveView("objects");
+    setSelectedKey(row.key);
+  }
 
   return (
     <div className="samples-results" aria-label="Échantillons et résultats">
@@ -1658,6 +1953,13 @@ export function SamplesResultsView({
         hidden={activeView !== "results"}
       >
         <h2>Résultats et analyses</h2>
+        <SampleSheetSection
+          entries={sampleSheet}
+          inventory={inventory.data}
+          pcapPhase={snapshotData?.pcap_phase ?? null}
+          hasSnapshot={snapshotData !== undefined}
+          onOpenObject={openSampleObject}
+        />
         <p className="samples-results__meta">
           Les résultats sont regroupés par IOC ou échantillon. Ouvrez un objet
           pour consulter les liaisons et leurs limites.

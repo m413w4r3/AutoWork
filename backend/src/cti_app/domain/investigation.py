@@ -823,6 +823,7 @@ class SampleAssociation:
     related_sample_sha256: tuple[str, ...] = ()
     id: UUID = field(default_factory=uuid4)
     version: int = 1
+    sample_id: UUID | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         _require_enum(self.origin, SampleOrigin, "origin")

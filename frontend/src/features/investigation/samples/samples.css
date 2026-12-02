@@ -196,6 +196,35 @@
   margin-top: 0;
 }
 
+.samples-results__sample-facts {
+  display: grid;
+  grid-template-columns: minmax(9rem, 0.35fr) minmax(0, 1fr);
+  gap: 0.4rem 0.9rem;
+  margin: 0.75rem 0;
+}
+
+.samples-results__sample-facts dt {
+  color: #53635a;
+  font-weight: 700;
+}
+
+.samples-results__sample-facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 42rem) {
+  .samples-results__sample-facts {
+    grid-template-columns: 1fr;
+    gap: 0.15rem;
+  }
+
+  .samples-results__sample-facts dd + dt {
+    margin-top: 0.55rem;
+  }
+}
+
 .samples-results__result-list {
   display: grid;
   gap: 0.4rem;

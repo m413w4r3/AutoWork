@@ -29,6 +29,8 @@ const SHA_B = "b".repeat(64);
 const SHA_C = "c".repeat(64);
 const SHA_D = "d".repeat(64);
 const SHA_E = "e".repeat(64);
+const RESTRICTED_ALIAS = "f".repeat(32);
+const VERIFIED_ALIAS = "1".repeat(32);
 
 const inventory = {
   schema_version: "vt-bootstrap-inventory.v1",
@@ -507,6 +509,138 @@ describe("SamplesResultsView", () => {
     fireEvent.change(search, { target: { value: "evil.example" } });
     expect(within(table).getByText("evil.example")).toBeInTheDocument();
     expect(within(table).queryByText(SHA_B)).not.toBeInTheDocument();
+  });
+
+  it("affiche la fiche canonique par échantillon et les compteurs PCAP explicites", async () => {
+    const handler = (request: RecordedRequest): Response => {
+      if (request.url.endsWith("/bootstrap/inventory")) {
+        return jsonResponse({
+          ...inventory,
+          seeds: [
+            {
+              ...inventory.seeds[0],
+              hashes: [
+                ...inventory.seeds[0].hashes,
+                { hash_type: "md5", value: RESTRICTED_ALIAS },
+              ],
+            },
+            {
+              ...inventory.seeds[0],
+              ioc_id: "ioc-seed-verified",
+              value: SHA_C,
+              hashes: [
+                { hash_type: "sha256", value: SHA_C },
+                { hash_type: "md5", value: VERIFIED_ALIAS },
+              ],
+              associations: [
+                {
+                  association_id: "assoc-verified",
+                  sample_sha256: SHA_C,
+                  origin: "seed",
+                  qualification: "confirmed",
+                  version: 2,
+                },
+              ],
+              quarantined: [],
+            },
+            ...inventory.seeds.slice(1),
+          ],
+        });
+      }
+      if (request.url === "/api/investigations/inv-1") {
+        return jsonResponse({
+          ...investigation,
+          sample_sheet: [
+            {
+              sample_sha256: SHA_B,
+              sample_type: "sample",
+              display_name: null,
+              file_extension: null,
+              hash_aliases: [],
+              identity_details_visible: false,
+              acquisition_status: "not_recorded",
+              archive_status: "not_archived",
+              associations: [
+                {
+                  association_id: "assoc-1",
+                  qualification: "candidate",
+                  version: 1,
+                },
+              ],
+              static_observations: [],
+              yara_observations: [],
+              vt_observations: [],
+              findings: [],
+              pcap_status: "no_sample_operation",
+              pcap_operations: [],
+            },
+            {
+              sample_sha256: SHA_C,
+              sample_type: "sample",
+              display_name: "verified.bin",
+              file_extension: ".bin",
+              hash_aliases: [],
+              identity_details_visible: true,
+              acquisition_status: "archived",
+              archive_status: "validated",
+              associations: [
+                {
+                  association_id: "assoc-verified",
+                  qualification: "confirmed",
+                  version: 2,
+                },
+              ],
+              static_observations: [],
+              yara_observations: [],
+              vt_observations: [],
+              findings: [],
+              pcap_status: "no_sample_operation",
+              pcap_operations: [],
+            },
+          ],
+        });
+      }
+      if (request.url.endsWith("/bootstrap/snapshot")) {
+        return jsonResponse({
+          ...snapshot,
+          pcap_phase: {
+            present: 1,
+            eligible: 0,
+            planned: 0,
+            processed: 0,
+            outcomes: {
+              no_capture: 1,
+              evidence_unavailable: 0,
+              capability_disabled: 0,
+              route_unavailable: 0,
+              quota: 0,
+              policy_denied: 0,
+              fetch_failed: 0,
+              sandbox_not_found: 0,
+              acquired: 0,
+            },
+            limitations: [],
+          },
+        });
+      }
+      return baseHandler(readyPlan)(request);
+    };
+    renderView(handler);
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("tab", { name: "Résultats et analyses" }),
+    );
+
+    expect(await screen.findByText("Fiche par échantillon")).toBeInTheDocument();
+    expect(
+      screen.getByText("Non applicable / aucun PCAP annoncé : 1"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Non exposé par la politique de vérification/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Aucun alias exposé")).toBeInTheDocument();
+    expect(screen.queryByText(RESTRICTED_ALIAS)).not.toBeInTheDocument();
+    expect(screen.getByText(VERIFIED_ALIAS)).toBeInTheDocument();
   });
 
   it("filtre par type, seed/découvert, disponibilité, état G3 et source", async () => {

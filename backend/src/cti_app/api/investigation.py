@@ -96,6 +96,10 @@ from cti_app.application.investigation_pivot_frontier import (
     frontier_to_dict,
 )
 from cti_app.application.investigation_service import InvestigationService
+from cti_app.application.investigation_sample_sheet import (
+    InvestigationSampleSheetEntryV1,
+    build_investigation_sample_sheet,
+)
 from cti_app.application.investigation_state import InvestigationStateVersionConflict
 from cti_app.application.investigation_tools import (
     ToolEffect,
@@ -801,6 +805,7 @@ class InvestigationView(BaseModel):
     findings: list[FindingView]
     observations: list[ObservationView]
     sample_associations: list[SampleAssociationView]
+    sample_sheet: list[InvestigationSampleSheetEntryV1] = Field(default_factory=list)
     opinion_draft: OpinionDraftView | None
     budget: dict[str, BudgetDimensionView]
     blocked_decisions: list[BlockedDecisionView]
@@ -3518,6 +3523,21 @@ async def _investigation_view(
     currently_authorized = not authorization.revoked and (
         _policy_envelope_currently_authorized(effective_policy, investigation, envelope)
     )
+    sample_ids = tuple(
+        sorted(
+            {item.sample_id for item in associations if item.sample_id is not None},
+            key=str,
+        )
+    )
+    sample_records = await uow.samples.list_by_ids(sample_ids) if sample_ids else ()
+    sample_sheet = build_investigation_sample_sheet(
+        associations=associations,
+        samples=sample_records,
+        observations=observations,
+        findings=findings,
+        invocations=invocations,
+        g2_authorized=envelope is not None and currently_authorized,
+    )
     opinion = await uow.analyst_opinions.get(uuid5(_OPINION_NAMESPACE, str(investigation_id)))
     effective_budget = (
         envelope.budget
@@ -3640,6 +3660,7 @@ async def _investigation_view(
             )
             for item in associations
         ],
+        sample_sheet=list(sample_sheet),
         opinion_draft=_opinion_view(opinion),
         budget=budget,
         blocked_decisions=blocked,
