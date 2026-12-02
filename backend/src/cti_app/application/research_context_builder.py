@@ -454,15 +454,18 @@ class CanonicalEvidenceSummaryPort:
                         in {"quarantined", "review_candidate"}
                     )
                 )
-                get_many = getattr(uow.blobs, "get_many", None)
-                if callable(get_many):
-                    blobs_by_id = await get_many(blob_ids)
+                if not blob_ids:
+                    blobs_by_id = {}
                 else:
-                    blobs_by_id = {
-                        blob_id: blob
-                        for blob_id in blob_ids
-                        if (blob := await uow.blobs.get(blob_id)) is not None
-                    }
+                    get_many = getattr(uow.blobs, "get_many", None)
+                    if callable(get_many):
+                        blobs_by_id = await get_many(blob_ids)
+                    else:
+                        blobs_by_id = {
+                            blob_id: blob
+                            for blob_id in blob_ids
+                            if (blob := await uow.blobs.get(blob_id)) is not None
+                        }
                 rows: list[Mapping[str, Any]] = []
                 for association, sample in association_samples:
                     policy_row: dict[str, Any] = {
