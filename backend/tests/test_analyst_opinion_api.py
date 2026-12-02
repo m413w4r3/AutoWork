@@ -133,8 +133,8 @@ def test_opinion_observation_edit_accepts_null_but_rejects_human_edit_provenance
     assert any("human_edit" in error["loc"] for error in raised.value.errors())
 
 
-# The B4/B5a/B5b note and protocol-figure codes are raised by the opinion
-# routes as well; each one must keep its typed 4xx/409 refusal.
+# Note, protocol-figure, and operator-screenshot codes are raised by the
+# opinion routes as well; each one must keep its typed refusal status.
 _OPINION_ERROR_STATUS = {
     OpinionErrorCode.NOTE_PROPOSAL_NOT_FOUND: 404,
     OpinionErrorCode.STALE_NOTE_PROPOSAL: 409,
@@ -149,6 +149,9 @@ _OPINION_ERROR_STATUS = {
     OpinionErrorCode.PROTOCOL_FIGURES_INVALID: 422,
     OpinionErrorCode.PROTOCOL_FIGURES_NOT_IN_INVESTIGATION: 422,
     OpinionErrorCode.PROTOCOL_FIGURES_UNAVAILABLE: 422,
+    OpinionErrorCode.OPERATOR_FIGURES_INVALID: 422,
+    OpinionErrorCode.OPERATOR_FIGURES_NOT_IN_INVESTIGATION: 422,
+    OpinionErrorCode.OPERATOR_FIGURES_UNAVAILABLE: 422,
 }
 
 
@@ -160,7 +163,7 @@ def test_opinion_api_maps_every_opinion_error_code_to_a_typed_refusal() -> None:
         assert raised.value.detail["code"] == code.value
 
 
-def test_opinion_api_maps_note_and_protocol_figure_codes_to_4xx() -> None:
+def test_opinion_api_maps_note_and_figure_codes_to_typed_refusals() -> None:
     for code, status_code in _OPINION_ERROR_STATUS.items():
         with pytest.raises(HTTPException) as raised:
             _raise_opinion_error(OpinionError(code))

@@ -429,7 +429,7 @@ def _raise_opinion_error(exc: OpinionError) -> None:
         OpinionErrorCode.OPERATOR_FIGURES_NOT_IN_INVESTIGATION: (
             status.HTTP_422_UNPROCESSABLE_CONTENT
         ),
-        OpinionErrorCode.OPERATOR_FIGURES_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
+        OpinionErrorCode.OPERATOR_FIGURES_UNAVAILABLE: status.HTTP_422_UNPROCESSABLE_CONTENT,
         OpinionErrorCode.NOTE_PROPOSAL_NOT_FOUND: status.HTTP_404_NOT_FOUND,
         OpinionErrorCode.NOTE_NOT_FOUND: status.HTTP_404_NOT_FOUND,
         OpinionErrorCode.STALE_NOTE_PROPOSAL: status.HTTP_409_CONFLICT,
