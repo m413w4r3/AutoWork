@@ -45,6 +45,7 @@ import {
   type TaskConsultationType,
 } from "../api/taskConsultations";
 import type { TaskStatus } from "../api/types";
+import { BridgeResponseDetails } from "../consultations/BridgeResponseDetails";
 import { TaskConsultationContextPreview } from "../consultations/TaskConsultationContextPreview";
 import { WorkshopLongOperationState } from "../shell/WorkshopStates";
 import { formatTimestamp } from "./labels";
@@ -90,6 +91,10 @@ function describeTaskConsultationError(error: WorkshopApiError): string {
       return "Le contexte borné de la tâche ne peut pas être assemblé ; aucune demande n’a été envoyée à Bridge.";
     case "task_consultation_not_projected":
       return "La consultation n’apparaît pas au registre après l’appel. Vérifiez le registre avant toute nouvelle demande.";
+    case "task_consultation_previous_not_found":
+      return "La consultation précédente n’appartient pas à cette tâche ; aucun appel Bridge n’a été fait.";
+    case "task_consultation_previous_response_unavailable":
+      return "La réponse Bridge précédente n’est pas disponible pour un suivi ; aucun nouvel appel n’a été fait.";
     case "task_consultation_preview_stale":
       return "Le dossier a changé depuis l’aperçu. Aucun appel Bridge n’a été fait ; l’aperçu doit être actualisé.";
     case "stale_working_state":
@@ -144,7 +149,9 @@ export function TaskBridgePanel({
     useState<TaskConsultationType>("interpretation");
   const [question, setQuestion] = useState("");
   const [previewQuestion, setPreviewQuestion] = useState("");
-  const [includePrevious, setIncludePrevious] = useState(false);
+  const [previousConsultationId, setPreviousConsultationId] = useState<
+    string | null
+  >(null);
   const [message, setMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [unknownState, setUnknownState] = useState(false);
@@ -172,7 +179,10 @@ export function TaskBridgePanel({
     {
       consultation_type: consultationType,
       question: previewQuestion,
-      include_previous_consultation: includePrevious,
+      include_previous_consultation: previousConsultationId !== null,
+      ...(previousConsultationId === null
+        ? {}
+        : { previous_consultation_id: previousConsultationId }),
     },
     {
       enabled:
@@ -219,7 +229,7 @@ export function TaskBridgePanel({
     const formSignature = JSON.stringify([
       consultationType,
       trimmed,
-      includePrevious,
+      previousConsultationId,
       expectedDossierSha256,
     ]);
     let submission = frozenSubmission.current;
@@ -229,7 +239,10 @@ export function TaskBridgePanel({
         input: {
           consultation_type: consultationType,
           question: trimmed,
-          include_previous_consultation: includePrevious,
+          include_previous_consultation: previousConsultationId !== null,
+          ...(previousConsultationId === null
+            ? {}
+            : { previous_consultation_id: previousConsultationId }),
           expected_working_state_version: version,
           expected_dossier_sha256: expectedDossierSha256,
         },
@@ -379,18 +392,29 @@ export function TaskBridgePanel({
               maxLength={8000}
               placeholder="Ce que Bridge doit interpréter, critiquer ou proposer…"
             />
-            <label className="m24-confirm">
-              <input
-                type="checkbox"
-                checked={includePrevious}
-                onChange={(event) => {
-                  setIncludePrevious(event.target.checked);
-                  if (unknownState) setUnknownState(false);
-                }}
-              />
-              Inclure la consultation précédente de cette tâche (référence et
-              hash seulement)
-            </label>
+            {previousConsultationId === null ? (
+              <p className="m24-muted">
+                Pour poser une question de suivi, choisissez une consultation
+                reçue dans l’historique ; sa réponse sera jointe comme avis non
+                probant.
+              </p>
+            ) : (
+              <p className="m24-advisory">
+                Suivi de la consultation <code>{previousConsultationId}</code> :
+                sa réponse Bridge est incluse comme donnée non fiable et non
+                probante.
+                <button
+                  type="button"
+                  className="m24-action m24-action--quiet"
+                  onClick={() => {
+                    setPreviousConsultationId(null);
+                    if (unknownState) setUnknownState(false);
+                  }}
+                >
+                  Retirer le contexte précédent
+                </button>
+              </p>
+            )}
             <p className="m24-muted">
               Version de l’état utilisée pour le CAS :{" "}
               {version ?? "indisponible"}. La clé d’idempotence est conservée
@@ -510,6 +534,21 @@ export function TaskBridgePanel({
                         · {TASK_CONSULTATION_STATE_LABELS[state]} ·{" "}
                         {formatTimestamp(row.created_at)}
                       </p>
+                      <p>
+                        <strong>Question :</strong>{" "}
+                        {row.question?.trim() || "Question non archivée"}
+                      </p>
+                      <p className="m24-muted">
+                        Réponse : {row.response_observation_id === null
+                          ? "pas encore reçue"
+                          : row.readable
+                            ? "reçue et lisible"
+                            : "reçue mais illisible"}
+                        {" · Dossier envoyé — SHA-256 : "}
+                        {row.dossier_sha256 === null || row.dossier_sha256 === undefined
+                          ? "non archivé"
+                          : <code>{row.dossier_sha256}</code>}
+                      </p>
                       <p className="m24-muted">
                         Analyse : {PARSE_STATUS_LABELS[row.parse_status]} ·
                         réconciliation :{" "}
@@ -523,6 +562,30 @@ export function TaskBridgePanel({
                           {row.invocation_id.slice(0, 8)}…
                         </code>
                       </p>
+                      {row.response_observation_id === null ? null : (
+                        <BridgeResponseDetails
+                          investigationId={investigationId}
+                          invocationId={row.invocation_id}
+                          label="Lire la réponse Bridge"
+                        />
+                      )}
+                      {row.response_observation_id !== null && row.readable ? (
+                        <button
+                          type="button"
+                          className="m24-action m24-action--quiet"
+                          aria-pressed={previousConsultationId === row.invocation_id}
+                          onClick={() => {
+                            setPreviousConsultationId(row.invocation_id);
+                            setMessage(null);
+                            setErrorMessage(null);
+                            if (unknownState) setUnknownState(false);
+                          }}
+                        >
+                          {previousConsultationId === row.invocation_id
+                            ? "Consultation choisie pour le suivi"
+                            : "Poser une question de suivi"}
+                        </button>
+                      ) : null}
                     </li>
                   );
                 })}

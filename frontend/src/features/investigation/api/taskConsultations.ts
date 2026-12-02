@@ -40,6 +40,8 @@ export type TaskConsultationErrorCode =
   | "task_consultation_anchor_invalid"
   | "task_consultation_context_invalid"
   | "task_consultation_not_projected"
+  | "task_consultation_previous_not_found"
+  | "task_consultation_previous_response_unavailable"
   | "task_consultation_preview_stale"
   | "stale_working_state"
   | "bridge_checkpoint_pending"
@@ -56,6 +58,7 @@ export interface TaskConsultationRequestV1 {
   consultation_type: TaskConsultationType;
   question: string;
   include_previous_consultation?: boolean;
+  previous_consultation_id?: Uuid;
   anchor?: string;
   expected_working_state_version: number;
   expected_working_state_sha256?: string;
@@ -85,6 +88,7 @@ export interface TaskConsultationContextPreviewRequestV1 {
   consultation_type: TaskConsultationType;
   question: string;
   include_previous_consultation: boolean;
+  previous_consultation_id?: Uuid;
   anchor?: string;
 }
 

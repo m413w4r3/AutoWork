@@ -12,6 +12,7 @@ import {
   wrapperFor,
 } from "../api/testSupport";
 import type {
+  ConsultationResponseV1,
   TaskConsultationContextPreviewV1,
   TaskConsultationResponseV1,
   TaskConsultationV1,
@@ -27,6 +28,8 @@ const INVESTIGATION_URL = `/api/investigations/${INVESTIGATION_ID}`;
 const LEDGER_URL = `${INVESTIGATION_URL}/consultations?task_id=${TASK_ID}`;
 const CONSULTATION_URL = `${INVESTIGATION_URL}/tasks/${TASK_ID}/consultations`;
 const PREVIEW_URL = `${CONSULTATION_URL}/preview`;
+const PREVIOUS_INVOCATION_ID = "22222222-2222-4222-8222-222222222222";
+const PREVIOUS_RESPONSE_URL = `${INVESTIGATION_URL}/consultations/${PREVIOUS_INVOCATION_ID}/response`;
 
 function contextPreview(): TaskConsultationContextPreviewV1 {
   return {
@@ -188,6 +191,94 @@ describe("TaskBridgePanel", () => {
     ).toEqual(["interpretation", "critique", "pivot_strategy"]);
   });
 
+  it("affiche la question, le dossier et la réponse, puis lie le suivi à cette consultation", async () => {
+    const user = userEvent.setup();
+    const prior = ledgerRow({
+      invocation_id: PREVIOUS_INVOCATION_ID,
+      question: "Que montre le comportement observé ?",
+      dossier_sha256: "f".repeat(64),
+      response_observation_id: "33333333-3333-4333-8333-333333333333",
+    });
+    const recorder = installFetch(({ url, init }) => {
+      if (url === PREVIOUS_RESPONSE_URL && (init?.method ?? "GET") === "GET") {
+        const response: ConsultationResponseV1 = {
+          investigation_id: INVESTIGATION_ID,
+          invocation_id: PREVIOUS_INVOCATION_ID,
+          consultation_type: "critique",
+          invocation_status: "succeeded",
+          parse_status: "parsed",
+          readable: true,
+          usable: true,
+          advisory_only: true,
+          is_evidence: false,
+          output_sha256: "a".repeat(64),
+          response_observed_at: "2026-11-23T09:01:00Z",
+          created_at: "2026-11-23T09:00:00Z",
+          summary: null,
+          advisory_sections: [],
+          critique_sections: [],
+          action_items: [],
+          limitations: [],
+          contributions: [],
+          text: "Réponse Bridge précédente non probante.",
+          text_truncated: false,
+          elements_truncated: false,
+        };
+        return jsonResponse(response);
+      }
+      return standardHandler({ ledger: [prior] })({ url, init });
+    });
+    renderPanel();
+    await openPanel(user);
+
+    expect(screen.getByText("Que montre le comportement observé ?")).toBeVisible();
+    expect(screen.getByText("f".repeat(64))).toBeVisible();
+    await user.click(screen.getByText("Lire la réponse Bridge"));
+    expect(await screen.findByText("Réponse Bridge précédente non probante.")).toBeVisible();
+    expect(screen.getByText(/non probant ; le texte n’est pas une preuve/)).toBeVisible();
+
+    await user.click(
+      screen.getByRole("button", { name: "Poser une question de suivi" }),
+    );
+    await user.type(
+      screen.getByLabelText("Question pour Bridge"),
+      "Précise ce point.",
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
+    );
+    const previewRequest = await waitFor(() => {
+      const call = recorder.calls.find(
+        (item) => item.url === PREVIEW_URL && item.init?.method === "POST",
+      );
+      expect(call).toBeDefined();
+      return call;
+    });
+    expect(bodyOf(previewRequest?.init)).toEqual({
+      consultation_type: "interpretation",
+      question: "Précise ce point.",
+      include_previous_consultation: true,
+      previous_consultation_id: PREVIOUS_INVOCATION_ID,
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "Envoyer la demande à Bridge" }),
+    );
+    await waitFor(() => {
+      const sent = recorder.calls.find(
+        (item) => item.url === CONSULTATION_URL && item.init?.method === "POST",
+      );
+      expect(bodyOf(sent?.init)).toMatchObject({
+        question: "Précise ce point.",
+        include_previous_consultation: true,
+        previous_consultation_id: PREVIOUS_INVOCATION_ID,
+        expected_working_state_version: 5,
+        expected_dossier_sha256: "d".repeat(64),
+      });
+    });
+  });
+
   it("affiche le hash du dossier, ses références et ses omissions avant l’envoi", async () => {
     const user = userEvent.setup();
     const recorder = installFetch(standardHandler({}));
@@ -305,7 +396,11 @@ describe("TaskBridgePanel", () => {
 
   it("envoie la demande avec CAS, idempotence et affiche l’état reçu du registre", async () => {
     const user = userEvent.setup();
-    const recorder = installFetch(standardHandler({}));
+    const prior = ledgerRow({
+      invocation_id: PREVIOUS_INVOCATION_ID,
+      response_observation_id: "33333333-3333-4333-8333-333333333333",
+    });
+    const recorder = installFetch(standardHandler({ ledger: [prior] }));
     renderPanel();
     await openPanel(user);
 
@@ -318,7 +413,7 @@ describe("TaskBridgePanel", () => {
       "Le domaine est-il un C2 ?",
     );
     await user.click(
-      screen.getByLabelText(/Inclure la consultation précédente/),
+      screen.getByRole("button", { name: "Poser une question de suivi" }),
     );
     await waitFor(() =>
       expect(
@@ -339,6 +434,7 @@ describe("TaskBridgePanel", () => {
       consultation_type: "critique",
       question: "Le domaine est-il un C2 ?",
       include_previous_consultation: true,
+      previous_consultation_id: PREVIOUS_INVOCATION_ID,
       expected_working_state_version: 5,
       expected_dossier_sha256: "d".repeat(64),
     });

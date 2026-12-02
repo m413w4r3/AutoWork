@@ -70,6 +70,7 @@ class TaskConsultationRequestV1(BaseModel):
     consultation_type: Literal["interpretation", "critique", "pivot_strategy"]
     question: str = Field(min_length=1, max_length=8_000)
     include_previous_consultation: bool = False
+    previous_consultation_id: UUID | None = None
     anchor: str | None = Field(default=None, min_length=1, max_length=128)
     expected_working_state_version: int = Field(ge=1)
     expected_working_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -94,6 +95,7 @@ class TaskConsultationContextPreviewRequestV1(BaseModel):
     consultation_type: Literal["interpretation", "critique", "pivot_strategy"]
     question: str = Field(min_length=1, max_length=8_000)
     include_previous_consultation: bool = False
+    previous_consultation_id: UUID | None = None
     anchor: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -125,6 +127,11 @@ def _request_identity(
         "consultation_type": payload.consultation_type,
         "question": question,
         "include_previous_consultation": payload.include_previous_consultation,
+        "previous_consultation_id": (
+            str(payload.previous_consultation_id)
+            if payload.previous_consultation_id is not None
+            else None
+        ),
         "anchor": payload.anchor,
         "expected_working_state_sha256": payload.expected_working_state_sha256,
         "expected_dossier_sha256": payload.expected_dossier_sha256,
@@ -214,7 +221,11 @@ async def request_task_consultation(
                 task=task,
                 factory=factory,
                 investigation=investigation,
-                include_previous_consultation=payload.include_previous_consultation,
+                include_previous_consultation=(
+                    payload.include_previous_consultation
+                    or payload.previous_consultation_id is not None
+                ),
+                previous_consultation_id=payload.previous_consultation_id,
                 anchor=payload.anchor,
                 idempotency_prefix=idempotency_prefix,
             )
@@ -296,7 +307,11 @@ async def preview_task_consultation_context(
                 task=task,
                 factory=factory,
                 investigation=investigation,
-                include_previous_consultation=payload.include_previous_consultation,
+                include_previous_consultation=(
+                    payload.include_previous_consultation
+                    or payload.previous_consultation_id is not None
+                ),
+                previous_consultation_id=payload.previous_consultation_id,
                 anchor=payload.anchor,
             )
         except TaskContextError as exc:
