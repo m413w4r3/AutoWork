@@ -341,6 +341,83 @@ def test_concurrent_identical_command_single_effect(temporary_postgres_url: str)
     asyncio.run(exercise())
 
 
+def test_human_ready_task_lifecycle_persists_in_postgres(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "head")
+
+    async def exercise() -> None:
+        engine = create_postgres_engine(temporary_postgres_url)
+        try:
+            factory = create_session_factory(engine)
+            investigation = await _seed_investigation(factory)
+            sessions = _SessionPort()
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                created = await _service(uow, sessions).create_task(
+                    investigation_id=investigation.id,
+                    actor=HUMAN,
+                    idempotency_key="human-ready-create",
+                    task_key="human-ready-short-task",
+                    title="Inspect the loader",
+                    ready_for_human=True,
+                    now=NOW,
+                )
+                await uow.commit()
+            assert created.task.status is TaskStatus.READY
+            assert created.event is not None
+            assert created.event.to_status is TaskStatus.READY
+
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                assigned = await _service(uow, sessions).assign(
+                    task_id=created.task.id,
+                    actor=HUMAN,
+                    target=HUMAN,
+                    expected_status_version=1,
+                    idempotency_key="human-ready-assign",
+                    now=NOW,
+                )
+                await uow.commit()
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                started = await _service(uow, sessions).start(
+                    task_id=created.task.id,
+                    actor=HUMAN,
+                    expected_status_version=2,
+                    idempotency_key="human-ready-start",
+                    now=NOW,
+                )
+                await uow.commit()
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                submitted = await _service(uow, sessions).submit(
+                    task_id=created.task.id,
+                    actor=HUMAN,
+                    expected_status_version=3,
+                    idempotency_key="human-ready-submit",
+                    now=NOW,
+                )
+                await uow.commit()
+            async with SqlAlchemyUnitOfWork(factory) as uow:
+                completed = await _service(uow, sessions).accept_result(
+                    task_id=created.task.id,
+                    actor=HUMAN,
+                    expected_status_version=4,
+                    idempotency_key="human-ready-accept",
+                    reason="the short task result is verified",
+                    now=NOW,
+                )
+                await uow.commit()
+
+            assert assigned.task.status is TaskStatus.ASSIGNED
+            assert started.task.status is TaskStatus.RUNNING
+            assert submitted.task.status is TaskStatus.AWAITING_REVIEW
+            assert completed.task.status is TaskStatus.COMPLETED
+            assert await _task_event_count(factory, created.task.id) == 5
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
 def test_file_result_ref_refusal_keeps_postgres_lease_and_session_open(
     temporary_postgres_url: str,
 ) -> None:

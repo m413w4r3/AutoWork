@@ -149,6 +149,8 @@ export interface TaskActorBody {
 export interface TaskCreateRequest {
   task_key: string;
   title: string;
+  /** Skip the proposal state for a human-created top-level task. */
+  ready_for_human?: boolean;
   question?: string;
   objective?: string;
   priority?: TaskPriority;
@@ -424,6 +426,48 @@ export function useCreateTask(investigationId: string) {
       });
       void queryClient.invalidateQueries({
         queryKey: tasksKeys.timeline(investigationId),
+      });
+    },
+  });
+}
+
+export interface AssignHumanTaskInput {
+  taskId: string;
+  actorId: string;
+  expectedStatusVersion: number;
+}
+
+/** Assign a ready task directly to a human without creating a workspace handoff. */
+export function useAssignHumanTask(investigationId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      taskId,
+      actorId,
+      expectedStatusVersion,
+    }: AssignHumanTaskInput) =>
+      runTaskCommand(
+        investigationId,
+        taskId,
+        {
+          command: "assign",
+          target: { actor_kind: "human", actor_id: actorId },
+          expected_status_version: expectedStatusVersion,
+        },
+        createIdempotencyKey(),
+      ),
+    onSuccess: (_result, { taskId }) => {
+      void queryClient.invalidateQueries({
+        queryKey: tasksKeys.detail(investigationId, taskId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: tasksKeys.list(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: tasksKeys.timeline(investigationId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [...tasksKeys.all(investigationId), taskId, "events"],
       });
     },
   });

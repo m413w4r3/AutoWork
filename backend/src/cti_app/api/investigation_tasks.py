@@ -196,6 +196,7 @@ class TaskCreateRequest(BaseModel):
     allowed_workspace_paths: list[str] = Field(default_factory=list, max_length=128)
     execution_policy: dict[str, Any] = Field(default_factory=dict)
     expected_outputs: list[str] = Field(default_factory=list, max_length=128)
+    ready_for_human: bool = False
 
 
 class TaskActorBody(BaseModel):
@@ -731,6 +732,7 @@ async def create_task(
                 allowed_workspace_paths=payload.allowed_workspace_paths,
                 execution_policy=payload.execution_policy,
                 expected_outputs=payload.expected_outputs,
+                ready_for_human=payload.ready_for_human,
             )
         except (TaskCommandError, InvestigationTaskLockBusyError) as exc:
             raise _command_error(exc) from exc

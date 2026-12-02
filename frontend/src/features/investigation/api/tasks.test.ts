@@ -136,7 +136,11 @@ describe("task mutations", () => {
 
     await createTask(
       "inv-1",
-      { task_key: "lead-1", title: "Vérifier la C2" },
+      {
+        task_key: "lead-1",
+        title: "Vérifier la C2",
+        ready_for_human: true,
+      },
       "idem-task-create-1",
     );
 
@@ -149,6 +153,7 @@ describe("task mutations", () => {
     expect(bodyOf(request.init)).toEqual({
       task_key: "lead-1",
       title: "Vérifier la C2",
+      ready_for_human: true,
     });
   });
 

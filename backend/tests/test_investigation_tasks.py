@@ -439,12 +439,23 @@ def test_human_can_take_start_and_submit_task() -> None:
     async def engine_scenario() -> None:
         repository = InMemoryInvestigationTaskRepository()
         decisions = _DecisionRecorder()
-        seeded = _task(status=TaskStatus.READY, investigation_id=uuid4())
-        await repository.add(seeded)
         service = _task_service(repository, decisions=decisions)
+        created = await service.create_task(
+            investigation_id=uuid4(),
+            actor=HUMAN,
+            idempotency_key="create-ready-1",
+            task_key="human-short-task",
+            title="Inspect the loader",
+            ready_for_human=True,
+            now=NOW,
+        )
+        assert created.task.status is TaskStatus.READY
+        assert created.event is not None
+        assert created.event.to_status is TaskStatus.READY
+        other_human = TaskActor(kind=TaskActorKind.HUMAN, actor_id="analyst:other")
 
         assigned = await service.assign(
-            task_id=seeded.id,
+            task_id=created.task.id,
             actor=HUMAN,
             target=HUMAN,
             expected_status_version=1,
@@ -455,8 +466,17 @@ def test_human_can_take_start_and_submit_task() -> None:
         assert assigned.task.assigned_actor_id == HUMAN.actor_id
         assert assigned.task.lease is None
 
+        with pytest.raises(TaskPermissionError):
+            await service.start(
+                task_id=created.task.id,
+                actor=other_human,
+                expected_status_version=2,
+                idempotency_key="other-start-1",
+                now=NOW + timedelta(seconds=5),
+            )
+
         started = await service.start(
-            task_id=seeded.id,
+            task_id=created.task.id,
             actor=HUMAN,
             expected_status_version=2,
             idempotency_key="start-1",
@@ -465,8 +485,17 @@ def test_human_can_take_start_and_submit_task() -> None:
         assert started.task.status is TaskStatus.RUNNING
         assert started.task.lease is None
 
+        with pytest.raises(TaskPermissionError):
+            await service.submit(
+                task_id=created.task.id,
+                actor=other_human,
+                expected_status_version=3,
+                idempotency_key="other-submit-1",
+                now=NOW + timedelta(seconds=15),
+            )
+
         submitted = await service.submit(
-            task_id=seeded.id,
+            task_id=created.task.id,
             actor=HUMAN,
             expected_status_version=3,
             idempotency_key="submit-1",
@@ -476,7 +505,7 @@ def test_human_can_take_start_and_submit_task() -> None:
         assert submitted.task.result_verification_status is ResultVerificationStatus.PENDING_REVIEW
 
         accepted = await service.accept_result(
-            task_id=seeded.id,
+            task_id=created.task.id,
             actor=HUMAN,
             expected_status_version=4,
             idempotency_key="accept-1",
@@ -490,7 +519,7 @@ def test_human_can_take_start_and_submit_task() -> None:
         decision = decisions.decisions[0]
         assert decision.decision_type is AnalystDecisionType.TASK_RESULT_ACCEPT
         assert decision.target_type is AnalystDecisionTargetType.TASK
-        assert decision.target_id == seeded.id
+        assert decision.target_id == created.task.id
         assert accepted.event.analyst_decision_id == decision.id
 
     asyncio.run(engine_scenario())
@@ -1372,15 +1401,19 @@ def test_task_idempotency_scoped_per_task() -> None:
             idempotency_key="create-1",
             task_key="lead-a",
             title="Inspect the loader",
+            ready_for_human=True,
             now=NOW,
         )
+        assert created.task.status is TaskStatus.READY
         assert created.event is not None
+        assert created.event.to_status is TaskStatus.READY
         replay_created = await service.create_task(
             investigation_id=investigation_id,
             actor=HUMAN,
             idempotency_key="create-1",
             task_key="lead-a",
             title="Inspect the loader",
+            ready_for_human=True,
             now=NOW + timedelta(seconds=5),
         )
         assert replay_created.replayed is True
@@ -1397,6 +1430,17 @@ def test_task_idempotency_scoped_per_task() -> None:
                 idempotency_key="create-1",
                 task_key="lead-a",
                 title="A different body",
+                ready_for_human=True,
+                now=NOW,
+            )
+        with pytest.raises(TaskIdempotencyConflictError):
+            await service.create_task(
+                investigation_id=investigation_id,
+                actor=HUMAN,
+                idempotency_key="create-1",
+                task_key="lead-a",
+                title="Inspect the loader",
+                ready_for_human=False,
                 now=NOW,
             )
         with pytest.raises(TaskKeyConflictError):
@@ -1406,6 +1450,7 @@ def test_task_idempotency_scoped_per_task() -> None:
                 idempotency_key="create-2",
                 task_key="lead-a",
                 title="A different body",
+                ready_for_human=True,
                 now=NOW,
             )
         replay_by_key = await service.create_task(
@@ -1414,6 +1459,7 @@ def test_task_idempotency_scoped_per_task() -> None:
             idempotency_key="create-3",
             task_key="lead-a",
             title="Inspect the loader",
+            ready_for_human=True,
             now=NOW,
         )
         assert replay_by_key.task.id == created.task.id
@@ -1621,6 +1667,17 @@ def test_subtask_depth_capability_and_path_subset_enforced() -> None:
         assert child.task.status is TaskStatus.PROPOSED
         assert child.task.depth == 1
         assert child.task.parent_task_id == parent.task.id
+        with pytest.raises(TaskPermissionError, match="top-level"):
+            await service.create_task(
+                investigation_id=investigation_id,
+                actor=HUMAN,
+                idempotency_key="ready-subtask",
+                task_key="ready-subtask",
+                title="Ready subtask",
+                parent_task_id=parent.task.id,
+                ready_for_human=True,
+                now=NOW,
+            )
 
         with pytest.raises(TaskPermissionError):
             await service.create_task(
@@ -1726,6 +1783,17 @@ def test_subtask_depth_capability_and_path_subset_enforced() -> None:
                 idempotency_key="operator-top-level",
                 task_key="operator-top-level",
                 title="Operator top level",
+                now=NOW,
+            )
+        with pytest.raises(TaskPermissionError, match="only a human"):
+            await service.create_task(
+                investigation_id=investigation_id,
+                actor=OPERATOR,
+                idempotency_key="operator-ready-task",
+                task_key="operator-ready-task",
+                title="Operator ready task",
+                parent_task_id=human_parent.id,
+                ready_for_human=True,
                 now=NOW,
             )
 

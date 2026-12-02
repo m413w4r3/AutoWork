@@ -17,6 +17,7 @@ import { agentSessionsKeys } from "../api/agentSessions";
 import type { AgentSessionView } from "../api/agentSessions";
 import {
   tasksKeys,
+  useAssignHumanTask,
   useRunTaskCommand,
   useTaskEvents,
   useTimeline,
@@ -252,6 +253,7 @@ export function TaskCard({
   const baseId = useId();
   const tabRefs = useRef(new Map<TaskCardSubview, HTMLButtonElement>());
   const queryClient = useQueryClient();
+  const take = useAssignHumanTask(investigationId);
   const command = useRunTaskCommand(investigationId, task.id);
   const transfer = useTransferTask(investigationId, task.id);
   const note = useWriteWorkspaceNote(investigationId);
@@ -296,7 +298,8 @@ export function TaskCard({
     task.parent_task_id === null
       ? undefined
       : allTasks.find((item) => item.id === task.parent_task_id);
-  const busy = command.isPending || transfer.isPending || note.isPending;
+  const busy =
+    take.isPending || command.isPending || transfer.isPending || note.isPending;
 
   function finish(text: string) {
     setMessage(text);
@@ -471,7 +474,20 @@ export function TaskCard({
   function onAction(action: TaskActionId) {
     switch (action) {
       case "take":
-        runTransfer("human");
+        setMessage(null);
+        setErrorMessage(null);
+        take.mutate(
+          {
+            taskId: task.id,
+            actorId: task.created_by.actor_id,
+            expectedStatusVersion: task.status_version,
+          },
+          {
+            onSuccess: () =>
+              finish("Tâche prise en charge : elle vous est attribuée."),
+            onError: handleMutationError,
+          },
+        );
         return;
       case "assign_codex":
         runTransfer("codex_cli");
@@ -596,9 +612,10 @@ export function TaskCard({
           ))}
       </div>
       <p className="m24-muted">
-        Les attributions et transferts créent une passation versionnée ; la
-        session Codex / Claude Code ne s’ouvre que si le sondage de capacités
-        atteste le confinement isolé du CLI.
+        La prise humaine assigne la tâche sans passation. Les attributions aux
+        agents et les transferts créent une passation versionnée ; une session
+        Codex / Claude Code ne s’ouvre que si le sondage de capacités atteste le
+        confinement isolé du CLI.
       </p>
 
       {taskActions.some((action) => DESTRUCTIVE_ACTIONS.has(action)) ? (

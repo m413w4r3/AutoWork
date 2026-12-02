@@ -12,6 +12,7 @@ import {
   wrapperFor,
 } from "../api/testSupport";
 import type { AgentSessionView } from "../api/agentSessions";
+import type { TaskCommandRequest, TaskCreateRequest } from "../api/tasks";
 import { TaskCard } from "./TaskCard";
 import { TaskWorkspace } from "./TaskWorkspace";
 import {
@@ -184,6 +185,58 @@ describe("TaskCard actions", () => {
     expect(screen.getByRole("button", { name: "Confirmer" })).toBeDisabled();
   });
 
+  it("prend une tâche humaine sans workspace ni passation", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({
+      created_by: { actor_kind: "human", actor_id: "analyst:test" },
+    });
+    const recorder = installFetch(({ url, init }) => {
+      if (url.endsWith("/commands") && init?.method === "POST") {
+        return jsonResponse({
+          task: {
+            ...task,
+            status: "assigned",
+            status_version: 3,
+            assigned_actor_kind: "human",
+            assigned_actor_id: "analyst:test",
+          },
+          event: null,
+          replayed: false,
+        });
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    renderCard(task, false);
+
+    const take = screen.getByRole("button", {
+      name: "Je prends cette tâche",
+    });
+    expect(take).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Attribuer à Codex" }),
+    ).toBeNull();
+    await user.click(take);
+
+    expect(
+      await screen.findByText(/Tâche prise en charge/),
+    ).toBeInTheDocument();
+    const request = recorder.calls.find((call) =>
+      call.url.endsWith("/commands"),
+    );
+    expect(request).toBeDefined();
+    if (request === undefined) throw new Error("human assignment was not sent");
+    expect(bodyOf(request.init)).toMatchObject({
+      command: "assign",
+      expected_status_version: task.status_version,
+      target: { actor_kind: "human", actor_id: "analyst:test" },
+    });
+    expect(recorder.calls.some((call) => call.url.endsWith("/transfer"))).toBe(
+      false,
+    );
+    expect(headersOf(request.init)["Idempotency-Key"]).toBeTruthy();
+  });
+
   it("confirme l’arrêt technique de la session séparément de la tâche", async () => {
     const user = userEvent.setup();
     renderCard(
@@ -272,11 +325,16 @@ describe("TaskCard CAS", () => {
       const method = init?.method ?? "GET";
       if (url.endsWith("/tasks") && method === "GET") {
         return jsonResponse({
-          items: [makeTask({ status_version: stale ? 3 : 2 })],
+          items: [
+            makeTask({
+              status_version: stale ? 3 : 2,
+              created_by: { actor_kind: "human", actor_id: "analyst:test" },
+            }),
+          ],
           total: 1,
         });
       }
-      if (url.endsWith("/transfer") && method === "POST") {
+      if (url.endsWith("/commands") && method === "POST") {
         stale = true;
         return errorResponse(409, "stale_task_version");
       }
@@ -608,6 +666,141 @@ describe("TaskCard keyboard", () => {
 });
 
 describe("TaskWorkspace list and selection", () => {
+  it("crée, prend, démarre et clôt une tâche humaine sans workspace", async () => {
+    const user = userEvent.setup();
+    let task: ReturnType<typeof makeTask> | null = null;
+    const commands: TaskCommandRequest[] = [];
+    const recorder = installFetch(({ url, init }) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/tasks") && method === "GET") {
+        return jsonResponse({
+          items: task === null ? [] : [task],
+          total: task ? 1 : 0,
+        });
+      }
+      if (url.endsWith("/tasks") && method === "POST") {
+        const request = bodyOf(init) as TaskCreateRequest;
+        task = makeTask({
+          task_key: request.task_key,
+          title: request.title,
+          question: request.question ?? "",
+          objective: request.objective ?? "",
+          status: "ready",
+          status_version: 1,
+          created_by: { actor_kind: "human", actor_id: "analyst:test" },
+        });
+        return jsonResponse({ task, event: null, replayed: false });
+      }
+      if (url.endsWith("/commands") && method === "POST") {
+        const request = bodyOf(init) as TaskCommandRequest;
+        commands.push(request);
+        if (task === null) return errorResponse(404, "task_not_found");
+        const statusByCommand = {
+          assign: "assigned",
+          start: "running",
+          submit: "awaiting_review",
+          accept_result: "completed",
+        } as const;
+        const nextStatus =
+          statusByCommand[request.command as keyof typeof statusByCommand];
+        if (nextStatus !== undefined) {
+          task = {
+            ...task,
+            status: nextStatus,
+            status_version: task.status_version + 1,
+            assigned_actor_kind: "human",
+            assigned_actor_id: "analyst:test",
+            result_verification_status:
+              request.command === "accept_result"
+                ? "accepted"
+                : task.result_verification_status,
+          };
+        }
+        return jsonResponse({ task, event: null, replayed: false });
+      }
+      if (url.endsWith("/workspace")) {
+        return jsonResponse({
+          ...workspaceStatus(),
+          workspace_available: false,
+        });
+      }
+      if (url.endsWith("/agent-sessions")) return jsonResponse([]);
+      if (url.includes("/timeline")) {
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      }
+      if (url.includes("/events")) {
+        return jsonResponse({ items: [], next_cursor: null, has_more: false });
+      }
+      return errorResponse(500, "unexpected_request");
+    });
+
+    render(<TaskWorkspace investigationId={INVESTIGATION_ID} />, {
+      wrapper: wrapperFor(createTestQueryClient()),
+    });
+
+    await user.type(screen.getByLabelText("Titre"), "Vérifier une hypothèse");
+    await user.click(screen.getByRole("button", { name: "Créer et prendre" }));
+    expect(
+      await screen.findByText("Tâche créée et prise en charge."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Démarrer la tâche" }),
+    ).toBeEnabled();
+    const createRequest = recorder.calls.find(
+      (call) => call.url.endsWith("/tasks") && call.init?.method === "POST",
+    );
+    expect(bodyOf(createRequest?.init)).toMatchObject({
+      title: "Vérifier une hypothèse",
+      ready_for_human: true,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Démarrer la tâche" }));
+    expect(await screen.findByText("Tâche démarrée.")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Soumettre le résultat" }),
+    );
+    expect(
+      await screen.findByText("Résultat soumis pour revue humaine."),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Accepter le résultat" }),
+    );
+    await user.type(
+      screen.getByLabelText("Motif d’acceptation (obligatoire)"),
+      "Vérification terminée",
+    );
+    await user.click(screen.getByRole("button", { name: "Confirmer" }));
+
+    expect(
+      await within(
+        screen.getByRole("button", { name: /Vérifier une hypothèse/ }),
+      ).findByText("Terminée"),
+    ).toBeInTheDocument();
+    expect(commands.map((command) => command.command)).toEqual([
+      "assign",
+      "start",
+      "submit",
+      "accept_result",
+    ]);
+    expect(commands[0]).toMatchObject({
+      target: { actor_kind: "human", actor_id: "analyst:test" },
+      expected_status_version: 1,
+    });
+    expect(commands[3]).toMatchObject({
+      reason: "Vérification terminée",
+      expected_status_version: 4,
+    });
+    expect(recorder.calls.some((call) => call.url.endsWith("/transfer"))).toBe(
+      false,
+    );
+    expect(
+      recorder.calls.some(
+        (call) =>
+          call.init?.method === "POST" && call.url.endsWith("/workspace"),
+      ),
+    ).toBe(false);
+  });
+
   it("ne répète pas l’adaptateur dans le libellé d’acteur d’une tâche active", async () => {
     const task = assignedOperatorTask();
     renderWorkspace([task], [], [makeSession({ task_id: task.id })]);

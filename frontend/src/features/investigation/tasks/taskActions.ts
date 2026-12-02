@@ -137,10 +137,11 @@ export function sessionForTask(
 /**
  * Actions a human may run on this task, in display order.
  *
- * Transfer routes (assign Codex/Claude, take, transfer) sync the host
- * workspace, so they require a proven workspace. Blocked tasks are resumed
- * first: the transfer route refuses a blocked task, and a bare `assign`
- * without a handoff would leave the operator unable to open a session.
+ * Human-created ready tasks can be assigned to their creator directly through
+ * the task command. Agent assignments and transfers still sync the host
+ * workspace. Blocked tasks are resumed first: the transfer route refuses a
+ * blocked task, and a bare `assign` would leave the operator unable to open a
+ * session.
  */
 export function taskActionAvailability(
   task: TaskView,
@@ -156,8 +157,9 @@ export function taskActionAvailability(
   const transferable =
     workspaceReady && TRANSFERABLE_TASK_STATUSES.has(task.status);
 
-  if (task.status === "ready" && workspaceReady) {
-    actions.push("take", "assign_codex", "assign_claude");
+  if (task.status === "ready") {
+    if (task.created_by.actor_kind === "human") actions.push("take");
+    if (workspaceReady) actions.push("assign_codex", "assign_claude");
   }
   if (transferable) actions.push("transfer");
   if (task.status === "blocked") actions.push("resume_task");

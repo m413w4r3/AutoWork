@@ -48,6 +48,43 @@
   gap: 0.5rem;
 }
 
+.m24-human-task-form {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.85rem;
+  border: 1px solid #d5e0d8;
+  border-radius: 0.7rem;
+  background: #f7faf7;
+}
+
+.m24-human-task-form h4 {
+  margin: 0;
+}
+
+.m24-human-task-form label {
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.m24-human-task-form input,
+.m24-human-task-form textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid #c9d6cd;
+  border-radius: 0.45rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+}
+
+.m24-human-task-form textarea {
+  resize: vertical;
+}
+
 .m24-task-filters {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
