@@ -124,7 +124,7 @@ def test_alembic_script_has_one_head() -> None:
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(_alembic_config("postgresql://unused/unused"))
-    assert script.get_heads() == ["0033_workspace_operator_screenshots"]
+    assert script.get_heads() == ["0034_investigation_finding_author"]
 
 
 pytestmark = pytest.mark.integration
@@ -1461,7 +1461,7 @@ def test_fresh_install_and_repeated_upgrade_are_conflict_free(
     command.upgrade(config, "head")
     command.current(config)
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0033_workspace_operator_screenshots"
+    assert _head_revision() == "0034_investigation_finding_author"
     assert asyncio.run(_alembic_version_column_length(temporary_postgres_url)) == 64
 
     collection_attempt_columns = asyncio.run(
@@ -1913,7 +1913,7 @@ def test_frozen_collection_attempt_baseline_precedes_acquisition_additions(
 
     command.upgrade(config, "head")
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0033_workspace_operator_screenshots"
+    assert _head_revision() == "0034_investigation_finding_author"
     final_schema = asyncio.run(_database_snapshot(temporary_postgres_url))["collection_attempts"]
     table = Base.metadata.tables["collection_attempts"]
     assert final_schema["columns"] == _expected_columns(table)
