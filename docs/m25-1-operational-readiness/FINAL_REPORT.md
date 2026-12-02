@@ -2,6 +2,8 @@
 
 Code : main@78948909 (local, RIEN n'est poussé) ; déployé : 84fffe2e ; alembic réel : 0033.
 
+> Addendum 2026-12-03 : état à jour (0034 appliquée, images redéployées, Ghidra persistant, analysis-worker reconstruit) dans `HANDOVER_2026-12-03.md`. Le texte ci-dessous est l'état du 2026-12-02.
+
 ## Trois verdicts séparés (aucun n'est acquis)
 
 ### GO OPÉRATEUR — NON ACQUIS (PARTIEL, preuve réelle sur le cœur)
