@@ -368,6 +368,44 @@ class CanonicalEvidenceSummaryPort:
             return None
         if blob is None:
             return None
+        return self._blob_metadata_value(blob)
+
+    async def blob_metadata_many(
+        self, blob_ids: Sequence[UUID]
+    ) -> Mapping[UUID, Mapping[str, Any]]:
+        """Read canonical blob descriptors with one repository query when available."""
+        unique_ids = tuple(dict.fromkeys(blob_ids))
+        if not unique_ids:
+            return {}
+        catalog = getattr(self._artifact_store, "_catalog", None)
+        uow_factory = getattr(catalog, "_uow_factory", None)
+        if not callable(uow_factory):
+            return {}
+        try:
+            async with uow_factory() as uow:
+                get_many = getattr(uow.blobs, "get_many", None)
+                if callable(get_many):
+                    blobs = await get_many(unique_ids)
+                else:
+                    blobs = {
+                        blob_id: blob
+                        for blob_id in unique_ids
+                        if (blob := await uow.blobs.get(blob_id)) is not None
+                    }
+        except Exception:
+            return {}
+        if not isinstance(blobs, Mapping):
+            return {}
+        return {
+            blob_id: metadata
+            for blob_id, blob in blobs.items()
+            if isinstance(blob_id, UUID)
+            and blob is not None
+            and (metadata := self._blob_metadata_value(blob)) is not None
+        }
+
+    @staticmethod
+    def _blob_metadata_value(blob: Any) -> Mapping[str, Any]:
         descriptor = blob.descriptor
         return {
             "sha256": descriptor.sha256,
@@ -397,17 +435,39 @@ class CanonicalEvidenceSummaryPort:
                     await uow.sample_associations.list_for_investigation(investigation_id)
                 )
                 samples = tuple(await uow.samples.list_for_subject(investigation.subject_id))
-                rows: list[Mapping[str, Any]] = []
-                for association in associations:
-                    sample = next(
-                        (
-                            item
-                            for item in samples
-                            if item.expected_hash == association.sample_sha256
-                            or item.source_object_id == association.sample_sha256
-                        ),
-                        None,
+                sample_by_hash: dict[str, Any] = {}
+                for item in samples:
+                    for sample_hash in (item.expected_hash, item.source_object_id):
+                        if isinstance(sample_hash, str):
+                            sample_by_hash.setdefault(sample_hash, item)
+                association_samples = tuple(
+                    (association, sample_by_hash.get(association.sample_sha256))
+                    for association in associations
+                )
+                blob_ids = tuple(
+                    dict.fromkeys(
+                        sample.blob_id
+                        for _, sample in association_samples
+                        if sample is not None
+                        and sample.source_service in {"virustotal", "operator_import"}
+                        and getattr(sample.state, "value", sample.state)
+                        in {"quarantined", "review_candidate"}
                     )
+                )
+                if not blob_ids:
+                    blobs_by_id = {}
+                else:
+                    get_many = getattr(uow.blobs, "get_many", None)
+                    if callable(get_many):
+                        blobs_by_id = await get_many(blob_ids)
+                    else:
+                        blobs_by_id = {
+                            blob_id: blob
+                            for blob_id in blob_ids
+                            if (blob := await uow.blobs.get(blob_id)) is not None
+                        }
+                rows: list[Mapping[str, Any]] = []
+                for association, sample in association_samples:
                     policy_row: dict[str, Any] = {
                         "association_id": str(association.id),
                         "sample_id": str(sample.id) if sample is not None else None,
@@ -448,7 +508,7 @@ class CanonicalEvidenceSummaryPort:
                             "virustotal",
                             "operator_import",
                         } and sample_state in {"quarantined", "review_candidate"}:
-                            blob = await uow.blobs.get(sample.blob_id)
+                            blob = blobs_by_id.get(sample.blob_id)
                             if (
                                 blob is not None
                                 and blob.descriptor.sha256 == association.sample_sha256
@@ -490,6 +550,41 @@ class CanonicalEvidenceSummaryPort:
         ):
             return None
         metadata = await self.blob_metadata(observation.blob_id)
+        return await self._summary_with_metadata(observation, metadata)
+
+    async def summary_many(
+        self, observations: Sequence[EvidenceObservation]
+    ) -> Mapping[UUID, Mapping[str, Any] | str | None]:
+        metadata_by_blob_id = await self.blob_metadata_many(
+            tuple(
+                item.blob_id
+                for item in observations
+                if not (
+                    item.source == "virustotal.sample_download"
+                    and item.object_type == "sample"
+                )
+            )
+        )
+        summaries: dict[UUID, Mapping[str, Any] | str | None] = {}
+        for observation in observations:
+            try:
+                summaries[observation.id] = await self._summary_with_metadata(
+                    observation, metadata_by_blob_id.get(observation.blob_id)
+                )
+            except Exception:
+                summaries[observation.id] = None
+        return summaries
+
+    async def _summary_with_metadata(
+        self,
+        observation: EvidenceObservation,
+        metadata: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        if (
+            observation.source == "virustotal.sample_download"
+            and observation.object_type == "sample"
+        ):
+            return None
         if metadata is not None:
             if metadata.get("sha256") != observation.sha256:
                 return None
@@ -3664,71 +3759,95 @@ class ResearchContextBuilder:
                 return False
             return False
 
-        def collect_aliases(value: object) -> None:
-            if isinstance(value, Mapping):
-                for raw_name, item in value.items():
-                    name = str(raw_name).casefold().replace("-", "_")
-                    if name in {"sample_id", "association_id"} and isinstance(item, str):
-                        add_reference(item)
-                    is_hash_field = name in {
-                        "hash",
-                        "md5",
-                        "sha1",
-                        "sha256",
-                        "expected_hash",
-                        "sample_md5",
-                        "sample_sha1",
-                        "sample_sha256",
-                    } or name.endswith(("_md5", "_sha1", "_sha256"))
-                    if is_hash_field and _is_sample_hash_alias(item):
-                        add_reference(item)
-                    if name in {
-                        "filename",
-                        "original_name",
-                        "logical_filename",
-                        "archive_member",
-                        "archive_member_name",
-                        "archive_member_names",
-                        "archive_members",
-                        "member_name",
-                        "file_name",
-                        "source_filename",
-                        "wide_strings",
-                        "string_values",
-                        "path",
-                    } and isinstance(item, str):
-                        add_reference(item)
-                    if name in {
-                        "strings",
-                        "wide_strings",
-                        "string_values",
-                        "decoded_strings",
-                        "decoded_values",
-                        "configuration_values",
-                    }:
-                        for alias in restricted_sample_identifiers(
-                            {"restricted": True, "strings": item}
-                        ):
-                            add_reference(alias)
-                    collect_aliases(item)
-            elif isinstance(value, (tuple, list)):
-                for item in value:
-                    collect_aliases(item)
+        def extract_aliases(value: object) -> tuple[str, ...]:
+            aliases: list[str] = []
 
+            def visit(item: object) -> None:
+                if isinstance(item, Mapping):
+                    for raw_name, child in item.items():
+                        name = str(raw_name).casefold().replace("-", "_")
+                        if name in {"sample_id", "association_id"} and isinstance(child, str):
+                            aliases.append(child)
+                        is_hash_field = name in {
+                            "hash",
+                            "md5",
+                            "sha1",
+                            "sha256",
+                            "expected_hash",
+                            "sample_md5",
+                            "sample_sha1",
+                            "sample_sha256",
+                        } or name.endswith(("_md5", "_sha1", "_sha256"))
+                        if is_hash_field and _is_sample_hash_alias(child):
+                            aliases.append(child)
+                        if name in {
+                            "filename",
+                            "original_name",
+                            "logical_filename",
+                            "archive_member",
+                            "archive_member_name",
+                            "archive_member_names",
+                            "archive_members",
+                            "member_name",
+                            "file_name",
+                            "source_filename",
+                            "wide_strings",
+                            "string_values",
+                            "path",
+                        } and isinstance(child, str):
+                            aliases.append(child)
+                        if name in {
+                            "strings",
+                            "wide_strings",
+                            "string_values",
+                            "decoded_strings",
+                            "decoded_values",
+                            "configuration_values",
+                        }:
+                            aliases.extend(
+                                restricted_sample_identifiers(
+                                    {"restricted": True, "strings": child}
+                                )
+                            )
+                        visit(child)
+                elif isinstance(item, (tuple, list)):
+                    for child in item:
+                        visit(child)
+
+            visit(value)
+            return tuple(aliases)
+
+        invocation_alias_cache: dict[UUID, tuple[str, ...]] = {}
+        observation_alias_cache: dict[UUID, tuple[str, ...]] = {}
         summary_cache: dict[UUID, Mapping[str, Any] | str | None] = {}
-
-        async def summary_for(observation: EvidenceObservation) -> Mapping[str, Any] | str | None:
-            if observation.id in summary_cache:
-                return summary_cache[observation.id]
-            if self._evidence_summaries is None:
-                summary_cache[observation.id] = None
-                return None
+        evidence_summaries = self._evidence_summaries
+        summary_many = getattr(evidence_summaries, "summary_many", None)
+        if callable(summary_many):
             try:
-                summary = await self._evidence_summaries.summary(observation)
+                summaries = await summary_many(observations)
             except Exception:
-                summary = None
-            summary_cache[observation.id] = summary
-            return summary
+                summaries = None
+            if isinstance(summaries, Mapping):
+                summary_cache.update(summaries)
+            elif evidence_summaries is not None:
+                for observation in observations:
+                    try:
+                        summary_cache[observation.id] = await evidence_summaries.summary(observation)
+                    except Exception:
+                        summary_cache[observation.id] = None
+        elif evidence_summaries is not None:
+            for observation in observations:
+                try:
+                    summary_cache[observation.id] = await evidence_summaries.summary(observation)
+                except Exception:
+                    summary_cache[observation.id] = None
+
+        def add_aliases(aliases: Sequence[str]) -> None:
+            for alias in aliases:
+                add_reference(alias)
+
+        applied_invocation_aliases: set[UUID] = set()
+        applied_observation_aliases: set[UUID] = set()
 
         hidden_invocation_ids: set[UUID] = set()
         hidden_observation_ids: set[UUID] = set()
@@ -3738,25 +3857,37 @@ class ResearchContextBuilder:
             hidden_invocations_before = len(hidden_invocation_ids)
             for invocation in invocations:
                 parameters = thaw_json(invocation.normalized_parameters)
-                linked = contains_reference(parameters) or bool(
+                linked = invocation.id in hidden_invocation_ids or contains_reference(
+                    parameters
+                ) or bool(
                     set(invocation.response_refs).intersection(hidden_observation_ids)
                 )
                 if not linked:
                     continue
                 hidden_invocation_ids.add(invocation.id)
                 hidden_observation_ids.update(invocation.response_refs)
-                collect_aliases(parameters)
+                if invocation.id not in applied_invocation_aliases:
+                    aliases = invocation_alias_cache.setdefault(
+                        invocation.id, extract_aliases(parameters)
+                    )
+                    add_aliases(aliases)
+                    applied_invocation_aliases.add(invocation.id)
 
             for observation in observations:
+                summary = summary_cache.get(observation.id)
                 linked = observation.id in hidden_observation_ids or contains_reference(
                     (observation.source, observation.object_type, observation.object_id)
                 )
-                summary = await summary_for(observation)
                 if not linked and contains_reference(summary):
                     linked = True
                 if linked:
                     hidden_observation_ids.add(observation.id)
-                    collect_aliases(summary)
+                    if observation.id not in applied_observation_aliases:
+                        aliases = observation_alias_cache.setdefault(
+                            observation.id, extract_aliases(summary)
+                        )
+                        add_aliases(aliases)
+                        applied_observation_aliases.add(observation.id)
 
             if (
                 len(references) == references_before
@@ -3771,6 +3902,8 @@ class ResearchContextBuilder:
         investigation_id: UUID,
         *,
         envelope: object | None,
+        observations: Sequence[EvidenceObservation] | None = None,
+        invocations: Sequence[ToolInvocation] | None = None,
     ) -> tuple[tuple[str, ...], bool]:
         """Refresh prompt-gate aliases and inventory completeness for a saved context."""
         sample_index = await self._sample_index(
@@ -3785,32 +3918,36 @@ class ResearchContextBuilder:
         if not sample_index.policy_omitted and not inventory_reader_missing:
             return (), True
         try:
-            observation_page = await self._page_source(
-                self._observations,
-                investigation_id=investigation_id,
-                section="evidence_observations",
-                cursor=None,
-                limit=MAX_CONTEXT_SOURCE_PAGE,
-                descending=True,
-                position=lambda item: (item.observed_at, item.id),
-            )
-            invocation_page = (
-                await self._page_source(
-                    self._invocations,
+            if observations is None:
+                observation_page = await self._page_source(
+                    self._observations,
                     investigation_id=investigation_id,
-                    section="tool_coverage",
+                    section="evidence_observations",
                     cursor=None,
                     limit=MAX_CONTEXT_SOURCE_PAGE,
                     descending=True,
-                    position=lambda item: (item.created_at, item.id),
+                    position=lambda item: (item.observed_at, item.id),
                 )
-                if self._invocations is not None
-                else None
-            )
+                observations = tuple(reversed(observation_page.items))
+            if invocations is None:
+                invocation_page = (
+                    await self._page_source(
+                        self._invocations,
+                        investigation_id=investigation_id,
+                        section="tool_coverage",
+                        cursor=None,
+                        limit=MAX_CONTEXT_SOURCE_PAGE,
+                        descending=True,
+                        position=lambda item: (item.created_at, item.id),
+                    )
+                    if self._invocations is not None
+                    else None
+                )
+                invocations = (
+                    tuple(reversed(invocation_page.items)) if invocation_page is not None else ()
+                )
         except Exception:
             return tuple(sorted(identifiers, key=lambda value: (value.casefold(), value))), False
-        observations = tuple(reversed(observation_page.items))
-        invocations = tuple(reversed(invocation_page.items)) if invocation_page is not None else ()
         if inventory_reader_missing:
             sample_index = await self._sample_index(
                 investigation_id,

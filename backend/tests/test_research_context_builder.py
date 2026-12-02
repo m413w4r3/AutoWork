@@ -78,6 +78,7 @@ from cti_app.application.research_context_builder import (
     current_tool_readiness_block,
     provider_authorization_blocked_capabilities,
 )
+from cti_app.infrastructure.database.repositories.core import SqlAlchemyBlobRepository
 from cti_app.domain.analyst_opinion import (
     AnalystObservationRelation,
     AnalystObservationState,
@@ -260,6 +261,475 @@ class _MemoryCanonicalArtifactStore:
         if len(value) > max_bytes:
             raise ValueError("synthetic blob exceeded the read ceiling")
         return value
+
+
+@pytest.mark.asyncio
+async def test_restricted_sample_state_reuses_preloaded_observations_and_invocations() -> None:
+    investigation_id = uuid4()
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256="a" * 64,
+        source="synthetic.source",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="report",
+        object_id="unrelated-report",
+    )
+    invocation = ToolInvocation(
+        investigation_id=investigation_id,
+        operation_key="preloaded-state",
+        tool_name="synthetic.read",
+        schema_version="1",
+        normalized_parameters={},
+        purpose="Exercise request-local source reuse.",
+    )
+
+    class Sources:
+        async def page_for_investigation(self, *_args, **_kwargs):
+            raise AssertionError("preloaded route data must not be queried again")
+
+        async def list_for_investigation(self, _investigation_id):
+            return ()
+
+    class Summaries:
+        def __init__(self) -> None:
+            self.observation_ids: list[UUID] = []
+
+        async def summary(self, item):
+            self.observation_ids.append(item.id)
+            return None
+
+    summaries = Summaries()
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(ArticleSnapshot),  # unused by the state refresh
+        observations=Sources(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=summaries,
+        sample_associations=Sources(),
+        invocations=Sources(),
+    )
+
+    restricted, complete = await builder.current_restricted_sample_state(
+        investigation_id,
+        envelope=SimpleNamespace(disclosure=SimpleNamespace(tlp=TLPLevel.GREEN)),
+        observations=(observation,),
+        invocations=(invocation,),
+    )
+
+    assert restricted == ()
+    assert complete is True
+    assert summaries.observation_ids == [observation.id]
+
+
+@pytest.mark.asyncio
+async def test_restricted_sample_alias_extraction_is_memoized_per_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    investigation_id = uuid4()
+    sample_hash = "b" * 64
+    sample_id = uuid4()
+    association_id = uuid4()
+    late_alias = uuid4().hex
+    invocation_alias = uuid4().hex
+    observation = EvidenceObservation(
+        investigation_id=investigation_id,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256="c" * 64,
+        source="synthetic.analysis",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="report",
+        object_id=sample_hash,
+    )
+    invocation = ToolInvocation(
+        investigation_id=investigation_id,
+        operation_key="alias-memoization",
+        tool_name="synthetic.analyze",
+        schema_version="1",
+        normalized_parameters={
+            "sample_sha256": sample_hash,
+            "sample_id": str(sample_id),
+            "association_id": str(association_id),
+            "strings": [invocation_alias],
+        },
+        purpose="Exercise request-local alias memoization.",
+        status=ToolInvocationStatus.SUCCEEDED,
+        response_refs=(observation.id,),
+    )
+
+    class Summaries:
+        async def summary(self, _observation):
+            return {
+                "archive_member_name": "restricted.zip/dir/member.exe",
+                "strings": [late_alias],
+            }
+
+    original = research_context_builder.restricted_sample_identifiers
+    string_extractions: list[object] = []
+
+    def counting_extractor(value: object) -> tuple[str, ...]:
+        if isinstance(value, dict) and "strings" in value:
+            string_extractions.append(value["strings"])
+        return original(value)
+
+    monkeypatch.setattr(research_context_builder, "restricted_sample_identifiers", counting_extractor)
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(ArticleSnapshot),  # unused by the source resolver
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=Summaries(),
+    )
+
+    hidden_observations, hidden_invocations, references = (
+        await builder._restricted_sample_source_ids(
+            (observation,), (invocation,), {sample_hash}
+        )
+    )
+
+    assert hidden_observations == {observation.id}
+    assert hidden_invocations == {invocation.id}
+    assert references == {
+        sample_hash,
+        str(sample_id),
+        str(association_id),
+        invocation_alias.casefold(),
+        "restricted.zip/dir/member.exe",
+        late_alias.casefold(),
+    }
+    assert len(string_extractions) == 2
+
+
+@pytest.mark.asyncio
+async def test_canonical_evidence_summary_batches_metadata_and_bounds_blob_reads() -> None:
+    class BlobRows:
+        def __init__(self, rows: dict[UUID, Any]) -> None:
+            self.rows = rows
+            self.batch_calls: list[tuple[UUID, ...]] = []
+            self.individual_calls = 0
+
+        async def get_many(self, blob_ids):
+            self.batch_calls.append(tuple(blob_ids))
+            return {blob_id: self.rows[blob_id] for blob_id in blob_ids if blob_id in self.rows}
+
+        async def get(self, _blob_id):
+            self.individual_calls += 1
+            raise AssertionError("batch summary must not read metadata one blob at a time")
+
+    class UnitOfWork:
+        def __init__(self, blobs):
+            self.blobs = blobs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    payloads: dict[UUID, bytes] = {}
+    blob_rows: dict[UUID, Any] = {}
+    observations: list[EvidenceObservation] = []
+    restricted_hash = "a" * 64
+    unverified_hash = "f" * 64
+    for index in range(6):
+        blob_id = uuid4()
+        summary_payload = {
+            "schema": "virustotal-investigation-summary.v1",
+            "meaningful_name": f"item-{index}",
+        }
+        if index == 0:
+            summary_payload.update(
+                {
+                    "sample_sha256": restricted_hash,
+                    "archive_member_name": "restricted.zip/dir/member.exe",
+                }
+            )
+        payload = json.dumps(
+            summary_payload,
+            separators=(",", ":"),
+        ).encode()
+        sha256 = hashlib.sha256(payload).hexdigest()
+        payloads[blob_id] = payload
+        blob_rows[blob_id] = SimpleNamespace(
+            descriptor=SimpleNamespace(
+                sha256=sha256,
+                size=len(payload),
+                mime_type="application/json",
+                logical_bucket="investigation-evidence",
+            )
+        )
+        observations.append(
+            EvidenceObservation(
+                investigation_id=uuid4(),
+                kind=EvidenceKind.VT_FILE_REPORT,
+                blob_id=blob_id,
+                sha256=sha256,
+                source="vt.file_report",
+                source_version="1",
+                observed_at=datetime.now(UTC),
+                object_type="file",
+                object_id=str(index),
+            )
+        )
+
+    mismatch_blob_id = uuid4()
+    mismatch_observation = EvidenceObservation(
+        investigation_id=uuid4(),
+        kind=EvidenceKind.VT_FILE_REPORT,
+        blob_id=mismatch_blob_id,
+        sha256="d" * 64,
+        source="vt.file_report",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="file",
+        object_id=restricted_hash,
+    )
+    blob_rows[mismatch_blob_id] = SimpleNamespace(
+        descriptor=SimpleNamespace(
+            sha256="e" * 64,
+            size=12,
+            mime_type="application/json",
+            logical_bucket="investigation-evidence",
+        )
+    )
+    missing_observation = EvidenceObservation(
+        investigation_id=uuid4(),
+        kind=EvidenceKind.VT_FILE_REPORT,
+        blob_id=uuid4(),
+        sha256="f" * 64,
+        source="vt.file_report",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="sample",
+        object_id=unverified_hash,
+    )
+    blobs = BlobRows(blob_rows)
+
+    class ArtifactStore:
+        def __init__(self) -> None:
+            self._catalog = SimpleNamespace(
+                _uow_factory=lambda: UnitOfWork(blobs)
+            )
+            self.reads: list[tuple[UUID, int]] = []
+
+        async def read_bytes(self, blob_id, *, max_bytes):
+            self.reads.append((blob_id, max_bytes))
+            return payloads[blob_id]
+
+    store = ArtifactStore()
+    summaries = CanonicalEvidenceSummaryPort(store, max_payload_bytes=4096)
+    items = (*observations, mismatch_observation, missing_observation)
+
+    result = await summaries.summary_many(items)
+
+    invocation = ToolInvocation(
+        investigation_id=uuid4(),
+        operation_key="batch-summary-equivalence",
+        tool_name="synthetic.analyze",
+        schema_version="1",
+        normalized_parameters={
+            "sample_sha256": restricted_hash,
+            "sample_id": str(sample_id := uuid4()),
+            "association_id": str(association_id := uuid4()),
+        },
+        purpose="Exercise equivalence for restricted and unverified evidence.",
+        status=ToolInvocationStatus.SUCCEEDED,
+    )
+
+    class PrecomputedSummaries:
+        async def summary_many(self, _observations):
+            return result
+
+    builder = ResearchContextBuilder(
+        article_snapshots=_SnapshotPort(ArticleSnapshot),  # unused by the source resolver
+        observations=InMemoryEvidenceObservationRepository(),
+        findings=InMemoryFindingRepository(),
+        evidence_summaries=PrecomputedSummaries(),
+    )
+    hidden_observation_ids, hidden_invocation_ids, references = (
+        await builder._restricted_sample_source_ids(
+            items,
+            (invocation,),
+            {restricted_hash, unverified_hash},
+        )
+    )
+    restricted_identifiers = set(
+        research_context_builder.restricted_sample_identifiers(
+            {"restricted": True, "identifiers": tuple(references)}
+        )
+    )
+
+    assert len(blobs.batch_calls) == 1
+    assert set(blobs.batch_calls[0]) == {item.blob_id for item in items}
+    assert blobs.individual_calls == 0
+    assert len(store.reads) == len(observations) + 1
+    assert all(max_bytes == 4096 for _, max_bytes in store.reads)
+    assert result[mismatch_observation.id] is None
+    assert result[missing_observation.id] is None
+    assert result[observations[0].id] == {
+        "schema": "virustotal-investigation-summary.v1",
+        "meaningful_name": "item-0",
+        "sample_sha256": restricted_hash,
+        "archive_member_name": "restricted.zip/dir/member.exe",
+    }
+    assert all(
+        result[item.id]["meaningful_name"] == f"item-{index}"
+        for index, item in enumerate(observations[1:], start=1)
+    )
+    assert hidden_observation_ids == {
+        observations[0].id,
+        mismatch_observation.id,
+        missing_observation.id,
+    }
+    assert hidden_invocation_ids == {invocation.id}
+    assert {
+        restricted_hash,
+        unverified_hash,
+        str(sample_id),
+        str(association_id),
+    } <= references
+    assert "restricted.zip/dir/member.exe" in references
+    assert {restricted_hash, unverified_hash, str(sample_id), str(association_id)} <= (
+        restricted_identifiers
+    )
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_blob_get_many_uses_one_query() -> None:
+    blob_ids = (uuid4(), uuid4(), uuid4())
+    now = datetime.now(UTC)
+    rows = [
+        SimpleNamespace(
+            id=blob_id,
+            sha256=f"{index + 1:064x}",
+            size=index + 1,
+            mime_type="application/json",
+            logical_bucket="investigation-evidence",
+            object_key=f"investigation-evidence/{index}",
+            created_at=now,
+        )
+        for index, blob_id in enumerate(blob_ids[:2])
+    ]
+
+    class ScalarResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return rows
+
+    class Session:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def scalars(self, _statement):
+            self.calls += 1
+            return ScalarResult()
+
+    session = Session()
+    result = await SqlAlchemyBlobRepository(session).get_many(blob_ids)
+
+    assert session.calls == 1
+    assert set(result) == set(blob_ids[:2])
+
+
+@pytest.mark.asyncio
+async def test_sample_inventory_batches_blob_descriptor_lookups() -> None:
+    investigation_id = uuid4()
+    subject_id = uuid4()
+    sample_id = uuid4()
+    blob_id = uuid4()
+    association_id = uuid4()
+    sample_hash = "9" * 64
+    blob = SimpleNamespace(
+        descriptor=SimpleNamespace(
+            sha256=sample_hash,
+            size=512,
+            mime_type="application/octet-stream",
+            logical_bucket="samples-quarantine",
+        )
+    )
+
+    class BlobRows:
+        def __init__(self) -> None:
+            self.batch_calls: list[tuple[UUID, ...]] = []
+            self.individual_calls = 0
+
+        async def get_many(self, blob_ids):
+            self.batch_calls.append(tuple(blob_ids))
+            return {blob_id: blob} if blob_id in blob_ids else {}
+
+        async def get(self, _blob_id):
+            self.individual_calls += 1
+            raise AssertionError("sample inventory must use one blob metadata batch")
+
+    blobs = BlobRows()
+    sample = SimpleNamespace(
+        id=sample_id,
+        expected_hash=sample_hash,
+        source_object_id=sample_hash,
+        sha256=sample_hash,
+        md5=None,
+        sha1=None,
+        hashes=None,
+        blob_id=blob_id,
+        source_service="operator_import",
+        state=SimpleNamespace(value="quarantined"),
+        tlp=SimpleNamespace(value="GREEN"),
+        external_llm_allowed=True,
+        license_restriction=None,
+        original_name="synthetic.zip",
+        filename="synthetic.zip",
+    )
+
+    async def _resolve(value):
+        return value
+
+    class UnitOfWork:
+        def __init__(self) -> None:
+            self.blobs = blobs
+            self.analyst_investigations = SimpleNamespace(
+                get=lambda requested_id: _resolve(
+                    SimpleNamespace(subject_id=subject_id)
+                    if requested_id == investigation_id
+                    else None
+                )
+            )
+            self.investigation_envelopes = SimpleNamespace(
+                get=lambda _requested_id: _resolve(
+                    SimpleNamespace(disclosure=SimpleNamespace(tlp="GREEN"))
+                )
+            )
+            self.sample_associations = SimpleNamespace(
+                list_for_investigation=lambda _requested_id: _resolve(
+                    (
+                        SimpleNamespace(
+                            id=association_id,
+                            sample_sha256=sample_hash,
+                            qualification=SimpleNamespace(value="candidate"),
+                        ),
+                    )
+                )
+            )
+            self.samples = SimpleNamespace(
+                list_for_subject=lambda _requested_id: _resolve((sample,))
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    store = SimpleNamespace(_catalog=SimpleNamespace(_uow_factory=UnitOfWork))
+    inventory = await CanonicalEvidenceSummaryPort(store).sample_inventory(investigation_id)
+
+    assert blobs.batch_calls == [(blob_id,)]
+    assert blobs.individual_calls == 0
+    assert inventory[0]["context_available"] is True
+    assert inventory[0]["association_id"] == str(association_id)
 
 
 class _ProbeSummaryPort:

@@ -3596,7 +3596,12 @@ async def _investigation_view(
     if callable(restriction_state_reader):
         try:
             restricted_sample_ids, restricted_inventory_complete = (
-                await restriction_state_reader(investigation_id, envelope=envelope)
+                await restriction_state_reader(
+                    investigation_id,
+                    envelope=envelope,
+                    observations=observations,
+                    invocations=invocations,
+                )
             )
         except Exception:
             # The sheet fails closed for unassociated hashes when the current
