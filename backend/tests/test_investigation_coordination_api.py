@@ -583,6 +583,47 @@ def test_acceptance_requires_verified_human() -> None:
     assert app.uow.analyst_decisions.rows == []
 
 
+def test_verified_human_can_create_task_ready_for_human_claim() -> None:
+    app = _TaskClient(verifier=InMemoryAgentSessionVerifier())
+
+    created = app.client.post(
+        f"/api/investigations/{TASK_INVESTIGATION_ID}/tasks",
+        json={
+            "task_key": "human-short-task",
+            "title": "Inspect the loader",
+            "ready_for_human": True,
+        },
+        headers={"Idempotency-Key": "human-short-task-create"},
+    )
+
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["task"]["status"] == "ready"
+    assert body["task"]["created_by"] == {
+        "actor_kind": "human",
+        "actor_id": "analyst:test",
+    }
+    assert body["event"]["to_status"] == "ready"
+
+
+def test_ready_task_creation_refuses_unverified_human() -> None:
+    app = _TaskClient(verifier=InMemoryAgentSessionVerifier())
+    app.app.state.identity_provider = _UnverifiedHumanIdentity()
+
+    refused = app.client.post(
+        f"/api/investigations/{TASK_INVESTIGATION_ID}/tasks",
+        json={
+            "task_key": "unverified-human-short-task",
+            "title": "Inspect the loader",
+            "ready_for_human": True,
+        },
+        headers={"Idempotency-Key": "unverified-human-short-task-create"},
+    )
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"]["code"] == "verified_human_operator_required"
+
+
 def test_human_and_operator_complete_a_task_through_the_api() -> None:
     verifier = InMemoryAgentSessionVerifier()
     app = _TaskClient(verifier=verifier)
@@ -818,6 +859,19 @@ def test_operator_creates_only_its_own_proposed_subtask() -> None:
     )
     assert top_level.status_code == 403, top_level.text
     assert top_level.json()["detail"]["code"] == "agent_session_mismatch"
+
+    agent_ready_task = app.client.post(
+        f"/api/investigations/{TASK_INVESTIGATION_ID}/tasks",
+        json={
+            "task_key": "lead-agent-ready",
+            "title": "Agent ready task",
+            "parent_task_id": str(parent.id),
+            "ready_for_human": True,
+        },
+        headers={"Idempotency-Key": "agent-ready-task", **_operator_headers()},
+    )
+    assert agent_ready_task.status_code == 403, agent_ready_task.text
+    assert agent_ready_task.json()["detail"]["code"] == "task_actor_not_allowed"
 
     subtask = app.client.post(
         f"/api/investigations/{TASK_INVESTIGATION_ID}/tasks",

@@ -457,8 +457,9 @@ def _creation_identity(
     execution_policy: Mapping[str, Any] | None,
     expected_outputs: Sequence[str],
     actor: TaskActor,
+    ready_for_human: bool = False,
 ) -> dict[str, Any]:
-    return {
+    identity = {
         "investigation_id": str(investigation_id),
         "task_key": task_key,
         "plan_version_id": _optional_id(plan_version_id),
@@ -478,9 +479,14 @@ def _creation_identity(
         "created_by_actor_kind": actor.kind.value,
         "created_by_actor_id": actor.actor_id,
     }
+    if ready_for_human:
+        identity["ready_for_human"] = True
+    return identity
 
 
-def _creation_identity_from_task(task: InvestigationTaskV1) -> dict[str, Any]:
+def _creation_identity_from_task(
+    task: InvestigationTaskV1, *, ready_for_human: bool = False
+) -> dict[str, Any]:
     return _creation_identity(
         investigation_id=task.investigation_id,
         task_key=task.task_key,
@@ -499,6 +505,7 @@ def _creation_identity_from_task(task: InvestigationTaskV1) -> dict[str, Any]:
         execution_policy=task.execution_policy,
         expected_outputs=task.expected_outputs,
         actor=task.created_by,
+        ready_for_human=ready_for_human,
     )
 
 
@@ -552,17 +559,25 @@ class InvestigationTaskService:
         allowed_workspace_paths: Sequence[str] = (),
         execution_policy: Mapping[str, Any] | None = None,
         expected_outputs: Sequence[str] = (),
+        ready_for_human: bool = False,
         task_id: UUID | None = None,
         now: datetime | None = None,
     ) -> TaskCommandResult:
-        """Create one ``proposed`` task; a subtask adds no authorization.
+        """Create one proposed task, or a human-ready top-level task.
 
         Operator creation is limited to a subtask of a task assigned to that
         operator.  A subtask is bounded by its parent's depth, capabilities and
-        allowed workspace paths; it never widens them.
+        allowed workspace paths; it never widens them.  ``ready_for_human``
+        skips the proposal state only for a human-created top-level task.
         """
         _uuid(investigation_id, "investigation_id")
         _require_actor(actor, _ALL_TASK_CREATOR_KINDS, "this actor may not create tasks")
+        if not isinstance(ready_for_human, bool):
+            raise TypeError("ready_for_human must be a boolean")
+        if ready_for_human and actor.kind is not TaskActorKind.HUMAN:
+            raise TaskPermissionError("only a human may create a task ready for human claim")
+        if ready_for_human and parent_task_id is not None:
+            raise TaskPermissionError("only a top-level task may be created ready for human claim")
         key = _idempotency_key(idempotency_key)
         timestamp = _now(now)
         normalized_key = _normalized_text(task_key, "task_key")
@@ -607,6 +622,7 @@ class InvestigationTaskService:
                 allowed_workspace_paths=paths,
                 execution_policy=execution_policy,
                 expected_outputs=expected_outputs,
+                ready_for_human=ready_for_human,
             )
 
         await self._tasks.lock_investigation(investigation_id)
@@ -631,6 +647,7 @@ class InvestigationTaskService:
                 allowed_workspace_paths=paths,
                 execution_policy=execution_policy,
                 expected_outputs=expected_outputs,
+                ready_for_human=ready_for_human,
             )
 
         depth = 0
@@ -666,6 +683,7 @@ class InvestigationTaskService:
             if effective_plan_version_id is None:
                 effective_plan_version_id = parent.plan_version_id
 
+        initial_status = TaskStatus.READY if ready_for_human else TaskStatus.PROPOSED
         task = InvestigationTaskV1(
             id=task_id if task_id is not None else uuid4(),
             investigation_id=investigation_id,
@@ -684,14 +702,14 @@ class InvestigationTaskService:
             allowed_workspace_paths=paths,
             execution_policy=execution_policy if execution_policy is not None else {},
             expected_outputs=expected_outputs,
-            status=TaskStatus.PROPOSED,
+            status=initial_status,
             status_version=1,
             result_verification_status=ResultVerificationStatus.UNVERIFIED,
             created_by=actor,
             created_at=timestamp,
             updated_at=timestamp,
         )
-        identity = _creation_identity_from_task(task)
+        identity = _creation_identity_from_task(task, ready_for_human=ready_for_human)
         try:
             created = await self._tasks.add(task)
         except VersionConflictError as exc:
@@ -702,7 +720,7 @@ class InvestigationTaskService:
             event_type=TaskEventType.TASK_CREATED,
             actor=actor,
             idempotency_key=key,
-            to_status=TaskStatus.PROPOSED,
+            to_status=initial_status,
             payload=identity,
         )
         event, _ = await append_task_event(self._tasks, draft, occurred_at=timestamp)
@@ -729,6 +747,7 @@ class InvestigationTaskService:
         allowed_workspace_paths: Sequence[str],
         execution_policy: Mapping[str, Any] | None,
         expected_outputs: Sequence[str],
+        ready_for_human: bool,
     ) -> TaskCommandResult:
         depth = existing.depth
         effective_plan_version_id = plan_version_id
@@ -756,6 +775,7 @@ class InvestigationTaskService:
             execution_policy=execution_policy,
             expected_outputs=expected_outputs,
             actor=actor,
+            ready_for_human=ready_for_human,
         )
         recorded = await self._tasks.get_event(existing.id, idempotency_key)
         if recorded is not None:
@@ -766,7 +786,7 @@ class InvestigationTaskService:
                 actor=actor,
                 idempotency_key=idempotency_key,
                 from_status=recorded.from_status,
-                to_status=TaskStatus.PROPOSED,
+                to_status=recorded.to_status,
                 payload=requested,
             )
             if draft.request_sha256 != recorded.request_sha256:
@@ -774,15 +794,20 @@ class InvestigationTaskService:
                     "Idempotency-Key already records a different task creation"
                 )
             return TaskCommandResult(task=existing, event=recorded, replayed=True)
-        if not _same_identity(requested, _creation_identity_from_task(existing)):
-            raise TaskKeyConflictError(
-                "task_key already materialised a task with a different definition"
-            )
         events = await self._tasks.list_events(existing.id)
         created = next(
             (event for event in events if event.event_type is TaskEventType.TASK_CREATED),
             None,
         )
+        recorded_identity = (
+            thaw_json(created.payload)
+            if created is not None
+            else _creation_identity_from_task(existing)
+        )
+        if not _same_identity(requested, recorded_identity):
+            raise TaskKeyConflictError(
+                "task_key already materialised a task with a different definition"
+            )
         return TaskCommandResult(task=existing, event=created, replayed=True)
 
     # ------------------------------------------------------------- assignment
