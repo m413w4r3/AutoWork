@@ -6,8 +6,10 @@ import { sessionForTask, taskActionAvailability } from "./taskActions";
 const available = { workspaceAvailable: true, sessions: [] } as const;
 
 describe("taskActionAvailability", () => {
-  it("n’expose les attributions que sur une tâche prête avec un workspace prouvé", () => {
-    const ready = makeTask();
+  it("permet la prise humaine sans workspace et garde les transferts derrière le workspace", () => {
+    const ready = makeTask({
+      created_by: { actor_kind: "human", actor_id: "analyst:test" },
+    });
 
     expect(taskActionAvailability(ready, available)).toEqual([
       "take",
@@ -22,10 +24,14 @@ describe("taskActionAvailability", () => {
         workspaceAvailable: false,
         sessions: [],
       }),
-    ).toEqual(["interrupt_task"]);
+    ).toEqual(["take", "interrupt_task"]);
     expect(
       taskActionAvailability(ready, { workspaceAvailable: null, sessions: [] }),
-    ).toEqual(["interrupt_task"]);
+    ).toEqual(["take", "interrupt_task"]);
+  });
+
+  it("ne propose pas de prise directe pour une tâche créée par le système", () => {
+    expect(taskActionAvailability(makeTask(), available)).not.toContain("take");
   });
 
   it("cache toute mutation sur une tâche terminale", () => {

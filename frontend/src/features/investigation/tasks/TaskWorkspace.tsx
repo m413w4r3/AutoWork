@@ -12,6 +12,7 @@ import { useTasks } from "../api/tasks";
 import type { TaskPriority, TaskStatus } from "../api/types";
 import { useWorkspaceStatus } from "../api/workspace";
 import { AVAILABILITY_LABELS } from "../workspace/workspaceLabels";
+import { CreateHumanTaskForm } from "./CreateHumanTaskForm";
 import { TaskCard, type TaskCardSubview } from "./TaskCard";
 import { TaskListRow } from "./TaskListRow";
 import { TASK_PRIORITY_LABELS, TASK_STATUS_LABELS } from "./labels";
@@ -215,10 +216,10 @@ export function TaskWorkspace({
   const workspaceMessage = workspace.isPending
     ? "Vérification du workspace local…"
     : workspace.isError
-      ? "Statut du workspace indisponible : les actions qui écrivent dans le workspace sont masquées."
+      ? "Statut du workspace indisponible : les actions qui écrivent dans le workspace sont masquées. La prise humaine reste disponible."
       : workspaceAvailable === true
         ? "Workspace local disponible."
-        : `Workspace local indisponible (${workspace.data === undefined ? "indisponible" : AVAILABILITY_LABELS[workspace.data.availability_code]}) : les attributions, transferts et notes sont masqués.`;
+        : `Workspace local indisponible (${workspace.data === undefined ? "indisponible" : AVAILABILITY_LABELS[workspace.data.availability_code]}) : les attributions aux agents, transferts et notes sont masqués. La prise humaine reste disponible.`;
 
   function showDecisions() {
     const first = decisionTasks[0];
@@ -289,6 +290,10 @@ export function TaskWorkspace({
               {visible.length} / {items.length}
             </span>
           </div>
+          <CreateHumanTaskForm
+            investigationId={investigationId}
+            onTaskCreated={(taskId) => selectTask(taskId)}
+          />
           <p className="m24-muted">
             Les dépendances déclarées des pistes restent dans le plan ; le
             contrat API n’expose pas de graphe de tâches.
