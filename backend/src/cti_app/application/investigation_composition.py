@@ -925,6 +925,7 @@ class InvestigationComposition:
     unavailable_tools: tuple[str, ...]
     unavailable_tool_reasons: Mapping[str, str]
     advisor_tool: InvestigationAdvisorTool | None = None
+    context_builder: ResearchContextBuilder | None = None
 
 
 class _TrackingToolRegistry(InMemoryToolRegistry):
@@ -1813,6 +1814,7 @@ def build_investigation_composition(
         unavailable_tools=unavailable_tools,
         unavailable_tool_reasons=unavailable_tool_reasons,
         advisor_tool=advisor_tool,
+        context_builder=context_builder,
     )
 
 

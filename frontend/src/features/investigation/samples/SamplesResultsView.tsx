@@ -827,12 +827,14 @@ function SampleSheetSection({
   inventory,
   pcapPhase,
   hasSnapshot,
+  restrictionInventoryComplete,
   onOpenObject,
 }: {
   entries: InvestigationSampleSheetEntry[];
   inventory: IOCInventoryV1 | undefined;
   pcapPhase: BootstrapPcapPhaseV1 | null;
   hasSnapshot: boolean;
+  restrictionInventoryComplete: boolean;
   onOpenObject: (sha256: string) => void;
 }) {
   return (
@@ -841,6 +843,12 @@ function SampleSheetSection({
       aria-label="Fiche par échantillon"
     >
       <h3>Fiche par échantillon</h3>
+      {restrictionInventoryComplete ? null : (
+        <p role="status">
+          Les fiches bootstrap non associées sont masquées : l’inventaire des
+          restrictions d’échantillons n’a pas pu être vérifié.
+        </p>
+      )}
       <section aria-label="Résultats et compteurs de la phase PCAP">
         <h4>Phase PCAP — compteurs de l’enquête</h4>
         {pcapPhase === null ? (
@@ -923,13 +931,15 @@ function SampleSheetSection({
                 </dd>
                 <dt>Vérification G3</dt>
                 <dd>
-                  {entry.associations
-                    .map(
-                      (association) =>
-                        `${SAMPLE_QUALIFICATION_LABELS[association.qualification]} · ` +
-                        association.association_id,
-                    )
-                    .join(" ; ")}
+                  {entry.associations.length === 0
+                    ? "Non associé — échantillon bootstrap / VT"
+                    : entry.associations
+                        .map(
+                          (association) =>
+                            `${SAMPLE_QUALIFICATION_LABELS[association.qualification]} · ` +
+                            association.association_id,
+                        )
+                        .join(" ; ")}
                 </dd>
                 <dt>Phase PCAP pour cet échantillon</dt>
                 <dd>
@@ -1670,7 +1680,9 @@ export function SamplesResultsView({
   const sampleSheet = investigation.data?.sample_sheet ?? [];
 
   function openSampleObject(sha256: string) {
-    const row = allRows.find((candidate) => candidate.sha256 === sha256);
+    const row = allRows.find(
+      (candidate) => candidate.kind === "sample" && candidate.value === sha256,
+    );
     if (row === undefined) return;
     setActiveView("objects");
     setSelectedKey(row.key);
@@ -1958,6 +1970,9 @@ export function SamplesResultsView({
           inventory={inventory.data}
           pcapPhase={snapshotData?.pcap_phase ?? null}
           hasSnapshot={snapshotData !== undefined}
+          restrictionInventoryComplete={
+            investigation.data?.sample_sheet_restriction_inventory_complete !== false
+          }
           onOpenObject={openSampleObject}
         />
         <p className="samples-results__meta">

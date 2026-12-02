@@ -806,6 +806,7 @@ class InvestigationView(BaseModel):
     observations: list[ObservationView]
     sample_associations: list[SampleAssociationView]
     sample_sheet: list[InvestigationSampleSheetEntryV1] = Field(default_factory=list)
+    sample_sheet_restriction_inventory_complete: bool = True
     opinion_draft: OpinionDraftView | None
     budget: dict[str, BudgetDimensionView]
     blocked_decisions: list[BlockedDecisionView]
@@ -3530,6 +3531,19 @@ async def _investigation_view(
         )
     )
     sample_records = await uow.samples.list_by_ids(sample_ids) if sample_ids else ()
+    context_builder = getattr(composition, "context_builder", None)
+    restriction_state_reader = getattr(context_builder, "current_restricted_sample_state", None)
+    restricted_sample_ids: tuple[str, ...] = ()
+    restricted_inventory_complete = False
+    if callable(restriction_state_reader):
+        try:
+            restricted_sample_ids, restricted_inventory_complete = (
+                await restriction_state_reader(investigation_id, envelope=envelope)
+            )
+        except Exception:
+            # The sheet fails closed for unassociated hashes when the current
+            # restriction inventory cannot be established.
+            restricted_inventory_complete = False
     sample_sheet = build_investigation_sample_sheet(
         associations=associations,
         samples=sample_records,
@@ -3537,6 +3551,8 @@ async def _investigation_view(
         findings=findings,
         invocations=invocations,
         g2_authorized=envelope is not None and currently_authorized,
+        restricted_sample_identifiers=restricted_sample_ids,
+        restricted_inventory_complete=restricted_inventory_complete,
     )
     opinion = await uow.analyst_opinions.get(uuid5(_OPINION_NAMESPACE, str(investigation_id)))
     effective_budget = (
@@ -3661,6 +3677,7 @@ async def _investigation_view(
             for item in associations
         ],
         sample_sheet=list(sample_sheet),
+        sample_sheet_restriction_inventory_complete=restricted_inventory_complete,
         opinion_draft=_opinion_view(opinion),
         budget=budget,
         blocked_decisions=blocked,

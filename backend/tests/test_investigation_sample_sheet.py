@@ -235,3 +235,113 @@ def test_sample_sheet_keeps_failed_pcap_read_visible_alongside_success() -> None
     )
 
     assert result[0].pcap_status == "attention_required"
+
+
+def test_sample_sheet_projects_unassociated_vt_hash_with_observations_and_pcap_status() -> None:
+    observation = EvidenceObservation(
+        investigation_id=uuid4(),
+        kind=EvidenceKind.VT_BEHAVIOUR,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="VirusTotal",
+        source_version="2026-12",
+        observed_at=_NOW,
+        object_type="file",
+        object_id=_SHA256,
+    )
+    pcap = ToolInvocation(
+        investigation_id=observation.investigation_id,
+        operation_key="bootstrap-pcap",
+        tool_name="vt.behaviour_pcap",
+        schema_version="1",
+        normalized_parameters={"file_hash": _SHA256},
+        purpose="fixture",
+        status=ToolInvocationStatus.FAILED,
+        updated_at=_NOW,
+    )
+
+    result = build_investigation_sample_sheet(
+        associations=(),
+        samples=(),
+        observations=(observation,),
+        findings=(),
+        invocations=(pcap,),
+        g2_authorized=True,
+    )
+
+    assert len(result) == 1
+    entry = result[0]
+    assert entry.sample_sha256 == _SHA256
+    assert entry.associations == ()
+    assert entry.identity_details_visible is False
+    assert entry.vt_observations[0].observation_id == observation.id
+    assert entry.pcap_status == "attention_required"
+    assert entry.pcap_operations[0].invocation_id == pcap.id
+
+
+def test_sample_sheet_suppresses_restricted_unassociated_hash_without_g2() -> None:
+    observation = EvidenceObservation(
+        investigation_id=uuid4(),
+        kind=EvidenceKind.VT_BEHAVIOUR,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="VirusTotal",
+        source_version="2026-12",
+        observed_at=_NOW,
+        object_type="file",
+        object_id=_SHA256,
+    )
+
+    result = build_investigation_sample_sheet(
+        associations=(),
+        samples=(),
+        observations=(observation,),
+        findings=(),
+        invocations=(),
+        g2_authorized=False,
+        restricted_sample_identifiers=(_SHA256,),
+    )
+
+    assert result == ()
+
+
+def test_sample_sheet_omits_unassociated_hash_when_restriction_inventory_is_incomplete() -> None:
+    observation = EvidenceObservation(
+        investigation_id=uuid4(),
+        kind=EvidenceKind.VT_BEHAVIOUR,
+        blob_id=uuid4(),
+        sha256="e" * 64,
+        source="VirusTotal",
+        source_version="2026-12",
+        observed_at=_NOW,
+        object_type="file",
+        object_id=_SHA256,
+    )
+
+    result = build_investigation_sample_sheet(
+        associations=(),
+        samples=(),
+        observations=(observation,),
+        findings=(),
+        invocations=(),
+        g2_authorized=True,
+        restricted_inventory_complete=False,
+    )
+
+    assert result == ()
+
+
+def test_sample_sheet_omits_associated_hash_without_g2_when_restriction_state_is_incomplete() -> None:
+    association = _association(sample_id=None)
+
+    result = build_investigation_sample_sheet(
+        associations=(association,),
+        samples=(),
+        observations=(),
+        findings=(),
+        invocations=(),
+        g2_authorized=False,
+        restricted_inventory_complete=False,
+    )
+
+    assert result == ()
