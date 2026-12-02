@@ -27,7 +27,10 @@ from cti_app.application.investigation_consultations import (
 from cti_app.application.investigation_persistence import VersionConflictError
 from cti_app.application.model_gateway import ModelGateway, ModelRunUnitOfWork
 from cti_app.application.production_artifact_store import ProductionArtifactStore
-from cti_app.domain.external_effects import ADVISOR_CONSULTATION_CLAIM_FAMILIES
+from cti_app.domain.external_effects import (
+    ADVISOR_CONSULTATION_CLAIM_FAMILIES,
+    EffectClaimState,
+)
 from cti_app.domain.investigation import (
     BudgetReservation,
     BudgetReservationStatus,
@@ -147,8 +150,8 @@ class AdvisorVisibleRecoveryService:
                     "stale_invocation_version", "La version de l'invocation a changé."
                 )
             if invocation.status not in {
-                ToolInvocationStatus.RUNNING,
                 ToolInvocationStatus.NEEDS_REVIEW,
+                ToolInvocationStatus.RUNNING,
             }:
                 raise AdvisorVisibleRecoveryError(
                     "invocation_not_eligible",
@@ -156,9 +159,7 @@ class AdvisorVisibleRecoveryService:
                 )
 
             claims = await self._claim_lookup(investigation_id, invocation_id)
-            _claim, run, _turn = await self._resolve_claim(
-                uow, investigation_id, invocation, claims
-            )
+            claim, run, _turn = await self._resolve_claim(uow, investigation_id, invocation, claims)
             if _value(getattr(run, "status", None)) == ModelRunStatus.SUCCEEDED.value:
                 raise AdvisorVisibleRecoveryError(
                     "already_adopted", "Une sortie est déjà adoptée pour ce ModelRun."
@@ -265,12 +266,13 @@ class AdvisorVisibleRecoveryService:
                 raise AdvisorVisibleRecoveryError(
                     "stale_invocation_version", "La version de l'invocation a changé."
                 )
-            if current.status not in {
-                ToolInvocationStatus.RUNNING,
+            if current.status is not invocation.status or current.status not in {
                 ToolInvocationStatus.NEEDS_REVIEW,
+                ToolInvocationStatus.RUNNING,
             }:
                 raise AdvisorVisibleRecoveryError(
-                    "invocation_not_eligible", "Cette invocation n'est plus récupérable."
+                    "invocation_not_eligible",
+                    "Cette invocation n'est plus dans un état récupérable.",
                 )
             recovery = (adopted_run.error_details or {}).get("recovery")
             if (
@@ -404,6 +406,29 @@ class AdvisorVisibleRecoveryService:
                                 replace(envelope, version=envelope.version + 1),
                                 expected_version=envelope.version,
                             )
+                claim_resolver = getattr(recovery_uow, "advisor_visible_recovery_claims", None)
+                resolve_visible_recovery = getattr(claim_resolver, "resolve_visible_recovery", None)
+                if not callable(resolve_visible_recovery):
+                    raise AdvisorVisibleRecoveryError(
+                        "recovery_unavailable",
+                        "Le règlement de la claim Bridge n'est pas disponible.",
+                        status_code=503,
+                    )
+                settled = await resolve_visible_recovery(
+                    claim_id=claim.id,
+                    investigation_id=investigation_id,
+                    invocation_id=invocation_id,
+                    model_run_id=adopted_run.id,
+                    bridge_turn_id=claim.bridge_turn_id,
+                    response_observation_id=response_observation.id,
+                    response_observation_sha256=response_observation.sha256,
+                    response_sha256=digest,
+                )
+                if not settled:
+                    raise AdvisorVisibleRecoveryError(
+                        "stale_effect_claim",
+                        "La claim Bridge a changé pendant la récupération.",
+                    )
                 updated_invocation = current.adopt_advisor_visible_recovery(
                     response_refs=(call_observation.id, response_observation.id),
                     consumed_budget=current.reserved_budget,
@@ -448,9 +473,11 @@ class AdvisorVisibleRecoveryService:
                 "Le SHA-256 adopté ne correspond pas au texte visible.",
             )
         if updated_invocation is None or "response_observation_id" not in response:
+            already_adopted = False
             async with self._uow_factory() as retry_uow:
                 latest = await retry_uow.tool_invocations.get(invocation_id)
                 if latest is not None and latest.status is ToolInvocationStatus.SUCCEEDED:
+                    already_adopted = True
                     replay = await self._replay_if_same_request(
                         retry_uow,
                         latest,
@@ -461,6 +488,10 @@ class AdvisorVisibleRecoveryService:
                     )
                     if replay is not None:
                         return replay
+            if already_adopted:
+                raise AdvisorVisibleRecoveryError(
+                    "already_adopted", "Une réponse a déjà été adoptée pour cette consultation."
+                )
             raise AdvisorVisibleRecoveryError(
                 "recovery_unavailable",
                 "L'adoption consultative n'a pas été persistée.",
@@ -490,14 +521,29 @@ class AdvisorVisibleRecoveryService:
             for claim in claims
             if getattr(claim, "investigation_id", None) == investigation_id
             and getattr(claim, "invocation_id", None) == invocation.id
-            and _value(getattr(claim, "family", None))
-            in ADVISOR_CONSULTATION_CLAIM_FAMILIES
+            and _value(getattr(claim, "family", None)) in ADVISOR_CONSULTATION_CLAIM_FAMILIES
             and _value(getattr(claim, "provider", None)) == "bridge"
             and getattr(claim, "model_run_id", None) is not None
             and getattr(claim, "bridge_turn_id", None) is not None
+            and _claim_matches_invocation_state(invocation.status, claim)
         ]
         unique = {(claim.model_run_id, claim.bridge_turn_id): claim for claim in valid}
         if len(unique) != 1:
+            associated = [
+                claim
+                for claim in claims
+                if getattr(claim, "investigation_id", None) == investigation_id
+                and getattr(claim, "invocation_id", None) == invocation.id
+                and _value(getattr(claim, "family", None)) in ADVISOR_CONSULTATION_CLAIM_FAMILIES
+                and _value(getattr(claim, "provider", None)) == "bridge"
+                and getattr(claim, "model_run_id", None) is not None
+                and getattr(claim, "bridge_turn_id", None) is not None
+            ]
+            if associated:
+                raise AdvisorVisibleRecoveryError(
+                    "invocation_not_eligible",
+                    "La claim Bridge ne prouve pas un handoff récupérable pour cette invocation.",
+                )
             raise AdvisorVisibleRecoveryError(
                 "bridge_run_unresolved", "L'identité de la tentative Bridge est introuvable."
             )
@@ -528,7 +574,15 @@ class AdvisorVisibleRecoveryService:
         state = _value(run.submission_state)
         run_status = _value(run.status)
         error_code = str(getattr(run, "error_code", "") or "").casefold()
-        if invocation.status is ToolInvocationStatus.NEEDS_REVIEW and not (
+        if invocation.status not in {
+            ToolInvocationStatus.NEEDS_REVIEW,
+            ToolInvocationStatus.RUNNING,
+        }:
+            raise AdvisorVisibleRecoveryError(
+                "invocation_not_eligible",
+                "Cette invocation n'est pas dans un état récupérable.",
+            )
+        if not (
             state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value
             or error_code in _TIMEOUT_CODES
             or "timeout" in error_code
@@ -636,3 +690,14 @@ class AdvisorVisibleRecoveryService:
 
 def _value(value: object) -> object:
     return getattr(value, "value", value)
+
+
+def _claim_matches_invocation_state(invocation_status: object, claim: Any) -> bool:
+    if getattr(claim, "handoff_established", False) is not True:
+        return False
+    claim_state = _value(getattr(claim, "state", None))
+    if invocation_status is ToolInvocationStatus.NEEDS_REVIEW:
+        return claim_state == EffectClaimState.NEEDS_REVIEW.value
+    if invocation_status is ToolInvocationStatus.RUNNING:
+        return claim_state == EffectClaimState.CONSUMED.value
+    return False

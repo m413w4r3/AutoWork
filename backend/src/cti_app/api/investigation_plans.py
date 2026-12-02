@@ -46,6 +46,7 @@ from cti_app.application.investigation_consultations import (
 from cti_app.application.investigation_governance import g2_envelope_authorization_state
 from cti_app.application.investigation_persistence import (
     EvidenceObservationRepository,
+    InvestigationTaskLockBusyError,
     ToolInvocationRepository,
     VersionConflictError,
 )
@@ -54,7 +55,6 @@ from cti_app.application.investigation_plan_materialization import (
     PlanMaterializationError,
     plan_accept_decision_id,
 )
-from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_plan_parser import (
     PlanTextParseStatus,
     parse_investigation_plan_text,
@@ -79,7 +79,10 @@ from cti_app.domain.editorial import (
     AnalystDecisionTargetType,
     AnalystDecisionType,
 )
-from cti_app.domain.external_effects import ADVISOR_CONSULTATION_CLAIM_FAMILIES
+from cti_app.domain.external_effects import (
+    ADVISOR_CONSULTATION_CLAIM_FAMILIES,
+    EffectClaimState,
+)
 from cti_app.domain.investigation import (
     EvidenceObservation,
     ToolInvocation,
@@ -463,13 +466,13 @@ async def _visible_recovery_eligibility(
 ) -> dict[str, Any]:
     status = getattr(consultation.invocation_status, "value", consultation.invocation_status)
     if status not in {
-        ToolInvocationStatus.RUNNING.value,
         ToolInvocationStatus.NEEDS_REVIEW.value,
+        ToolInvocationStatus.RUNNING.value,
     }:
         return {
             "visible_recovery_eligible": False,
             "visible_recovery_disabled_reason": (
-                "L'invocation n'est pas en cours ni en révision après un transport ambigu."
+                "Cette invocation n'est pas dans un état récupérable après un transport ambigu."
             ),
         }
     if claim_lookup is None:
@@ -494,6 +497,19 @@ async def _visible_recovery_eligibility(
         in ADVISOR_CONSULTATION_CLAIM_FAMILIES
         and getattr(getattr(claim, "provider", None), "value", getattr(claim, "provider", None))
         == "bridge"
+        and getattr(claim, "handoff_established", False) is True
+        and (
+            (
+                status == ToolInvocationStatus.NEEDS_REVIEW.value
+                and getattr(getattr(claim, "state", None), "value", getattr(claim, "state", None))
+                == EffectClaimState.NEEDS_REVIEW.value
+            )
+            or (
+                status == ToolInvocationStatus.RUNNING.value
+                and getattr(getattr(claim, "state", None), "value", getattr(claim, "state", None))
+                == EffectClaimState.CONSUMED.value
+            )
+        )
         and getattr(claim, "model_run_id", None) is not None
         and getattr(claim, "bridge_turn_id", None) is not None
     ]
@@ -556,20 +572,7 @@ async def _visible_recovery_eligibility(
             "visible_recovery_eligible": False,
             "visible_recovery_disabled_reason": "La soumission Bridge n'est pas ambiguë.",
         }
-    if status == ToolInvocationStatus.NEEDS_REVIEW.value and not (
-        state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value or is_timeout
-    ):
-        return {
-            "visible_recovery_eligible": False,
-            "visible_recovery_disabled_reason": (
-                "Aucun timeout ni résultat de transport inconnu n'est enregistré."
-            ),
-        }
-    if (
-        status == ToolInvocationStatus.RUNNING.value
-        or state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value
-        or is_timeout
-    ):
+    if state == ModelSubmissionState.EXTERNAL_STATE_UNKNOWN.value or is_timeout:
         return {"visible_recovery_eligible": True, "visible_recovery_disabled_reason": None}
     return {
         "visible_recovery_eligible": False,

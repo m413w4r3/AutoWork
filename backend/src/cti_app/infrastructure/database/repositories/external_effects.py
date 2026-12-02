@@ -51,6 +51,11 @@ from cti_app.application.external_effects import (
     sample_disclosure_restriction_sources,
     validate_external_observation_hash,
 )
+from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
+from cti_app.application.investigation_consultations import (
+    ADVISOR_RESPONSE_OBJECT_TYPE,
+    ADVISOR_RESPONSE_SOURCE,
+)
 from cti_app.application.virustotal_evidence import (
     MAX_VT_CANONICAL_EVIDENCE_BYTES,
     VT_RELATIONSHIP_HASH_GROUNDING_FAMILIES,
@@ -76,7 +81,8 @@ from cti_app.domain.external_effects import (
 from cti_app.domain.external_effects import (
     effect_key as compute_effect_key,
 )
-from cti_app.domain.investigation import BudgetReservationStatus
+from cti_app.domain.investigation import BudgetReservationStatus, EvidenceKind
+from cti_app.domain.model_runs import ModelBackend, ModelRunStatus, ModelSubmissionState
 from cti_app.domain.production import SampleAcquisitionDispatchState
 from cti_app.infrastructure.database.models.core import (
     BlobRow,
@@ -276,6 +282,195 @@ _MODEL_SUBMISSION_PROVIDERS = frozenset(
 _MODEL_LINEAGE_PREFIXES = ("bridge.", "advisor.")
 _RETROHUNT_PREFIXES = ("retrohunt.",)
 _ACQUISITION_PREFIXES = ("acquisition.", "vt.download")
+
+
+class SqlAlchemyAdvisorVisibleRecoveryClaimRepository:
+    """Settle a reviewed Bridge claim after a canonical visible recovery.
+
+    This repository shares the ModelRun UOW transaction: the recovered ModelRun,
+    invocation, budget reservation, observations, claim and use ledger commit
+    together. It grants no send capability and never calls a provider.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def resolve_visible_recovery(
+        self,
+        *,
+        claim_id: UUID,
+        investigation_id: UUID,
+        invocation_id: UUID,
+        model_run_id: UUID,
+        bridge_turn_id: UUID,
+        response_observation_id: UUID,
+        response_observation_sha256: str,
+        response_sha256: str,
+    ) -> bool:
+        if not re.fullmatch(r"[0-9a-f]{64}", response_sha256) or not re.fullmatch(
+            r"[0-9a-f]{64}", response_observation_sha256
+        ):
+            return False
+        response_reference = EvidenceReference(
+            kind="evidence_observation",
+            id=str(response_observation_id),
+            version=ADVISOR_SCHEMA_VERSION,
+            sha256=response_observation_sha256,
+        )
+        result_ref = f"visible-recovery-response:{response_observation_id}:{response_sha256}"
+        row = await self._session.scalar(
+            select(ExternalEffectClaimRow)
+            .where(ExternalEffectClaimRow.id == claim_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            row is None
+            or row.investigation_id != investigation_id
+            or row.invocation_id != invocation_id
+            or row.model_run_id != model_run_id
+            or row.bridge_turn_id != bridge_turn_id
+            or row.provider != "bridge"
+            or row.family not in ADVISOR_CONSULTATION_CLAIM_FAMILIES
+            or row.handoff_permit_nonce is None
+        ):
+            return False
+
+        observation = await self._session.scalar(
+            select(EvidenceObservationRow).where(
+                EvidenceObservationRow.id == response_observation_id,
+                EvidenceObservationRow.investigation_id == investigation_id,
+                EvidenceObservationRow.invocation_ref == invocation_id,
+                EvidenceObservationRow.kind == EvidenceKind.OTHER.value,
+                EvidenceObservationRow.source == ADVISOR_RESPONSE_SOURCE,
+                EvidenceObservationRow.source_version == ADVISOR_SCHEMA_VERSION,
+                EvidenceObservationRow.object_type == ADVISOR_RESPONSE_OBJECT_TYPE,
+                EvidenceObservationRow.object_id == row.operation_key,
+                EvidenceObservationRow.sha256 == response_observation_sha256,
+            )
+        )
+        if observation is None:
+            return False
+        blob = await self._session.get(BlobRow, observation.blob_id)
+        if blob is None or blob.sha256 != response_observation_sha256:
+            return False
+        model_run = await self._session.get(ModelRunRow, model_run_id)
+        if (
+            model_run is None
+            or model_run.backend != ModelBackend.CHATGPT_BRIDGE.value
+            or model_run.status != ModelRunStatus.SUCCEEDED.value
+            or model_run.submission_state != ModelSubmissionState.RESULT_OBTAINED.value
+            or model_run.raw_output_sha256 != response_sha256
+        ):
+            return False
+
+        evidence_refs = list(row.evidence_refs or [])
+        expected_reference = response_reference.to_json()
+        already_linked = expected_reference in evidence_refs
+        persisted_result_refs = {
+            item.get("reference")
+            for item in evidence_refs
+            if isinstance(item, dict) and item.get("kind") == "result_ref"
+        }
+        already_result = any(
+            isinstance(item, dict)
+            and item.get("kind") == "result_ref"
+            and item.get("reference") == result_ref
+            for item in evidence_refs
+        )
+        if persisted_result_refs - {result_ref}:
+            return False
+        if row.state == EffectClaimState.COMPLETED.value:
+            if (
+                row.last_error_code != "visible_recovery_adopted"
+                or not already_linked
+                or not already_result
+            ):
+                return False
+            await self._record_visible_recovery_use(
+                claim_id=claim_id,
+                invocation_id=invocation_id,
+                response_reference=response_reference,
+                result_ref=result_ref,
+            )
+            return True
+        eligible_claim_states = {
+            EffectClaimState.NEEDS_REVIEW.value,
+            EffectClaimState.CONSUMED.value,
+        }
+        if row.state not in eligible_claim_states:
+            return False
+
+        now = datetime.now(UTC)
+        persisted_refs = list(evidence_refs)
+        if not already_linked:
+            persisted_refs.append(expected_reference)
+        if not already_result:
+            persisted_refs.append({"kind": "result_ref", "reference": result_ref})
+        changed_id = await self._session.scalar(
+            update(ExternalEffectClaimRow)
+            .where(
+                ExternalEffectClaimRow.id == claim_id,
+                ExternalEffectClaimRow.investigation_id == investigation_id,
+                ExternalEffectClaimRow.invocation_id == invocation_id,
+                ExternalEffectClaimRow.model_run_id == model_run_id,
+                ExternalEffectClaimRow.bridge_turn_id == bridge_turn_id,
+                ExternalEffectClaimRow.provider == "bridge",
+                ExternalEffectClaimRow.family.in_(ADVISOR_CONSULTATION_CLAIM_FAMILIES),
+                ExternalEffectClaimRow.state == row.state,
+                ExternalEffectClaimRow.state.in_(eligible_claim_states),
+                ExternalEffectClaimRow.version == row.version,
+                ExternalEffectClaimRow.handoff_permit_nonce.is_not(None),
+            )
+            .values(
+                state=EffectClaimState.COMPLETED.value,
+                version=row.version + 1,
+                evidence_refs=persisted_refs,
+                updated_at=now,
+                completed_at=now,
+                last_error_code="visible_recovery_adopted",
+            )
+            .returning(ExternalEffectClaimRow.id)
+        )
+        if changed_id is None:
+            return False
+        await self._record_visible_recovery_use(
+            claim_id=claim_id,
+            invocation_id=invocation_id,
+            response_reference=response_reference,
+            result_ref=result_ref,
+        )
+        return True
+
+    async def _record_visible_recovery_use(
+        self,
+        *,
+        claim_id: UUID,
+        invocation_id: UUID,
+        response_reference: EvidenceReference,
+        result_ref: str,
+    ) -> None:
+        await self._session.execute(
+            insert(ExternalEffectUseRow)
+            .values(
+                id=uuid4(),
+                claim_id=claim_id,
+                invocation_id=invocation_id,
+                use_kind=ExternalEffectUseKind.SENT.value,
+                observation_refs=[
+                    response_reference.to_json(),
+                    {"kind": "result_ref", "reference": result_ref},
+                ],
+                budget_delta={},
+                created_at=datetime.now(UTC),
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    ExternalEffectUseRow.claim_id,
+                    ExternalEffectUseRow.invocation_id,
+                ]
+            )
+        )
 
 
 class SqlAlchemyExternalEffectClaimStore:
@@ -2425,6 +2620,7 @@ def _claim_to_domain(row: ExternalEffectClaimRow) -> ExternalEffectClaim:
         result_ref=result_ref,
         bridge_turn_id=row.bridge_turn_id,
         model_run_id=row.model_run_id,
+        handoff_established=row.handoff_permit_nonce is not None,
         outcome_code=(
             row.last_error_code
             if row.state == EffectClaimState.COMPLETED.value

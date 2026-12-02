@@ -229,6 +229,8 @@ async def test_visible_recovery_ui_eligibility_accepts_production_claim_family()
         provider="bridge",
         model_run_id=model_run_id,
         bridge_turn_id=bridge_turn_id,
+        state="NEEDS_REVIEW",
+        handoff_established=True,
     )
     run = SimpleNamespace(
         id=model_run_id,
@@ -273,6 +275,30 @@ async def test_visible_recovery_ui_eligibility_accepts_production_claim_family()
         "visible_recovery_eligible": True,
         "visible_recovery_disabled_reason": None,
     }
+
+    consultation = SimpleNamespace(
+        investigation_id=investigation_id,
+        invocation_id=invocation_id,
+        invocation_status=ToolInvocationStatus.RUNNING,
+    )
+    claim.state = "CONSUMED"
+    recovery_state = await _visible_recovery_eligibility(
+        uow,
+        consultation,
+        claim_lookup=claim_lookup,
+    )
+    assert recovery_state == {
+        "visible_recovery_eligible": True,
+        "visible_recovery_disabled_reason": None,
+    }
+
+    claim.handoff_established = False
+    recovery_state = await _visible_recovery_eligibility(
+        uow,
+        consultation,
+        claim_lookup=claim_lookup,
+    )
+    assert recovery_state["visible_recovery_eligible"] is False
 
 
 async def test_plan_versions_append_only_and_require_advisor_response() -> None:
