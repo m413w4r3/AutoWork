@@ -1,0 +1,58 @@
+# M25.1 — Matrice d’acceptation
+
+Date de rédaction : 2026-12-02  
+SHA de base de ce worktree : `703ef333d57342ea4d4c24463c977206f4070579`  
+État de référence du code déployé dans les documents : `a187eb3b`.
+
+## Légende
+
+- `PASS_REAL` : le journal `REAL_BROWSER_REPLAY.md` atteste explicitement le parcours dans le navigateur réel.
+- `PASS_OFFLINE` : preuve rapportée par des tests unitaires et/ou PostgreSQL, sans rejeu réel attesté.
+- `PARTIAL` : une partie du critère est prouvée, des limites explicites restent ouvertes.
+- `FAIL` : un rejeu ou une vérification a échoué.
+- `NOT_TESTED` : les documents ne fournissent pas de preuve suffisante.
+- `NOT_APPLICABLE` : le critère ne s’applique pas au cas documenté.
+- `BLOCKED` : une dépendance empêche l’exercice du critère.
+
+Les identifiants ci-dessous reprennent les formes présentes dans les documents M25.1. Les SHA sont ceux explicitement associés au code ou au déploiement dans ces documents ; `—` signifie qu’aucun SHA de code précis n’y est attribué au critère. Dans la colonne mode, `—` signifie qu’aucune exécution n’est attestée.
+
+## Critères
+
+| Famille | Identifiant | Critère d’acceptation | Statut | Oracle / preuve documentée | SHA du code concerné | Mode |
+|---|---|---|---|---|---|---|
+| OP | OP01 | Attribuer une tâche et ouvrir une session Codex depuis l’interface. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4 : restauration, attribution, ouverture de session d170eed1. | `a4d7e98b` | réel navigateur |
+| OP | OP02 | Renouveler le bail pendant une session longue sans perte observée. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4 : renouvellements ~60 s sur 33 min ; R4b : ~60 s sur 19 min. | `7906cdc6` (fix R3), déployé `a4d7e98b` | réel navigateur |
+| OP | OP03 | Persister les appels d’outils pendant la session. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4 : environ 73 appels persistés ; R1/R2 en avaient 0 durant le blocage. | `a4d7e98b` | réel navigateur |
+| OP | OP04 | Soumettre un premier résultat sans correction manuelle de fence/version. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4 : `result_submitted` sans correction manuelle. | `a4d7e98b` | réel navigateur |
+| OP | OP05 / UI-84 | Lire le résultat soumis dans la carte de tâche avec révision, SHA et provenance affichés. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R1 historique : UI-84 PASS_REAL pour lecture d’un résultat ; R4 : résultat visible sous « Résultats et preuves », avec SHA, révision, provenance et statut de revue. | `e1ee922b`, intégré au déploiement `6aae9a5c` | réel navigateur |
+| OP | OP06 | Demander une modification avec un motif saisi, puis soumettre une seconde version. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4b : le bouton « Confirmer » s’active après une frappe réelle ; v2 soumise. | `a4d7e98b` | réel navigateur |
+| OP | OP07 | Lire la seconde version après soumission. | PASS_REAL | `REAL_BROWSER_REPLAY.md`, R4b : v2 lue dans « Résultats et preuves » ; acceptation finale laissée au propriétaire. | `a4d7e98b` | réel navigateur |
+| OP | L7 | Exercer les tâches courtes, les findings et le profil opérateur DeepSeek. | NOT_TESTED | `HANDOFF.md` § 66/92 : L7 restant ; A18 explicitement `NOT_TESTED`, DeepSeek opérateur non fait. | — | — |
+| BR | L2c-1 | Décider explicitement qu’une réponse Bridge visible est irrécupérable lorsque la récupération ne peut pas être effectuée. | NOT_TESTED | Handoff : lot indiqué comme intégré ; aucun parcours de récupération Bridge en navigateur n’est rapporté. | `6aae9a5c` | — |
+| BR | L2c-3 | Adopter la réponse récupérée et résoudre dans la même transaction la claim `NEEDS_REVIEW`. | PASS_OFFLINE | `REAL_BROWSER_REPLAY.md`, déploiement L2c-3 : tests unitaires et PostgreSQL rejoués ; 206 tests PostgreSQL réussis. Le journal précise que la récupération visible n’a pas été rejouée en réel. | `ffb14161` | unitaire / PG |
+| BR | L2.4 / UI-50 | Montrer avant envoi un aperçu du contexte de tâche destiné à Bridge. | PARTIAL | `REAL_BROWSER_REPLAY.md` : aperçu affiché en navigateur (hash, catégories et références) ; seul `task_context` est couvert, les omissions du dossier final et le lien hash/envoi restent ouverts. Rien n’a été envoyé à Bridge. | `a187eb3b` | réel navigateur |
+| BR | L2.5 | Fournir une conversation Bridge contextualisée à la tâche. | NOT_TESTED | `HANDOFF.md` § 92 : lot restant. | — | — |
+| CT | L0a / L0.3 | Filtrer le contexte Bridge selon les restrictions d’échantillons et le plafond TLP, avec remédiation des alias. | PARTIAL | `TEST_LEDGER.md` : 1 185 tests unitaires et 163 tests PostgreSQL du lot L0a. `ARCHITECTURE_DECISIONS.md` AD-2/AD-3 documente des limites résiduelles ; le temps du GET contexte n’a pas été mesuré directement. | `e22bdba4`; correctif de performance `7906cdc6` | unitaire / PG |
+| CT | L1a / UI-80 | Fournir `task.get` pour relire l’état de la tâche avec son bail/fence. | NOT_TESTED | `REAL_BROWSER_REPLAY.md` : `task.get` présent dans le broker déployé, mais il a expiré dans R1 ; R4 ne rapporte pas explicitement son appel réussi. | `628c7672`, intégré au déploiement `6aae9a5c` | réel navigateur |
+| CT | L1b / UI-83 | Valider les références de résultats typées et reconnaître une révision d’une autre session comme adoptée. | PASS_OFFLINE | `TEST_LEDGER.md` : 155 tests tâches/broker/sessions et 11 tests PostgreSQL pour L1b. Le journal ne détaille pas un parcours navigateur de l’adoption. | `e2d5df58` | unitaire / PG |
+| RE | UI-77 / L2b | Interrompre les nouveaux effets externes et faire passer les invocations d’une session morte en revue. | PASS_OFFLINE | `TEST_LEDGER.md` : 807 tests unitaires et 138 PostgreSQL sur sessions/broker/interruption/effets. Aucun rejeu navigateur dédié n’est rapporté. | `51f55fb7` | unitaire / PG |
+| RE | L2c-1 / L2c-3 | Récupérer dans l’interface une réponse Bridge visible puis en adopter le contenu. | NOT_TESTED | `REAL_BROWSER_REPLAY.md` § L2c-3 : aucun rejeu navigateur ; aucune consultation Bridge ambiguë disponible et Bridge live non sollicité. | `ffb14161` | — |
+| DT | UI-82 | Masquer `native.inspect` des recommandations lorsque la capacité est indisponible. | PASS_OFFLINE | `REAL_BROWSER_REPLAY.md` : capacité native désactivée sur l’instance ; filtrage implémenté et 287 tests ciblés rejoués. | `a187eb3b` | unitaire |
+| DT | L4 | Compléter l’analyse statique native, FLOSS/CAPA/SMDA, Ghidra et Office. | PARTIAL | `REAL_BROWSER_REPLAY.md` : UI-82 couvert par 287 tests ciblés ; le dernier handoff liste la reproduction FLOSS/CAPA/SMDA, le profil Ghidra et le parseur Office comme restant. | `a187eb3b` | unitaire |
+| DT | UI-85 / L5a | Préserver l’identifiant de la ligne feature dans le résultat P09. | NOT_TESTED | `HANDOFF.md` indique L5a intégré ; `CAPABILITY_MATRIX.md` indique que la proposition YARA a été refusée et `rule.test` non exécuté. Aucun oracle positif précis n’est rapporté. | `6aae9a5c` | — |
+| DT | L5 | Exécuter la boucle YARA réelle (mesure, proposition, compilation, essai et revue). | NOT_TESTED | `HANDOFF.md` § 92 : boucle YARA réelle restante. | — | — |
+| DT | L6 | Tester la détection réseau Suricata sur un PCAP disponible. | NOT_TESTED | `HANDOFF.md` § 92 : PCAP réel requis ; l’absence de PCAP pour un cas donné doit être classée `NOT_APPLICABLE`, mais aucun essai M25.1 n’est attesté. | — | — |
+| CL | L3a | Exécuter une phase PCAP dépendante des observations de comportement et des capacités/budgets disponibles. | PARTIAL | `HANDOFF.md` : L3a est intégré comme phase PCAP dépendante ; `has_pcap` ne signifie pas que le PCAP a été acquis. La fiche par échantillon et les compteurs d’éligibles/traités restent à faire (L3.5). Aucun rejeu navigateur ou résultat de test ciblé n’est cité. | `6aae9a5c` | — |
+| CL | L3.5 | Présenter une fiche par échantillon et les compteurs PCAP. | NOT_TESTED | `HANDOFF.md` § 92 : fiche et compteurs explicitement listés comme restant à faire. | — | — |
+| ED | L0b | Compiler/rendre avec le binaire Typst épinglé et vérifier le rendu réel. | PASS_OFFLINE | `TEST_LEDGER.md` : 94 tests et un rendu réel réussis pour le lot L0b. Aucun contrôle PDF de navigateur n’est rapporté. | `a5813847` | unitaire / hors ligne |
+| ED | L8 | Terminer le parcours éditorial M25.1, incluant pagination, blocs riches et contrôle PDF. | NOT_TESTED | `HANDOFF.md` § 92 : L8 éditorial restant ; aucun verdict GO qualité éditoriale acquis. | — | — |
+
+## Non vérifié / hors périmètre
+
+- Aucun verdict GO n’est acquis (opérateur, analyse technique ou qualité éditoriale).
+- La récupération Bridge visible n’a pas été rejouée en navigateur réel ; L2c-3 repose ici sur des tests unitaires et PostgreSQL.
+- L2.4 / UI-50 est partiel : l’aperçu de `task_context` a été vu, mais les omissions VT/observations du dossier final et la liaison du hash à l’envoi restent ouvertes.
+- L3.5 reste à faire ; L4 reste partiel (reproduction FLOSS/CAPA/SMDA sur fixtures, profil Ghidra et parseur Office statique).
+- L5, L6, L7 et L8 ne sont pas faits selon le dernier handoff. Aucun essai Suricata sur PCAP réel n’est attesté.
+- La qualité du contenu des résultats opérateur n’a pas été évaluée par l’orchestrateur et l’acceptation finale des résultats reste une décision du propriétaire.
+- Les tests listés sont ceux rapportés dans les documents sources ; aucun test n’a été exécuté pour cette mise à jour documentaire.

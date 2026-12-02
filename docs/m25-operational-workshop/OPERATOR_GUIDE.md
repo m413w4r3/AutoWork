@@ -166,3 +166,15 @@ Rechargez la page à tout moment : décisions, tâches et notes sont conservées
 | « Publication obsolète » (onglet Article) | édition éditoriale ayant marqué la publication stale | reconstruire la publication (Pipeline), puis **Actualiser l'Avis sur la publication courante** |
 | Bouton G3 « Enregistrer la décision G3 » désactivé | motif vide ou case « Je confirme cette décision G3 » non cochée | remplir les deux |
 | Règle YARA « candidate » sans positif réel | corpus non étiqueté | considérer la sensibilité non calculable ; ne pas publier comme validée |
+
+## Évolutions M25.1
+
+Le cockpit comporte désormais six vues : **Vue d'ensemble · Plan et tâches · Échantillons et résultats · Détections · Workspace et notes · Note de l'analyste**.
+
+- Dans une session de tâche, `task.get` permet à l’opérateur de relire l’état de sa tâche. Les références de résultats fichier sont typées et validées ; une révision provenant d’une autre session peut être adoptée. Une référence reste un résultat déclaré, non une preuve canonique.
+- Le registre Bridge permet la récupération d’une réponse visible éligible. L’adoption de la réponse récupérée et la résolution associée d’une claim en revue sont implémentées ; l’action « irrécupérable » permet de conclure lorsqu’une réponse ne peut pas être récupérée. **La récupération visible n’a pas été rejouée en navigateur réel** : ces évolutions sont couvertes par les tests unitaires/PostgreSQL rapportés, pas par un parcours Bridge réel.
+- La collecte comporte une phase PCAP dépendante des observations de comportement et des capacités/budgets disponibles. Les compteurs et la fiche détaillée par échantillon restent incomplets ; `has_pcap` indique une disponibilité signalée, pas une acquisition accomplie.
+- Avant d’envoyer une demande Bridge depuis une tâche, l’aperçu du contexte de tâche assaini affiche un SHA-256, des catégories, des comptes et des éléments masqués. La couverture reste partielle : les omissions VT/observations du dossier final ne sont pas toutes exposées et le hash n’est pas lié à la requête envoyée.
+- La recommandation `native.inspect` est masquée quand la capacité n’est pas disponible dans le déploiement.
+- Les erreurs `lease_lock_busy` et `lock_timeout` font partie des cas de verrou documentés.
+- Pour **Demander des modifications**, renseigner le motif dans le formulaire : le bouton **Confirmer** ne s’active qu’après une saisie clavier réelle. Le rejeu R4b a soumis une seconde version, qui reste en attente de revue jusqu’à la décision humaine.
