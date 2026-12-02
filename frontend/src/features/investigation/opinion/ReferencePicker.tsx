@@ -1,11 +1,12 @@
 import { useId, useMemo, useState } from "react";
 
+import { useInvestigationObservationPages } from "../../../api/investigation";
 import type {
   InvestigationFinding,
   InvestigationObservation,
 } from "../../../api/investigation";
 import { CopyableTechnicalValue } from "./CopyableTechnicalValue";
-import { FINDING_KIND_LABELS, truncate } from "./labels";
+import { EVIDENCE_KIND_LABELS, FINDING_KIND_LABELS, truncate } from "./labels";
 import {
   analystNoteObservationReferenceEntries,
   type ReferencePickerEntry,
@@ -27,23 +28,6 @@ interface SectionGroup {
 }
 
 const REFERENCE_PICKER_PAGE_SIZE = 50;
-
-function displayedItemLabel(
-  itemName: "finding" | "observation" | "element" | "figure",
-  count: number,
-): string {
-  const plural = count > 1;
-  switch (itemName) {
-    case "finding":
-      return plural ? "findings affichés" : "finding affiché";
-    case "observation":
-      return plural ? "observations affichées" : "observation affichée";
-    case "element":
-      return plural ? "éléments affichés" : "élément affiché";
-    case "figure":
-      return plural ? "figures affichées" : "figure affichée";
-  }
-}
 
 function findingEntries(
   findings: InvestigationFinding[],
@@ -271,23 +255,42 @@ export function GroupedReferencePicker({
   itemName,
   selection,
   businessObservationLabels = false,
+  totalCount = entries.length,
+  loadedCount = entries.length,
+  hasMore = false,
+  isLoading = false,
+  loadError = null,
+  onLoadMore,
+  typeOptions = [],
+  sourceOptions = [],
 }: {
   entries: ReferencePickerEntry[];
   legend: string;
   itemName: "finding" | "observation" | "element" | "figure";
   selection: ReferenceSelection;
   businessObservationLabels?: boolean;
+  totalCount?: number;
+  loadedCount?: number;
+  hasMore?: boolean;
+  isLoading?: boolean;
+  loadError?: string | null;
+  onLoadMore?: () => void;
+  typeOptions?: { value: string; label: string }[];
+  sourceOptions?: string[];
 }) {
   const selectionId = useId();
   const [search, setSearch] = useState("");
   const [visibleCount, setVisibleCount] = useState(REFERENCE_PICKER_PAGE_SIZE);
+  const [typeFilter, setTypeFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
   const filteredEntries = useMemo(() => {
     const term = search.trim().toLocaleLowerCase();
-    if (term === "") return entries;
     return entries.filter((entry) =>
-      entry.searchText.toLocaleLowerCase().includes(term),
+      (term === "" || entry.searchText.toLocaleLowerCase().includes(term)) &&
+      (typeFilter === "" || entry.type === typeFilter) &&
+      (sourceFilter === "" || entry.source === sourceFilter),
     );
-  }, [entries, search]);
+  }, [entries, search, sourceFilter, typeFilter]);
   const visibleEntries = useMemo(
     () => filteredEntries.slice(0, visibleCount),
     [filteredEntries, visibleCount],
@@ -322,7 +325,21 @@ export function GroupedReferencePicker({
   return (
     <fieldset className="opinion-reference-picker">
       <legend>{legend}</legend>
-      {entries.length === 0 ? (
+      {isLoading && loadedCount === 0 ? (
+        <p role="status">Chargement des observations…</p>
+      ) : loadError !== null && loadedCount === 0 ? (
+        <div role="alert">
+          <p>Impossible de charger les observations : {loadError}</p>
+          <button
+            type="button"
+            className="button button--secondary"
+            disabled={isLoading}
+            onClick={onLoadMore}
+          >
+            Réessayer
+          </button>
+        </div>
+      ) : entries.length === 0 ? (
         <p>
           {itemName === "finding"
             ? "Aucun finding disponible dans cette enquête."
@@ -347,6 +364,11 @@ export function GroupedReferencePicker({
             </span>
             <input
               type="search"
+              aria-label={
+                itemName === "observation"
+                  ? "Rechercher une observation par texte"
+                  : undefined
+              }
               value={search}
               onChange={(event) => {
                 setSearch(event.currentTarget.value);
@@ -354,8 +376,72 @@ export function GroupedReferencePicker({
               }}
             />
           </label>
+          {itemName === "observation" ? (
+            <div className="opinion-reference-picker__filters">
+              <label>
+                <span>Type</span>
+                <select
+                  value={typeFilter}
+                  onChange={(event) => {
+                    setTypeFilter(event.currentTarget.value);
+                    setVisibleCount(REFERENCE_PICKER_PAGE_SIZE);
+                  }}
+                >
+                  <option value="">Tous les types</option>
+                  {typeOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Source</span>
+                <select
+                  value={sourceFilter}
+                  onChange={(event) => {
+                    setSourceFilter(event.currentTarget.value);
+                    setVisibleCount(REFERENCE_PICKER_PAGE_SIZE);
+                  }}
+                >
+                  <option value="">Toutes les sources</option>
+                  {sourceOptions.map((option) => (
+                    <option key={option} value={option}>{option}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : null}
           {groups.length === 0 ? (
-            <p role="status">Aucun résultat pour cette recherche.</p>
+            <>
+              <p role="status">
+                Aucun résultat parmi les {loadedCount} observations chargées.
+                {hasMore ? " Chargez la suite pour poursuivre la recherche." : ""}
+              </p>
+              {hasMore ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={isLoading}
+                  onClick={onLoadMore}
+                >
+                  {isLoading ? "Chargement…" : "Charger plus d’observations"}
+                </button>
+              ) : null}
+              {loadError === null ? null : (
+                <div role="alert">
+                  <p>Impossible de charger la suite des observations : {loadError}</p>
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    disabled={isLoading}
+                    onClick={onLoadMore}
+                  >
+                    Réessayer
+                  </button>
+                </div>
+              )}
+            </>
           ) : (
             <>
               <div className="opinion-reference-picker__groups">
@@ -397,23 +483,29 @@ export function GroupedReferencePicker({
                   </section>
                 ))}
               </div>
-              {entries.length > REFERENCE_PICKER_PAGE_SIZE ? (
+              {itemName === "observation" || entries.length > REFERENCE_PICKER_PAGE_SIZE ? (
                 <p role="status">
-                  {visibleEntries.length} sur {filteredEntries.length}{" "}
-                  {displayedItemLabel(itemName, filteredEntries.length)}.
+                  {visibleEntries.length} affichées · {filteredEntries.length} résultat
+                  {filteredEntries.length === 1 ? "" : "s"} parmi {loadedCount} chargées
+                  {itemName === "observation" ? ` sur ${totalCount} observations au total.` : "."}
                 </p>
               ) : null}
-              {filteredEntries.length > visibleCount ? (
+              {filteredEntries.length > visibleCount || hasMore ? (
                 <button
                   type="button"
                   className="button button--secondary"
-                  onClick={() =>
-                    setVisibleCount(
-                      (count) => count + REFERENCE_PICKER_PAGE_SIZE,
-                    )
-                  }
+                  disabled={isLoading}
+                  onClick={() => {
+                    if (visibleCount < entries.length) {
+                      setVisibleCount((count) => count + REFERENCE_PICKER_PAGE_SIZE);
+                    } else {
+                      onLoadMore?.();
+                    }
+                  }}
                 >
-                  {itemName === "observation"
+                  {isLoading
+                    ? "Chargement…"
+                    : itemName === "observation"
                     ? "Afficher plus d’observations"
                     : itemName === "finding"
                       ? "Afficher plus de findings"
@@ -422,6 +514,19 @@ export function GroupedReferencePicker({
                         : "Afficher plus d’éléments"}
                 </button>
               ) : null}
+              {loadError === null ? null : (
+                <div role="alert">
+                  <p>Impossible de charger la suite des observations : {loadError}</p>
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    disabled={isLoading}
+                    onClick={onLoadMore}
+                  >
+                    Réessayer
+                  </button>
+                </div>
+              )}
             </>
           )}
         </>
@@ -455,22 +560,44 @@ export function FindingReferencePicker({
 export function ObservationReferencePicker({
   observations,
   totalCount = observations.length,
+  investigationId,
   selectedIds,
   onChange,
 }: {
   observations: InvestigationObservation[];
   totalCount?: number;
+  investigationId?: string;
   selectedIds: string[];
   onChange: (next: string[]) => void;
 }) {
-  const entries = useMemo(
-    () => analystNoteObservationReferenceEntries(observations),
-    [observations],
+  const observationPages = useInvestigationObservationPages(
+    investigationId ?? null,
   );
+  const loadedObservations = investigationId === undefined
+    ? observations
+    : observationPages.data?.pages.flatMap((page) => page.items) ?? observations;
+  const pageTotal = investigationId === undefined
+    ? totalCount
+    : observationPages.data?.pages[0]?.total ?? totalCount;
+  const lastPage = observationPages.data?.pages.at(-1);
+  const entries = useMemo(
+    () => analystNoteObservationReferenceEntries(loadedObservations),
+    [loadedObservations],
+  );
+  const typeOptions = [...new Set(loadedObservations.map((item) => item.kind))]
+    .sort()
+    .map((value) => ({
+      value,
+      label:
+        value === "other"
+          ? "Autre"
+          : EVIDENCE_KIND_LABELS[value] ?? value,
+    }));
+  const sourceOptions = [...new Set(loadedObservations.map((item) => item.source))].sort();
   return (
     <GroupedReferencePicker
       entries={entries}
-      legend={"Observations disponibles (" + totalCount + ")"}
+      legend={"Observations disponibles (" + pageTotal + ")"}
       itemName="observation"
       selection={{
         mode: "multiple",
@@ -478,6 +605,31 @@ export function ObservationReferencePicker({
         onChange: (next) => onChange([...new Set(next)]),
       }}
       businessObservationLabels
+      totalCount={pageTotal}
+      loadedCount={loadedObservations.length}
+      hasMore={lastPage?.has_more ?? false}
+      isLoading={investigationId !== undefined &&
+        (observationPages.isPending || observationPages.isFetchingNextPage)}
+      loadError={
+        investigationId !== undefined && observationPages.isError
+          ? observationPages.error instanceof Error
+            ? observationPages.error.message
+            : "Erreur inconnue"
+          : null
+      }
+      onLoadMore={
+        investigationId === undefined
+          ? undefined
+          : () => {
+              if (observationPages.data === undefined) {
+                void observationPages.refetch();
+              } else {
+                void observationPages.fetchNextPage();
+              }
+            }
+      }
+      typeOptions={typeOptions}
+      sourceOptions={sourceOptions}
     />
   );
 }

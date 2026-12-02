@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -58,13 +59,25 @@ function makeFinding(): InvestigationFinding {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+
+function renderWithQueryClient(ui: React.ReactNode) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const wrap = (child: React.ReactNode) => (
+    <QueryClientProvider client={queryClient}>{child}</QueryClientProvider>
+  );
+  const view = render(wrap(ui));
+  return { ...view, rerender: (child: React.ReactNode) => view.rerender(wrap(child)) };
+}
 
 describe("reference pickers", () => {
   it("affiche une fois chaque observation cochée et expose un récapitulatif près de l’action Bridge", () => {
     const onClear = vi.fn();
     const onChange = vi.fn();
-    const { rerender } = render(
+    const { rerender } = renderWithQueryClient(
       <div>
         <ObservationReferencePicker
           observations={[makeObservation()]}
@@ -118,7 +131,7 @@ describe("reference pickers", () => {
   it("regroupe les observations par objet et affiche leur nature et leur provenance", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
-    render(
+    renderWithQueryClient(
       <ObservationReferencePicker
         observations={[
           makeObservation(),
@@ -177,7 +190,7 @@ describe("reference pickers", () => {
   });
 
   it("affiche la source quand le type API est seulement ‘other’", () => {
-    render(
+    renderWithQueryClient(
       <ObservationReferencePicker
         observations={[
           makeObservation({
@@ -199,18 +212,19 @@ describe("reference pickers", () => {
     expect(screen.queryByText(/Autre observation/)).not.toBeInTheDocument();
   });
 
-  it("recherche dans toute la liste par objet visible, préfixe de hash, outil, date et affiche la suite", () => {
+  it("filtre et affiche incrémentalement 1001 observations sans modifier la source", () => {
     const md5ObjectId = "a1b2c3d4e5f60718" + "9".repeat(16);
     const sha1ObjectId = "deadbeef" + "c".repeat(32);
     const targetHash = "3ac828391654" + "d".repeat(52);
     const targetEvidenceHash = "9bcdef123456" + "e".repeat(52);
-    const observations = Array.from({ length: 61 }, (_, index) =>
+    const observations = Array.from({ length: 1_001 }, (_, index) =>
       makeObservation({
         id: `observation-${index}`,
-        source: "VirusTotal",
-        sha256: index === 60 ? targetEvidenceHash : FIRST_SHA,
+        kind: index === 1_000 ? "other" : "vt_file_report",
+        source: index === 1_000 ? "isolated-source" : "VirusTotal",
+        sha256: index === 1_000 ? targetEvidenceHash : FIRST_SHA,
         object_id:
-          index === 60
+          index === 1_000
             ? targetHash
             : index === 59
               ? sha1ObjectId
@@ -218,10 +232,11 @@ describe("reference pickers", () => {
                 ? md5ObjectId
                 : `object-${index}`,
         observed_at:
-          index === 60 ? "2026-11-29T22:20:00Z" : "2026-11-24T09:00:00Z",
+          index === 1_000 ? "2026-11-29T22:20:00Z" : "2026-11-24T09:00:00Z",
       }),
     );
-    render(
+    const originalObservations = structuredClone(observations);
+    renderWithQueryClient(
       <ObservationReferencePicker
         observations={observations}
         selectedIds={[]}
@@ -230,15 +245,15 @@ describe("reference pickers", () => {
     );
 
     const search = screen.getByRole("searchbox", {
-      name: "Rechercher une observation",
+      name: "Rechercher une observation par texte",
     });
     expect(screen.getAllByRole("checkbox")).toHaveLength(50);
-    expect(screen.getByText(/50 sur 61 observations affichées/)).toBeVisible();
+    expect(screen.getByText(/50 affichées · 1001 résultats parmi 1001 chargées sur 1001 observations au total/)).toBeVisible();
 
     fireEvent.change(search, { target: { value: "file/3ac82839" } });
     expect(
       screen.getByRole("checkbox", {
-        name: /Rapport VirusTotal.*3ac828391654/,
+        name: /isolated source.*3ac828391654/,
       }),
     ).toBeVisible();
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
@@ -266,20 +281,91 @@ describe("reference pickers", () => {
 
     fireEvent.change(search, { target: { value: "sample" } });
     expect(screen.getAllByRole("checkbox")).toHaveLength(50);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Afficher plus d’observations" }),
-    );
+    fireEvent.change(screen.getByRole("combobox", { name: "Source" }), {
+      target: { value: "isolated-source" },
+    });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    fireEvent.change(screen.getByRole("combobox", { name: "Type" }), {
+      target: { value: "other" },
+    });
     expect(
       screen.getByRole("checkbox", { name: /3ac828391654/ }),
     ).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox", { name: "Source" }), {
+      target: { value: "" },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Type" }), {
+      target: { value: "" },
+    });
 
     fireEvent.change(search, { target: { value: "" } });
     expect(screen.getAllByRole("checkbox")).toHaveLength(50);
     fireEvent.click(
       screen.getByRole("button", { name: "Afficher plus d’observations" }),
     );
-    expect(screen.getAllByRole("checkbox")).toHaveLength(61);
-    expect(screen.getByText(/61 sur 61 observations affichées/)).toBeVisible();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(100);
+    expect(screen.getByText(/100 affichées · 1001 résultats parmi 1001 chargées sur 1001 observations au total/)).toBeVisible();
+    expect(observations).toEqual(originalObservations);
+  });
+
+  it("signale l’échec du chargement paginé, permet le retry et charge la page suivante", async () => {
+    const first = makeObservation({ id: "paged-observation-1" });
+    const second = makeObservation({
+      id: "paged-observation-2",
+      source: "second-source",
+      object_id: "second-object",
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            investigation_id: "investigation-1",
+            items: [first],
+            total: 2,
+            next_cursor: "cursor-1",
+            has_more: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            investigation_id: "investigation-1",
+            items: [second],
+            total: 2,
+            next_cursor: null,
+            has_more: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderWithQueryClient(
+      <ObservationReferencePicker
+        investigationId="investigation-1"
+        observations={[]}
+        selectedIds={[]}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    await user.click(screen.getByRole("button", { name: "Réessayer" }));
+    expect(
+      await screen.findByRole("checkbox", { name: /Rapport VirusTotal/ }),
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Afficher plus d’observations" }),
+    );
+    expect(
+      await screen.findByRole("checkbox", { name: /second source/ }),
+    ).toBeVisible();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain("cursor=cursor-1");
   });
 
   it("garde les identifiants finding repliés et permet la recherche", async () => {

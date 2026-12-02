@@ -458,6 +458,14 @@ class ObservationView(BaseModel):
     invocation_ref: UUID | None
 
 
+class InvestigationObservationPage(BaseModel):
+    investigation_id: UUID
+    items: list[ObservationView]
+    total: int
+    next_cursor: str | None
+    has_more: bool
+
+
 class PivotPriorityFactorsView(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
@@ -1278,6 +1286,56 @@ async def get_investigation(investigation_id: UUID, request: Request) -> Investi
             investigation_id,
             composition=composition,
             state=state,
+        )
+
+
+@router.get(
+    "/investigations/{investigation_id}/evidence-observations",
+    response_model=InvestigationObservationPage,
+)
+async def get_investigation_evidence_observations(
+    investigation_id: UUID,
+    request: Request,
+    cursor: str | None = Query(default=None, max_length=1_024),
+    limit: int = Query(default=100, ge=1, le=1_000),
+) -> InvestigationObservationPage:
+    async with _uow_factory(request)() as uow:
+        investigation = await uow.analyst_investigations.get(investigation_id)
+        if investigation is None:
+            raise _http_error(404, "investigation_not_found")
+        observation_repository = getattr(uow, "evidence_observations", None)
+        page_method = getattr(observation_repository, "page_for_investigation", None)
+        if not callable(page_method):
+            raise _http_error(503, "investigation_observations_unavailable")
+        try:
+            page = await page_method(
+                investigation_id,
+                cursor=cursor,
+                limit=limit,
+                section="evidence_observations",
+            )
+        except ValueError as exc:
+            raise _http_error(422, "investigation_observations_cursor_invalid") from exc
+        return InvestigationObservationPage(
+            investigation_id=investigation_id,
+            items=[
+                ObservationView(
+                    id=item.id,
+                    kind=item.kind.value,
+                    sha256=item.sha256,
+                    source=item.source,
+                    source_version=item.source_version,
+                    observed_at=item.observed_at,
+                    object_type=item.object_type,
+                    object_id=item.object_id,
+                    limitations=list(item.limitations),
+                    invocation_ref=item.invocation_ref,
+                )
+                for item in page.items
+            ],
+            total=page.total,
+            next_cursor=page.next_cursor,
+            has_more=page.has_more,
         )
 
 

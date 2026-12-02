@@ -376,6 +376,7 @@ export function BridgeRequestPanel({
       <ObservationReferencePicker
         observations={observations}
         totalCount={observations.length}
+        investigationId={investigationId}
         selectedIds={observationRefs}
         onChange={setObservationRefs}
       />

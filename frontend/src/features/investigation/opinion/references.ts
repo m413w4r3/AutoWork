@@ -20,6 +20,8 @@ export interface ReferencePickerEntry {
   groupKey: string;
   label: string;
   searchText: string;
+  type?: string;
+  source?: string;
   values: ReferenceTechnicalValue[];
   observedAt?: string;
   disabledReason?: string;
@@ -136,6 +138,8 @@ export function analystNoteObservationReferenceEntries(
       section: object,
       groupKey: JSON.stringify([observation.object_type, objectId]),
       label,
+      type: observation.kind,
+      source: observation.source,
       searchText: [
         kind,
         source,
