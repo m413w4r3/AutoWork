@@ -18,7 +18,9 @@ from alembic import command
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.sql.dml import Update
 
+from cti_app.application.advisor_visible_recovery import AdvisorVisibleRecoveryError
 from cti_app.application.blobs import BlobCatalogService
 from cti_app.application.external_effects import (
     Ambiguous,
@@ -36,6 +38,10 @@ from cti_app.application.external_effects import (
     TransportResponse,
 )
 from cti_app.application.investigation_advisor_tools import ADVISOR_SCHEMA_VERSION
+from cti_app.application.investigation_consultations import (
+    ADVISOR_RESPONSE_OBJECT_TYPE,
+    ADVISOR_RESPONSE_SOURCE,
+)
 from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.model_conversations import ModelConversationService
 from cti_app.application.model_gateway import (
@@ -53,6 +59,7 @@ from cti_app.application.production_artifact_store import ProductionArtifactStor
 from cti_app.config import Settings
 from cti_app.domain.blobs import BlobDescriptor
 from cti_app.domain.external_effects import (
+    ADVISOR_CONSULTATION_CLAIM_FAMILY,
     EffectClaimState,
     EvidenceReference,
     ExternalEffectAuthority,
@@ -76,6 +83,7 @@ from cti_app.domain.investigation import (
     InvestigationBudget,
     InvestigationExecutionMode,
     TLPLevel,
+    ToolInvocationStatus,
 )
 from cti_app.domain.investigation_state import InvestigationWorkingState
 from cti_app.domain.model_conversations import (
@@ -83,7 +91,13 @@ from cti_app.domain.model_conversations import (
     ConversationPurpose,
     ConversationTransport,
 )
-from cti_app.domain.model_runs import ModelBackend, ModelProvider, ModelRole, ModelTransport
+from cti_app.domain.model_runs import (
+    ModelBackend,
+    ModelProvider,
+    ModelRole,
+    ModelRunStatus,
+    ModelTransport,
+)
 from cti_app.domain.osint_open import OsintCapabilities, OsintScopeKind
 from cti_app.infrastructure.blob_storage.filesystem import FilesystemBlobStore
 from cti_app.infrastructure.database.models.core import BlobRow, SampleRow, SourceDocumentRow
@@ -1909,6 +1923,319 @@ async def test_bridge_ambiguous_response_needs_review_and_replay_sends_nothing(
         assert run is not None
         assert run.status == "needs_review"
         assert run.submission_state == "external_state_unknown"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_advisor_visible_recovery_settles_claim_once_with_postgres_cas(
+    migrated_postgres_url: str,
+    tmp_path: Path,
+) -> None:
+    (
+        session_factory,
+        engine,
+        investigation_id,
+        authority,
+        _prepared,
+        _store,
+        run_id,
+    ) = await _prepare_model_submission_case(
+        migrated_postgres_url, tmp_path, suffix=f"visible-recovery-{uuid4().hex[:12]}"
+    )
+    assert authority.invocation_id is not None
+    assert authority.bridge_turn_id is not None
+    claim_id = uuid4()
+    response_observation_id = uuid4()
+    call_observation_id = uuid4()
+    response_sha256 = hashlib.sha256(b"recovered visible response").hexdigest()
+    response_observation_bytes = b"canonical response observation"
+    response_observation_sha256 = hashlib.sha256(response_observation_bytes).hexdigest()
+    call_observation_bytes = b"canonical call observation"
+    call_observation_sha256 = hashlib.sha256(call_observation_bytes).hexdigest()
+    operation_key = authority.operation_key
+    now = datetime.now(UTC)
+    try:
+        async with session_factory() as session:
+            async with session.begin():
+                invocation = await session.get(ToolInvocationRow, authority.invocation_id)
+                run = await session.get(ModelRunRow, run_id)
+                turn = await session.get(ModelConversationTurnRow, authority.bridge_turn_id)
+                assert invocation is not None and run is not None and turn is not None
+                invocation.tool_name = "advisor.consult"
+                invocation.schema_version = ADVISOR_SCHEMA_VERSION
+                invocation.normalized_parameters = {"consultation_type": "interpretation"}
+                invocation.status = ToolInvocationStatus.NEEDS_REVIEW.value
+                run.status = "needs_review"
+                run.error_code = "transport_outcome_unknown"
+                turn.status = "needs_review"
+                for blob_id, payload, payload_sha256 in (
+                    (
+                        response_observation_id,
+                        response_observation_bytes,
+                        response_observation_sha256,
+                    ),
+                    (call_observation_id, call_observation_bytes, call_observation_sha256),
+                ):
+                    session.add(
+                        BlobRow(
+                            id=blob_id,
+                            sha256=payload_sha256,
+                            size=len(payload),
+                            mime_type="application/json",
+                            logical_bucket="investigation-evidence",
+                            object_key=f"test/visible-recovery/{blob_id.hex}",
+                            created_at=now,
+                        )
+                    )
+                session.add_all(
+                    [
+                        EvidenceObservationRow(
+                            id=response_observation_id,
+                            investigation_id=investigation_id,
+                            kind="other",
+                            blob_id=response_observation_id,
+                            sha256=response_observation_sha256,
+                            source=ADVISOR_RESPONSE_SOURCE,
+                            source_version=ADVISOR_SCHEMA_VERSION,
+                            observed_at=now,
+                            object_type=ADVISOR_RESPONSE_OBJECT_TYPE,
+                            object_id=operation_key,
+                            limitations=["Recovered visible response; non-probative."],
+                            invocation_ref=authority.invocation_id,
+                        ),
+                        EvidenceObservationRow(
+                            id=call_observation_id,
+                            investigation_id=investigation_id,
+                            kind="other",
+                            blob_id=call_observation_id,
+                            sha256=call_observation_sha256,
+                            source="advisor.consult",
+                            source_version=ADVISOR_SCHEMA_VERSION,
+                            observed_at=now,
+                            object_type="advisor_call",
+                            object_id="interpretation",
+                            limitations=["Recovered visible response; non-probative."],
+                            invocation_ref=authority.invocation_id,
+                        ),
+                    ]
+                )
+                session.add(
+                    ExternalEffectClaimRow(
+                        id=claim_id,
+                        investigation_id=investigation_id,
+                        invocation_id=authority.invocation_id,
+                        bridge_turn_id=authority.bridge_turn_id,
+                        model_run_id=run_id,
+                        provider="bridge",
+                        provider_scope="bridge-test",
+                        family=ADVISOR_CONSULTATION_CLAIM_FAMILY,
+                        identity_version="effect-key.v1",
+                        normalizer_version="advisor.consult.v1",
+                        effect_key=hashlib.sha256(f"visible:{claim_id}".encode()).hexdigest(),
+                        canonical_request_sha256="a" * 64,
+                        application_request_sha256="b" * 64,
+                        occurrence_sha256="c" * 64,
+                        occurrence_id=None,
+                        request_ref="test:advisor-visible-recovery",
+                        canonical_request={"consultation_type": "interpretation"},
+                        evidence_refs=[],
+                        operation_key=operation_key,
+                        reservation_amounts={"vt_units": 1},
+                        envelope_version=4,
+                        approval_decision_id=uuid4(),
+                        invocation_arguments_sha256=hashlib.sha256(b"arguments").hexdigest(),
+                        state=EffectClaimState.NEEDS_REVIEW.value,
+                        handoff_permit_nonce=uuid4(),
+                        version=3,
+                        created_at=now,
+                        consumed_at=now,
+                        updated_at=now,
+                        completed_at=None,
+                        last_error_code="transport_outcome_unknown",
+                    )
+                )
+
+        async def settle_in_uow():
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                model_run = await uow.model_runs.get_for_update(run_id)
+                assert model_run is not None
+                if model_run.status is not ModelRunStatus.SUCCEEDED:
+                    model_run.adopt_recovery(
+                        output_reference="model-output:visible-recovery-test",
+                        output_sha256=response_sha256,
+                        output_chars=len(b"recovered visible response"),
+                        provenance="visible_recovery",
+                        actor_id="test-operator",
+                        reason="Integration test adoption",
+                        bridge_response_id=(model_run.response_id or "bridge-run-visible-recovery"),
+                    )
+                    await uow.model_runs.save(model_run)
+                invocation = await uow.tool_invocations.get(authority.invocation_id)
+                assert invocation is not None
+                if invocation.status is ToolInvocationStatus.NEEDS_REVIEW:
+                    adopted = invocation.adopt_advisor_visible_recovery(
+                        response_refs=(call_observation_id, response_observation_id),
+                        consumed_budget=invocation.reserved_budget,
+                    )
+                    await uow.tool_invocations.update_if_version(
+                        adopted, expected_version=invocation.version
+                    )
+                claim_resolution = dict(
+                    claim_id=claim_id,
+                    investigation_id=investigation_id,
+                    invocation_id=authority.invocation_id,
+                    model_run_id=run_id,
+                    bridge_turn_id=authority.bridge_turn_id,
+                    response_observation_id=response_observation_id,
+                    response_observation_sha256=response_observation_sha256,
+                    response_sha256=response_sha256,
+                )
+                assert not await uow.advisor_visible_recovery_claims.resolve_visible_recovery(
+                    **{
+                        **claim_resolution,
+                        "response_observation_sha256": "0" * 64,
+                    }
+                )
+                settled = await uow.advisor_visible_recovery_claims.resolve_visible_recovery(
+                    **claim_resolution
+                )
+                await uow.commit()
+                return settled
+
+        async def fail_stale_claim_cas_and_rollback() -> None:
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                model_run = await uow.model_runs.get_for_update(run_id)
+                assert model_run is not None
+                model_run.adopt_recovery(
+                    output_reference="model-output:stale-visible-recovery-test",
+                    output_sha256=response_sha256,
+                    output_chars=len(b"recovered visible response"),
+                    provenance="visible_recovery",
+                    actor_id="test-operator",
+                    reason="Stale claim CAS test",
+                    bridge_response_id="bridge-run-visible-recovery",
+                )
+                await uow.model_runs.save(model_run)
+                invocation = await uow.tool_invocations.get(authority.invocation_id)
+                assert invocation is not None
+                adopted = invocation.adopt_advisor_visible_recovery(
+                    response_refs=(call_observation_id, response_observation_id),
+                    consumed_budget=invocation.reserved_budget,
+                )
+                await uow.tool_invocations.update_if_version(
+                    adopted, expected_version=invocation.version
+                )
+
+                session = uow._session
+                assert session is not None
+                original_scalar = session.scalar
+                forced_cas_misses = 0
+
+                async def miss_claim_update(statement, *args, **kwargs):
+                    nonlocal forced_cas_misses
+                    if (
+                        isinstance(statement, Update)
+                        and getattr(getattr(statement, "table", None), "name", None)
+                        == ExternalEffectClaimRow.__tablename__
+                    ):
+                        forced_cas_misses += 1
+                        return None
+                    return await original_scalar(statement, *args, **kwargs)
+
+                session.scalar = miss_claim_update
+                try:
+                    settled = await uow.advisor_visible_recovery_claims.resolve_visible_recovery(
+                        claim_id=claim_id,
+                        investigation_id=investigation_id,
+                        invocation_id=authority.invocation_id,
+                        model_run_id=run_id,
+                        bridge_turn_id=authority.bridge_turn_id,
+                        response_observation_id=response_observation_id,
+                        response_observation_sha256=response_observation_sha256,
+                        response_sha256=response_sha256,
+                    )
+                    assert settled is False
+                    assert forced_cas_misses == 1
+                    raise AdvisorVisibleRecoveryError(
+                        "stale_effect_claim", "La claim a changé pendant la récupération."
+                    )
+                finally:
+                    session.scalar = original_scalar
+
+        with pytest.raises(AdvisorVisibleRecoveryError) as stale_claim:
+            await fail_stale_claim_cas_and_rollback()
+        assert stale_claim.value.code == "stale_effect_claim"
+
+        async with session_factory() as session:
+            claim_after_stale_cas = await session.get(ExternalEffectClaimRow, claim_id)
+            run_after_stale_cas = await session.get(ModelRunRow, run_id)
+            invocation_after_stale_cas = await session.get(
+                ToolInvocationRow, authority.invocation_id
+            )
+            uses_after_stale_cas = list(
+                await session.scalars(
+                    select(ExternalEffectUseRow).where(
+                        ExternalEffectUseRow.claim_id == claim_id,
+                        ExternalEffectUseRow.invocation_id == authority.invocation_id,
+                    )
+                )
+            )
+        assert claim_after_stale_cas is not None
+        assert claim_after_stale_cas.state == EffectClaimState.NEEDS_REVIEW.value
+        assert claim_after_stale_cas.version == 3
+        assert run_after_stale_cas is not None
+        assert run_after_stale_cas.status == ModelRunStatus.NEEDS_REVIEW.value
+        assert invocation_after_stale_cas is not None
+        assert invocation_after_stale_cas.status == ToolInvocationStatus.NEEDS_REVIEW.value
+        assert invocation_after_stale_cas.version == 1
+        assert uses_after_stale_cas == []
+
+        first, replay = await asyncio.gather(settle_in_uow(), settle_in_uow())
+        assert first is True
+        assert replay is True
+
+        async with session_factory() as session:
+            claim = await session.get(ExternalEffectClaimRow, claim_id)
+            invocation = await session.get(ToolInvocationRow, authority.invocation_id)
+            uses = list(
+                await session.scalars(
+                    select(ExternalEffectUseRow).where(
+                        ExternalEffectUseRow.claim_id == claim_id,
+                        ExternalEffectUseRow.invocation_id == authority.invocation_id,
+                    )
+                )
+            )
+        assert claim is not None
+        assert claim.state == EffectClaimState.COMPLETED.value
+        assert claim.version == 4
+        assert claim.last_error_code == "visible_recovery_adopted"
+        assert claim.completed_at is not None
+        assert {item.get("kind") for item in claim.evidence_refs if isinstance(item, dict)} >= {
+            "evidence_observation",
+            "result_ref",
+        }
+        assert any(
+            item.get("kind") == "evidence_observation"
+            and item.get("id") == str(response_observation_id)
+            and item.get("sha256") == response_observation_sha256
+            and item.get("version") == ADVISOR_SCHEMA_VERSION
+            for item in claim.evidence_refs
+            if isinstance(item, dict)
+        )
+        assert any(
+            item.get("kind") == "result_ref"
+            and item.get("reference")
+            == f"visible-recovery-response:{response_observation_id}:{response_sha256}"
+            for item in claim.evidence_refs
+            if isinstance(item, dict)
+        )
+        assert invocation is not None
+        assert invocation.status == ToolInvocationStatus.SUCCEEDED.value
+        assert invocation.version == 2
+        assert str(response_observation_id) in invocation.response_refs
+        assert len(uses) == 1
+        assert uses[0].use_kind == "SENT"
     finally:
         await engine.dispose()
 

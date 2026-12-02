@@ -193,6 +193,9 @@ from cti_app.infrastructure.database.repositories.editorial_threads import (
 from cti_app.infrastructure.database.repositories.editorial_workspace import (
     SqlAlchemyEditorialWorkspaceSnapshotRepository,
 )
+from cti_app.infrastructure.database.repositories.external_effects import (
+    SqlAlchemyAdvisorVisibleRecoveryClaimRepository,
+)
 from cti_app.infrastructure.database.repositories.invariants import (
     SqlAlchemyInvariantRepository,
 )
@@ -457,6 +460,9 @@ class SqlAlchemyUnitOfWork:
         self.indicators = SqlAlchemyIndicatorRepository(self._session)
         self.rejected_model_proposals = SqlAlchemyRejectedModelProposalRepository(self._session)
         self.tool_invocations = SqlAlchemyToolInvocationRepository(self._session)
+        self.advisor_visible_recovery_claims = SqlAlchemyAdvisorVisibleRecoveryClaimRepository(
+            self._session
+        )
         self.evidence_observations = SqlAlchemyEvidenceObservationRepository(self._session)
         self.investigation_findings = SqlAlchemyFindingRepository(self._session)
         self.investigation_experiments = SqlAlchemyInvestigationExperimentRepository(self._session)

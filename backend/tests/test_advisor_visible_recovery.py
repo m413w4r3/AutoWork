@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from contextlib import AbstractAsyncContextManager
@@ -85,11 +86,16 @@ class MemoryObservations:
 class MemoryInvocations:
     def __init__(self, invocation):
         self.item = invocation
+        self.stale_update = False
 
     async def get(self, invocation_id):
         return self.item if self.item.id == invocation_id else None
 
     async def update_if_version(self, invocation, *, expected_version):
+        if self.stale_update:
+            from cti_app.application.investigation_persistence import VersionConflictError
+
+            raise VersionConflictError("stale concurrent update")
         if self.item.version != expected_version:
             from cti_app.application.investigation_persistence import VersionConflictError
 
@@ -98,12 +104,34 @@ class MemoryInvocations:
         return invocation
 
 
+class MemoryRecoveryClaims:
+    def __init__(self, *, state: str, handoff_established: bool) -> None:
+        self.state = state
+        self.handoff_established = handoff_established
+        self.calls: list[dict[str, object]] = []
+        self.stale = False
+
+    async def resolve_visible_recovery(self, **kwargs):
+        if self.stale:
+            return False
+        if self.state == "COMPLETED":
+            return self.calls[0] == kwargs
+        if self.state not in {"NEEDS_REVIEW", "CONSUMED"} or not self.handoff_established:
+            return False
+        self.state = "COMPLETED"
+        self.calls.append(kwargs)
+        return True
+
+
 class MemoryUnitOfWork(AbstractAsyncContextManager):
-    def __init__(self, invocation, run, turn):
+    def __init__(self, invocation, run, turn, *, claim_state, handoff_established):
         self.tool_invocations = MemoryInvocations(invocation)
         self.model_runs = SimpleNamespace(get=self._get_run, get_for_update=self._get_run)
         self.model_conversation_turns = SimpleNamespace(get=self._get_turn)
         self.evidence_observations = MemoryObservations()
+        self.advisor_visible_recovery_claims = MemoryRecoveryClaims(
+            state=claim_state, handoff_established=handoff_established
+        )
         self.run = run
         self.turn = turn
 
@@ -133,6 +161,9 @@ class MemoryGateway:
         self.calls.append((run_id, content, kwargs))
         digest = hashlib.sha256(content).hexdigest()
         assert kwargs["provenance"] == "visible_recovery"
+        if self.run.status is ModelRunStatus.SUCCEEDED:
+            assert self.run.raw_output_sha256 == digest
+            return self.run
         self.run.status = ModelRunStatus.SUCCEEDED
         self.run.submission_state = ModelSubmissionState.RESULT_OBTAINED
         self.run.raw_output_sha256 = digest
@@ -158,6 +189,7 @@ class MemoryBridge:
         self.lookups = []
         self.previews = []
         self.generation_posts = 0
+        self.preview_barrier = None
 
     async def reconcile_bridge_submission(self, idempotency_key):
         self.lookups.append(idempotency_key)
@@ -167,6 +199,8 @@ class MemoryBridge:
 
     async def preview_visible_recovery(self, bridge_run_id):
         self.previews.append(bridge_run_id)
+        if self.preview_barrier is not None:
+            await self.preview_barrier.wait()
         if isinstance(self.preview, Exception):
             raise self.preview
         if self.preview is not None:
@@ -174,7 +208,14 @@ class MemoryBridge:
         return {"bridge_run_id": bridge_run_id, "text": self.text}
 
 
-def make_case(*, status=ToolInvocationStatus.RUNNING, response_id=None, run_status=None):
+def make_case(
+    *,
+    status=ToolInvocationStatus.NEEDS_REVIEW,
+    response_id=None,
+    run_status=None,
+    claim_state="NEEDS_REVIEW",
+    handoff_established=True,
+):
     investigation_id = uuid4()
     invocation = ToolInvocation(
         investigation_id=investigation_id,
@@ -206,14 +247,23 @@ def make_case(*, status=ToolInvocationStatus.RUNNING, response_id=None, run_stat
         status="needs_review",
     )
     claim = SimpleNamespace(
+        id=uuid4(),
         investigation_id=investigation_id,
         invocation_id=invocation.id,
         family="advisor.consultation.v1",
         provider="bridge",
+        state=claim_state,
+        handoff_established=handoff_established,
         model_run_id=run.id,
         bridge_turn_id=turn.id,
     )
-    uow = MemoryUnitOfWork(invocation, run, turn)
+    uow = MemoryUnitOfWork(
+        invocation,
+        run,
+        turn,
+        claim_state=claim_state,
+        handoff_established=handoff_established,
+    )
     artifacts = MemoryArtifacts()
     bridge = MemoryBridge()
     gateway = MemoryGateway(uow, run)
@@ -261,10 +311,16 @@ def test_model_run_can_adopt_visible_text_while_a_bridge_submission_is_ambiguous
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "run_status",
-    [ModelRunStatus.RUNNING, ModelRunStatus.NEEDS_REVIEW],
+    ("run_status", "invocation_status", "claim_state"),
+    [
+        (ModelRunStatus.RUNNING, ToolInvocationStatus.NEEDS_REVIEW, "NEEDS_REVIEW"),
+        (ModelRunStatus.NEEDS_REVIEW, ToolInvocationStatus.NEEDS_REVIEW, "NEEDS_REVIEW"),
+        (ModelRunStatus.RUNNING, ToolInvocationStatus.RUNNING, "CONSUMED"),
+    ],
 )
-async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(run_status):
+async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(
+    run_status, invocation_status, claim_state
+):
     (
         investigation_id,
         invocation,
@@ -275,7 +331,11 @@ async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(run
         bridge,
         gateway,
         service,
-    ) = make_case(run_status=run_status)
+    ) = make_case(
+        run_status=run_status,
+        status=invocation_status,
+        claim_state=claim_state,
+    )
 
     result = await service.recover(
         investigation_id=investigation_id,
@@ -292,6 +352,9 @@ async def test_visible_recovery_adopts_once_with_advisory_provenance_and_sha(run
     assert result.invocation.status is ToolInvocationStatus.SUCCEEDED
     assert result.invocation.version == invocation.version + 1
     assert len(result.invocation.response_refs) == 2
+    assert uow.advisor_visible_recovery_claims.state == "COMPLETED"
+    assert len(uow.advisor_visible_recovery_claims.calls) == 1
+    assert uow.advisor_visible_recovery_claims.calls[0]["response_sha256"] == digest
     assert run.error_details["recovery"]["provenance"] == "visible_recovery"
     assert run.error_details["recovery"]["actor_id"] == "human:analyst"
     assert run.error_details["recovery"]["sha256"] == digest
@@ -383,10 +446,63 @@ async def test_same_idempotency_key_replays_and_new_key_is_already_adopted():
     assert replay.sha256 == first.sha256
     assert len(gateway.calls) == 1
     assert len(bridge.previews) == 1
+    assert len(_uow.advisor_visible_recovery_claims.calls) == 1
 
     with pytest.raises(AdvisorVisibleRecoveryError) as raised:
         await service.recover(**{**arguments, "idempotency_key": "different-key"})
     assert raised.value.code == "already_adopted"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_recovery_with_different_keys_reports_already_adopted():
+    (
+        investigation_id,
+        invocation,
+        _run,
+        _turn,
+        _uow,
+        _artifacts,
+        bridge,
+        gateway,
+        service,
+    ) = make_case()
+
+    class _TwoPartyBarrier:
+        def __init__(self) -> None:
+            self.arrivals = 0
+            self.open = asyncio.Event()
+
+        async def wait(self) -> None:
+            self.arrivals += 1
+            if self.arrivals == 2:
+                self.open.set()
+            await self.open.wait()
+
+    bridge.preview_barrier = _TwoPartyBarrier()
+    shared = dict(
+        investigation_id=investigation_id,
+        invocation_id=invocation.id,
+        expected_version=invocation.version,
+        reason="Operator confirmation",
+        actor_id="human:analyst",
+    )
+    first, second = await asyncio.gather(
+        service.recover(**shared, idempotency_key="race-key-one"),
+        service.recover(**shared, idempotency_key="race-key-two"),
+        return_exceptions=True,
+    )
+
+    successes = [item for item in (first, second) if not isinstance(item, Exception)]
+    failures = [item for item in (first, second) if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], AdvisorVisibleRecoveryError)
+    assert failures[0].code == "already_adopted"
+    assert failures[0].status_code == 409
+    assert bridge.previews == ["bridge-run-1", "bridge-run-1"]
+    assert len(gateway.calls) == 2
+    assert _uow.advisor_visible_recovery_claims.state == "COMPLETED"
+    assert len(_uow.advisor_visible_recovery_claims.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -423,6 +539,7 @@ async def test_persisted_bridge_run_id_skips_idempotency_lookup():
         ("ineligible", "invocation_not_eligible"),
         ("unresolved", "bridge_run_unresolved"),
         ("unavailable", "recovery_unavailable"),
+        ("missing_text", "recovery_unavailable"),
         ("stale", "stale_invocation_version"),
         ("hash_mismatch", "visible_text_sha256_mismatch"),
         ("not_ambiguous", "invocation_not_eligible"),
@@ -433,17 +550,15 @@ async def test_visible_recovery_has_typed_refusals(case, expected_code):
         make_case(
             status=ToolInvocationStatus.FAILED
             if case == "ineligible"
-            else (
-                ToolInvocationStatus.NEEDS_REVIEW
-                if case == "not_ambiguous"
-                else ToolInvocationStatus.RUNNING
-            )
+            else (ToolInvocationStatus.NEEDS_REVIEW)
         )
     )
     if case == "unresolved":
         bridge.lookup = RuntimeError("not found")
     elif case == "unavailable":
         bridge.preview = RuntimeError("visible DOM unavailable")
+    elif case == "missing_text":
+        bridge.preview = {"bridge_run_id": "bridge-run-1", "text": "  "}
     elif case == "hash_mismatch":
         bridge.preview = {
             "bridge_run_id": "bridge-run-1",
@@ -466,3 +581,75 @@ async def test_visible_recovery_has_typed_refusals(case, expected_code):
     assert raised.value.code == expected_code
     if case in {"ineligible", "stale"}:
         assert bridge.lookups == []
+
+
+@pytest.mark.asyncio
+async def test_visible_recovery_refuses_running_invocation_without_bridge_reads():
+    investigation_id, invocation, _run, _turn, _uow, _artifacts, bridge, _gateway, service = (
+        make_case(
+            status=ToolInvocationStatus.RUNNING,
+            claim_state="CONSUMED",
+            handoff_established=False,
+        )
+    )
+    with pytest.raises(AdvisorVisibleRecoveryError) as raised:
+        await service.recover(
+            investigation_id=investigation_id,
+            invocation_id=invocation.id,
+            expected_version=invocation.version,
+            idempotency_key="recovery-running-refused",
+            reason="Operator confirmation",
+            actor_id="human:analyst",
+        )
+    assert raised.value.code == "invocation_not_eligible"
+    assert bridge.lookups == []
+    assert bridge.previews == []
+
+
+@pytest.mark.asyncio
+async def test_visible_recovery_refuses_running_invocation_with_other_claim_state():
+    investigation_id, invocation, _run, _turn, _uow, _artifacts, bridge, _gateway, service = (
+        make_case(status=ToolInvocationStatus.RUNNING, claim_state="COMPLETED")
+    )
+    with pytest.raises(AdvisorVisibleRecoveryError) as raised:
+        await service.recover(
+            investigation_id=investigation_id,
+            invocation_id=invocation.id,
+            expected_version=invocation.version,
+            idempotency_key="recovery-running-wrong-claim-state",
+            reason="Operator confirmation",
+            actor_id="human:analyst",
+        )
+    assert raised.value.code == "invocation_not_eligible"
+    assert bridge.lookups == []
+    assert bridge.previews == []
+
+
+@pytest.mark.asyncio
+async def test_visible_recovery_maps_invocation_cas_conflict_to_409():
+    (
+        investigation_id,
+        invocation,
+        _run,
+        _turn,
+        uow,
+        _artifacts,
+        bridge,
+        _gateway,
+        service,
+    ) = make_case()
+    uow.tool_invocations.stale_update = True
+
+    with pytest.raises(AdvisorVisibleRecoveryError) as raised:
+        await service.recover(
+            investigation_id=investigation_id,
+            invocation_id=invocation.id,
+            expected_version=invocation.version,
+            idempotency_key="recovery-stale-cas",
+            reason="Operator confirmation",
+            actor_id="human:analyst",
+        )
+
+    assert raised.value.code == "stale_invocation_version"
+    assert raised.value.status_code == 409
+    assert bridge.generation_posts == 0

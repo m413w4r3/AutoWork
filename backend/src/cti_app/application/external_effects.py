@@ -834,6 +834,8 @@ class ExternalEffectClaim:
     bridge_turn_id: UUID | None = None
     model_run_id: UUID | None = None
     outcome_code: str | None = None
+    # Exposes only whether a persisted handoff permit nonce exists, never the nonce.
+    handoff_established: bool = False
 
 
 @dataclass(frozen=True, slots=True)
