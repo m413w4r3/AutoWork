@@ -321,6 +321,63 @@ export interface InvestigationActionResponse {
   idempotent_replay: boolean;
 }
 
+interface HumanFindingWriteFields {
+  expected_version: number;
+  expected_sha256?: string;
+  assessment: FindingAssessment;
+  statement: string;
+  subject_ref?: string;
+  observation_refs: string[];
+  claim_refs: string[];
+  novelty: FindingNovelty | null;
+  scope: string;
+  limitations: string[];
+}
+
+export type HumanFindingWriteRequest = HumanFindingWriteFields &
+  (
+    | { action: "propose"; kind: FindingKind }
+    | {
+        action: "revise";
+        finding_id: string;
+        expected_finding_version: number;
+      }
+  );
+
+export interface HumanFindingWriteResponse {
+  schema: "investigation-operator-tool-invocation.v1";
+  investigation_id: string;
+  working_state_version: number;
+  working_state_sha256: string;
+  idempotent_replay: boolean;
+  invocation: {
+    id: string;
+    tool_name: string;
+    schema_version: string;
+    status: ToolInvocationStatus;
+    version: number;
+    response_refs: string[];
+    error_code: string | null;
+  };
+  job_id: string | null;
+  advisor_output: Record<string, unknown> | null;
+  advisor_output_not_replayed: boolean;
+  output: {
+    [key: string]: unknown;
+    data?: {
+      [key: string]: unknown;
+      result?: {
+        finding_id?: string;
+        finding_version?: number;
+        assessment_recorded?: FindingAssessment;
+        assessment_downgrade_code?: string | null;
+      };
+      error_code?: string;
+    };
+  };
+  reconciliation: unknown;
+}
+
 export interface InvestigationStartInput {
   production_run_id: string;
   synthesis_artifact_id: string;
@@ -589,6 +646,18 @@ export function getInvestigation(
   );
 }
 
+export function writeHumanInvestigationFinding(
+  investigationId: string,
+  input: HumanFindingWriteRequest,
+  idempotencyKey: string,
+): Promise<HumanFindingWriteResponse> {
+  return postJson(
+    `/api/investigations/${encodeURIComponent(investigationId)}/findings`,
+    input,
+    idempotencyKey,
+  );
+}
+
 export function getInvestigationObservations(
   investigationId: string,
   params: { cursor?: string; limit?: number } = {},
@@ -736,6 +805,38 @@ export function useInvestigation(investigationId: string | null) {
     queryKey: investigationQueryKeys.detail(investigationId ?? "none"),
     queryFn: () => getInvestigation(investigationId ?? ""),
     enabled: Boolean(investigationId),
+  });
+}
+
+export function useWriteHumanInvestigationFinding() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      investigationId: string;
+      request: HumanFindingWriteRequest;
+    }) => {
+      const response = await writeHumanInvestigationFinding(
+        input.investigationId,
+        input.request,
+        createIdempotencyKey(),
+      );
+      if (response.invocation.status !== "succeeded") {
+        const code =
+          response.invocation.error_code ??
+          response.output.data?.error_code ??
+          "finding_write_not_succeeded";
+        throw new InvestigationApiError(code, code, 422);
+      }
+      return response;
+    },
+    onSuccess: (response) => {
+      void queryClient.invalidateQueries({
+        queryKey: investigationQueryKeys.detail(response.investigation_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["investigation-activity", response.investigation_id],
+      });
+    },
   });
 }
 

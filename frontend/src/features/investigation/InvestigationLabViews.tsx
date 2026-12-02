@@ -349,6 +349,8 @@ function ClaimsView({
           observations={investigation.observations}
         />
         <InvestigationFindings
+          investigationId={investigation.id}
+          expectedVersion={investigation.version}
           findings={
             selectedClaimId
               ? investigation.findings.filter((finding) =>
@@ -982,6 +984,8 @@ function JournalView({
       ) : null}
       <InvestigationObservations observations={visibleObservations} />
       <InvestigationFindings
+        investigationId={investigation.id}
+        expectedVersion={investigation.version}
         findings={investigation.findings}
         observations={investigation.observations}
       />

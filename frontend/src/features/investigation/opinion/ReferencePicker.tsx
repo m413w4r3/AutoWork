@@ -136,11 +136,13 @@ function GroupRow({
   selection,
   itemName,
   businessObservationLabels,
+  showTechnicalProvenance,
 }: {
   group: Group;
   selection: RowReferenceSelection;
   itemName: "finding" | "observation" | "element" | "figure";
   businessObservationLabels: boolean;
+  showTechnicalProvenance: boolean;
 }) {
   const selectedIds =
     selection.mode === "multiple" ? selection.selectedIds : [];
@@ -192,7 +194,9 @@ function GroupRow({
                 )}
               </span>
             </label>
-            <TechnicalProvenance values={entry.values} />
+            {showTechnicalProvenance ? (
+              <TechnicalProvenance values={entry.values} />
+            ) : null}
           </div>
         ))}
       </div>
@@ -242,7 +246,9 @@ function GroupRow({
               )}
             </span>
           </label>
-          <TechnicalProvenance values={entry.values} />
+          {showTechnicalProvenance ? (
+            <TechnicalProvenance values={entry.values} />
+          ) : null}
         </div>
       ))}
     </div>
@@ -255,6 +261,7 @@ export function GroupedReferencePicker({
   itemName,
   selection,
   businessObservationLabels = false,
+  showTechnicalProvenance = true,
   totalCount = entries.length,
   loadedCount = entries.length,
   hasMore = false,
@@ -269,6 +276,7 @@ export function GroupedReferencePicker({
   itemName: "finding" | "observation" | "element" | "figure";
   selection: ReferenceSelection;
   businessObservationLabels?: boolean;
+  showTechnicalProvenance?: boolean;
   totalCount?: number;
   loadedCount?: number;
   hasMore?: boolean;
@@ -478,6 +486,7 @@ export function GroupedReferencePicker({
                         }
                         itemName={itemName}
                         businessObservationLabels={businessObservationLabels}
+                        showTechnicalProvenance={showTechnicalProvenance}
                       />
                     ))}
                   </section>
@@ -563,12 +572,14 @@ export function ObservationReferencePicker({
   investigationId,
   selectedIds,
   onChange,
+  showTechnicalProvenance = true,
 }: {
   observations: InvestigationObservation[];
   totalCount?: number;
   investigationId?: string;
   selectedIds: string[];
   onChange: (next: string[]) => void;
+  showTechnicalProvenance?: boolean;
 }) {
   const observationPages = useInvestigationObservationPages(
     investigationId ?? null,
@@ -605,6 +616,7 @@ export function ObservationReferencePicker({
         onChange: (next) => onChange([...new Set(next)]),
       }}
       businessObservationLabels
+      showTechnicalProvenance={showTechnicalProvenance}
       totalCount={pageTotal}
       loadedCount={loadedObservations.length}
       hasMore={lastPage?.has_more ?? false}
