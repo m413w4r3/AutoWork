@@ -28,10 +28,6 @@ from cti_app.domain.investigation import InvestigationEnvelope
 _WORD = re.compile(r"[\w.+#/-]+", re.UNICODE)
 _CLAIM_ID = re.compile(r"\b(?:S\d+P\d+(?:\.\d+)?|L\d+(?:\.\d+)?|T\d+)\b", re.I)
 _UUID = re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
-_FINDING_REFERENCE_ID = re.compile(
-    r"(?i)\b(?:finding|constat|r[eé]futation|contradiction)\s*(?:id\s*)?[:#]?\s*"
-    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
-)
 _INTERNAL_SHA = re.compile(r"(?i)\b(?:sha(?:-?256)?\s*[:=]\s*)?[0-9a-f]{64}\b")
 _STOP = frozenset(
     "avec dans pour sans cette celui celle sont être avoir mais comme dans sur sous une des les "
@@ -2118,12 +2114,6 @@ def evaluate_advisor_evidence_preflight(
     )
     claim_ids = _requested_claim_ids(prompt_data, task)
     contradiction_requested = _contradiction_is_requested(prompt_data, task)
-    contradiction_required = _contradiction_is_required(
-        prompt_data, _as_text(prompt_data.get("question"))
-    )
-    requested_finding_ids = _requested_contradiction_finding_ids(
-        prompt_data, _as_text(prompt_data.get("question"))
-    )
     references = set(_explicit_reference_ids(prompt_data))
     evidence_rows = [item for item in prompt_data.get("evidence", ()) if isinstance(item, Mapping)]
     evidence_by_id = {
@@ -2289,21 +2279,14 @@ def evaluate_advisor_evidence_preflight(
                 and has_body
                 and dossier_content_selected
             )
-            is_contradiction = item.get(
-                "assessment"
-            ) == "refuted" and _finding_matches_requested_claims(item, claim_ids)
             required = (
-                (
-                    explicitly_referenced
-                    and (
-                        not omission_reason
-                        or item.get("blob_read_verified") is False
-                        or not sample_content_omitted
-                    )
+                explicitly_referenced
+                and (
+                    not omission_reason
+                    or item.get("blob_read_verified") is False
+                    or not sample_content_omitted
                 )
-                or selected_for_type
-                or (contradiction_required and kind == "finding" and is_contradiction)
-            )
+            ) or selected_for_type
             add(
                 kind,
                 identifier,
@@ -2317,8 +2300,6 @@ def evaluate_advisor_evidence_preflight(
                 if content_omission_reason
                 else "Canonical proof selected for this consultation type."
                 if selected_for_type
-                else "Refuted finding is required to represent the requested contradiction."
-                if required
                 else "Canonical record is not required by this question.",
                 assessment=item.get("assessment"),
                 claim_refs=list(item.get("claim_refs", ()))
@@ -2643,97 +2624,48 @@ def evaluate_advisor_evidence_preflight(
         )
 
     if contradiction_requested:
-        if contradiction_required and claim_ids:
-            covered_claims = {
-                claim
-                for item in records
-                if item["kind"] == "finding" and item.get("assessment") == "refuted"
-                for claim in claim_ids
-                if _finding_matches_requested_claims(item, {claim})
-            }
-            for claim_id in sorted(claim_ids - covered_claims):
-                add(
-                    "contradiction",
-                    f"required-contradiction:{claim_id}",
-                    "",
-                    {"kind": "claim", "id": claim_id},
-                    False,
-                    True,
-                    f"No refuted finding is linked to requested claim passage {claim_id}.",
-                    claim_id=claim_id,
-                )
-        elif contradiction_required and requested_finding_ids:
-            covered_finding_ids = {
-                item["id"].casefold()
-                for item in records
-                if item["kind"] == "finding" and item.get("assessment") == "refuted"
-            }
-            for finding_id in sorted(requested_finding_ids - covered_finding_ids):
-                add(
-                    "contradiction",
-                    f"required-contradiction:finding:{finding_id}",
-                    "",
-                    {"kind": "finding", "id": finding_id},
-                    False,
-                    True,
-                    f"Finding {finding_id} is cited as a contradiction target but no refuted "
-                    "finding was loaded.",
-                    finding_id=finding_id,
-                )
-        elif contradiction_required:
+        relevant_claims = {
+            _as_text(item.get("claim_id")).casefold()
+            for item in records
+            if item["kind"] == "article"
+            and item["required"]
+            and item["body_present"]
+            and _as_text(item.get("claim_id"))
+        }
+        covered_claims = {
+            _as_text(claim).casefold()
+            for item in records
+            if item["kind"] == "finding" and item.get("assessment") == "refuted"
+            for claim in item.get("claim_refs", ())
+        }
+        uncovered_claims = sorted(relevant_claims - covered_claims)
+        for claim_id in uncovered_claims:
             add(
                 "contradiction",
-                "required-contradiction",
+                f"informational-contradiction:{claim_id}",
+                "",
+                {"kind": "claim", "id": claim_id},
+                False,
+                False,
+                "Aucune réfutation connue pour ce passage ; la recherche de contradictions "
+                "fait l'objet de la consultation.",
+                claim_id=claim_id,
+                informational=True,
+            )
+        if not relevant_claims and not any(
+            item["kind"] == "finding" and item.get("assessment") == "refuted" for item in records
+        ):
+            add(
+                "contradiction",
+                "informational-contradiction",
                 "",
                 None,
                 False,
-                True,
-                "No refuted finding was loaded for the requested contradiction.",
+                False,
+                "Aucun finding réfuté n'a été chargé ; cette absence ne prouve pas qu'aucune "
+                "contradiction n'existe.",
+                informational=True,
             )
-        else:
-            relevant_claims = {
-                _as_text(item.get("claim_id")).casefold()
-                for item in records
-                if item["kind"] == "article"
-                and item["required"]
-                and item["body_present"]
-                and _as_text(item.get("claim_id"))
-            }
-            covered_claims = {
-                _as_text(claim).casefold()
-                for item in records
-                if item["kind"] == "finding" and item.get("assessment") == "refuted"
-                for claim in item.get("claim_refs", ())
-            }
-            uncovered_claims = sorted(relevant_claims - covered_claims)
-            for claim_id in uncovered_claims:
-                add(
-                    "contradiction",
-                    f"informational-contradiction:{claim_id}",
-                    "",
-                    {"kind": "claim", "id": claim_id},
-                    False,
-                    False,
-                    "Aucune réfutation connue pour ce passage ; la recherche de contradictions "
-                    "fait l'objet de la consultation.",
-                    claim_id=claim_id,
-                    informational=True,
-                )
-            if not relevant_claims and not any(
-                item["kind"] == "finding" and item.get("assessment") == "refuted"
-                for item in records
-            ):
-                add(
-                    "contradiction",
-                    "informational-contradiction",
-                    "",
-                    None,
-                    False,
-                    False,
-                    "Aucun finding réfuté n'a été chargé ; cette absence ne prouve pas qu'aucune "
-                    "contradiction n'existe.",
-                    informational=True,
-                )
 
     known = {(item["kind"], item["id"]) for item in records}
     for kind, identifier in sorted(references - known):
@@ -3758,33 +3690,6 @@ def _contradiction_is_requested(data: Mapping[str, Any], task: str) -> bool:
         isinstance(item, Mapping) and item.get("nature") == "contradiction"
         for item in data.get("assertions", ())
     )
-
-
-def _requested_contradiction_finding_ids(data: Mapping[str, Any], task: str) -> set[str]:
-    finding_ids = {value.casefold() for value in _FINDING_REFERENCE_ID.findall(task)}
-    for item in data.get("assertions", ()):
-        if not isinstance(item, Mapping) or item.get("nature") != "contradiction":
-            continue
-        finding_id = _as_text(item.get("finding_id"))
-        if finding_id:
-            finding_ids.add(finding_id.casefold())
-        refs = item.get("refs", ())
-        if isinstance(refs, (list, tuple)):
-            finding_ids.update(
-                _as_text(ref.get("id")).casefold()
-                for ref in refs
-                if isinstance(ref, Mapping)
-                and ref.get("kind") == "finding"
-                and _as_text(ref.get("id"))
-            )
-    return finding_ids
-
-
-def _contradiction_is_required(data: Mapping[str, Any], task: str) -> bool:
-    # A refutation is never a hard prerequisite: a missing refuted finding is information
-    # (recorded as an informational manifest entry and stated in the dossier), not missing
-    # evidence. A finding id merely mentioned in the question does not make it blocking.
-    return False
 
 
 def _finding_matches_requested_claims(item: Mapping[str, Any], claims: set[str]) -> bool:
