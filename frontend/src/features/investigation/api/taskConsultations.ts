@@ -77,6 +77,38 @@ export interface TaskConsultationResponseV1 {
   consultation: TaskConsultationV1;
 }
 
+export interface TaskConsultationContextPreviewRequestV1 {
+  include_previous_consultation: boolean;
+  anchor?: string;
+}
+
+export interface TaskConsultationContextPreviewReferenceV1 {
+  identifier: string | null;
+  sha256: string | null;
+}
+
+export interface TaskConsultationContextPreviewGroupV1 {
+  category: string;
+  count: number;
+  references: TaskConsultationContextPreviewReferenceV1[];
+  identifiers_masked: number;
+}
+
+export interface TaskConsultationContextPreviewOmissionV1 {
+  field: string;
+  reason_code: string;
+  count: number;
+  reason: string;
+}
+
+/** Hash and safe manifest of the task_context argument, not the final prompt. */
+export interface TaskConsultationContextPreviewV1 {
+  scope: "task_context_only";
+  task_context_sha256: string | null;
+  included: TaskConsultationContextPreviewGroupV1[];
+  omitted: TaskConsultationContextPreviewOmissionV1[];
+}
+
 export interface TaskConsultationLedgerV1 {
   investigation_id: Uuid;
   consultations: TaskConsultationV1[];
@@ -174,6 +206,16 @@ export const taskConsultationsKeys = {
     ["investigation", investigationId, "task-consultations"] as const,
   list: (investigationId: string, taskId: string) =>
     [...taskConsultationsKeys.all(investigationId), taskId] as const,
+  preview: (
+    investigationId: string,
+    taskId: string,
+    input: TaskConsultationContextPreviewRequestV1,
+  ) =>
+    [
+      ...taskConsultationsKeys.list(investigationId, taskId),
+      "preview",
+      input,
+    ] as const,
 };
 
 export function listTaskConsultations(
@@ -206,6 +248,23 @@ export function requestTaskConsultation(
   );
 }
 
+export function previewTaskConsultationContext(
+  investigationId: string,
+  taskId: string,
+  input: TaskConsultationContextPreviewRequestV1,
+  signal?: AbortSignal,
+): Promise<TaskConsultationContextPreviewV1> {
+  return postJson<TaskConsultationContextPreviewV1>(
+    investigationPath(
+      investigationId,
+      `/tasks/${encodeURIComponent(taskId)}/consultations/preview`,
+    ),
+    input,
+    undefined,
+    signal,
+  );
+}
+
 export function useTaskConsultations(
   investigationId: string,
   taskId: string,
@@ -215,6 +274,20 @@ export function useTaskConsultations(
     queryKey: taskConsultationsKeys.list(investigationId, taskId),
     queryFn: ({ signal }) =>
       listTaskConsultations(investigationId, taskId, signal),
+    enabled: options.enabled ?? (investigationId !== "" && taskId !== ""),
+  });
+}
+
+export function useTaskConsultationContextPreview(
+  investigationId: string,
+  taskId: string,
+  input: TaskConsultationContextPreviewRequestV1,
+  options: { enabled?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: taskConsultationsKeys.preview(investigationId, taskId, input),
+    queryFn: ({ signal }) =>
+      previewTaskConsultationContext(investigationId, taskId, input, signal),
     enabled: options.enabled ?? (investigationId !== "" && taskId !== ""),
   });
 }

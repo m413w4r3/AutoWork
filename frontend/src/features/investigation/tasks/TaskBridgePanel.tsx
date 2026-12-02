@@ -38,12 +38,14 @@ import {
   taskConsultationTypeLabel,
   TASK_CONSULTATION_STATE_LABELS,
   useRequestTaskConsultation,
+  useTaskConsultationContextPreview,
   useTaskConsultations,
   type TaskConsultationErrorCode,
   type TaskConsultationRequestV1,
   type TaskConsultationType,
 } from "../api/taskConsultations";
 import type { TaskStatus } from "../api/types";
+import { TaskConsultationContextPreview } from "../consultations/TaskConsultationContextPreview";
 import { WorkshopLongOperationState } from "../shell/WorkshopStates";
 import { formatTimestamp } from "./labels";
 
@@ -152,12 +154,18 @@ export function TaskBridgePanel({
     queryFn: () => getInvestigation(investigationId),
     enabled: open,
   });
+  const version = investigation.data?.version;
   const consultations = useTaskConsultations(investigationId, task.id, {
     enabled: open,
   });
+  const contextPreview = useTaskConsultationContextPreview(
+    investigationId,
+    task.id,
+    { include_previous_consultation: includePrevious },
+    { enabled: open && version !== undefined && !unknownState },
+  );
   const request = useRequestTaskConsultation(investigationId, task.id);
 
-  const version = investigation.data?.version;
   const terminal = TERMINAL_TASK_STATUSES.has(task.status);
   const ledger = [...(consultations.data?.consultations ?? [])].sort(
     (left, right) => right.created_at.localeCompare(left.created_at),
@@ -347,6 +355,15 @@ export function TaskBridgePanel({
                 désactivée.
               </p>
             ) : null}
+            <TaskConsultationContextPreview
+              preview={contextPreview.data}
+              isPending={contextPreview.isPending || contextPreview.isFetching}
+              errorCode={
+                contextPreview.isError
+                  ? toWorkshopApiError(contextPreview.error).code
+                  : undefined
+              }
+            />
             <div className="m24-inline-form__buttons">
               <button
                 type="button"
