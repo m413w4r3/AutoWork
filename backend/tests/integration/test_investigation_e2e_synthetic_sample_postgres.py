@@ -1065,6 +1065,13 @@ async def test_investigation_e2e_synthetic_sample_postgres(
                         investigation_id
                     )
                     samples = await uow.samples.list_for_subject(seeded.subject.id)
+                    samples_by_id = await uow.samples.list_by_ids(
+                        tuple(item.id for item in samples)
+                    )
+                    assert {item.id for item in samples_by_id} == {
+                        item.id for item in samples
+                    }
+                    assert any(item.sample_id == sample.id for item in associations)
                     observations = await uow.evidence_observations.list_for_investigation(
                         investigation_id
                     )

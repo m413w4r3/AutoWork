@@ -40,6 +40,15 @@ par dimension, les décisions bloquées, et les outils/capacités disponibles ou
 désactivés. Elle ne renvoie aucun octet, secret, clé ou contenu brut de
 fournisseur.
 
+La projection `sample_sheet` regroupe par SHA-256 les statuts d'association,
+d'archivage/acquisition, les références d'observations (analyse statique,
+YARA, VT, PCAP) et les findings courants. Elle ne copie pas les contenus des
+observations ni des findings. Le nom, l'extension et les alias MD5/SHA-1 ne sont
+fournis qu'avec une association G3 confirmée, un sample validé, un TLP différent
+de RED et une enveloppe G2 actuellement autorisée. Les compteurs PCAP restent
+ceux du snapshot bootstrap; `no_capture` est présenté comme « non applicable /
+aucun PCAP annoncé », distinct d'un échec de lecture.
+
 ## Limites d'approbation
 
 La création ne fabrique pas de décision d'approbation. Sans enveloppe persistée,

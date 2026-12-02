@@ -1130,6 +1130,7 @@ class SqlAlchemySampleAssociationRepository:
             changes=changes,
             related_sample_sha256=tuple(version_row.related_sample_sha256),
             version=version_row.version,
+            sample_id=identity.sample_id,
         )
 
 
