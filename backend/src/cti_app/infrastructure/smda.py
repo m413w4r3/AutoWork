@@ -95,7 +95,12 @@ class SmdaAdapter:
                 if result.status is AnalysisSubprocessStatus.OUTPUT_LIMIT
                 else "UNAVAILABLE"
             )
-            return SmdaAdapterResult(status=status, error=result.status.value)
+            error = (
+                "MEMORY_LIMIT"
+                if _is_memory_limit_failure(result.stderr)
+                else result.status.value
+            )
+            return SmdaAdapterResult(status=status, error=error)
         try:
             extraction = parse_smda_output(result.stdout)
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
@@ -103,6 +108,21 @@ class SmdaAdapter:
         if extraction.architecture not in {"x86", "x64"}:
             return SmdaAdapterResult(status="UNAVAILABLE", error="unsupported architecture")
         return SmdaAdapterResult(status="SUCCEEDED", extraction=extraction)
+
+
+def _is_memory_limit_failure(stderr: bytes) -> bool:
+    detail = stderr.decode("utf-8", "replace").casefold()
+    return any(
+        marker in detail
+        for marker in (
+            "memoryerror",
+            "cannot allocate memory",
+            "out of memory",
+            "failed to allocate memory",
+            "not enough memory",
+            "enomem",
+        )
+    )
 
 
 def parse_smda_output(raw: bytes | str | Mapping[str, Any]) -> SmdaExtraction:

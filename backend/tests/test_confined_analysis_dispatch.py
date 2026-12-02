@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import json
 import os
+import resource
 import struct
+import sys
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -61,21 +63,25 @@ from cti_app.domain.rule_workbench import (
 from cti_app.infrastructure.analysis_subprocess import (
     AnalysisSubprocessResult,
     AnalysisSubprocessStatus,
+    run_analysis_subprocess,
 )
 from cti_app.infrastructure.confined_analysis_dispatch import (
     DramatiqConfinedAnalysisExecutionPort,
     _attestation_from_response,
     _family_statuses,
 )
+from cti_app.infrastructure.smda import SmdaAdapterResult
 from cti_app.workers.analysis_tasks import build_confined_analysis_job_handler
 from cti_app.workers.confined_analysis import (
     ConfinedAnalysisArtifactMismatch,
     _extract_monodis_method_body,
     _parse_monodis_method_table,
+    _reduce_family_result,
     _reduce_result,
     _run_capa,
     _run_floss,
     _run_local_command,
+    _run_smda,
     build_analysis_worker_probe_payload,
     execute_confined_analysis_job,
 )
@@ -145,6 +151,48 @@ def _floss_parameters(*, max_output_bytes: int = 8_000_000) -> ConfinedAnalysisJ
     )
 
 
+def _capa_parameters(*, max_output_bytes: int = 100_000) -> ConfinedAnalysisJobParameters:
+    return ConfinedAnalysisJobParameters(
+        investigation_id=uuid4(),
+        sample_id=uuid4(),
+        artifact_id=uuid4(),
+        artifact_sha256="a" * 64,
+        operation_key="confined-analysis:" + "b" * 64,
+        tool=ConfinedAnalysisTool.CAPA,
+        timeout_seconds=30,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _smda_parameters(*, max_output_bytes: int = 100_000) -> ConfinedAnalysisJobParameters:
+    return ConfinedAnalysisJobParameters(
+        investigation_id=uuid4(),
+        sample_id=uuid4(),
+        artifact_id=uuid4(),
+        artifact_sha256="a" * 64,
+        operation_key="confined-analysis:" + "c" * 64,
+        tool=ConfinedAnalysisTool.SMDA,
+        timeout_seconds=30,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+@pytest.mark.asyncio
+async def test_subprocess_reader_eof_does_not_starve_process_exit() -> None:
+    child = "import os, time; os.close(1); time.sleep(0.05); os.write(2, b'x' * 4096)"
+
+    result = await run_analysis_subprocess(
+        [sys.executable, "-c", child],
+        timeout_seconds=5,
+        output_limit=100_000,
+        memory_limit_bytes=512 * 1024 * 1024,
+    )
+
+    assert result.status is AnalysisSubprocessStatus.SUCCEEDED
+    assert result.exit_code == 0
+    assert result.stderr == b"x" * 4096
+
+
 @pytest.mark.asyncio
 async def test_floss_output_limit_is_a_partial_result_with_a_reason(
     monkeypatch: pytest.MonkeyPatch,
@@ -161,9 +209,14 @@ async def test_floss_output_limit_is_a_partial_result_with_a_reason(
         Settings(_env_file=None),
     )
 
-    assert result["status"] == "PARTIAL"
+    assert result["status"] == "OUTPUT_LIMIT"
+    assert result["engine_status"] == "OUTPUT_LIMIT"
     assert result["truncated"] is True
-    assert result["available_reason"] == "floss_output_truncated"
+    assert "increase analysis_floss_max_output_bytes" in result["available_reason"]
+    reduced = _reduce_family_result(result)
+    assert reduced["status"] == "OUTPUT_LIMIT"
+    assert reduced["engine_status"] == "OUTPUT_LIMIT"
+    assert reduced["available_reason"] == result["available_reason"]
 
 
 @pytest.mark.asyncio
@@ -186,7 +239,8 @@ async def test_floss_zip_is_classified_as_unsupported_without_running_floss(
     result = await _run_floss(_floss_parameters(), archive.getvalue(), Settings(_env_file=None))
 
     assert result["status"] == "UNSUPPORTED_FORMAT"
-    assert result["available_reason"] == "floss_unsupported_format_zip"
+    assert result["engine_status"] == "UNSUPPORTED_FORMAT"
+    assert "extract a member first" in result["available_reason"]
 
 
 def test_monodis_metadata_and_cil_rows_select_one_bounded_method() -> None:
@@ -358,6 +412,7 @@ async def test_capa_reports_bounded_sanitized_subprocess_reason(
     monkeypatch.setattr(
         "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
     )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/capa")
     monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", fail_with_readonly_home)
     monkeypatch.setattr(
         "cti_app.workers.confined_analysis.CapabilitiesService",
@@ -378,6 +433,7 @@ async def test_capa_reports_bounded_sanitized_subprocess_reason(
         parameters, _pe_fixture(), object(), lambda: None, Settings(_env_file=None)
     )
 
+    assert result["status"] == "FAILED"
     assert result["engine_status"] == "NON_ZERO_EXIT"
     assert "Read-only file system" in result["available_reason"]
     assert "/home/analysis" not in result["available_reason"]
@@ -405,6 +461,7 @@ async def test_capa_classifies_zip_as_unsupported_format_without_running(
     monkeypatch.setattr(
         "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
     )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/capa")
     monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", should_not_run)
     monkeypatch.setattr(
         "cti_app.workers.confined_analysis.CapabilitiesService",
@@ -425,8 +482,9 @@ async def test_capa_classifies_zip_as_unsupported_format_without_running(
         parameters, archive.getvalue(), object(), lambda: None, Settings(_env_file=None)
     )
 
+    assert result["status"] == "UNSUPPORTED_FORMAT"
     assert result["engine_status"] == "UNSUPPORTED_FORMAT"
-    assert result["available_reason"] == "capa_unsupported_format_zip"
+    assert "extract a member first" in result["available_reason"]
 
 
 def _pe_fixture() -> bytes:
@@ -494,6 +552,351 @@ def _pe_fixture() -> bytes:
     )
     section_data = marker + bytes(0x200 - len(marker))
     return headers + bytes(0x200 - len(headers)) + section_data
+
+
+def _assert_operator_failure(
+    result: dict[str, Any], *, status: str, engine_status: str, message_part: str
+) -> None:
+    reduced = _reduce_family_result(result)
+    assert reduced["status"] == status
+    assert reduced["engine_status"] == engine_status
+    assert message_part in reduced["available_reason"]
+
+
+class _RecordingCodeFeatureService:
+    def __init__(self, *_args, **_kwargs) -> None:
+        pass
+
+    async def persist_worker_result(self, feature_set):
+        return feature_set
+
+
+def test_worker_probe_does_not_attest_capa_or_floss_from_package_metadata_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = "cti_app.workers.confined_analysis"
+    settings = Settings(_env_file=None)
+    versions = {"flare-capa": "9.4.0", "flare-floss": "3.1.1", "smda": "4.5.0"}
+    monkeypatch.setattr(f"{module}._distribution_version", lambda name: versions.get(name))
+    monkeypatch.setattr(f"{module}.shutil.which", lambda _name: None)
+    monkeypatch.setattr(f"{module}.probe_ilspycmd", lambda _settings: (None, None))
+    monkeypatch.setattr(f"{module}.jadx_provenance", lambda **_kwargs: None)
+    monkeypatch.setattr(f"{module}._read_marker", lambda _path: None)
+    monkeypatch.setattr(f"{module}._binary_version", lambda *_args: None)
+    monkeypatch.setattr(f"{module}._local_binary_version", lambda *_args: None)
+    monkeypatch.setattr(f"{module}._seven_zip_version", lambda: None)
+    monkeypatch.setattr(f"{module}._probe_suricata_version", lambda _binary: None)
+    monkeypatch.setattr(f"{module}._monodis_package_version", lambda: None)
+    monkeypatch.setattr(f"{module}._python_interpreter_version", lambda _binary: None)
+    monkeypatch.setattr(f"{module}._attested_script_sandbox_kind", lambda: None)
+    monkeypatch.setattr(f"{module}._registered_mwcp_parsers", lambda _directory: set())
+    monkeypatch.setattr(
+        f"{module}._proc_status",
+        lambda: {"NoNewPrivs": "1", "CapEff": "0000000000000000"},
+    )
+    monkeypatch.setattr(f"{module}._root_mount_is_read_only", lambda: True)
+
+    payload = build_analysis_worker_probe_payload(settings)
+    assert payload["versions"]["capa"] is None
+    assert payload["versions"]["floss"] is None
+    # SMDA is imported through the worker's Python interpreter, not a CLI.
+    assert payload["versions"]["smda"] == "4.5.0"
+
+    families = _family_statuses(
+        payload["versions"],
+        worker_confined=True,
+        dependencies_ready=True,
+        supported_families=frozenset(payload["supported_families"]),
+        settings=settings,
+        resource_limits=payload["resource_limits"],
+    )
+    assert not families["capa"].available
+    assert "ensure the capa executable is on the analysis-worker PATH" in (
+        families["capa"].available_reason or ""
+    )
+    assert not families["floss"].available
+    assert "ensure the floss executable is on the analysis-worker PATH" in (
+        families["floss"].available_reason or ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_capa_and_floss_path_entries_are_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
+    )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: None)
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.CapabilitiesService",
+        lambda *_args, **_kwargs: _RecordingCapabilitiesService(),
+    )
+
+    async def should_not_run(*_args, **_kwargs):
+        pytest.fail("CAPA must not run when its entry point is absent from PATH")
+
+    monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", should_not_run)
+    settings = Settings(_env_file=None)
+    capa = await _run_capa(_capa_parameters(), _pe_fixture(), object(), lambda: None, settings)
+    floss = await _run_floss(_floss_parameters(), _pe_fixture(), settings)
+
+    _assert_operator_failure(
+        capa,
+        status="UNAVAILABLE",
+        engine_status="FAILED_TO_START",
+        message_part="ensure its executable is on the analysis-worker PATH",
+    )
+    _assert_operator_failure(
+        floss,
+        status="UNAVAILABLE",
+        engine_status="FAILED_TO_START",
+        message_part="ensure its executable is on the analysis-worker PATH",
+    )
+
+
+@pytest.mark.asyncio
+async def test_capa_timeout_is_not_reported_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def timed_out(self, **_kwargs):
+        return (
+            "9.4.0",
+            AnalysisSubprocessResult(AnalysisSubprocessStatus.TIMED_OUT, None, b"", b""),
+        )
+
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
+    )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/capa")
+    monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", timed_out)
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.CapabilitiesService",
+        lambda *_args, **_kwargs: _RecordingCapabilitiesService(),
+    )
+
+    result = await _run_capa(
+        _capa_parameters(), _pe_fixture(), object(), lambda: None, Settings(_env_file=None)
+    )
+
+    _assert_operator_failure(
+        result,
+        status="TIMEOUT",
+        engine_status="TIMED_OUT",
+        message_part="increase analysis_capa_timeout_seconds",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("execution", "status", "engine_status", "message_part"),
+    [
+        (
+            AnalysisSubprocessResult(AnalysisSubprocessStatus.OUTPUT_LIMIT, None, b"{", b""),
+            "OUTPUT_LIMIT",
+            "OUTPUT_LIMIT",
+            "increase analysis_capa_max_output_bytes",
+        ),
+        (
+            AnalysisSubprocessResult(AnalysisSubprocessStatus.SUCCEEDED, 0, b"{bad json", b""),
+            "INVALID_OUTPUT",
+            "INVALID_OUTPUT",
+            "Verify the pinned CAPA version",
+        ),
+    ],
+)
+async def test_capa_output_limit_and_invalid_json_are_actionable(
+    execution: AnalysisSubprocessResult,
+    status: str,
+    engine_status: str,
+    message_part: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def completed(self, **_kwargs):
+        return "9.4.0", execution
+
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
+    )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/capa")
+    monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", completed)
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.CapabilitiesService",
+        lambda *_args, **_kwargs: _RecordingCapabilitiesService(),
+    )
+
+    result = await _run_capa(
+        _capa_parameters(), _pe_fixture(), object(), lambda: None, Settings(_env_file=None)
+    )
+
+    _assert_operator_failure(
+        result,
+        status=status,
+        engine_status=engine_status,
+        message_part=message_part,
+    )
+
+
+@pytest.mark.asyncio
+async def test_capa_rlimit_as_failure_has_memory_limit_status_and_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    memory_limit_bytes = 128 * 1024 * 1024
+    settings = Settings(_env_file=None, analysis_capa_max_memory_bytes=memory_limit_bytes)
+    script = (
+        "import sys\n"
+        "try:\n"
+        "    bytearray(256 * 1024 * 1024)\n"
+        "except MemoryError:\n"
+        "    sys.stderr.write('MemoryError: synthetic RLIMIT_AS reached\\n')\n"
+        "    raise SystemExit(23)\n"
+    )
+
+    def set_address_space_limit() -> None:
+        resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, memory_limit_bytes))
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        preexec_fn=set_address_space_limit,
+    )
+    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+    assert process.returncode == 23
+    assert b"MemoryError: synthetic RLIMIT_AS reached" in stderr
+    limited_result = AnalysisSubprocessResult(
+        AnalysisSubprocessStatus.NON_ZERO_EXIT,
+        process.returncode,
+        stdout,
+        stderr,
+    )
+
+    async def limited_by_rlimit(self, **_kwargs):
+        return "9.4.0", limited_result
+
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.ruleset_manifest", lambda _path: "a" * 64
+    )
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/capa")
+    monkeypatch.setattr("cti_app.workers.confined_analysis.CapaRunner.run", limited_by_rlimit)
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.CapabilitiesService",
+        lambda *_args, **_kwargs: _RecordingCapabilitiesService(),
+    )
+
+    result = await _run_capa(_capa_parameters(), _pe_fixture(), object(), lambda: None, settings)
+
+    _assert_operator_failure(
+        result,
+        status="FAILED",
+        engine_status="MEMORY_LIMIT",
+        message_part="increase analysis_capa_max_memory_bytes",
+    )
+    assert "RLIMIT_AS" in result["available_reason"]
+
+
+@pytest.mark.asyncio
+async def test_floss_timeout_and_invalid_json_remain_typed_and_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cti_app.workers.confined_analysis.shutil.which", lambda _name: "/floss")
+
+    async def timed_out(*_args, **_kwargs):
+        return AnalysisSubprocessResult(AnalysisSubprocessStatus.TIMED_OUT, None, b"", b"")
+
+    monkeypatch.setattr("cti_app.workers.confined_analysis.run_analysis_subprocess", timed_out)
+    timeout_result = await _run_floss(
+        _floss_parameters(), _pe_fixture(), Settings(_env_file=None)
+    )
+    _assert_operator_failure(
+        timeout_result,
+        status="TIMEOUT",
+        engine_status="TIMED_OUT",
+        message_part="increase request timeout",
+    )
+
+    async def invalid_json(*_args, **_kwargs):
+        return AnalysisSubprocessResult(AnalysisSubprocessStatus.SUCCEEDED, 0, b"{bad json", b"")
+
+    monkeypatch.setattr("cti_app.workers.confined_analysis.run_analysis_subprocess", invalid_json)
+    invalid_result = await _run_floss(
+        _floss_parameters(), _pe_fixture(), Settings(_env_file=None)
+    )
+    _assert_operator_failure(
+        invalid_result,
+        status="INVALID_OUTPUT",
+        engine_status="INVALID_OUTPUT",
+        message_part="verify the pinned tool version",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("adapter_result", "status", "engine_status", "message_part"),
+    [
+        (
+            SmdaAdapterResult(status="UNAVAILABLE", error="TIMED_OUT"),
+            "TIMEOUT",
+            "TIMED_OUT",
+            "increase smda_timeout_seconds",
+        ),
+        (
+            SmdaAdapterResult(status="INVALID_OUTPUT", error="OUTPUT_LIMIT"),
+            "OUTPUT_LIMIT",
+            "OUTPUT_LIMIT",
+            "increase smda_max_output_bytes",
+        ),
+        (
+            SmdaAdapterResult(status="UNAVAILABLE", error="MEMORY_LIMIT"),
+            "FAILED",
+            "MEMORY_LIMIT",
+            "increase smda_max_memory_bytes",
+        ),
+        (
+            SmdaAdapterResult(status="INVALID_OUTPUT", error="functions must be a list"),
+            "INVALID_OUTPUT",
+            "INVALID_OUTPUT",
+            "verify the pinned SMDA version",
+        ),
+        (
+            SmdaAdapterResult(status="UNAVAILABLE", error="unsupported architecture"),
+            "UNSUPPORTED_FORMAT",
+            "UNSUPPORTED_FORMAT",
+            "supports x86/x64 executables",
+        ),
+    ],
+)
+async def test_smda_failure_reasons_reach_operator_result(
+    adapter_result: SmdaAdapterResult,
+    status: str,
+    engine_status: str,
+    message_part: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FixtureSmdaAdapter:
+        async def extract(self, *_args, **_kwargs):
+            return adapter_result
+
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.SmdaAdapter", _FixtureSmdaAdapter
+    )
+    monkeypatch.setattr(
+        "cti_app.workers.confined_analysis.CodeFeatureService",
+        lambda *_args, **_kwargs: _RecordingCodeFeatureService(),
+    )
+
+    result = await _run_smda(
+        _smda_parameters(), _pe_fixture(), uuid4(), object(), lambda: None, Settings(_env_file=None)
+    )
+
+    _assert_operator_failure(
+        result,
+        status=status,
+        engine_status=engine_status,
+        message_part=message_part,
+    )
 
 
 def _attestation(
@@ -1315,7 +1718,10 @@ async def test_tool_registry_dispatch_runs_capa_and_strings_through_worker(
         operation_key="op:sample:confined-analysis-e2e",
     )
 
-    assert result.status in {ToolInvocationStatus.SUCCEEDED, ToolInvocationStatus.PARTIAL}
+    assert result.status in {ToolInvocationStatus.SUCCEEDED, ToolInvocationStatus.PARTIAL}, (
+        result.message,
+        dict(result.output),
+    )
     assert result.output["sample_sha256"] == sha256
     assert len(dispatcher.calls) == 1
     assert jobs.submissions == 1
