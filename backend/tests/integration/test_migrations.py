@@ -2368,6 +2368,7 @@ def test_migration_up_and_down_on_temporary_postgres(temporary_postgres_url: str
             "work_contributions",
             "investigation_note_proposals",
             "workspace_note_annotations",
+            "workspace_operator_screenshots",
         }
     )
     at_0004 = asyncio.run(_database_snapshot(temporary_postgres_url))
