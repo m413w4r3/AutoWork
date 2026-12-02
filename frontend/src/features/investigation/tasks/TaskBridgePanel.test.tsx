@@ -69,6 +69,7 @@ function contextPreview(): TaskConsultationContextPreviewV1 {
         sha256: "f".repeat(64),
         reason_code: "vt_report_unverified",
         reason: "Rapport VT non vérifié.",
+        count: 1,
       },
     ],
     blocking_reason: null,
@@ -204,6 +205,7 @@ describe("TaskBridgePanel", () => {
       screen.getByText("11111111-1111-4111-8111-111111111111"),
     ).toBeVisible();
     expect(screen.getByText(/vt_report_unverified/)).toBeVisible();
+    expect(screen.getByText(/1 · vt_report_unverified/)).toBeVisible();
     expect(screen.getByText(/1 identifiant\(s\) masqué\(s\)/)).toBeVisible();
     expect(
       screen.getByText(/task_context_field_omitted_sensitive/),

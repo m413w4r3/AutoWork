@@ -1030,10 +1030,11 @@ def _project_task_bridge_dossier_preview(
     dossier: Any,
     prompt_data: Mapping[str, Any],
     preflight: Mapping[str, Any],
-) -> dict[str, list[dict[str, str | None]]]:
+) -> dict[str, list[dict[str, str | int | None]]]:
     """Return observation references and omission reasons without source text."""
-    included: dict[str, dict[str, str | None]] = {}
-    omitted: dict[tuple[str | None, str], dict[str, str | None]] = {}
+    included: dict[str, dict[str, str | int | None]] = {}
+    omitted: dict[tuple[str | None, str], dict[str, str | int | None]] = {}
+    restricted_observations: set[tuple[str, str]] = set()
 
     def observation_ref(value: object, digest: object) -> tuple[str, str | None] | None:
         try:
@@ -1053,13 +1054,26 @@ def _project_task_bridge_dossier_preview(
     ) -> None:
         reference = observation_ref(identifier, digest)
         safe_id, safe_sha = reference if reference is not None else (None, None)
+        if reason_code == "sample_disclosure_restricted":
+            if safe_id is not None:
+                distinct_omission = (safe_id, reason_code)
+                if distinct_omission in restricted_observations:
+                    return
+                restricted_observations.add(distinct_omission)
+                included.pop(safe_id, None)
+            safe_id, safe_sha = None, None
         key = (safe_id, reason_code)
-        omitted[key] = {
-            "identifier": safe_id,
-            "sha256": safe_sha,
-            "reason_code": reason_code,
-            "reason": reason,
-        }
+        existing = omitted.get(key)
+        if existing is not None:
+            existing["count"] = cast(int, existing["count"]) + 1
+        else:
+            omitted[key] = {
+                "identifier": safe_id,
+                "sha256": safe_sha,
+                "reason_code": reason_code,
+                "reason": reason,
+                "count": 1,
+            }
 
     for row in getattr(dossier, "manifest", ()):
         if not isinstance(row, Mapping):
@@ -1095,6 +1109,8 @@ def _project_task_bridge_dossier_preview(
                 reason_code = "advisor_reference_omitted"
                 reason = "La référence est signalée comme omise dans le dossier Bridge."
             add_omission(identifier, sha256, reason_code, reason)
+            continue
+        if any(item[0] == identifier for item in restricted_observations):
             continue
         alias = row.get("alias")
         included.setdefault(
@@ -1142,6 +1158,7 @@ def _project_task_bridge_dossier_preview(
             reference is None
             or reference[0] in included
             or any(key[0] == reference[0] for key in omitted)
+            or any(item[0] == reference[0] for item in restricted_observations)
         ):
             continue
         statuses = item.get("statuses", ())
@@ -1509,6 +1526,44 @@ class InvestigationAdvisorTool:
             )
         finally:
             _CURRENT_ADVISOR_PREVIEW_ONLY.reset(token)
+
+    async def restricted_task_context_reference_values(
+        self,
+        investigation_id: UUID,
+        subject_id: UUID,
+        envelope: InvestigationEnvelope | None,
+        references: Sequence[str],
+    ) -> frozenset[str]:
+        """Resolve task-context IDs and hashes linked to restricted samples.
+
+        This uses the same canonical sample inventory and observation linkage
+        checks as the advisor disclosure gate. Returned values are only for
+        redacting a human-facing preview; they never change the consultation
+        authorization decision.
+        """
+        restricted_hashes = await self._restricted_sample_hashes(
+            investigation_id, subject_id, envelope
+        )
+        restricted_values = set(restricted_hashes)
+        if not restricted_hashes:
+            return frozenset()
+
+        requested_values = {item.casefold() for item in references}
+        observations = await self._list_observations(investigation_id)
+        for observation in observations:
+            observation_id = str(observation.id)
+            observation_sha256 = observation.sha256
+            if (
+                observation_id.casefold() not in requested_values
+                and observation_sha256.casefold() not in requested_values
+            ):
+                continue
+            for sample_hash in restricted_hashes:
+                if await self._observation_references_sample(observation, sample_hash):
+                    restricted_values.add(observation_id)
+                    restricted_values.add(observation_sha256)
+                    break
+        return frozenset(restricted_values)
 
     async def execute(
         self,

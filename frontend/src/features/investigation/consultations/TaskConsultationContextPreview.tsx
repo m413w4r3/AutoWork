@@ -167,7 +167,7 @@ export function TaskConsultationContextPreview({
                         {" · "}
                       </>
                     )}
-                    {item.reason_code} — {item.reason}
+                    {item.count} · {item.reason_code} — {item.reason}
                   </li>
                 ))}
               </ul>

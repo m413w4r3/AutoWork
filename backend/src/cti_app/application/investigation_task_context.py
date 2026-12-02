@@ -12,6 +12,7 @@ invocation arguments are both the sanitised object.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -100,6 +101,7 @@ class TaskBridgeDossierPreviewOmissionV1(BaseModel):
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     reason_code: str = Field(min_length=1, max_length=96)
     reason: str = Field(min_length=1, max_length=512)
+    count: int = Field(default=1, ge=1)
 
 
 class TaskBridgeDossierPreviewV1(BaseModel):
@@ -144,10 +146,52 @@ def _preview_omission_field(field: str) -> str:
     return f"{prefix}{root}" if field.startswith(prefix) and root in allowed else "task_context"
 
 
-def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPreviewV1:
-    """Project selected task-context refs without rendering hidden sample aliases."""
+def task_context_preview_reference_values(bundle: TaskContextBundle) -> tuple[str, ...]:
+    """Collect only identifier and digest fields needed for preview redaction."""
+    context = bundle.context or {}
+    values: list[str] = []
+
+    def add(value: object) -> None:
+        if isinstance(value, str):
+            values.append(value)
+
+    for field in ("claim_refs", "evidence_refs", "sample_refs"):
+        refs = context.get(field)
+        if isinstance(refs, (tuple, list)):
+            for value in refs:
+                add(value)
+    for field, keys in (
+        (
+            "result_refs",
+            ("id", "revision_id", "source_id", "sha256", "file_sha256", "content_sha256"),
+        ),
+        ("human_contributions", ("id", "file_sha256")),
+        ("previous_consultation", ("invocation_id", "output_sha256")),
+        ("editorial_anchor", ("anchor", "text_sha256")),
+    ):
+        entries = context.get(field)
+        if isinstance(entries, dict):
+            entries = (entries,)
+        if not isinstance(entries, (tuple, list)):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                for key in keys:
+                    add(entry.get(key))
+    return tuple(dict.fromkeys(values))
+
+
+def project_task_context_preview(
+    bundle: TaskContextBundle,
+    *,
+    restricted_references: Collection[str] = (),
+    mask_all_references: bool = False,
+) -> TaskContextPreviewV1:
+    """Project context refs while hiding sample aliases and restricted identifiers."""
     context = bundle.context or {}
     included: list[TaskContextPreviewGroupV1] = []
+    restricted_values = {item.casefold() for item in restricted_references}
+    restricted_omission_counts: dict[str, int] = {}
     raw_sample_refs = context.get("sample_refs")
     sample_aliases = (
         {item for item in raw_sample_refs if isinstance(item, str)}
@@ -191,7 +235,7 @@ def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPrevie
 
     result_refs = context.get("result_refs")
     if isinstance(result_refs, (tuple, list)) and result_refs:
-        references: list[TaskContextPreviewReferenceV1] = []
+        result_references: list[TaskContextPreviewReferenceV1] = []
         masked_result_refs = 0
         for item in result_refs:
             if not isinstance(item, dict):
@@ -213,11 +257,27 @@ def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPrevie
                 )
                 if isinstance(item.get(key), str)
             )
-            if sample_kind or sample_alias_match:
+            restricted_match = any(
+                isinstance(item.get(key), str)
+                and item[key].casefold() in restricted_values
+                for key in (
+                    "id",
+                    "revision_id",
+                    "source_id",
+                    "sha256",
+                    "file_sha256",
+                    "content_sha256",
+                )
+            )
+            if sample_kind or sample_alias_match or restricted_match or mask_all_references:
                 masked_result_refs += 1
-                references.append(TaskContextPreviewReferenceV1())
+                result_references.append(TaskContextPreviewReferenceV1())
+                if restricted_match:
+                    restricted_omission_counts["result_refs"] = (
+                        restricted_omission_counts.get("result_refs", 0) + 1
+                    )
                 continue
-            references.append(
+            result_references.append(
                 TaskContextPreviewReferenceV1(
                     identifier=next(
                         (
@@ -243,7 +303,7 @@ def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPrevie
             TaskContextPreviewGroupV1(
                 category="result_refs",
                 count=len(result_refs),
-                references=tuple(references),
+                references=tuple(result_references),
                 identifiers_masked=masked_result_refs,
             )
         )
@@ -323,6 +383,55 @@ def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPrevie
             warning["detail_safe"],
         )
         omission_counts[key] = omission_counts.get(key, 0) + 1
+    restricted_reason = (
+        "Identifiant ou SHA-256 masqué, car la référence est liée à un échantillon dont "
+        "la divulgation est restreinte par G2/TLP ou la licence."
+    )
+    for category, count in restricted_omission_counts.items():
+        key = (
+            _preview_omission_field(f"task_context.{category}"),
+            "sample_disclosure_restricted",
+            restricted_reason,
+        )
+        omission_counts[key] = omission_counts.get(key, 0) + count
+    safe_included: list[TaskContextPreviewGroupV1] = []
+    for group in included:
+        safe_references: list[TaskContextPreviewReferenceV1] = []
+        identifiers_masked = group.identifiers_masked
+        for reference in group.references:
+            restricted_match = any(
+                isinstance(value, str) and value.casefold() in restricted_values
+                for value in (reference.identifier, reference.sha256)
+            )
+            sample_alias_match = (
+                reference.identifier in sample_aliases or reference.sha256 in sample_aliases
+            )
+            if restricted_match:
+                restricted_omission_counts[group.category] = (
+                    restricted_omission_counts.get(group.category, 0) + 1
+                )
+            if restricted_match or sample_alias_match or mask_all_references:
+                safe_references.append(TaskContextPreviewReferenceV1())
+                identifiers_masked += 1
+            else:
+                safe_references.append(reference)
+        safe_included.append(
+            TaskContextPreviewGroupV1(
+                category=group.category,
+                count=group.count,
+                references=tuple(safe_references),
+                identifiers_masked=identifiers_masked,
+            )
+        )
+    # References emitted by non-string groups (for example contributions and
+    # result refs) are also subject to the canonical restriction result.
+    for category, count in restricted_omission_counts.items():
+        key = (
+            _preview_omission_field(f"task_context.{category}"),
+            "sample_disclosure_restricted",
+            restricted_reason,
+        )
+        omission_counts[key] = max(omission_counts.get(key, 0), count)
     omitted = tuple(
         TaskContextPreviewOmissionV1(
             field=field,
@@ -332,24 +441,6 @@ def project_task_context_preview(bundle: TaskContextBundle) -> TaskContextPrevie
         )
         for (field, reason_code, reason), count in sorted(omission_counts.items())
     )
-    safe_included: list[TaskContextPreviewGroupV1] = []
-    for group in included:
-        references: list[TaskContextPreviewReferenceV1] = []
-        identifiers_masked = group.identifiers_masked
-        for reference in group.references:
-            if reference.identifier in sample_aliases or reference.sha256 in sample_aliases:
-                references.append(TaskContextPreviewReferenceV1())
-                identifiers_masked += 1
-            else:
-                references.append(reference)
-        safe_included.append(
-            TaskContextPreviewGroupV1(
-                category=group.category,
-                count=group.count,
-                references=tuple(references),
-                identifiers_masked=identifiers_masked,
-            )
-        )
     return TaskContextPreviewV1(
         task_context_sha256=bundle.sha256,
         included=tuple(safe_included),

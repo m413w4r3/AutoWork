@@ -118,6 +118,7 @@ export interface TaskBridgeDossierPreviewOmissionV1 {
   sha256: string | null;
   reason_code: string;
   reason: string;
+  count: number;
 }
 
 /** Hash and safe reference manifest of the final dossier the advisor builds. */

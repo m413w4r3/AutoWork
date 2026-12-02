@@ -49,6 +49,7 @@ from cti_app.application.investigation_task_context import (
     build_task_context,
     project_task_context_preview,
     task_context_arguments,
+    task_context_preview_reference_values,
 )
 from cti_app.application.investigation_tools import ToolExecutionContext
 from cti_app.application.operator_tool_invocation import (
@@ -284,6 +285,11 @@ async def preview_task_consultation_context(
         task = await uow.investigation_tasks.get(task_id)
         if task is None or task.investigation_id != investigation_id:
             raise _http_error(404, "task_not_found")
+        if task.is_terminal:
+            return TaskBridgeDossierPreviewV1(
+                status="blocked",
+                blocking_reason="task_consultation_task_terminal",
+            )
         try:
             bundle = await build_task_context(
                 uow=uow,
@@ -295,10 +301,10 @@ async def preview_task_consultation_context(
             )
         except TaskContextError as exc:
             raise _http_error(422, exc.code) from exc
-        task_preview = project_task_context_preview(bundle)
         composition = factory.build(uow, investigation_id, operator_mode=True)
         advisor_tool = getattr(composition, "advisor_tool", None)
         if advisor_tool is None or not callable(getattr(advisor_tool, "preview_dossier", None)):
+            task_preview = project_task_context_preview(bundle, mask_all_references=True)
             return TaskBridgeDossierPreviewV1(
                 status="unavailable",
                 task_context_sha256=task_preview.task_context_sha256,
@@ -310,6 +316,46 @@ async def preview_task_consultation_context(
         envelope_repository = getattr(uow, "investigation_envelopes", None)
         envelope_getter = getattr(envelope_repository, "get", None)
         envelope = await envelope_getter(investigation_id) if callable(envelope_getter) else None
+        if envelope is None:
+            task_preview = project_task_context_preview(bundle, mask_all_references=True)
+            return TaskBridgeDossierPreviewV1(
+                status="unavailable",
+                task_context_sha256=task_preview.task_context_sha256,
+                included=task_preview.included,
+                omitted=task_preview.omitted,
+                blocking_reason="advisor_envelope_unavailable",
+            )
+        restricted_reference_resolver = getattr(
+            advisor_tool, "restricted_task_context_reference_values", None
+        )
+        if not callable(restricted_reference_resolver):
+            task_preview = project_task_context_preview(bundle, mask_all_references=True)
+            return TaskBridgeDossierPreviewV1(
+                status="unavailable",
+                task_context_sha256=task_preview.task_context_sha256,
+                included=task_preview.included,
+                omitted=task_preview.omitted,
+                blocking_reason="advisor_sample_disclosure_policy_unavailable",
+            )
+        try:
+            restricted_references = await restricted_reference_resolver(
+                investigation_id,
+                investigation.subject_id,
+                envelope,
+                task_context_preview_reference_values(bundle),
+            )
+        except Exception:
+            task_preview = project_task_context_preview(bundle, mask_all_references=True)
+            return TaskBridgeDossierPreviewV1(
+                status="blocked",
+                task_context_sha256=task_preview.task_context_sha256,
+                included=task_preview.included,
+                omitted=task_preview.omitted,
+                blocking_reason="sample_disclosure_policy_unavailable",
+            )
+        task_preview = project_task_context_preview(
+            bundle, restricted_references=restricted_references
+        )
         snapshot = await factory.article_snapshots.resolve(investigation.synthesis_artifact_id)
         disclosure_check = getattr(invocation_service, "bridge_advisor_disclosure_allowed", None)
         if not callable(disclosure_check):

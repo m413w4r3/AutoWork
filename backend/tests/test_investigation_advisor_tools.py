@@ -13517,6 +13517,98 @@ async def test_task_dossier_preview_hash_is_checked_before_transport() -> None:
 
 
 @pytest.mark.asyncio
+async def test_task_context_restriction_resolution_follows_sample_association() -> None:
+    investigation_id = uuid4()
+    sample_hash = "c" * 64
+    observation, raw = make_observation(
+        investigation_id,
+        {"schema": "sample-obfuscated-strings.v1", "sample_sha256": sample_hash},
+    )
+    tool, sample_blob_id = make_tool(
+        investigation_id=investigation_id,
+        transport=Transport(
+            TurnSubmission(TurnSubmissionStatus.SUCCEEDED, output_text="unused")
+        ),
+        observation=observation,
+        raw=raw,
+    )
+    _attach_sample_policy(
+        tool,
+        sample_blob_id,
+        sample_hash,
+        license_restriction="Owner restricts external disclosure.",
+    )
+    investigation = await tool._get_investigation(investigation_id)
+    context = make_context(investigation_id, key="task-preview-restricted-association")
+
+    restricted_values = await tool.restricted_task_context_reference_values(
+        investigation_id,
+        investigation.subject_id,
+        context.envelope,
+        (str(observation.id), observation.sha256, sample_hash),
+    )
+
+    assert restricted_values == frozenset({str(observation.id), observation.sha256, sample_hash})
+
+
+def test_task_dossier_preview_omissions_hide_restricted_observation_ids_and_hashes() -> None:
+    first_id = "11111111-1111-4111-8111-111111111111"
+    first_sha256 = "a" * 64
+    second_id = "22222222-2222-4222-8222-222222222222"
+    second_sha256 = "b" * 64
+    projected = advisor_tools_module._project_task_bridge_dossier_preview(
+        SimpleNamespace(
+            manifest=(
+                {
+                    "kind": "omission",
+                    "omitted_observation_id": first_id,
+                    "omitted_observation_sha256": first_sha256,
+                    "policy_omission": True,
+                },
+                {
+                    "kind": "omission",
+                    "omitted_observation_id": second_id,
+                    "omitted_observation_sha256": second_sha256,
+                    "policy_omission": True,
+                },
+            )
+        ),
+        {
+            "_disclosure_omissions": (
+                {"kind": "observation", "id": first_id, "sha256": first_sha256},
+                {"kind": "observation", "id": second_id, "sha256": second_sha256},
+            )
+        },
+        {
+            "items": (
+                {
+                    "kind": "observation",
+                    "id": first_id,
+                    "sha256": first_sha256,
+                    "statuses": ({"status": "missing"},),
+                },
+            )
+        },
+    )
+
+    serialized = json.dumps(projected)
+    assert first_id not in serialized and first_sha256 not in serialized
+    assert second_id not in serialized and second_sha256 not in serialized
+    assert projected["omitted"] == [
+        {
+            "identifier": None,
+            "sha256": None,
+            "reason_code": "sample_disclosure_restricted",
+            "reason": (
+                "Observation omise selon G2/TLP : l'échantillon associé ne peut pas être "
+                "divulgué."
+            ),
+            "count": 2,
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_task_dossier_preview_change_refuses_before_transport() -> None:
     investigation_id = uuid4()
     transport = Transport(

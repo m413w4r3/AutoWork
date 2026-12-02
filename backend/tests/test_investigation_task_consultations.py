@@ -232,6 +232,16 @@ class _TaskAdvisorService:
         self.calls: list[dict[str, Any]] = []
         self.preview_calls: list[dict[str, Any]] = []
         self._by_key: dict[str, ToolInvocation] = {}
+        self.restricted_reference_values: frozenset[str] = frozenset()
+
+    async def restricted_task_context_reference_values(
+        self,
+        _investigation_id: UUID,
+        _subject_id: UUID,
+        _envelope: Any,
+        _references: tuple[str, ...],
+    ) -> frozenset[str]:
+        return self.restricted_reference_values
 
     async def preview_dossier(self, arguments: dict[str, Any], _context: Any) -> ToolResult:
         self.preview_calls.append(dict(arguments))
@@ -480,6 +490,25 @@ def test_task_context_preview_masks_sample_result_ref_without_sample_refs() -> N
     assert result_group.references[0].identifier is None
 
 
+def test_task_context_preview_masks_restricted_hash_only_in_evidence_refs() -> None:
+    restricted_hash = "f" * 64
+    context = {"evidence_refs": [restricted_hash]}
+    bundle = TaskContextBundle(
+        context=context,
+        sha256=hashlib.sha256(canonical_json_bytes(context)).hexdigest(),
+    )
+
+    preview = project_task_context_preview(bundle, restricted_references={restricted_hash})
+    evidence_group = next(item for item in preview.included if item.category == "evidence_refs")
+
+    assert restricted_hash not in preview.model_dump_json()
+    assert evidence_group.count == 1
+    assert evidence_group.identifiers_masked == 1
+    assert evidence_group.references[0].identifier is None
+    assert preview.omitted[0].reason_code == "sample_disclosure_restricted"
+    assert preview.omitted[0].count == 1
+
+
 def test_task_consultation_context_preview_is_read_only() -> None:
     restricted_sample_id = "restricted-sample-private-alias"
     store = _Store()
@@ -544,6 +573,43 @@ def test_task_consultation_preview_respects_external_llm_and_tlp_gates() -> None
         assert payload["blocking_reason"] == "external_llm_disclosure_denied"
         assert payload["dossier_sha256"] is None
         assert service.preview_calls == []
+
+
+def test_blocked_task_consultation_preview_masks_restricted_observation_references() -> None:
+    observation_id = "11111111-1111-4111-8111-111111111111"
+    observation_sha256 = "a" * 64
+    sample_sha256 = "b" * 64
+    store = _Store()
+    vars(store.article_snapshots.snapshot)["external_llm_allowed"] = False
+    task = replace(
+        _make_task(),
+        evidence_refs=(observation_id, sample_sha256),
+        result_refs=({"kind": "observation", "id": observation_id, "sha256": observation_sha256},),
+    )
+    asyncio.run(store.tasks.add(task))
+    client, service = _client(store)
+    service.restricted_reference_values = frozenset(
+        {observation_id, observation_sha256, sample_sha256}
+    )
+    path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations/preview"
+
+    response = client.post(
+        path,
+        json={"consultation_type": "interpretation", "question": "Interprète les preuves."},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "blocked"
+    assert payload["blocking_reason"] == "external_llm_disclosure_denied"
+    for restricted_reference in (observation_id, observation_sha256, sample_sha256):
+        assert restricted_reference not in response.text
+    evidence_group = next(
+        item for item in payload["included"] if item["category"] == "evidence_refs"
+    )
+    assert evidence_group["count"] == 2
+    assert evidence_group["identifiers_masked"] == 2
+    assert payload["omitted"][0]["reason_code"] == "sample_disclosure_restricted"
 
 
 def test_bridge_preview_disclosure_gate_keeps_do_not_submit_permissive_and_revocations() -> None:
@@ -716,6 +782,14 @@ def test_task_consultation_never_mutates_task_status() -> None:
 
     # A terminal task is refused before any advisor call.
     terminal_path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{terminal.id}/consultations"
+    terminal_preview = client.post(
+        f"{terminal_path}/preview",
+        json={"consultation_type": "critique", "question": "Critique la tâche."},
+    )
+    assert terminal_preview.status_code == 200, terminal_preview.text
+    assert terminal_preview.json()["status"] == "blocked"
+    assert terminal_preview.json()["blocking_reason"] == "task_consultation_task_terminal"
+    assert service.preview_calls == []
     refused = client.post(
         terminal_path, json=body, headers={"Idempotency-Key": "task-consult-terminal"}
     )
