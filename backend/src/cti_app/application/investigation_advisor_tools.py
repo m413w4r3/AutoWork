@@ -14,13 +14,11 @@ import logging
 import math
 import re
 import time
-import traceback
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -219,7 +217,6 @@ _SECRET = re.compile(
     r"(?i)\b(api[_ -]?key|private[_ -]?key|access[_ -]?token|client[_ -]?secret|"
     r"authorization|credential|password|secret)\s*[:=]\s*[^\s,;]+"
 )
-_REDACTED_SECRET = "[clé masquée]"
 
 
 logger = logging.getLogger(__name__)
@@ -333,15 +330,6 @@ _TASK_CONTEXT_CONTRIBUTION_FIELDS = (
     "file_sha256",
     "origin",
     "import_status",
-)
-_TASK_CONTEXT_PREVIOUS_FIELDS = (
-    "invocation_id",
-    "type",
-    "question",
-    "output_sha256",
-    "parse_status",
-    "response_text",
-    "response_text_truncated",
 )
 _TASK_CONTEXT_ANCHOR = re.compile(r"[a-z][a-z0-9:_-]{0,127}")
 _TASK_CONTEXT_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -1035,18 +1023,6 @@ _CURRENT_ADVISOR_CONTEXT: ContextVar[_AdvisorConsultationContext | None] = Conte
 _CURRENT_ADVISOR_PREVIEW_ONLY: ContextVar[bool] = ContextVar(
     "current_advisor_preview_only", default=False
 )
-
-
-def _internal_failure_detail(exc: BaseException) -> dict[str, str | int]:
-    """Bounded, code-only description of an unexpected local preparation error."""
-    frames = traceback.extract_tb(exc.__traceback__)
-    last = frames[-1] if frames else None
-    location = f"{Path(last.filename).name}:{last.lineno} {last.name}" if last else "unknown"
-    return {
-        "exception_class": type(exc).__name__,
-        "location": location,
-        "message": " ".join(str(exc).split())[:160],
-    }
 
 
 class _AdvisorInputValidationError(ValueError):
@@ -4813,20 +4789,6 @@ class InvestigationAdvisorTool:
             result = replace(result, status=ToolInvocationStatus.FAILED, message=message)
         return self._finish(context, result)
 
-    async def _auto_evidence(self, investigation_id: UUID) -> tuple[EvidenceObservation, ...]:
-        observations = await self._list_observations(investigation_id)
-        return tuple(
-            sorted(
-                (
-                    item
-                    for item in observations
-                    if item.source not in {ADVISOR_TOOL_NAME, ADVISOR_RESPONSE_SOURCE}
-                ),
-                key=lambda item: (item.observed_at, str(item.id)),
-                reverse=True,
-            )
-        )
-
     async def _check_advisor_limits(
         self,
         investigation_id: UUID,
@@ -4869,13 +4831,6 @@ class InvestigationAdvisorTool:
                 },
             )
         return None
-
-    def _available_tool_names(self, context: ToolExecutionContext) -> dict[str, str]:
-        return {
-            item.name: item.schema_version
-            for item in self._available_tool_definitions(context)
-            if item.name not in ADVISOR_OPERATOR_TOOL_NAMES
-        }
 
     def _available_tool_definitions(self, context: ToolExecutionContext) -> tuple[Any, ...]:
         try:
@@ -10802,9 +10757,6 @@ def _redact_advisor_payload(
     )
 
 
-_ADVISOR_SECRET_CONTENT_KEYS = frozenset(
-    {"body", "content", "payload", "text", "raw", "raw_bytes", "bytes", "base64", "excerpt"}
-)
 _ADVISOR_SECRET_LISTS = {
     "evidence": ("observation", "evidence_id"),
     "samples": ("sample", "sample_sha256"),
@@ -11640,78 +11592,6 @@ def _advisor_reparse_context(
         review_text = prompt_data.get("review_text")
         if isinstance(review_text, Mapping):
             context["review_text"] = thaw_json(review_text)
-    return context
-
-
-def _legacy_advisor_reparse_context(
-    consultation_type: str,
-    output: Mapping[str, Any],
-    transmitted_refs: list[dict[str, str]],
-    *,
-    review_units: object = None,
-    review_target: object = None,
-    reviewed_text_sha256: object = None,
-) -> dict[str, Any] | None:
-    context: dict[str, Any] = {"transmitted_refs": transmitted_refs}
-    if consultation_type == "figure_plan":
-        return context
-    if consultation_type == "review_text":
-        if isinstance(review_units, list):
-            context["units"] = [dict(item) for item in review_units if isinstance(item, Mapping)]
-        elif isinstance(review_target, Mapping) and isinstance(reviewed_text_sha256, str):
-            context["units"] = [
-                {
-                    "unit_id": "U1",
-                    **dict(review_target),
-                    "reviewed_text_sha256": reviewed_text_sha256,
-                }
-            ]
-        else:
-            return None
-        return context
-    if consultation_type != "draft_text":
-        return None
-    raw_blocks = output.get("blocks")
-    if not isinstance(raw_blocks, list):
-        return None
-    units: list[dict[str, Any]] = []
-    assertions: list[dict[str, Any]] = []
-    seen_units: set[str] = set()
-    seen_assertions: set[str] = set()
-    reference_rows = [
-        {"kind": item["kind"], "id": item["id"], "sha256": item["sha256"]}
-        for item in transmitted_refs
-    ]
-    for block in raw_blocks:
-        if not isinstance(block, Mapping):
-            continue
-        unit_id = block.get("unit_id")
-        target = {
-            "block_type": block.get("block_type"),
-            "form": block.get("form"),
-            "anchor": block.get("anchor"),
-        }
-        if isinstance(unit_id, str) and unit_id not in seen_units:
-            units.append({"id": unit_id, **target})
-            seen_units.add(unit_id)
-        for sentence in block.get("sentences", ()):
-            if not isinstance(sentence, Mapping):
-                continue
-            for assertion_id in sentence.get("assertion_ids", ()):
-                if not isinstance(assertion_id, str) or assertion_id in seen_assertions:
-                    continue
-                assertion = {
-                    "id": assertion_id,
-                    **target,
-                    "refs": reference_rows,
-                }
-                if isinstance(unit_id, str):
-                    assertion["unit_id"] = unit_id
-                assertions.append(assertion)
-                seen_assertions.add(assertion_id)
-    if units:
-        context["units"] = units
-    context["assertions"] = assertions
     return context
 
 
@@ -13661,84 +13541,10 @@ def _advisor_object_shape_error(
     return None
 
 
-def _advisor_response_excerpt(raw: str) -> str:
-    """Return a bounded structural excerpt without retaining response text values."""
-    candidate = raw.strip()
-    if candidate.startswith("```"):
-        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.I).strip()
-    try:
-        parsed = json.loads(candidate)
-    except (json.JSONDecodeError, RecursionError):
-        excerpt: dict[str, Any] = {
-            "format": (
-                "empty"
-                if not candidate
-                else "json_like"
-                if candidate.startswith(("{", "["))
-                else "text"
-            ),
-            "characters": len(raw),
-        }
-    else:
-        if isinstance(parsed, Mapping):
-            known_fields = {
-                "schema",
-                "summary",
-                "alternative_hypotheses",
-                "discriminating_experiment",
-                "discarded_lead",
-                "recommended_next_tools",
-                "risks",
-                "questions",
-                "untrusted",
-            }
-            excerpt = {
-                "format": "json_object",
-                "fields": sorted(key for key in parsed if key in known_fields),
-                "unknown_field_count": sum(key not in known_fields for key in parsed),
-                "types": {key: type(parsed[key]).__name__ for key in known_fields if key in parsed},
-                "array_lengths": {
-                    key: len(parsed[key])
-                    for key in (
-                        "alternative_hypotheses",
-                        "recommended_next_tools",
-                        "risks",
-                        "questions",
-                    )
-                    if isinstance(parsed.get(key), (list, tuple))
-                },
-            }
-        else:
-            excerpt = {"format": type(parsed).__name__, "characters": len(raw)}
-    return json.dumps(excerpt, ensure_ascii=True, sort_keys=True, separators=(",", ":"))[:512]
-
-
 def _opinion_source_ref(
     opinion_id: UUID, version: int, opinion_sha256: str, block_type: str
 ) -> str:
     return f"opinion:{opinion_id}:v{version}:{opinion_sha256}:{block_type}"
-
-
-def _advisor_cited_observation_refs(
-    prompt_data: Mapping[str, Any], *, prompt: str | None = None
-) -> tuple[UUID, ...]:
-    review_units = prompt_data.get("units", ())
-    if not isinstance(review_units, (list, tuple)):
-        review_units = ()
-    review_text = prompt_data.get("review_text")
-    if isinstance(review_text, Mapping):
-        review_units = (*review_units, review_text)
-    refs: list[UUID] = []
-    for unit in review_units:
-        if not isinstance(unit, Mapping):
-            continue
-        if prompt is not None and not _advisor_review_text_is_in_prompt(unit, prompt):
-            continue
-        unit_refs = unit.get("evidence_refs", ())
-        if not isinstance(unit_refs, (list, tuple)):
-            raise ValueError("Cited opinion evidence references are invalid")
-        refs.extend(UUID(str(item)) for item in unit_refs)
-    return tuple(dict.fromkeys(refs))
 
 
 def _advisor_prompt_observation_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ...]:
@@ -13786,14 +13592,6 @@ def _advisor_prompt_observation_refs(prompt_data: Mapping[str, Any]) -> tuple[st
     return tuple(dict.fromkeys(refs))
 
 
-def _advisor_prompt_article_source_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return the article source reference when it is part of the advisor input payload."""
-    article_ref = prompt_data.get("article_source_ref")
-    if isinstance(article_ref, str) and article_ref:
-        return (article_ref,)
-    return ()
-
-
 def _advisor_target_source_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ...]:
     """Keep the reviewed canonical opinion attached locally, outside the prompt."""
     if prompt_data.get("consultation_type") != "review_text":
@@ -13824,32 +13622,6 @@ def _advisor_target_source_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ..
             if ref not in refs:
                 refs.append(ref)
     return tuple(refs)
-
-
-def _advisor_transmitted_observation_refs(prompt: str) -> tuple[str, ...]:
-    start_marker = "<UNTRUSTED_ADVISORY_INPUT>\n"
-    end_marker = "\n</UNTRUSTED_ADVISORY_INPUT>"
-    start = prompt.rfind(start_marker)
-    end = prompt.rfind(end_marker)
-    if start < 0 or end < start + len(start_marker):
-        raise ValueError("Advisor prompt is missing its bounded input block")
-    payload = json.loads(prompt[start + len(start_marker) : end])
-    if not isinstance(payload, Mapping):
-        raise ValueError("Advisor prompt input block must be an object")
-    return _advisor_prompt_observation_refs(payload)
-
-
-def _advisor_transmitted_source_refs(prompt: str) -> tuple[str, ...]:
-    start_marker = "<UNTRUSTED_ADVISORY_INPUT>\n"
-    end_marker = "\n</UNTRUSTED_ADVISORY_INPUT>"
-    start = prompt.rfind(start_marker)
-    end = prompt.rfind(end_marker)
-    if start < 0 or end < start + len(start_marker):
-        raise ValueError("Advisor prompt is missing its bounded input block")
-    payload = json.loads(prompt[start + len(start_marker) : end])
-    if not isinstance(payload, Mapping):
-        raise ValueError("Advisor prompt input block must be an object")
-    return _advisor_source_refs(payload, prompt=prompt)
 
 
 def _advisor_prompt_wire_ref_aliases(prompt: str) -> tuple[str, ...]:
@@ -13994,25 +13766,6 @@ def _advisor_source_refs(
                     )
                 )
     return tuple(refs)
-
-
-def _parse_advisor_blocks(text: str) -> dict[str, Any] | None:
-    matches = list(re.finditer(r"(?m)^\s*@@([A-Z_]+)@@\s*$", text))
-    if not matches:
-        return None
-    fields: dict[str, str] = {}
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        fields[match.group(1).casefold()] = text[match.end() : end].strip()
-    summary = fields.get("summary", "")
-    if not summary:
-        return None
-    return {
-        "summary": summary,
-        "recommended_next_tools": _parse_json_array(fields.get("recommended_next_tools", "[]")),
-        "risks": _parse_json_array(fields.get("risks", "[]")),
-        "questions": _parse_json_array(fields.get("questions", "[]")),
-    }
 
 
 def _parse_json_array(value: str) -> list[Any]:
