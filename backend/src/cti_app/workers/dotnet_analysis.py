@@ -1837,15 +1837,6 @@ def _page_text_result(
     }
 
 
-def _with_source(
-    result: Mapping[str, Any], source: Mapping[str, Any], metadata: Mapping[str, Any]
-) -> dict[str, Any]:
-    values = dict(result)
-    values["source"] = source
-    values["metadata"] = metadata
-    return values
-
-
 _OBFUSCATION_MIN_NAME_COUNT = 20
 _UNICODE_INVISIBLE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cf", "Cc"})
 _GENERATED_SPECIAL_METHOD_PREFIXES = ("get_", "set_", "add_", "remove_", "raise_", "op_")

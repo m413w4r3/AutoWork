@@ -267,10 +267,6 @@ async def _build_bridge_external_effect_binding(
     )
 
 
-def _unavailable_binary(_name: str) -> None:
-    return None
-
-
 def _local_command_catalog(
     settings: Settings,
     *,
