@@ -43,7 +43,7 @@ Les identifiants ci-dessous reprennent les formes présentes dans les documents 
 | DT | L5 | Exécuter la boucle YARA réelle (mesure, proposition, compilation, essai et revue). | NOT_TESTED | `HANDOFF.md` § 92 : boucle YARA réelle restante. | — | — |
 | DT | L6 | Tester la détection réseau Suricata sur un PCAP disponible. | NOT_TESTED | `HANDOFF.md` § 92 : PCAP réel requis ; l’absence de PCAP pour un cas donné doit être classée `NOT_APPLICABLE`, mais aucun essai M25.1 n’est attesté. | — | — |
 | CL | L3a | Exécuter une phase PCAP dépendante des observations de comportement et des capacités/budgets disponibles. | PARTIAL | `HANDOFF.md` : L3a est intégré comme phase PCAP dépendante ; `has_pcap` ne signifie pas que le PCAP a été acquis. La fiche par échantillon et les compteurs d’éligibles/traités restent à faire (L3.5). Aucun rejeu navigateur ou résultat de test ciblé n’est cité. | `6aae9a5c` | — |
-| CL | L3.5 | Présenter une fiche par échantillon et les compteurs PCAP. | NOT_TESTED | `HANDOFF.md` § 92 : fiche et compteurs explicitement listés comme restant à faire. | — | — |
+| CL | L3.5 | Présenter une fiche par échantillon et les compteurs PCAP. | PARTIAL | `REAL_BROWSER_REPLAY.md` § L3.5 : fiche vue dans le navigateur réel (identité, archivage, vérification G3, analyses statiques, VT, état PCAP) ; nom/alias non exposés tant que l'échantillon est candidat G3 ; PCAP : « aucune phase déclarée, aucun résultat déduit » ; les échantillons de l'inventaire bootstrap sans association canonique n'ont pas encore de fiche. | `35c51d76` | réel navigateur + unitaire + PG |
 | ED | L0b | Compiler/rendre avec le binaire Typst épinglé et vérifier le rendu réel. | PASS_OFFLINE | `TEST_LEDGER.md` : 94 tests et un rendu réel réussis pour le lot L0b. Aucun contrôle PDF de navigateur n’est rapporté. | `a5813847` | unitaire / hors ligne |
 | ED | L8 | Terminer le parcours éditorial M25.1, incluant pagination, blocs riches et contrôle PDF. | NOT_TESTED | `HANDOFF.md` § 92 : L8 éditorial restant ; aucun verdict GO qualité éditoriale acquis. | — | — |
 
@@ -52,7 +52,7 @@ Les identifiants ci-dessous reprennent les formes présentes dans les documents 
 - Aucun verdict GO n’est acquis (opérateur, analyse technique ou qualité éditoriale).
 - La récupération Bridge visible n’a pas été rejouée en navigateur réel ; L2c-3 repose ici sur des tests unitaires et PostgreSQL.
 - L2.4 / UI-50 est partiel : l’aperçu de `task_context` a été vu, mais les omissions VT/observations du dossier final et la liaison du hash à l’envoi restent ouvertes.
-- L3.5 reste à faire ; L4 reste partiel (reproduction FLOSS/CAPA/SMDA sur fixtures, profil Ghidra et parseur Office statique).
+- L3.5 est livré en partie (voir ligne dédiée) ; L4 reste partiel (reproduction FLOSS/CAPA/SMDA sur fixtures, profil Ghidra et parseur Office statique).
 - L5, L6, L7 et L8 ne sont pas faits selon le dernier handoff. Aucun essai Suricata sur PCAP réel n’est attesté.
 - La qualité du contenu des résultats opérateur n’a pas été évaluée par l’orchestrateur et l’acceptation finale des résultats reste une décision du propriétaire.
 - Les tests listés sont ceux rapportés dans les documents sources ; aucun test n’a été exécuté pour cette mise à jour documentaire.
