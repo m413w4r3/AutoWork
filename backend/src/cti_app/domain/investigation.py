@@ -735,6 +735,7 @@ class InvestigationFinding:
     novelty: NoveltyClass | None = None
     scope: str = ""
     limitations: tuple[str, ...] = ()
+    author_actor_id: str | None = None
     id: UUID = field(default_factory=uuid4)
     version: int = 1
     supersedes: UUID | None = None
@@ -747,6 +748,15 @@ class InvestigationFinding:
             _require_enum(self.novelty, NoveltyClass, "novelty")
         if not self.statement.strip():
             raise ValueError("Finding statement must not be empty")
+        if self.author_actor_id is not None and (
+            not isinstance(self.author_actor_id, str)
+            or not self.author_actor_id.strip()
+            or self.author_actor_id != self.author_actor_id.strip()
+            or self.author_actor_id.casefold().startswith(
+                ("system:", "agent:", "bridge:")
+            )
+        ):
+            raise ValueError("Finding author must be a canonical human actor identity")
         if self.assessment is FindingAssessment.SUPPORTED and not self.observation_refs:
             raise ValueError("A supported finding must cite at least one observation")
         if self.version < 1 or ((self.version == 1) != (self.supersedes is None)):

@@ -191,7 +191,12 @@ _OPERATOR_ERROR_MESSAGES = {
         "hash-verified canonical JSON evidence payload containing the exact target also qualifies."
     ),
     "finding_observation_not_found": (
-        "Refresh the observation list and cite an observation that exists in this investigation."
+        "The reference is not a persisted canonical observation from this investigation. "
+        "Refresh the observation list; findings and opinions cannot be cited as evidence."
+    ),
+    "advisory_observation_not_evidence": (
+        "Bridge/advisor material is advisory and cannot support a finding. Cite a persisted "
+        "canonical observation from this investigation."
     ),
     "finding_observation_investigation_mismatch": (
         "Choose an observation from this investigation; cross-investigation references cannot "
@@ -2250,7 +2255,13 @@ class OperatorToolInvocationService:
             )
             if callable(replay_lookup):
                 replay_output = await replay_lookup(
-                    invocation.normalized_parameters, self._investigation_id
+                    invocation.normalized_parameters,
+                    self._investigation_id,
+                    author_actor_id=(
+                        invocation.actor_id
+                        if invocation.actor_kind is ToolInvocationActorKind.HUMAN
+                        else None
+                    ),
                 )
                 if isinstance(replay_output, Mapping):
                     tool_result = ToolResult(

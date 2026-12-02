@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
@@ -1020,6 +1021,120 @@ async def test_finding_result_keeps_recorded_and_requested_assessments_with_obse
     assert replay_data["result"]["assessment_requested"] == "supported"
     assert replay_data["result"]["assessment_recorded"] == "inconclusive"
     assert replay_data["result"]["assessment_downgrade_code"] == "downgraded_no_matching_subject"
+
+
+@pytest.mark.asyncio
+async def test_human_finding_write_persists_human_author_cas_and_idempotent_replay() -> None:
+    fixture, state, _ = await _fixture()
+    fixture.available_capabilities = frozenset((*fixture.available_capabilities, "operator.write"))
+    fixture.service._available_capabilities = fixture.available_capabilities
+    observation = EvidenceObservation(
+        investigation_id=fixture.investigation_id,
+        kind=EvidenceKind.BINARY_ANALYSIS,
+        blob_id=uuid4(),
+        sha256="c" * 64,
+        source="sample.analyze",
+        source_version="analysis-v1",
+        observed_at=datetime.now(UTC),
+        object_type="sample",
+        object_id="human-authored-sample",
+    )
+    await fixture.observations.append_if_absent(observation)
+    register_operator_finding_tools(
+        fixture.registry,
+        findings=fixture.findings,
+        observations=fixture.observations,
+        investigations=fixture.investigations,
+        article_snapshots=fixture.context_builder.article_snapshots,
+    )
+    service = _service(fixture, observations=fixture.observations)
+    author_id = "human:analyst-f1"
+    propose: dict[str, Any] = {
+        "tool_name": "finding.propose",
+        "schema_version": OPERATOR_FINDING_SCHEMA_VERSION,
+        "arguments": {
+            "action": "propose",
+            "kind": "capability",
+            "assessment": "inconclusive",
+            "statement": "Analyst recorded a bounded synthetic finding.",
+            "subject_ref": None,
+            "observation_refs": [str(observation.id)],
+            "claim_refs": [],
+            "novelty": None,
+            "scope": "offline analysis",
+            "limitations": [],
+        },
+        "purpose": "Write a finding as a verified human analyst.",
+        "expected_version": state.version,
+        "idempotency_key": "human-finding-propose-once",
+        "actor_id": author_id,
+        "requester_actor_kind": ToolInvocationActorKind.HUMAN,
+    }
+
+    first = await service.invoke(**propose)
+    replay = await service.invoke(**propose)
+    finding_id = UUID(first.output["data"]["result"]["finding_id"])
+    finding_v1 = await fixture.findings.get(finding_id)
+    assert first.invocation.actor_kind is ToolInvocationActorKind.HUMAN
+    assert first.invocation.actor_id == author_id
+    assert finding_v1 is not None and finding_v1.author_actor_id == author_id
+    assert replay.idempotent_replay is True
+    assert replay.output["data"]["result"]["finding_id"] == str(finding_id)
+
+    revise: dict[str, Any] = {
+        **propose,
+        "tool_name": "finding.revise",
+        "arguments": {
+            **propose["arguments"],
+            "action": "revise",
+            "finding_id": str(finding_id),
+            "expected_finding_version": 1,
+            "statement": "Analyst revised the bounded synthetic finding.",
+        },
+        "expected_version": first.working_state_version,
+        "idempotency_key": "human-finding-revise-once",
+    }
+    revised = await service.invoke(**revise)
+    revised_id = UUID(revised.output["data"]["result"]["finding_id"])
+    finding_v2 = await fixture.findings.get(revised_id)
+    assert finding_v2 is not None
+    assert finding_v2.author_actor_id == author_id
+    assert finding_v2.version == 2
+    assert finding_v2.supersedes == finding_id
+
+    unsupported_reference = await service.invoke(
+        **{
+            **revise,
+            "arguments": {
+                **revise["arguments"],
+                "observation_refs": [str(uuid4())],
+                "statement": "A finding identifier is not evidence.",
+            },
+            "expected_version": revised.working_state_version,
+            "idempotency_key": "human-finding-non-evidence-ref",
+        }
+    )
+    assert unsupported_reference.error_code == "finding_observation_not_found"
+    assert "findings and opinions cannot be cited as evidence" in (
+        unsupported_reference.output["error"]["reason"]
+    )
+
+    stale = await service.invoke(
+        **{
+            **revise,
+            "arguments": {
+                **revise["arguments"],
+                "statement": "A stale revision must not append.",
+            },
+            "expected_version": unsupported_reference.working_state_version,
+            "idempotency_key": "human-finding-stale-revision",
+        }
+    )
+    assert stale.invocation.status is ToolInvocationStatus.FAILED
+    assert stale.error_code == "stale_finding_version"
+    assert "latest expected_finding_version" in stale.output["error"]["reason"]
+    versions = await fixture.findings.list_for_investigation(fixture.investigation_id)
+    assert {item.id for item in versions} == {finding_id, revised_id}
 
 
 @pytest.mark.asyncio

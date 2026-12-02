@@ -2228,6 +2228,7 @@ class InvestigationService:
             external_effect_authority=external_effect_authority,
             external_effect_evidence_refs=external_effect_evidence_refs,
             actor_id=actor_id or "agent:bridge-investigator",
+            actor_kind=actor_kind,
             purpose=purpose,
         )
 

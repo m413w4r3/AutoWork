@@ -32,7 +32,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -124,7 +124,7 @@ def test_alembic_script_has_one_head() -> None:
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(_alembic_config("postgresql://unused/unused"))
-    assert script.get_heads() == ["0033_workspace_operator_screenshots"]
+    assert script.get_heads() == ["0034_investigation_finding_author"]
 
 
 pytestmark = pytest.mark.integration
@@ -1461,7 +1461,7 @@ def test_fresh_install_and_repeated_upgrade_are_conflict_free(
     command.upgrade(config, "head")
     command.current(config)
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0033_workspace_operator_screenshots"
+    assert _head_revision() == "0034_investigation_finding_author"
     assert asyncio.run(_alembic_version_column_length(temporary_postgres_url)) == 64
 
     collection_attempt_columns = asyncio.run(
@@ -1913,7 +1913,7 @@ def test_frozen_collection_attempt_baseline_precedes_acquisition_additions(
 
     command.upgrade(config, "head")
     assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
-    assert _head_revision() == "0033_workspace_operator_screenshots"
+    assert _head_revision() == "0034_investigation_finding_author"
     final_schema = asyncio.run(_database_snapshot(temporary_postgres_url))["collection_attempts"]
     table = Base.metadata.tables["collection_attempts"]
     assert final_schema["columns"] == _expected_columns(table)
@@ -2450,6 +2450,193 @@ def test_bridge_generation_slot_downgrade_allows_pristine_but_refuses_used_slot(
             await engine.dispose()
 
     assert asyncio.run(_lease_token()) == 1
+
+
+async def _insert_finding_version_fixture(
+    database_url: str,
+    *,
+    author_actor_id: str | None = None,
+    include_author_column: bool = True,
+) -> Any:
+    """Insert the minimum FK-valid investigation and finding version rows."""
+    now = datetime.now(UTC)
+    edition_id, subject_id, run_id, artifact_id, investigation_id, finding_id = (
+        uuid4() for _ in range(6)
+    )
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            period_start = await connection.scalar(
+                text(
+                    "SELECT (COALESCE(MAX(period_start), DATE '1899-12-01') "
+                    "+ INTERVAL '1 month')::date FROM editions"
+                )
+            )
+            period_end = (period_start.replace(day=28) + timedelta(days=4)).replace(
+                day=1
+            ) - timedelta(days=1)
+            await connection.execute(
+                text(
+                    "INSERT INTO editions "
+                    "(id, country, country_code, period_start, period_end, tlp, languages, "
+                    "state, version, created_at, updated_at) "
+                    "VALUES (:id, 'Finding migration test', 'ZZ', :period_start, "
+                    ":period_end, 'AMBER', '[\"en\"]'::jsonb, 'open', 1, :now, :now)"
+                ),
+                {
+                    "id": edition_id,
+                    "period_start": period_start,
+                    "period_end": period_end,
+                    "now": now,
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO subjects "
+                    "(id, edition_id, title, slug, tlp, version, created_at, updated_at) "
+                    "VALUES (:id, :edition_id, 'Finding migration test subject', :slug, "
+                    "'AMBER', 1, :now, :now)"
+                ),
+                {
+                    "id": subject_id,
+                    "edition_id": edition_id,
+                    "slug": f"finding-migration-{uuid4().hex}",
+                    "now": now,
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO production_runs "
+                    "(id, subject_id, edition_id, status, current_stage, run_number, "
+                    "pipeline_generation, research_date, created_at, updated_at, version) "
+                    "VALUES (:id, :subject_id, :edition_id, 'queued', 'sources', 1, 0, "
+                    "CURRENT_DATE, :now, :now, 1)"
+                ),
+                {"id": run_id, "subject_id": subject_id, "edition_id": edition_id, "now": now},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO production_artifacts "
+                    "(id, production_run_id, subject_id, stage, version, input_hash, status, "
+                    "metadata, created_at) VALUES (:id, :run_id, :subject_id, 'synthesis', "
+                    "1, :input_hash, 'verified', '{}'::jsonb, :now)"
+                ),
+                {
+                    "id": artifact_id,
+                    "run_id": run_id,
+                    "subject_id": subject_id,
+                    "input_hash": "f" * 64,
+                    "now": now,
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO analyst_investigations "
+                    "(id, production_run_id, subject_id, synthesis_artifact_id, status, "
+                    "current_stage, cycle_number, max_cycles, max_pivot_runs, max_hits_acquired, "
+                    "max_new_samples, max_vt_read_units, consumed_pivot_runs, "
+                    "consumed_hits_acquired, consumed_new_samples, consumed_vt_read_units, "
+                    "created_at, updated_at, version) "
+                    "VALUES (:id, :run_id, :subject_id, :artifact_id, 'queued', 'seeds', "
+                    "1, 1, 0, 0, 0, 0, 0, 0, 0, 0, :now, :now, 1)"
+                ),
+                {
+                    "id": investigation_id,
+                    "run_id": run_id,
+                    "subject_id": subject_id,
+                    "artifact_id": artifact_id,
+                    "now": now,
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO investigation_finding_versions "
+                    "(id, investigation_id, kind, assessment, statement, observation_ids, "
+                    "claim_refs, scope, limitations"
+                    + (", author_actor_id" if include_author_column else "")
+                    + ", version, supersedes_id, created_at) "
+                    "VALUES (:id, :investigation_id, 'capability', 'inconclusive', "
+                    "'Migration fixture finding', '[]'::jsonb, '[]'::jsonb, 'bounded', "
+                    "'[]'::jsonb"
+                    + (", :author_actor_id" if include_author_column else "")
+                    + ", 1, NULL, :now)"
+                ),
+                {
+                    "id": finding_id,
+                    "investigation_id": investigation_id,
+                    "now": now,
+                    **(
+                        {"author_actor_id": author_actor_id}
+                        if include_author_column
+                        else {}
+                    ),
+                },
+            )
+        return finding_id
+    finally:
+        await engine.dispose()
+
+
+def test_finding_author_migration_preserves_legacy_rows_and_rejects_non_human_authors(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "0033_workspace_operator_screenshots")
+
+    finding_id = asyncio.run(
+        _insert_finding_version_fixture(
+            temporary_postgres_url, include_author_column=False
+        )
+    )
+    command.upgrade(config, "head")
+    assert asyncio.run(
+        _finding_author(temporary_postgres_url, finding_id)
+    ) is None
+
+    for rejected_author in ("system:x", "agent:x", "bridge:x", " padded ", ""):
+        with pytest.raises(IntegrityError):
+            asyncio.run(
+                _insert_finding_version_fixture(
+                    temporary_postgres_url, author_actor_id=rejected_author
+                )
+            )
+
+
+async def _finding_author(database_url: str, finding_id: Any) -> str | None:
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            return await connection.scalar(
+                text(
+                    "SELECT author_actor_id FROM investigation_finding_versions WHERE id = :id"
+                ),
+                {"id": finding_id},
+            )
+    finally:
+        await engine.dispose()
+
+
+def test_finding_author_downgrade_allows_null_but_refuses_authored_versions(
+    temporary_postgres_url: str,
+) -> None:
+    config = _alembic_config(temporary_postgres_url)
+    command.upgrade(config, "head")
+    asyncio.run(_insert_finding_version_fixture(temporary_postgres_url))
+
+    command.downgrade(config, "0033_workspace_operator_screenshots")
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == (
+        "0033_workspace_operator_screenshots"
+    )
+
+    command.upgrade(config, "head")
+    asyncio.run(
+        _insert_finding_version_fixture(
+            temporary_postgres_url, author_actor_id="analyst:test"
+        )
+    )
+    with pytest.raises(RuntimeError, match="Refusing to remove persisted investigation finding authors"):
+        command.downgrade(config, "0033_workspace_operator_screenshots")
+    assert asyncio.run(_alembic_version(temporary_postgres_url)) == _head_revision()
 
 
 def test_task_context_migration_adds_and_removes_only_its_objects(

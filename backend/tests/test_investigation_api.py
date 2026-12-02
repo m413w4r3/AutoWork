@@ -43,6 +43,7 @@ from cti_app.domain.investigation import (
     SampleAssociation,
     TLPLevel,
     ToolInvocation,
+    ToolInvocationActorKind,
     ToolInvocationStatus,
 )
 from cti_app.domain.investigation_state import InvestigationWorkingState, StopReason
@@ -561,6 +562,27 @@ class _CompositionFactory:
         )
 
 
+def _human_finding_payload(action: str = "propose") -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "action": action,
+        "expected_version": 1,
+        "assessment": "inconclusive",
+        "statement": "Analyst recorded a bounded synthetic finding.",
+        "subject_ref": None,
+        "observation_refs": [],
+        "claim_refs": [],
+        "novelty": None,
+        "scope": "synthetic API test",
+        "limitations": [],
+    }
+    if action == "propose":
+        body["kind"] = "capability"
+    else:
+        body["finding_id"] = str(uuid4())
+        body["expected_finding_version"] = 1
+    return body
+
+
 class _JobService:
     def __init__(self, store: _Store) -> None:
         self.store = store
@@ -645,6 +667,136 @@ def _client(*, store: _Store | None = None, factory: _CompositionFactory | None 
     app.state.identity_provider = LocalIdentityProvider("analyst:test")
     app.state.settings = Settings(_env_file=None)
     return _SyncASGIClient(app), store
+
+
+def test_human_finding_api_uses_verified_actor_and_forwards_finding_cas() -> None:
+    class _FindingInvocationService:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def invoke(self, **kwargs: Any):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                investigation_id=INVESTIGATION_ID,
+                working_state_version=kwargs["expected_version"] + 1,
+                working_state_sha256="b" * 64,
+                error_code=None,
+                job_id=None,
+                idempotent_replay=False,
+                invocation=SimpleNamespace(
+                    id=uuid4(),
+                    tool_name=kwargs["tool_name"],
+                    schema_version=kwargs["schema_version"],
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    version=1,
+                    response_refs=(),
+                ),
+                output={
+                    "kind": "operator_tool",
+                    "status": "succeeded",
+                    "untrusted_data": True,
+                    "data": {
+                        "result": {"finding_id": str(uuid4()), "finding_version": 1},
+                        "observations": [{"summary": "must stay out of write response"}],
+                    },
+                },
+            )
+
+    class _FindingFactory(_CompositionFactory):
+        def __init__(self) -> None:
+            super().__init__(_SnapshotPort())
+            self.invocations = _FindingInvocationService()
+
+        def build(self, _uow: _Uow, _investigation_id: UUID, *, operator_mode: bool = False):
+            assert operator_mode is True
+            return SimpleNamespace(operator_tool_invocations=self.invocations)
+
+    factory = _FindingFactory()
+    client, _store = _client(factory=factory)
+    headers = {"Idempotency-Key": "human-finding-write-1"}
+    proposed = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=_human_finding_payload(),
+        headers=headers,
+    )
+    revised_body = _human_finding_payload("revise")
+    revised_body["expected_version"] = 2
+    revised = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=revised_body,
+        headers={"Idempotency-Key": "human-finding-write-2"},
+    )
+
+    assert proposed.status_code == 200, proposed.text
+    assert revised.status_code == 200, revised.text
+    propose_call, revise_call = factory.invocations.calls
+    assert propose_call["tool_name"] == "finding.propose"
+    assert propose_call["actor_id"] == "analyst:test"
+    assert propose_call["requester_actor_kind"] is ToolInvocationActorKind.HUMAN
+    assert "author_actor_id" not in propose_call["arguments"]
+    assert revise_call["tool_name"] == "finding.revise"
+    assert revise_call["arguments"]["expected_finding_version"] == 1
+    assert revise_call["actor_id"] == "analyst:test"
+    assert revise_call["requester_actor_kind"] is ToolInvocationActorKind.HUMAN
+    assert "observations" not in proposed.json()["output"]["data"]
+
+
+def test_human_finding_api_rejects_agent_identity_and_forged_author() -> None:
+    client, _store = _client()
+
+    class _AgentIdentityProvider:
+        mode = "authenticated"
+        verified = True
+
+        async def current(self) -> Identity:
+            return Identity(
+                actor_id="agent:session-1",
+                scopes=frozenset({IdentityScope.HUMAN_OPERATOR}),
+            )
+
+    client.app.state.identity_provider = _AgentIdentityProvider()
+    rejected = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=_human_finding_payload(),
+        headers={"Idempotency-Key": "agent-must-not-write"},
+    )
+    assert rejected.status_code == 403, rejected.text
+    assert rejected.json()["detail"]["code"] == "verified_human_operator_required"
+    assert "Authenticate as a verified human operator" in rejected.json()["detail"]["message"]
+
+    client.app.state.identity_provider = LocalIdentityProvider("analyst:test")
+    forged_body = _human_finding_payload()
+    forged_body["author_actor_id"] = "agent:forged"
+    forged = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=forged_body,
+        headers={"Idempotency-Key": "forged-author-must-not-write"},
+    )
+    assert forged.status_code == 422
+
+
+def test_human_finding_api_rejects_operator_client_identity() -> None:
+    client, _store = _client()
+
+    class _OperatorClientIdentityProvider:
+        mode = "authenticated"
+        verified = True
+
+        async def current(self) -> Identity:
+            return Identity(
+                actor_id="operator:claude-client",
+                scopes=frozenset({IdentityScope.OPERATOR_CLIENT}),
+            )
+
+    client.app.state.identity_provider = _OperatorClientIdentityProvider()
+    rejected = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=_human_finding_payload(),
+        headers={"Idempotency-Key": "operator-client-must-not-write"},
+    )
+
+    assert rejected.status_code == 403, rejected.text
+    assert rejected.json()["detail"]["code"] == "verified_human_operator_required"
 
 
 def test_operator_advisor_consult_returns_bounded_untrusted_text() -> None:
