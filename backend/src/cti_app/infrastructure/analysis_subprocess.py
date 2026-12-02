@@ -464,11 +464,22 @@ async def run_analysis_subprocess(
                 return False
             return task.result()[1]
 
+        async def wait_for_returncode() -> int:
+            # Pipe EOF and process exit are reported independently. Yield while
+            # observing the public returncode so a stale Process.wait waiter
+            # cannot hold completion after both readers have reached EOF.
+            returncode = process.returncode
+            while returncode is None:
+                await asyncio.sleep(0.01)
+                returncode = process.returncode
+            return returncode
+
         async def collect() -> tuple[bytes, bytes, int | None, bool, bool, bool, bool, bool]:
             assert process.stdout is not None
             assert process.stderr is not None
             stdout_task = asyncio.create_task(read_stream(process.stdout))
             stderr_task = asyncio.create_task(read_stream(process.stderr))
+            process_exit_task = asyncio.create_task(wait_for_returncode())
             directory_task = (
                 asyncio.create_task(watch_directory()) if directory_limit_path is not None else None
             )
@@ -479,12 +490,25 @@ async def run_analysis_subprocess(
             )
             try:
                 while True:
-                    watched: set[asyncio.Task[Any]] = {stdout_task, stderr_task}
+                    main_tasks = (stdout_task, stderr_task, process_exit_task)
+                    main_complete = all(task.done() for task in main_tasks)
+                    watched: set[asyncio.Task[Any]] = {
+                        task for task in main_tasks if not task.done()
+                    }
                     if directory_task is not None and not directory_task.done():
                         watched.add(directory_task)
                     if sampler_task is not None and not sampler_task.done():
                         watched.add(sampler_task)
-                    done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                    if main_complete:
+                        done = set(main_tasks)
+                        if directory_task is not None and directory_task.done():
+                            done.add(directory_task)
+                        if sampler_task is not None and sampler_task.done():
+                            done.add(sampler_task)
+                    else:
+                        done, _ = await asyncio.wait(
+                            watched, return_when=asyncio.FIRST_COMPLETED
+                        )
                     process_limited = (
                         sampler_task is not None
                         and sampler_task in done
@@ -510,14 +534,13 @@ async def run_analysis_subprocess(
                             reader_limited(stdout_task),
                             reader_limited(stderr_task),
                         )
-                    if stdout_task.done() and stderr_task.done():
-                        exit_code = await process.wait()
+                    if main_complete:
                         stdout, stdout_limited = stdout_task.result()
                         stderr, stderr_limited = stderr_task.result()
                         return (
                             stdout,
                             stderr,
-                            exit_code,
+                            process_exit_task.result(),
                             False,
                             False,
                             False,
@@ -530,7 +553,7 @@ async def run_analysis_subprocess(
             finally:
                 pending = [
                     task
-                    for task in (directory_task, sampler_task)
+                    for task in (directory_task, sampler_task, process_exit_task)
                     if task is not None and not task.done()
                 ]
                 for task in pending:

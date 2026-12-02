@@ -66,6 +66,7 @@ from cti_app.domain.local_analysis import (
 )
 from cti_app.domain.rule_workbench import YaraExecutionStatus, detect_file_format_magic
 from cti_app.infrastructure.analysis_subprocess import (
+    AnalysisSubprocessResult,
     AnalysisSubprocessStatus,
     DescendantSupervision,
     LandlockPaths,
@@ -1259,39 +1260,55 @@ async def _run_capa(
         errors: tuple[str, ...] = ()
         version = "9.4.0"
         engine_status: str
+        operator_status: str
         available_reason: str | None = None
         if zipfile.is_zipfile(BytesIO(payload)):
             status = CapabilitySetStatus.UNAVAILABLE
             engine_status = "UNSUPPORTED_FORMAT"
-            available_reason = "capa_unsupported_format_zip"
+            operator_status = "UNSUPPORTED_FORMAT"
+            available_reason = (
+                "capa_unsupported_format_zip: ZIP containers are not accepted; submit a "
+                "supported executable or extract a member first."
+            )
             errors = (available_reason,)
             rules_hash = rules_hash or ""
         elif rules_hash is None:
             status = CapabilitySetStatus.UNAVAILABLE
             engine_status = "UNAVAILABLE"
-            available_reason = "capa_ruleset_unavailable"
+            operator_status = "UNAVAILABLE"
+            available_reason = (
+                "capa_ruleset_unavailable: configure the pinned CAPA ruleset and verify that "
+                "the analysis worker can read it."
+            )
             errors = (available_reason,)
             rules_hash = ""
         else:
-            version, execution = await CapaRunner().run(
-                sample=payload,
-                rules_path=settings.analysis_capa_rules_path,
-                timeout_seconds=min(
-                    parameters.timeout_seconds, settings.analysis_capa_timeout_seconds
-                ),
-                output_limit=min(
-                    parameters.max_output_bytes, settings.analysis_capa_max_output_bytes
-                ),
-                memory_limit_bytes=settings.analysis_capa_max_memory_bytes,
-            )
+            if shutil.which("capa") is None:
+                execution = AnalysisSubprocessResult(
+                    AnalysisSubprocessStatus.FAILED_TO_START,
+                    None,
+                    b"",
+                    b"",
+                )
+            else:
+                version, execution = await CapaRunner().run(
+                    sample=payload,
+                    rules_path=settings.analysis_capa_rules_path,
+                    timeout_seconds=min(
+                        parameters.timeout_seconds, settings.analysis_capa_timeout_seconds
+                    ),
+                    output_limit=min(
+                        parameters.max_output_bytes, settings.analysis_capa_max_output_bytes
+                    ),
+                    memory_limit_bytes=settings.analysis_capa_max_memory_bytes,
+                )
             if execution.status is not AnalysisSubprocessStatus.SUCCEEDED:
-                engine_status = execution.status.value
-                stderr_detail = _safe_engine_stderr(execution.stderr)
-                available_reason = (
-                    f"capa_{execution.status.value.lower()}: {stderr_detail}"
-                    if stderr_detail
-                    else f"capa_{execution.status.value.lower()}"
-                )[:1200]
+                operator_status, engine_status, available_reason = _analysis_failure_summary(
+                    "capa",
+                    execution.status,
+                    stderr=execution.stderr,
+                    exit_code=execution.exit_code,
+                )
                 status = (
                     CapabilitySetStatus.INVALID_OUTPUT
                     if execution.status is AnalysisSubprocessStatus.OUTPUT_LIMIT
@@ -1306,8 +1323,13 @@ async def _run_capa(
                     else CapabilitySetStatus.INVALID_OUTPUT
                 )
                 engine_status = "SUCCEEDED" if not errors else "INVALID_OUTPUT"
+                operator_status = "SUCCEEDED" if not errors else "INVALID_OUTPUT"
                 if errors:
-                    available_reason = "capa_invalid_output"
+                    detail = sanitize_evidence_text(errors[0], max_chars=512)
+                    available_reason = (
+                        "capa_invalid_output: CAPA returned JSON that does not match its output "
+                        f"contract ({detail}). Verify the pinned CAPA version and retry."
+                    )
         feature_set = CapabilitySet(
             sample_id=sample_id,
             tool_name="capa",
@@ -1327,17 +1349,7 @@ async def _run_capa(
             max_memory_bytes=settings.analysis_capa_max_memory_bytes,
         ).persist_worker_result(feature_set)
         return {
-            "status": (
-                "SUCCEEDED"
-                if feature_set.status is CapabilitySetStatus.SUCCEEDED
-                else "PARTIAL"
-                if feature_set.capabilities
-                else "UNAVAILABLE"
-                if feature_set.status is CapabilitySetStatus.UNAVAILABLE
-                else "PARTIAL"
-                if feature_set.errors
-                else feature_set.status.value
-            ),
+            "status": operator_status,
             "engine_status": engine_status,
             "available_reason": available_reason,
             "version": version,
@@ -1351,13 +1363,115 @@ async def _run_capa(
             "errors": list(feature_set.errors[:16]),
         }
     except Exception as exc:
-        return {"status": "FAILED", "error_type": type(exc).__name__}
+        return {
+            "status": "FAILED",
+            "engine_status": "FAILED",
+            "error_type": type(exc).__name__,
+            "available_reason": (
+                f"capa_runner_failed: unexpected {type(exc).__name__}; inspect the "
+                "analysis-worker diagnostic and retry."
+            ),
+        }
 
 
 def _safe_engine_stderr(stderr: bytes) -> str:
     text = stderr.decode("utf-8", "replace")
     text = re.sub(r"(?<![A-Za-z0-9])/(?:[^\s\"'<>:]+/?)+", "<path>", text)
     return sanitize_evidence_text(text, max_chars=1024)
+
+
+def _is_memory_limit_failure(stderr: bytes) -> bool:
+    detail = stderr.decode("utf-8", "replace").casefold()
+    return any(
+        marker in detail
+        for marker in (
+            "memoryerror",
+            "cannot allocate memory",
+            "out of memory",
+            "failed to allocate memory",
+            "not enough memory",
+            "enomem",
+        )
+    )
+
+
+def _analysis_failure_summary(
+    tool: str,
+    status: AnalysisSubprocessStatus,
+    *,
+    stderr: bytes = b"",
+    exit_code: int | None = None,
+) -> tuple[str, str, str]:
+    """Return operator-facing status, engine status, and a next step."""
+    label = {"capa": "CAPA", "floss": "FLOSS", "smda": "SMDA"}[tool]
+    settings = {
+        "capa": {
+            "timeout": "analysis_capa_timeout_seconds",
+            "output": "analysis_capa_max_output_bytes",
+            "memory": "analysis_capa_max_memory_bytes",
+        },
+        "floss": {
+            "timeout": "request timeout (maximum 120 seconds)",
+            "output": "analysis_floss_max_output_bytes",
+            "memory": "analysis_capa_max_memory_bytes or smda_max_memory_bytes",
+        },
+        "smda": {
+            "timeout": "smda_timeout_seconds",
+            "output": "smda_max_output_bytes",
+            "memory": "smda_max_memory_bytes",
+        },
+    }[tool]
+    engine_status = status.value
+    if _is_memory_limit_failure(stderr):
+        return (
+            "FAILED",
+            "MEMORY_LIMIT",
+            f"{tool}_memory_limit: {label} hit its RLIMIT_AS address-space limit; increase "
+            f"{settings['memory']} or analyze a smaller/less complex executable.",
+        )
+    if status is AnalysisSubprocessStatus.TIMED_OUT:
+        return (
+            "TIMEOUT",
+            engine_status,
+            f"{tool}_timeout: {label} exceeded its execution deadline; increase "
+            f"{settings['timeout']} or analyze a smaller/less complex executable.",
+        )
+    if status is AnalysisSubprocessStatus.OUTPUT_LIMIT:
+        return (
+            "OUTPUT_LIMIT",
+            engine_status,
+            f"{tool}_output_limit: {label} exceeded its output cap; increase "
+            f"{settings['output']} or reduce the requested result size.",
+        )
+    if status is AnalysisSubprocessStatus.FAILED_TO_START:
+        return (
+            "UNAVAILABLE",
+            engine_status,
+            f"{tool}_executable_missing_from_path: install the {label} analysis dependency and "
+            "ensure its executable is on the analysis-worker PATH.",
+        )
+    if status is AnalysisSubprocessStatus.NON_ZERO_EXIT:
+        detail = _safe_engine_stderr(stderr)
+        diagnostic = f" Diagnostic: {detail}." if detail else ""
+        return (
+            "FAILED",
+            engine_status,
+            f"{tool}_failed: {label} exited unsuccessfully (exit {exit_code}); verify the "
+            f"input and installed tool version, then inspect the worker diagnostic.{diagnostic}",
+        )
+    if status is AnalysisSubprocessStatus.CONFINEMENT_VIOLATION:
+        return (
+            "FAILED",
+            engine_status,
+            f"{tool}_confinement_failed: the analysis-worker confinement check failed; inspect "
+            "the worker isolation configuration before retrying.",
+        )
+    return (
+        "FAILED",
+        engine_status,
+        f"{tool}_execution_failed: {label} stopped with {engine_status}; inspect the "
+        "analysis-worker configuration and retry.",
+    )
 
 
 async def _run_smda(
@@ -1381,6 +1495,57 @@ async def _run_smda(
                     "status": "POLICY_DENIED",
                     "available_reason": "smda_requires_sample_identity",
                 }
+            operator_status = result.status
+            engine_status = result.error or result.status
+            if engine_status == "TIMED_OUT":
+                operator_status = "TIMEOUT"
+                available_reason = (
+                    "smda_timeout: SMDA exceeded its deadline; increase smda_timeout_seconds or "
+                    "analyze a smaller/less complex executable."
+                )
+            elif engine_status == "OUTPUT_LIMIT":
+                operator_status = "OUTPUT_LIMIT"
+                available_reason = (
+                    "smda_output_limit: SMDA exceeded its output cap; increase "
+                    "smda_max_output_bytes or reduce the requested result size."
+                )
+            elif engine_status == "MEMORY_LIMIT":
+                operator_status = "FAILED"
+                engine_status = "MEMORY_LIMIT"
+                available_reason = (
+                    "smda_memory_limit: SMDA hit its RLIMIT_AS address-space limit; increase "
+                    "smda_max_memory_bytes or analyze a smaller/less complex executable."
+                )
+            elif engine_status == "unsupported architecture":
+                operator_status = "UNSUPPORTED_FORMAT"
+                engine_status = "UNSUPPORTED_FORMAT"
+                available_reason = (
+                    "smda_unsupported_architecture: this SMDA extraction supports x86/x64 "
+                    "executables; choose a supported architecture."
+                )
+            elif engine_status in {item.value for item in AnalysisSubprocessStatus}:
+                operator_status, engine_status, available_reason = _analysis_failure_summary(
+                    "smda", AnalysisSubprocessStatus(engine_status)
+                )
+            elif result.status == "INVALID_OUTPUT":
+                operator_status = "INVALID_OUTPUT"
+                engine_status = "INVALID_OUTPUT"
+                detail = sanitize_evidence_text(result.error or "invalid SMDA JSON", max_chars=512)
+                available_reason = (
+                    f"smda_invalid_output: SMDA returned malformed JSON ({detail}); verify the "
+                    "pinned SMDA version and wrapper contract, then retry."
+                )
+            elif result.status == "UNAVAILABLE":
+                available_reason = (
+                    "smda_runtime_unavailable: install the pinned SMDA package in the "
+                    "analysis-worker Python environment and verify its interpreter."
+                )
+            else:
+                operator_status, engine_status, available_reason = _analysis_failure_summary(
+                    "smda",
+                    AnalysisSubprocessStatus.NON_ZERO_EXIT,
+                    stderr=(result.error or "").encode("utf-8", "replace"),
+                )
             try:
                 feature_status = CodeFeatureStatus(result.status)
             except ValueError:
@@ -1416,9 +1581,10 @@ async def _run_smda(
                 code_features, ensure_ascii=True, sort_keys=True, separators=(",", ":")
             ).encode()
             return {
-                "status": result.status,
+                "status": operator_status,
+                "engine_status": engine_status,
                 "version": stored.tool_version,
-                "error": result.error,
+                "available_reason": available_reason,
                 "code_features": code_features,
                 "code_features_sha256": hashlib.sha256(code_features_bytes).hexdigest(),
             }
@@ -1472,7 +1638,15 @@ async def _run_smda(
             "code_features_sha256": hashlib.sha256(code_features_bytes).hexdigest(),
         }
     except Exception as exc:
-        return {"status": "FAILED", "error_type": type(exc).__name__}
+        return {
+            "status": "FAILED",
+            "engine_status": "FAILED",
+            "error_type": type(exc).__name__,
+            "available_reason": (
+                f"smda_runner_failed: unexpected {type(exc).__name__}; inspect the "
+                "analysis-worker diagnostic and retry."
+            ),
+        }
 
 
 async def _run_floss(
@@ -1481,13 +1655,24 @@ async def _run_floss(
     if zipfile.is_zipfile(BytesIO(payload)):
         return {
             "status": "UNSUPPORTED_FORMAT",
+            "engine_status": "UNSUPPORTED_FORMAT",
             "version": _distribution_version("flare-floss"),
-            "available_reason": "floss_unsupported_format_zip",
+            "available_reason": (
+                "floss_unsupported_format_zip: ZIP containers are not accepted; submit a "
+                "supported executable or extract a member first."
+            ),
             "truncated": False,
         }
     executable = shutil.which("floss")
     if executable is None:
-        return {"status": "UNAVAILABLE", "available_reason": "floss_binary_unavailable"}
+        return {
+            "status": "UNAVAILABLE",
+            "engine_status": "FAILED_TO_START",
+            "available_reason": (
+                "floss_executable_missing_from_path: install flare-floss and ensure its "
+                "executable is on the analysis-worker PATH."
+            ),
+        }
     path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(prefix="cti-floss-", dir="/tmp", delete=False) as handle:
@@ -1507,14 +1692,21 @@ async def _run_floss(
         output_hash = hashlib.sha256(result.stdout).hexdigest()
         if result.status is not AnalysisSubprocessStatus.SUCCEEDED:
             output_limited = result.status is AnalysisSubprocessStatus.OUTPUT_LIMIT
+            operator_status, engine_status, available_reason = _analysis_failure_summary(
+                "floss",
+                result.status,
+                stderr=result.stderr,
+                exit_code=result.exit_code,
+            )
             return {
-                "status": "PARTIAL" if output_limited else result.status.value,
+                "status": operator_status,
+                "engine_status": engine_status,
                 "version": _distribution_version("flare-floss"),
                 "output_sha256": output_hash,
                 "output_bytes": len(result.stdout),
                 "exit_code": result.exit_code,
                 "truncated": output_limited,
-                "available_reason": "floss_output_truncated" if output_limited else None,
+                "available_reason": available_reason,
             }
         decoded = json.loads(result.stdout)
         strings, observed = _parse_floss_payload(
@@ -1526,6 +1718,7 @@ async def _run_floss(
             version = decoded["metadata"].get("version")
         return {
             "status": "SUCCEEDED",
+            "engine_status": "SUCCEEDED",
             "version": version or _distribution_version("flare-floss"),
             "output_sha256": output_hash,
             "output_bytes": len(result.stdout),
@@ -1547,9 +1740,25 @@ async def _run_floss(
             "truncated": observed > len(strings),
         }
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        return {"status": "INVALID_OUTPUT", "error_type": type(exc).__name__}
+        return {
+            "status": "INVALID_OUTPUT",
+            "engine_status": "INVALID_OUTPUT",
+            "error_type": type(exc).__name__,
+            "available_reason": (
+                "floss_invalid_output: FLOSS returned malformed JSON; verify the pinned tool "
+                "version and worker environment, then retry."
+            ),
+        }
     except Exception as exc:
-        return {"status": "FAILED", "error_type": type(exc).__name__}
+        return {
+            "status": "FAILED",
+            "engine_status": "FAILED",
+            "error_type": type(exc).__name__,
+            "available_reason": (
+                f"floss_runner_failed: unexpected {type(exc).__name__}; inspect the "
+                "analysis-worker diagnostic and retry."
+            ),
+        }
     finally:
         if path is not None:
             try:
@@ -1597,16 +1806,26 @@ async def _run_mwcp(
                 path,
             ]
         )
-        result = await run_analysis_subprocess(
-            command,
-            timeout_seconds=min(parameters.timeout_seconds, 120),
-            output_limit=parameters.max_output_bytes,
-            memory_limit_bytes=min(
-                max(settings.analysis_capa_max_memory_bytes, settings.smda_max_memory_bytes),
-                1536 * 1024 * 1024,
-            ),
-            environment={"PATH": os.environ.get("PATH", ""), "LANG": "C", "LC_ALL": "C"},
-        )
+        with tempfile.TemporaryDirectory(prefix="cti-mwcp-home-", dir="/tmp") as home:
+            result = await run_analysis_subprocess(
+                command,
+                timeout_seconds=min(parameters.timeout_seconds, 120),
+                output_limit=parameters.max_output_bytes,
+                memory_limit_bytes=min(
+                    max(settings.analysis_capa_max_memory_bytes, settings.smda_max_memory_bytes),
+                    1536 * 1024 * 1024,
+                ),
+                environment={
+                    "PATH": os.environ.get("PATH", ""),
+                    "HOME": home,
+                    "XDG_CONFIG_HOME": f"{home}/.config",
+                    "XDG_CACHE_HOME": f"{home}/.cache",
+                    "XDG_DATA_HOME": f"{home}/.local/share",
+                    "XDG_STATE_HOME": f"{home}/.local/state",
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                },
+            )
         output_hash = hashlib.sha256(result.stdout).hexdigest()
         if result.status is not AnalysisSubprocessStatus.SUCCEEDED:
             return {
@@ -2943,6 +3162,10 @@ def _reduce_family_result(family: Mapping[str, Any]) -> dict[str, Any]:
         "code_features_sha256",
         "error_type",
         "available_reason",
+        "engine_status",
+        "exit_code",
+        "output_bytes",
+        "truncated",
     }
     reduced = {key: value for key, value in family.items() if key in keys}
     code_features = family.get("code_features")
@@ -2977,11 +3200,17 @@ def build_analysis_worker_probe_payload(settings: Settings) -> dict[str, Any]:
         address_space_limit_bytes=settings.apk_analysis_address_space_limit_bytes
     )
     python3 = shutil.which("python3")
+    capa_package_version = _distribution_version("flare-capa")
+    capa_executable = shutil.which("capa")
+    floss_package_version = _distribution_version("flare-floss")
+    floss_executable = shutil.which("floss")
     versions = {
         "static": "autowork-static-v1"
         if _distribution_version("pefile") and _distribution_version("pyelftools")
         else None,
-        "capa": _distribution_version("flare-capa"),
+        # CAPA is a console application: the package metadata alone does not
+        # prove that its command is reachable in the worker's runtime PATH.
+        "capa": capa_package_version if capa_package_version and capa_executable else None,
         "smda": _distribution_version("smda"),
         "capa_ruleset_revision": _read_marker(capa_rules / "AUTOWORK_RULESET_REVISION"),
         "capa_ruleset_sha256": _read_marker(capa_rules / "AUTOWORK_RULESET_SHA256"),
@@ -3011,9 +3240,7 @@ def build_analysis_worker_probe_payload(settings: Settings) -> dict[str, Any]:
             settings.analysis_suricata_rules_path / "autowork.rules",
             max_bytes=settings.model_output_max_bytes,
         ),
-        "floss": (
-            _distribution_version("flare-floss") if shutil.which("floss") is not None else None
-        ),
+        "floss": floss_package_version if floss_package_version and floss_executable else None,
         "mwcp": _distribution_version("mwcp"),
         "yara": _distribution_version("yara-python"),
         "office": OFFICE_INSPECTION_VERSION,
@@ -3071,14 +3298,24 @@ def _registered_mwcp_parsers(parser_directory: str | None) -> frozenset[str]:
         command.extend(("--parser-dir", parser_directory))
     command.extend(("list", "--json"))
     try:
-        completed = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env={"PATH": os.environ.get("PATH", ""), "LANG": "C", "LC_ALL": "C"},
-        )
+        with tempfile.TemporaryDirectory(prefix="cti-mwcp-probe-", dir="/tmp") as home:
+            (Path(home) / ".local/state/mwcp/log").mkdir(parents=True, exist_ok=True)
+            completed = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env={
+                    "HOME": home,
+                    "XDG_CONFIG_HOME": f"{home}/.config",
+                    "XDG_CACHE_HOME": f"{home}/.cache",
+                    "XDG_STATE_HOME": f"{home}/.local/state",
+                    "PATH": os.environ.get("PATH", ""),
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                },
+            )
     except (OSError, subprocess.TimeoutExpired):
         return frozenset()
     if completed.returncode != 0 or len(completed.stdout.encode("utf-8")) > 64 * 1024:

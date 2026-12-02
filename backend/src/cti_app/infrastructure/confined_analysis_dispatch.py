@@ -545,7 +545,21 @@ def _family_statuses(
                 family, False, safe_version, "analysis_family_not_supported_by_worker"
             )
         if safe_version is None:
-            return ConfinedAnalysisFamilyStatus(family, False, None, "analysis_tool_unavailable")
+            missing_dependency_reason = {
+                "capa": (
+                    "capa_dependency_not_ready: install flare-capa and ensure the capa "
+                    "executable is on the analysis-worker PATH"
+                ),
+                "floss": (
+                    "floss_dependency_not_ready: install flare-floss and ensure the floss "
+                    "executable is on the analysis-worker PATH"
+                ),
+                "smda": (
+                    "smda_dependency_not_ready: install the pinned SMDA package in the "
+                    "analysis-worker Python environment"
+                ),
+            }.get(family, "analysis_tool_unavailable")
+            return ConfinedAnalysisFamilyStatus(family, False, None, missing_dependency_reason)
         if expected is not None and safe_version != expected:
             return ConfinedAnalysisFamilyStatus(
                 family, False, safe_version, "analysis_tool_version_unattested"
