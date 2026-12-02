@@ -2591,6 +2591,57 @@ def test_read_projection_exposes_metadata_without_blobs_or_raw_outputs() -> None
     assert "api_key" not in encoded
 
 
+def test_read_projection_reuses_loaded_rows_for_restriction_state() -> None:
+    observation = EvidenceObservation(
+        investigation_id=INVESTIGATION_ID,
+        kind=EvidenceKind.OTHER,
+        blob_id=uuid4(),
+        sha256=SHA256,
+        source="synthetic-tool",
+        source_version="1",
+        observed_at=datetime.now(UTC),
+        object_type="report",
+        object_id="safe-object",
+    )
+    invocation = ToolInvocation(
+        investigation_id=INVESTIGATION_ID,
+        operation_key="read-projection-source-reuse",
+        tool_name="synthetic.read",
+        schema_version="1",
+        normalized_parameters={},
+        purpose="Exercise request-local source reuse.",
+        status=ToolInvocationStatus.SUCCEEDED,
+        response_refs=(observation.id,),
+    )
+    factory = _CompositionFactory(_SnapshotPort())
+    client, store = _client(factory=factory)
+    client.post(f"/api/subjects/{SUBJECT_ID}/investigations", json=_start_body())
+    store.observations.append(observation)
+    store.invocations.append(invocation)
+    received: dict[str, Any] = {}
+    original_build = factory.build
+
+    def build(uow, investigation_id, *, operator_mode=False):
+        composition = original_build(uow, investigation_id, operator_mode=operator_mode)
+
+        async def current_restricted_sample_state(requested_id, **kwargs):
+            assert requested_id == INVESTIGATION_ID
+            received.update(kwargs)
+            return (), True
+
+        composition.context_builder = SimpleNamespace(
+            current_restricted_sample_state=current_restricted_sample_state
+        )
+        return composition
+
+    factory.build = build
+    response = client.get(f"/api/investigations/{INVESTIGATION_ID}")
+
+    assert response.status_code == 200, response.text
+    assert received["observations"] == (observation,)
+    assert received["invocations"] == (invocation,)
+
+
 def test_compact_activity_projection_paginates_and_omits_raw_invocation_parameters() -> None:
     client, store = _client()
     client.post(f"/api/subjects/{SUBJECT_ID}/investigations", json=_start_body())

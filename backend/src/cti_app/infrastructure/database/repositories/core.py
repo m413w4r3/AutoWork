@@ -175,6 +175,17 @@ class SqlAlchemyBlobRepository:
         row = await self._session.get(BlobRow, blob_id)
         return _blob_from_row(row) if row else None
 
+    async def get_many(self, blob_ids: Sequence[UUID]) -> Mapping[UUID, BlobRecord]:
+        unique_ids = tuple(dict.fromkeys(blob_ids))
+        if not unique_ids:
+            return {}
+        rows = await self._session.scalars(select(BlobRow).where(BlobRow.id.in_(unique_ids)))
+        return {
+            blob.id: blob
+            for row in rows.all()
+            if (blob := _blob_from_row(row)) is not None
+        }
+
     async def get_by_address(self, logical_bucket: str, sha256: str) -> BlobRecord | None:
         row = await self._session.scalar(
             select(BlobRow).where(
