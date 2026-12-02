@@ -826,6 +826,16 @@ class OperatorToolInvocationService:
             ToolEffect.EXTERNAL_SUBMIT,
         }
 
+    async def bridge_advisor_disclosure_allowed(self, snapshot: Any, envelope: Any) -> bool:
+        """Read the same G2/TLP and revocation gates used by an advisor send."""
+        if not await self._policy_envelope_authorized(envelope):
+            return False
+        return self._disclosure_policy.allows_disclosure(
+            InvestigationService.bridge_disclosure_allowed(snapshot, envelope),
+            envelope_exists=envelope is not None,
+            family="advisor.consult",
+        )
+
     async def get_context(
         self,
         *,
@@ -1757,9 +1767,7 @@ class OperatorToolInvocationService:
                     if before_invocation_persist is not None
                     else None
                 ),
-                transaction_checkpoint=getattr(
-                    self._execution, "commit_current_uow", None
-                ),
+                transaction_checkpoint=getattr(self._execution, "commit_current_uow", None),
                 after_context_build=reacquire_operation_prefix_after_pending_clear,
             )
             prior_after_context = tuple(
@@ -1979,13 +1987,11 @@ class OperatorToolInvocationService:
             self._execution, "prepare_external_effect_evidence", None
         )
         if callable(prepare_external_effect_evidence):
-            prepared_external_effect_evidence = (
-                await prepare_external_effect_evidence(
-                    investigation=investigation,
-                    envelope=envelope,
-                    tool_name=tool_name,
-                    arguments=arguments,
-                )
+            prepared_external_effect_evidence = await prepare_external_effect_evidence(
+                investigation=investigation,
+                envelope=envelope,
+                tool_name=tool_name,
+                arguments=arguments,
             )
         if not nonblocking_local_freshness:
             if before_invocation_persist is not None:
@@ -2328,8 +2334,7 @@ class OperatorToolInvocationService:
                 if (
                     invocation.tool_name == "advisor.consult"
                     and safe_nested_error_code == "operator_interrupted_before_tool_dispatch"
-                    and advisor_output.get("failure_stage")
-                    == "bridge_transport_pre_submission"
+                    and advisor_output.get("failure_stage") == "bridge_transport_pre_submission"
                     and advisor_output.get("failure_reason") == "agent_session_inactive"
                 ):
                     for key in (

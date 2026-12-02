@@ -23,6 +23,7 @@ from httpx import ASGITransport
 from cti_app.api.investigation_task_consultations import (
     router as task_consultations_router,
 )
+from cti_app.application.external_effects import advisor_disclosure_policy
 from cti_app.application.identity import LocalIdentityProvider
 from cti_app.application.investigation_advisor_tools import (
     sanitize_advisor_task_context,
@@ -33,18 +34,26 @@ from cti_app.application.investigation_persistence import (
     InMemoryToolInvocationRepository,
     InMemoryWorkContributionRepository,
 )
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_task_context import (
     TaskContextBundle,
     project_task_context_preview,
 )
+from cti_app.application.investigation_tools import ToolResult
 from cti_app.application.operator_tool_invocation import (
     OperatorToolInvocationError,
     OperatorToolInvocationResult,
+    OperatorToolInvocationService,
     _require_safe_operator_payload,
     operator_request_identity,
 )
 from cti_app.config import Settings
 from cti_app.domain.investigation import (
+    DisclosureBounds,
+    EnvelopeAuthorityKind,
+    InvestigationBudget,
+    InvestigationEnvelope,
+    TLPLevel,
     ToolInvocation,
     ToolInvocationActorKind,
     ToolInvocationStatus,
@@ -149,11 +158,34 @@ class _ArticleSnapshots:
     def __init__(self, anchors: tuple[Any, ...]) -> None:
         self.snapshot = SimpleNamespace(
             article=SimpleNamespace(publication_anchors=anchors),
+            tlp="clear",
+            external_llm_allowed=True,
+            do_not_submit=True,
         )
 
     async def resolve(self, synthesis_artifact_id: UUID) -> Any:
         del synthesis_artifact_id
         return self.snapshot
+
+
+class _Envelopes:
+    def __init__(self) -> None:
+        self.row = InvestigationEnvelope(
+            investigation_id=INVESTIGATION_ID,
+            allowed_providers=("bridge",),
+            budget=InvestigationBudget(),
+            acquire_hits_allowed=False,
+            disclosure=DisclosureBounds(
+                tlp=TLPLevel.CLEAR,
+                do_not_submit=True,
+                external_llm_allowed=True,
+            ),
+            approval_decision_id=uuid4(),
+            approval_actor_id="analyst:test",
+        )
+
+    async def get(self, investigation_id: UUID) -> Any:
+        return self.row if investigation_id == INVESTIGATION_ID else None
 
 
 class _Store:
@@ -164,6 +196,7 @@ class _Store:
         self.tasks = InMemoryInvestigationTaskRepository()
         self.contributions = InMemoryWorkContributionRepository()
         self.decisions = _Decisions()
+        self.envelopes = _Envelopes()
         self.artifact_store = _ArtifactStore()
         self.article_snapshots = _ArticleSnapshots(anchors)
 
@@ -179,6 +212,7 @@ class _Uow:
         self.investigation_tasks = store.tasks
         self.work_contributions = store.contributions
         self.analyst_decisions = store.decisions
+        self.investigation_envelopes = store.envelopes
 
     async def __aenter__(self) -> _Uow:
         return self
@@ -196,7 +230,48 @@ class _TaskAdvisorService:
     def __init__(self, store: _Store) -> None:
         self.store = store
         self.calls: list[dict[str, Any]] = []
+        self.preview_calls: list[dict[str, Any]] = []
         self._by_key: dict[str, ToolInvocation] = {}
+        self.restricted_reference_values: frozenset[str] = frozenset()
+
+    async def restricted_task_context_reference_values(
+        self,
+        _investigation_id: UUID,
+        _subject_id: UUID,
+        _envelope: Any,
+        _references: tuple[str, ...],
+    ) -> frozenset[str]:
+        return self.restricted_reference_values
+
+    async def preview_dossier(self, arguments: dict[str, Any], _context: Any) -> ToolResult:
+        self.preview_calls.append(dict(arguments))
+        return ToolResult(
+            ToolInvocationStatus.SUCCEEDED,
+            output={
+                "advisor_status": "preview_ready",
+                "dossier_sha256": "e" * 64,
+                "dossier_preview": {
+                    "included": [
+                        {
+                            "identifier": "11111111-1111-4111-8111-111111111111",
+                            "sha256": "f" * 64,
+                            "alias": "E1",
+                        }
+                    ],
+                    "omitted": [
+                        {
+                            "identifier": "22222222-2222-4222-8222-222222222222",
+                            "sha256": "a" * 64,
+                            "reason_code": "vt_report_unverified",
+                            "reason": "Rapport VT non vérifié.",
+                        }
+                    ],
+                },
+            },
+        )
+
+    async def bridge_advisor_disclosure_allowed(self, snapshot: Any, envelope: Any) -> bool:
+        return InvestigationService.bridge_disclosure_allowed(snapshot, envelope)
 
     async def invoke(self, **kwargs: Any) -> OperatorToolInvocationResult:
         self.calls.append(dict(kwargs))
@@ -272,10 +347,19 @@ class _CompositionFactory:
         self.service = service
         self.artifact_store = store.artifact_store
         self.article_snapshots = store.article_snapshots
+        self.settings = SimpleNamespace(advisor_disclosure_profile=None)
 
     def build(self, uow: _Uow, investigation_id: UUID, *, operator_mode: bool = False) -> Any:
         del uow, investigation_id, operator_mode
-        return SimpleNamespace(operator_tool_invocations=self.service)
+        return SimpleNamespace(
+            operator_tool_invocations=self.service,
+            advisor_tool=self.service,
+            service=SimpleNamespace(
+                unapproved_budget_for=lambda _investigation: InvestigationBudget()
+            ),
+            available_capabilities=frozenset({"bridge.advisor"}),
+            unavailable_tool_reasons={},
+        )
 
 
 class _SyncClient:
@@ -406,6 +490,25 @@ def test_task_context_preview_masks_sample_result_ref_without_sample_refs() -> N
     assert result_group.references[0].identifier is None
 
 
+def test_task_context_preview_masks_restricted_hash_only_in_evidence_refs() -> None:
+    restricted_hash = "f" * 64
+    context = {"evidence_refs": [restricted_hash]}
+    bundle = TaskContextBundle(
+        context=context,
+        sha256=hashlib.sha256(canonical_json_bytes(context)).hexdigest(),
+    )
+
+    preview = project_task_context_preview(bundle, restricted_references={restricted_hash})
+    evidence_group = next(item for item in preview.included if item.category == "evidence_refs")
+
+    assert restricted_hash not in preview.model_dump_json()
+    assert evidence_group.count == 1
+    assert evidence_group.identifiers_masked == 1
+    assert evidence_group.references[0].identifier is None
+    assert preview.omitted[0].reason_code == "sample_disclosure_restricted"
+    assert preview.omitted[0].count == 1
+
+
 def test_task_consultation_context_preview_is_read_only() -> None:
     restricted_sample_id = "restricted-sample-private-alias"
     store = _Store()
@@ -419,15 +522,132 @@ def test_task_consultation_context_preview_is_read_only() -> None:
     client, service = _client(store)
     path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations/preview"
 
-    response = client.post(path, json={"include_previous_consultation": False})
+    response = client.post(
+        path,
+        json={
+            "consultation_type": "interpretation",
+            "question": "Interprète les preuves observées.",
+            "include_previous_consultation": False,
+        },
+    )
 
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["scope"] == "task_context_only"
+    assert payload["scope"] == "bridge_dossier"
+    assert payload["status"] == "ready"
     assert payload["task_context_sha256"] is not None
+    assert payload["dossier_sha256"] == "e" * 64
+    assert payload["dossier_included"][0]["identifier"] == "11111111-1111-4111-8111-111111111111"
+    assert payload["dossier_omitted"][0]["reason_code"] == "vt_report_unverified"
     assert restricted_sample_id not in response.text
     assert len(service.calls) == 0
+    assert len(service.preview_calls) == 1
+    assert service.preview_calls[0]["consultation_type"] == "interpretation"
+    assert service.preview_calls[0]["question"] == "Interprète les preuves observées."
     assert len(asyncio.run(store.invocations.list_for_investigation(INVESTIGATION_ID))) == 0
+
+
+def test_task_consultation_preview_respects_external_llm_and_tlp_gates() -> None:
+    for snapshot_overrides in (
+        {"external_llm_allowed": False},
+        {"tlp": "red"},
+    ):
+        store = _Store()
+        vars(store.article_snapshots.snapshot).update(snapshot_overrides)
+        task = _make_task()
+        asyncio.run(store.tasks.add(task))
+        client, service = _client(store)
+        path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations/preview"
+
+        response = client.post(
+            path,
+            json={
+                "consultation_type": "interpretation",
+                "question": "Interprète les preuves observées.",
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["status"] == "blocked"
+        assert payload["blocking_reason"] == "external_llm_disclosure_denied"
+        assert payload["dossier_sha256"] is None
+        assert service.preview_calls == []
+
+
+def test_blocked_task_consultation_preview_masks_restricted_observation_references() -> None:
+    observation_id = "11111111-1111-4111-8111-111111111111"
+    observation_sha256 = "a" * 64
+    sample_sha256 = "b" * 64
+    store = _Store()
+    vars(store.article_snapshots.snapshot)["external_llm_allowed"] = False
+    task = replace(
+        _make_task(),
+        evidence_refs=(observation_id, sample_sha256),
+        result_refs=({"kind": "observation", "id": observation_id, "sha256": observation_sha256},),
+    )
+    asyncio.run(store.tasks.add(task))
+    client, service = _client(store)
+    service.restricted_reference_values = frozenset(
+        {observation_id, observation_sha256, sample_sha256}
+    )
+    path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations/preview"
+
+    response = client.post(
+        path,
+        json={"consultation_type": "interpretation", "question": "Interprète les preuves."},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "blocked"
+    assert payload["blocking_reason"] == "external_llm_disclosure_denied"
+    for restricted_reference in (observation_id, observation_sha256, sample_sha256):
+        assert restricted_reference not in response.text
+    evidence_group = next(
+        item for item in payload["included"] if item["category"] == "evidence_refs"
+    )
+    assert evidence_group["count"] == 2
+    assert evidence_group["identifiers_masked"] == 2
+    assert payload["omitted"][0]["reason_code"] == "sample_disclosure_restricted"
+
+
+def test_bridge_preview_disclosure_gate_keeps_do_not_submit_permissive_and_revocations() -> None:
+    service = object.__new__(OperatorToolInvocationService)
+    service._investigation_id = INVESTIGATION_ID
+    service._disclosure_policy = advisor_disclosure_policy("standard")
+    service._effective_policy_for = None
+    snapshot = SimpleNamespace(tlp="clear", external_llm_allowed=True, do_not_submit=True)
+    envelope = SimpleNamespace(
+        authority_kind=EnvelopeAuthorityKind.HUMAN_G2,
+        disclosure=SimpleNamespace(
+            tlp=TLPLevel.CLEAR,
+            external_llm_allowed=True,
+            do_not_submit=True,
+        ),
+    )
+
+    assert asyncio.run(service.bridge_advisor_disclosure_allowed(snapshot, envelope)) is True
+    assert (
+        asyncio.run(
+            service.bridge_advisor_disclosure_allowed(
+                SimpleNamespace(**{**vars(snapshot), "tlp": "red"}), envelope
+            )
+        )
+        is False
+    )
+
+    async def revoked_policy(_investigation_id: UUID) -> Any:
+        return SimpleNamespace(authorized=False)
+
+    service._effective_policy_for = revoked_policy
+    revoked_envelope = SimpleNamespace(
+        authority_kind=EnvelopeAuthorityKind.OSINT_POLICY,
+        disclosure=envelope.disclosure,
+    )
+    assert (
+        asyncio.run(service.bridge_advisor_disclosure_allowed(snapshot, revoked_envelope)) is False
+    )
 
 
 def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
@@ -450,14 +670,22 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
         "include_previous_consultation": True,
         "anchor": "lead:0001",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
 
     preview_response = client.post(
         f"{path}/preview",
-        json={"include_previous_consultation": True, "anchor": "lead:0001"},
+        json={
+            "consultation_type": "interpretation",
+            "question": body["question"],
+            "include_previous_consultation": True,
+            "anchor": "lead:0001",
+        },
     )
     assert preview_response.status_code == 200, preview_response.text
     preview_sha256 = preview_response.json()["task_context_sha256"]
+    dossier_sha256 = preview_response.json()["dossier_sha256"]
+    assert dossier_sha256 == body["expected_dossier_sha256"]
     assert len(service.calls) == 0
 
     response = client.post(path, json=body, headers={"Idempotency-Key": "task-consult-1"})
@@ -474,6 +702,7 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert call.get("task_id") is None and call.get("agent_session_id") is None
     assert call["arguments"]["consultation_type"] == "interpretation"
     assert call["arguments"]["question"] == "Interprète les faits observés de cette tâche."
+    assert call["arguments"]["expected_dossier_sha256"] == dossier_sha256
     context = call["arguments"]["task_context"]
     assert context["investigation_id"] == str(INVESTIGATION_ID)
     assert context["task_id"] == str(task.id)
@@ -499,6 +728,7 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert payload["context_task_id"] == str(task.id)
     assert payload["invocation_status"] == "succeeded"
     assert payload["task_context_sha256"] == preview_sha256
+    assert payload["previewed_dossier_sha256"] == dossier_sha256
     assert payload["consultation"]["invocation_id"] == payload["invocation_id"]
     assert payload["consultation"]["context_task_id"] == str(task.id)
     assert payload["consultation"]["requester_actor_kind"] == "human"
@@ -534,6 +764,7 @@ def test_task_consultation_never_mutates_task_status() -> None:
         "consultation_type": "critique",
         "question": "Critique la solidité des faits observés.",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
 
     response = client.post(path, json=body, headers={"Idempotency-Key": "task-consult-2"})
@@ -551,6 +782,14 @@ def test_task_consultation_never_mutates_task_status() -> None:
 
     # A terminal task is refused before any advisor call.
     terminal_path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{terminal.id}/consultations"
+    terminal_preview = client.post(
+        f"{terminal_path}/preview",
+        json={"consultation_type": "critique", "question": "Critique la tâche."},
+    )
+    assert terminal_preview.status_code == 200, terminal_preview.text
+    assert terminal_preview.json()["status"] == "blocked"
+    assert terminal_preview.json()["blocking_reason"] == "task_consultation_task_terminal"
+    assert service.preview_calls == []
     refused = client.post(
         terminal_path, json=body, headers={"Idempotency-Key": "task-consult-terminal"}
     )
@@ -593,6 +832,7 @@ def test_task_consultation_omits_sensitive_task_context_with_warning() -> None:
         "consultation_type": "interpretation",
         "question": "Interprète les faits observés de cette tâche.",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
 
     response = client.post(path, json=body, headers={"Idempotency-Key": "task-consult-sensitive"})
@@ -661,6 +901,7 @@ def test_task_consultation_replay_after_task_mutation_returns_recorded_result() 
         "consultation_type": "interpretation",
         "question": "Interprète les faits observés de cette tâche.",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
     headers = {"Idempotency-Key": "task-consult-mutated"}
 
@@ -700,6 +941,7 @@ def test_task_consultation_replay_of_a_terminal_task_returns_recorded_result() -
         "consultation_type": "critique",
         "question": "Critique la solidité des faits observés.",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
 
     first = client.post(path, json=body, headers={"Idempotency-Key": "task-consult-terminal"})
@@ -727,6 +969,7 @@ def test_task_consultation_same_key_with_another_body_is_a_conflict() -> None:
         "consultation_type": "interpretation",
         "question": "Interprète les faits observés de cette tâche.",
         "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
     }
     headers = {"Idempotency-Key": "task-consult-conflict"}
 
@@ -737,5 +980,12 @@ def test_task_consultation_same_key_with_another_body_is_a_conflict() -> None:
 
     assert conflict.status_code == 409, conflict.text
     assert conflict.json()["detail"]["code"] == "idempotency_conflict"
+    preview_conflict = client.post(
+        path,
+        json={**body, "expected_dossier_sha256": "f" * 64},
+        headers=headers,
+    )
+    assert preview_conflict.status_code == 409, preview_conflict.text
+    assert preview_conflict.json()["detail"]["code"] == "idempotency_conflict"
     assert len(service.calls) == 1
     assert len(asyncio.run(store.invocations.list_for_investigation(INVESTIGATION_ID))) == 1

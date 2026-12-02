@@ -14,7 +14,7 @@
  * attempt rebuilds its body under the current working-state version.
  */
 
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { MouseEvent } from "react";
 
@@ -90,6 +90,8 @@ function describeTaskConsultationError(error: WorkshopApiError): string {
       return "Le contexte borné de la tâche ne peut pas être assemblé ; aucune demande n’a été envoyée à Bridge.";
     case "task_consultation_not_projected":
       return "La consultation n’apparaît pas au registre après l’appel. Vérifiez le registre avant toute nouvelle demande.";
+    case "task_consultation_preview_stale":
+      return "Le dossier a changé depuis l’aperçu. Aucun appel Bridge n’a été fait ; l’aperçu doit être actualisé.";
     case "stale_working_state":
       return "L’état de travail de l’enquête a changé (version obsolète). Les données sont rechargées ; vérifiez l’état puis réessayez.";
     case "bridge_checkpoint_pending":
@@ -141,11 +143,17 @@ export function TaskBridgePanel({
   const [consultationType, setConsultationType] =
     useState<TaskConsultationType>("interpretation");
   const [question, setQuestion] = useState("");
+  const [previewQuestion, setPreviewQuestion] = useState("");
   const [includePrevious, setIncludePrevious] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [unknownState, setUnknownState] = useState(false);
   const frozenSubmission = useRef<FrozenSubmission | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPreviewQuestion(question.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [question]);
 
   // Same query key as `useInvestigation`; gated on the panel so a closed card
   // sends no request, while the shared cache still deduplicates open panels.
@@ -161,12 +169,28 @@ export function TaskBridgePanel({
   const contextPreview = useTaskConsultationContextPreview(
     investigationId,
     task.id,
-    { include_previous_consultation: includePrevious },
-    { enabled: open && version !== undefined && !unknownState },
+    {
+      consultation_type: consultationType,
+      question: previewQuestion,
+      include_previous_consultation: includePrevious,
+    },
+    {
+      enabled:
+        open &&
+        version !== undefined &&
+        !unknownState &&
+        previewQuestion !== "",
+    },
   );
   const request = useRequestTaskConsultation(investigationId, task.id);
 
   const terminal = TERMINAL_TASK_STATUSES.has(task.status);
+  const previewReady =
+    contextPreview.data?.status === "ready" &&
+    contextPreview.data.dossier_sha256 !== null &&
+    previewQuestion === question.trim() &&
+    !contextPreview.isFetching &&
+    !contextPreview.isError;
   const ledger = [...(consultations.data?.consultations ?? [])].sort(
     (left, right) => right.created_at.localeCompare(left.created_at),
   );
@@ -182,6 +206,13 @@ export function TaskBridgePanel({
       );
       return;
     }
+    const preview = contextPreview.data;
+    if (!previewReady || preview === undefined || preview.dossier_sha256 === null) {
+      setMessage(null);
+      setErrorMessage("Attendez un aperçu valide du dossier Bridge avant l’envoi.");
+      return;
+    }
+    const expectedDossierSha256 = preview.dossier_sha256;
     // The freezing signature covers every user-editable field; the stored body
     // also pins the working-state version used by the first attempt so a
     // network retry replays the exact same idempotent operation.
@@ -189,6 +220,7 @@ export function TaskBridgePanel({
       consultationType,
       trimmed,
       includePrevious,
+      expectedDossierSha256,
     ]);
     let submission = frozenSubmission.current;
     if (submission === null || submission.formSignature !== formSignature) {
@@ -199,6 +231,7 @@ export function TaskBridgePanel({
           question: trimmed,
           include_previous_consultation: includePrevious,
           expected_working_state_version: version,
+          expected_dossier_sha256: expectedDossierSha256,
         },
         idempotencyKey: createIdempotencyKey(),
       };
@@ -210,6 +243,16 @@ export function TaskBridgePanel({
       { input: submission.input, idempotencyKey: submission.idempotencyKey },
       {
         onSuccess: (response) => {
+          if (response.error_code === "task_consultation_preview_stale") {
+            frozenSubmission.current = null;
+            setUnknownState(false);
+            setMessage(null);
+            setErrorMessage(
+              "Le dossier a changé depuis l’aperçu. Aucun appel Bridge n’a été fait ; l’aperçu est actualisé.",
+            );
+            void contextPreview.refetch();
+            return;
+          }
           const state = deriveTaskConsultationState(response.consultation);
           // The request is settled: a further explicit click is a new
           // consultation and must mint a new key under the new state version.
@@ -259,7 +302,11 @@ export function TaskBridgePanel({
   }
 
   const requestDisabled =
-    busy || terminal || version === undefined || question.trim() === "";
+    busy ||
+    terminal ||
+    version === undefined ||
+    question.trim() === "" ||
+    !previewReady;
   const questionId = `${baseId}-question`;
   const typeId = `${baseId}-type`;
   const registryId = `${baseId}-registry`;
@@ -309,9 +356,10 @@ export function TaskBridgePanel({
             <select
               id={typeId}
               value={consultationType}
-              onChange={(event) =>
+              onChange={(event) => {
                 setConsultationType(event.target.value as TaskConsultationType)
-              }
+                if (unknownState) setUnknownState(false);
+              }}
             >
               {CONSULTATION_TYPES.map((option) => (
                 <option key={option.value} value={option.value}>
@@ -323,7 +371,10 @@ export function TaskBridgePanel({
             <textarea
               id={questionId}
               value={question}
-              onChange={(event) => setQuestion(event.target.value)}
+              onChange={(event) => {
+                setQuestion(event.target.value);
+                if (unknownState) setUnknownState(false);
+              }}
               rows={3}
               maxLength={8000}
               placeholder="Ce que Bridge doit interpréter, critiquer ou proposer…"
@@ -332,7 +383,10 @@ export function TaskBridgePanel({
               <input
                 type="checkbox"
                 checked={includePrevious}
-                onChange={(event) => setIncludePrevious(event.target.checked)}
+                onChange={(event) => {
+                  setIncludePrevious(event.target.checked);
+                  if (unknownState) setUnknownState(false);
+                }}
               />
               Inclure la consultation précédente de cette tâche (référence et
               hash seulement)
