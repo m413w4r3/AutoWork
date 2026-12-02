@@ -1803,14 +1803,18 @@ def test_hidden_timeline_figure_does_not_consume_reader_figure_number(
 def test_operator_screenshot_projects_as_non_probative_typst_media() -> None:
     publication, *_ = _frontmatter_v6_case()
     opinion, _citation_context = _approved_opinion(publication)
-    screenshot_sha256 = "f" * 64
+    screenshot_bytes = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c49444154789c63103209030000f8009dcc6a21780000000049454e44ae426082"
+    )
+    screenshot_sha256 = hashlib.sha256(screenshot_bytes).hexdigest()
     screenshot = OpinionOperatorFigureV1(
         screenshot_id=UUID(int=8801),
         asset_id=media_asset_id(screenshot_sha256, "image/png"),
         path=f"images/{screenshot_sha256}.png",
         sha256=screenshot_sha256,
         mime_type="image/png",
-        byte_size=24,
+        byte_size=len(screenshot_bytes),
         caption="Vue fournie pour illustrer le comportement observé.",
         author_id="operator:static-token",
         uploaded_at=datetime(2026, 12, 2, tzinfo=UTC),
@@ -2860,10 +2864,7 @@ def test_typst_note_render_projects_citations_and_suppresses_redundant_heading()
     assert rendered_note["citation_references"] == [
         {
             "number": 1,
-            "description": (
-                "analyse statique d'un échantillon · binary · "
-                "2026-11-22"
-            ),
+            "description": ("analyse statique d'un échantillon · binary · 2026-11-22"),
             "sha256": "f" * 64,
             "reference_kind": "observation",
             "reference_id": str(evidence.id),

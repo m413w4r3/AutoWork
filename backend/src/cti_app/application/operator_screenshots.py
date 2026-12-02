@@ -5,17 +5,15 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID, uuid5
 
 from cti_app.application.identity import is_human_actor_id
 from cti_app.application.media_assets import MediaAssetStore
-from cti_app.application.persistence import UnitOfWorkFactory
-from cti_app.application.source_media_collection import (
-    SOURCE_MEDIA_MAX_PIXELS,
-    SOURCE_MEDIA_MAX_SIDE_LENGTH,
-    image_dimensions,
-    image_dimensions_exceed_limits,
+from cti_app.application.operator_image_sanitizer import (
+    OperatorImageSanitizationError,
+    sanitize_operator_image,
 )
+from cti_app.application.persistence import UnitOfWorkFactory
 from cti_app.application.workspace_agent import (
     SnapshotPageV1,
     WorkspaceAgentError,
@@ -99,23 +97,15 @@ class OperatorScreenshotService:
                 "Only PNG, JPEG and WebP image bytes are accepted.",
                 status_code=415,
             )
-        width, height = image_dimensions(content, mime_type)
-        if width is None or height is None or width < 1 or height < 1:
+        try:
+            content, _width, _height = sanitize_operator_image(content, mime_type)
+        except OperatorImageSanitizationError as exc:
+            raise OperatorScreenshotError(exc.code, str(exc), status_code=exc.status_code) from exc
+        if len(content) > MAX_OPERATOR_SCREENSHOT_BYTES:
             raise OperatorScreenshotError(
-                "operator_screenshot_invalid_image",
-                "The image bytes do not contain valid raster dimensions.",
-                status_code=422,
-            )
-        if image_dimensions_exceed_limits(
-            width,
-            height,
-            maximum_pixels=SOURCE_MEDIA_MAX_PIXELS,
-            maximum_side_length=SOURCE_MEDIA_MAX_SIDE_LENGTH,
-        ):
-            raise OperatorScreenshotError(
-                "operator_screenshot_dimensions_exceeded",
-                "The image dimensions exceed the supported rendering limit.",
-                status_code=422,
+                "operator_screenshot_too_large",
+                "The sanitized image exceeds the 5 MiB limit.",
+                status_code=413,
             )
 
         sha256 = hashlib.sha256(content).hexdigest()
