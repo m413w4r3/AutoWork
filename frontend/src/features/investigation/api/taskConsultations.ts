@@ -40,6 +40,7 @@ export type TaskConsultationErrorCode =
   | "task_consultation_anchor_invalid"
   | "task_consultation_context_invalid"
   | "task_consultation_not_projected"
+  | "task_consultation_preview_stale"
   | "stale_working_state"
   | "bridge_checkpoint_pending"
   | "external_disclosure_denied"
@@ -58,6 +59,7 @@ export interface TaskConsultationRequestV1 {
   anchor?: string;
   expected_working_state_version: number;
   expected_working_state_sha256?: string;
+  expected_dossier_sha256: string;
 }
 
 /**
@@ -74,10 +76,14 @@ export interface TaskConsultationResponseV1 {
   invocation_status: string;
   context_task_id: Uuid;
   task_context_sha256: string;
+  previewed_dossier_sha256: string;
+  error_code: TaskConsultationErrorCode | null;
   consultation: TaskConsultationV1;
 }
 
 export interface TaskConsultationContextPreviewRequestV1 {
+  consultation_type: TaskConsultationType;
+  question: string;
   include_previous_consultation: boolean;
   anchor?: string;
 }
@@ -101,12 +107,30 @@ export interface TaskConsultationContextPreviewOmissionV1 {
   reason: string;
 }
 
-/** Hash and safe manifest of the task_context argument, not the final prompt. */
+export interface TaskBridgeDossierPreviewReferenceV1 {
+  identifier: string;
+  sha256: string | null;
+  alias: string | null;
+}
+
+export interface TaskBridgeDossierPreviewOmissionV1 {
+  identifier: string | null;
+  sha256: string | null;
+  reason_code: string;
+  reason: string;
+}
+
+/** Hash and safe reference manifest of the final dossier the advisor builds. */
 export interface TaskConsultationContextPreviewV1 {
-  scope: "task_context_only";
+  scope: "bridge_dossier";
+  status: "ready" | "blocked" | "unavailable";
   task_context_sha256: string | null;
+  dossier_sha256: string | null;
   included: TaskConsultationContextPreviewGroupV1[];
   omitted: TaskConsultationContextPreviewOmissionV1[];
+  dossier_included: TaskBridgeDossierPreviewReferenceV1[];
+  dossier_omitted: TaskBridgeDossierPreviewOmissionV1[];
+  blocking_reason: string | null;
 }
 
 export interface TaskConsultationLedgerV1 {

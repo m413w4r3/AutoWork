@@ -68,18 +68,18 @@ from cti_app.application.content_pivot_candidates import (
 from cti_app.application.evidence_recorder import ProductionEvidenceRecorder
 from cti_app.application.external_effects import (
     RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE,
-    RestrictedSampleInventoryUnavailable,
-    RestrictedSamplePromptLeak,
     VIRUSTOTAL_OBSERVATION_SOURCE,
     BridgeVTFileReportHashes,
+    RestrictedSampleInventoryUnavailable,
+    RestrictedSamplePromptLeak,
     advisor_disclosure_policy,
     prompt_leaks_restricted,
     redact_restricted_prompt,
     resolve_bridge_vt_file_report_hashes,
     restricted_sample_identifiers,
 )
-from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
+from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_tools import (
     ToolConfidentiality,
     ToolDefinition,
@@ -972,6 +972,9 @@ class _AdvisorConsultationContext:
 _CURRENT_ADVISOR_CONTEXT: ContextVar[_AdvisorConsultationContext | None] = ContextVar(
     "current_advisor_consultation_context", default=None
 )
+_CURRENT_ADVISOR_PREVIEW_ONLY: ContextVar[bool] = ContextVar(
+    "current_advisor_preview_only", default=False
+)
 
 
 def _internal_failure_detail(exc: BaseException) -> dict[str, str | int]:
@@ -1021,6 +1024,159 @@ class _AdvisorToolResultSnapshot:
     """JSON-safe response view of the captured, immutable tool result."""
 
     output: dict[str, Any]
+
+
+def _project_task_bridge_dossier_preview(
+    dossier: Any,
+    prompt_data: Mapping[str, Any],
+    preflight: Mapping[str, Any],
+) -> dict[str, list[dict[str, str | None]]]:
+    """Return observation references and omission reasons without source text."""
+    included: dict[str, dict[str, str | None]] = {}
+    omitted: dict[tuple[str | None, str], dict[str, str | None]] = {}
+
+    def observation_ref(value: object, digest: object) -> tuple[str, str | None] | None:
+        try:
+            identifier = str(UUID(str(value)))
+        except (TypeError, ValueError):
+            return None
+        sha256 = (
+            digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+        )
+        return identifier, sha256
+
+    def add_omission(
+        identifier: object,
+        digest: object,
+        reason_code: str,
+        reason: str,
+    ) -> None:
+        reference = observation_ref(identifier, digest)
+        safe_id, safe_sha = reference if reference is not None else (None, None)
+        key = (safe_id, reason_code)
+        omitted[key] = {
+            "identifier": safe_id,
+            "sha256": safe_sha,
+            "reason_code": reason_code,
+            "reason": reason,
+        }
+
+    for row in getattr(dossier, "manifest", ()):
+        if not isinstance(row, Mapping):
+            continue
+        source_ref = row.get("source_ref")
+        if row.get("kind") == "observation":
+            source_id, source_sha = row.get("id"), row.get("sha256")
+        elif isinstance(source_ref, Mapping) and source_ref.get("kind") == "observation":
+            source_id, source_sha = source_ref.get("id"), source_ref.get("sha256")
+        elif row.get("kind") == "omission":
+            source_id = row.get("omitted_observation_id", row.get("id"))
+            source_sha = row.get("omitted_observation_sha256", row.get("sha256"))
+        else:
+            continue
+        reference = observation_ref(source_id, source_sha)
+        if reference is None:
+            continue
+        identifier, sha256 = reference
+        if row.get("kind") == "omission" or row.get("policy_omission") is True:
+            cause = str(row.get("omission_cause") or row.get("origin") or "")
+            if cause.startswith("vt_") or "vt_file_report" in cause:
+                reason_code = "vt_report_unverified"
+                reason = (
+                    "Rapport VT omis : son archivage ou son identité canonique n'a pas été vérifié."
+                )
+            elif row.get("policy_omission") is True:
+                reason_code = "sample_disclosure_restricted"
+                reason = (
+                    "Observation omise selon G2/TLP : l'échantillon associé ne peut pas être "
+                    "divulgué."
+                )
+            else:
+                reason_code = "advisor_reference_omitted"
+                reason = "La référence est signalée comme omise dans le dossier Bridge."
+            add_omission(identifier, sha256, reason_code, reason)
+            continue
+        alias = row.get("alias")
+        included.setdefault(
+            identifier,
+            {
+                "identifier": identifier,
+                "sha256": sha256,
+                "alias": (
+                    alias
+                    if isinstance(alias, str) and re.fullmatch(r"E[1-9][0-9]{0,5}", alias)
+                    else None
+                ),
+            },
+        )
+
+    for key, reason_code, reason in (
+        (
+            "_advisor_omissions",
+            "vt_report_unverified",
+            "Rapport VT omis : son archivage ou son identité canonique n'a pas été vérifié.",
+        ),
+        (
+            "_disclosure_omissions",
+            "sample_disclosure_restricted",
+            "Observation omise selon G2/TLP : l'échantillon associé ne peut pas être divulgué.",
+        ),
+    ):
+        for item in prompt_data.get(key, ()):
+            if isinstance(item, Mapping) and item.get("kind") == "observation":
+                add_omission(item.get("id"), item.get("sha256"), reason_code, reason)
+
+    status_messages = {
+        "intentionally_omitted": (
+            "Référence omise par la sélection de pertinence; sa pertinence n'a pas été vérifiée."
+        ),
+        "not_verified": "La référence canonique ou son contenu n'a pas pu être vérifié.",
+        "retrievable": "La référence existe, mais son contenu n'a pas été chargé dans le dossier.",
+        "missing": "La référence n'a pas de contenu canonique disponible pour le dossier.",
+    }
+    for item in preflight.get("items", ()):
+        if not isinstance(item, Mapping) or item.get("kind") != "observation":
+            continue
+        reference = observation_ref(item.get("id"), item.get("sha256"))
+        if (
+            reference is None
+            or reference[0] in included
+            or any(key[0] == reference[0] for key in omitted)
+        ):
+            continue
+        statuses = item.get("statuses", ())
+        if not isinstance(statuses, (tuple, list)):
+            statuses = ()
+        for status in statuses:
+            if not isinstance(status, Mapping):
+                continue
+            code = status.get("status")
+            if not isinstance(code, str):
+                continue
+            normalized_code = code.casefold()
+            if normalized_code in status_messages:
+                add_omission(
+                    reference[0],
+                    reference[1],
+                    f"canonical_{normalized_code}",
+                    status_messages[normalized_code],
+                )
+                break
+
+    if any(value is True for value in prompt_data.get("truncation", {}).values()):
+        add_omission(
+            None,
+            None,
+            "advisor_input_limit",
+            "Une partie du contexte a atteint le plafond de préparation et a été omise.",
+        )
+
+    return {
+        "included": [included[key] for key in sorted(included)],
+        "omitted": [
+            omitted[key] for key in sorted(omitted, key=lambda item: (item[0] or "", item[1]))
+        ],
+    }
 
 
 class InvestigationAdvisorTool:
@@ -1335,6 +1491,25 @@ class InvestigationAdvisorTool:
         del context
         return {}
 
+    async def preview_dossier(
+        self,
+        arguments: Mapping[str, Any],
+        context: ToolExecutionContext,
+    ) -> ToolResult:
+        """Prepare the same final dossier as execution without persisting or submitting it."""
+        token = _CURRENT_ADVISOR_PREVIEW_ONLY.set(True)
+        try:
+            preview_timeout = _advisor_tool_seconds_limit(self._settings)
+            return await self.execute(
+                arguments,
+                context,
+                _execution_timeout_seconds=preview_timeout,
+                _execution_deadline_monotonic=time.monotonic() + preview_timeout,
+                _bridge_turns_remaining=1,
+            )
+        finally:
+            _CURRENT_ADVISOR_PREVIEW_ONLY.reset(token)
+
     async def execute(
         self,
         arguments: Mapping[str, Any],
@@ -1413,6 +1588,7 @@ class InvestigationAdvisorTool:
                 "revision_source_proposal_id",
                 "task_context",
                 TASK_CONTEXT_WARNINGS_ARGUMENT,
+                "expected_dossier_sha256",
             }
             for field in tuple(arguments):
                 if field not in known_fields:
@@ -1423,6 +1599,12 @@ class InvestigationAdvisorTool:
                         }
                     )
                     arguments.pop(field, None)
+            expected_dossier_sha256 = arguments.get("expected_dossier_sha256")
+            if expected_dossier_sha256 is not None and (
+                not isinstance(expected_dossier_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_dossier_sha256) is None
+            ):
+                raise _AdvisorInputValidationError("expected_dossier_sha256_invalid")
             question_was_provided = "question" in arguments
             raw_question = arguments.get("question", "")
             if not isinstance(raw_question, str):
@@ -2713,9 +2895,7 @@ class InvestigationAdvisorTool:
                     error_code="advisor_restricted_prompt_remains",
                 )
             if initial_redaction_count:
-                prompt_data["prompt_redaction_audit_note"] = (
-                    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
-                )
+                prompt_data["prompt_redaction_audit_note"] = RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
             self._record_prompt_sample_hashes(context.investigation_id, prompt, prompt_data)
             encoded = prompt.encode("utf-8")
             timing.record_elapsed("dossier_rendering_ms", time.perf_counter() - dossier_started_at)
@@ -2799,6 +2979,42 @@ class InvestigationAdvisorTool:
                         "usable": False,
                     },
                     error_code="advisor_preflight_technical_blocked",
+                )
+            if (
+                isinstance(expected_dossier_sha256, str)
+                and expected_dossier_sha256 != dossier.sha256
+            ):
+                return await self._persist_preflight_failure(
+                    context,
+                    consultation_type=consultation_type,
+                    evidence_refs=tuple(item.id for item in evidence),
+                    output={
+                        "advisor_status": "preview_stale",
+                        "failure_stage": "dossier_preview",
+                        "failure_reason": "dossier_changed_since_preview",
+                        "expected_dossier_sha256": expected_dossier_sha256,
+                        "dossier_sha256": dossier.sha256,
+                        "confirmed_non_execution": True,
+                        "bridge_turns_consumed": 0,
+                        "usable": False,
+                    },
+                    error_code="task_consultation_preview_stale",
+                )
+            if _CURRENT_ADVISOR_PREVIEW_ONLY.get():
+                projected = _project_task_bridge_dossier_preview(
+                    dossier, prompt_data, evidence_preflight
+                )
+                return self._finish(
+                    context,
+                    ToolResult(
+                        ToolInvocationStatus.SUCCEEDED,
+                        output={
+                            "advisor_status": "preview_ready",
+                            "dossier_sha256": dossier.sha256,
+                            "dossier_bytes": dossier.byte_size,
+                            "dossier_preview": projected,
+                        },
+                    ),
                 )
             transmitted_refs = _prompt_transmitted_refs(prompt_data)
             advisor_observation_refs = tuple(
@@ -3284,9 +3500,7 @@ class InvestigationAdvisorTool:
                     error_code="advisor_restricted_prompt_remains",
                 )
             if final_redaction_count:
-                prompt_data["prompt_redaction_audit_note"] = (
-                    RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
-                )
+                prompt_data["prompt_redaction_audit_note"] = RESTRICTED_SAMPLE_PROMPT_AUDIT_NOTE
                 encoded = prompt.encode("utf-8")
                 context_sha256 = hashlib.sha256(encoded).hexdigest()
                 prompt_sha256 = context_sha256
@@ -3339,8 +3553,7 @@ class InvestigationAdvisorTool:
             )
             if late_admission_proof is not None:
                 interrupted = (
-                    late_admission_proof
-                    is FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED
+                    late_admission_proof is FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED
                 )
                 return await self._persist_preflight_failure(
                     context,
@@ -3355,9 +3568,7 @@ class InvestigationAdvisorTool:
                             else "post_preparation_admission"
                         ),
                         "failure_reason": (
-                            "agent_session_inactive"
-                            if interrupted
-                            else "current_admission_revoked"
+                            "agent_session_inactive" if interrupted else "current_admission_revoked"
                         ),
                         **(
                             {}
@@ -4024,6 +4235,8 @@ class InvestigationAdvisorTool:
         timing = _CURRENT_ADVISOR_TIMING.get()
         if timing is not None:
             result = replace(result, output=timing.enrich(result.output))
+        if _CURRENT_ADVISOR_PREVIEW_ONLY.get():
+            return self._finish(context, _attest_advisor_pre_submission(result))
         try:
             observation = await ProductionEvidenceRecorder(
                 self._artifact_store,
@@ -8011,9 +8224,7 @@ class InvestigationAdvisorTool:
                 "filename": getattr(sample, "filename", None),
                 "archive_member_names": getattr(sample, "archive_member_names", None),
                 "tlp": sample_tlp,
-                "approved_tlp": getattr(
-                    getattr(envelope, "disclosure", None), "tlp", None
-                ),
+                "approved_tlp": getattr(getattr(envelope, "disclosure", None), "tlp", None),
                 "external_llm_allowed": external_llm_allowed,
                 "license_restriction": license_restriction,
                 "policy_available": policy_fields_available,
@@ -9113,6 +9324,8 @@ class InvestigationAdvisorTool:
             output=safe_output,
         )
         result = _attest_advisor_pre_submission(result)
+        if _CURRENT_ADVISOR_PREVIEW_ONLY.get():
+            return self._finish(context, result)
         try:
             observation = await ProductionEvidenceRecorder(
                 self._artifact_store,
@@ -9359,6 +9572,15 @@ def register_investigation_advisor_tool(
                         ),
                         "additionalProperties": True,
                         "items": {"additionalProperties": True},
+                    },
+                    "expected_dossier_sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": (
+                            "Optional pre-send CAS for a human Bridge dossier preview. "
+                            "Execution refuses before transport if the rebuilt dossier hash "
+                            "differs."
+                        ),
                     },
                 },
                 "required": ["consultation_type"],

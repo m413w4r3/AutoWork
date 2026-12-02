@@ -85,6 +85,39 @@ class TaskContextPreviewV1(BaseModel):
     omitted: tuple[TaskContextPreviewOmissionV1, ...] = ()
 
 
+class TaskBridgeDossierPreviewReferenceV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    identifier: str = Field(min_length=1, max_length=128)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    alias: str | None = Field(default=None, pattern=r"^E[1-9][0-9]{0,5}$")
+
+
+class TaskBridgeDossierPreviewOmissionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    identifier: str | None = Field(default=None, max_length=128)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    reason_code: str = Field(min_length=1, max_length=96)
+    reason: str = Field(min_length=1, max_length=512)
+
+
+class TaskBridgeDossierPreviewV1(BaseModel):
+    """Safe display projection of the final advisor dossier for one task ask."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    scope: Literal["bridge_dossier"] = "bridge_dossier"
+    status: Literal["ready", "blocked", "unavailable"]
+    task_context_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    dossier_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    included: tuple[TaskContextPreviewGroupV1, ...] = ()
+    omitted: tuple[TaskContextPreviewOmissionV1, ...] = ()
+    dossier_included: tuple[TaskBridgeDossierPreviewReferenceV1, ...] = ()
+    dossier_omitted: tuple[TaskBridgeDossierPreviewOmissionV1, ...] = ()
+    blocking_reason: str | None = Field(default=None, max_length=96)
+
+
 def _preview_omission_field(field: str) -> str:
     """Keep user-controlled nested keys out of omission labels."""
     prefix = "task_context."
@@ -467,6 +500,9 @@ def task_context_arguments(bundle: TaskContextBundle) -> dict[str, Any]:
 
 
 __all__ = [
+    "TaskBridgeDossierPreviewOmissionV1",
+    "TaskBridgeDossierPreviewReferenceV1",
+    "TaskBridgeDossierPreviewV1",
     "TaskContextBundle",
     "TaskContextError",
     "TaskContextPreviewV1",

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -30,8 +30,10 @@ const PREVIEW_URL = `${CONSULTATION_URL}/preview`;
 
 function contextPreview(): TaskConsultationContextPreviewV1 {
   return {
-    scope: "task_context_only",
+    scope: "bridge_dossier",
+    status: "ready",
     task_context_sha256: "c".repeat(64),
+    dossier_sha256: "d".repeat(64),
     included: [
       {
         category: "evidence_refs",
@@ -54,6 +56,22 @@ function contextPreview(): TaskConsultationContextPreviewV1 {
         reason: "A sensitive reference was omitted.",
       },
     ],
+    dossier_included: [
+      {
+        identifier: "11111111-1111-4111-8111-111111111111",
+        sha256: "e".repeat(64),
+        alias: "E1",
+      },
+    ],
+    dossier_omitted: [
+      {
+        identifier: "22222222-2222-4222-8222-222222222222",
+        sha256: "f".repeat(64),
+        reason_code: "vt_report_unverified",
+        reason: "Rapport VT non vérifié.",
+      },
+    ],
+    blocking_reason: null,
   };
 }
 
@@ -102,6 +120,8 @@ function consultationResponse(
     invocation_status: consultation.invocation_status,
     context_task_id: TASK_ID,
     task_context_sha256: "b".repeat(64),
+    previewed_dossier_sha256: "d".repeat(64),
+    error_code: null,
     consultation,
   };
 }
@@ -167,7 +187,7 @@ describe("TaskBridgePanel", () => {
     ).toEqual(["interpretation", "critique", "pivot_strategy"]);
   });
 
-  it("affiche le hash, les catégories et les omissions avant l’envoi sans exposer l’alias d’échantillon", async () => {
+  it("affiche le hash du dossier, ses références et ses omissions avant l’envoi", async () => {
     const user = userEvent.setup();
     const recorder = installFetch(standardHandler({}));
     renderPanel();
@@ -178,7 +198,12 @@ describe("TaskBridgePanel", () => {
     );
 
     expect(await screen.findByText("c".repeat(64))).toBeVisible();
+    expect(await screen.findByText("d".repeat(64))).toBeVisible();
     expect(screen.getByText("observation-1")).toBeVisible();
+    expect(
+      screen.getByText("11111111-1111-4111-8111-111111111111"),
+    ).toBeVisible();
+    expect(screen.getByText(/vt_report_unverified/)).toBeVisible();
     expect(screen.getByText(/1 identifiant\(s\) masqué\(s\)/)).toBeVisible();
     expect(
       screen.getByText(/task_context_field_omitted_sensitive/),
@@ -194,12 +219,14 @@ describe("TaskBridgePanel", () => {
     if (previewRequest === undefined)
       throw new Error("context preview was not requested");
     expect(bodyOf(previewRequest.init)).toEqual({
+      consultation_type: "interpretation",
+      question: "Interprète les preuves disponibles.",
       include_previous_consultation: false,
     });
     expect(headersOf(previewRequest.init)["Idempotency-Key"]).toBeUndefined();
   });
 
-  it("garde l’envoi disponible quand l’aperçu en lecture seule échoue", async () => {
+  it("désactive l’envoi quand l’aperçu du dossier échoue", async () => {
     const user = userEvent.setup();
     installFetch(
       standardHandler({
@@ -218,7 +245,60 @@ describe("TaskBridgePanel", () => {
     ).toBeVisible();
     expect(
       screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
-    ).toBeEnabled();
+    ).toBeDisabled();
+  });
+
+  it("refait l’aperçu après un refus de hash périmé", async () => {
+    const user = userEvent.setup();
+    let previewCalls = 0;
+    const keys: Array<string | null | undefined> = [];
+    installFetch(({ url, init }) => {
+      if (url === PREVIEW_URL && init?.method === "POST") {
+        previewCalls += 1;
+        return jsonResponse(contextPreview());
+      }
+      if (url === CONSULTATION_URL && init?.method === "POST") {
+        keys.push(headersOf(init)["Idempotency-Key"]);
+        return jsonResponse({
+          ...consultationResponse(),
+          error_code:
+            keys.length === 1 ? "task_consultation_preview_stale" : null,
+        });
+      }
+      return standardHandler({
+        submit: () => jsonResponse(consultationResponse()),
+      })({ url, init });
+    });
+    renderPanel();
+    await openPanel(user);
+    await user.type(
+      screen.getByLabelText("Question pour Bridge"),
+      "Interprète les preuves disponibles.",
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+    );
+
+    expect(
+      await screen.findByText(/Le dossier a changé depuis l’aperçu/),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
+    );
+    expect(previewCalls).toBeGreaterThanOrEqual(2);
+    await user.click(
+      screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+    );
+    expect(await screen.findByText(/Demande : Reçue — Parsée/)).toBeVisible();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).not.toBe(keys[0]);
   });
 
   it("envoie la demande avec CAS, idempotence et affiche l’état reçu du registre", async () => {
@@ -238,6 +318,11 @@ describe("TaskBridgePanel", () => {
     await user.click(
       screen.getByLabelText(/Inclure la consultation précédente/),
     );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
+    );
     await user.click(
       screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
     );
@@ -253,6 +338,7 @@ describe("TaskBridgePanel", () => {
       question: "Le domaine est-il un C2 ?",
       include_previous_consultation: true,
       expected_working_state_version: 5,
+      expected_dossier_sha256: "d".repeat(64),
     });
     expect(headersOf(request.init)["Idempotency-Key"]).toBeTruthy();
     expect(
@@ -333,6 +419,11 @@ describe("TaskBridgePanel", () => {
       screen.getByLabelText("Question pour Bridge"),
       "Le domaine est-il un C2 ?",
     );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
+    );
     await user.click(
       screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
     );
@@ -356,6 +447,7 @@ describe("TaskBridgePanel", () => {
       question: "Le domaine est-il un C2 ?",
       include_previous_consultation: false,
       expected_working_state_version: 5,
+      expected_dossier_sha256: "d".repeat(64),
     });
   });
 
@@ -379,6 +471,11 @@ describe("TaskBridgePanel", () => {
     await user.type(
       screen.getByLabelText("Question pour Bridge"),
       "Le domaine est-il un C2 ?",
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+      ).toBeEnabled(),
     );
     await user.click(
       screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),

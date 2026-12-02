@@ -9392,9 +9392,7 @@ async def test_transmitted_article_passage_resolves_canonical_source_document(
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_admits_prompt_without_reserving_context_dimensions() -> (
-    None
-):
+async def test_dispatcher_admits_prompt_without_reserving_context_dimensions() -> None:
     investigation_id = uuid4()
     context = make_dispatch_context(investigation_id)
     observation, raw = make_observation(
@@ -9451,9 +9449,7 @@ async def test_dispatcher_admits_prompt_without_reserving_context_dimensions() -
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
     assert BudgetDimension.CONTEXT_TOKENS not in reservation.amounts
     assert reservation.committed_amounts[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
-    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == (
-        prompt_bytes + 3
-    ) // 4
+    assert reservation.committed_amounts[BudgetDimension.CONTEXT_TOKENS] == (prompt_bytes + 3) // 4
     assert result.budget_consumed[BudgetDimension.CONTEXT_BYTES] == prompt_bytes
     assert result.budget_consumed[BudgetDimension.CONTEXT_TOKENS] == (prompt_bytes + 3) // 4
 
@@ -9511,7 +9507,8 @@ async def test_measured_prompt_above_legacy_context_budget_is_admitted() -> None
     assert measured_bytes > 1
     assert result.error_code != "g2_context_budget_exhausted"
     reservation = next(
-        item for item in context.budget.reservations
+        item
+        for item in context.budget.reservations
         if item.operation_key == context.idempotency_key
     )
     assert BudgetDimension.CONTEXT_BYTES not in reservation.amounts
@@ -13475,6 +13472,76 @@ async def test_task_context_is_bounded_in_dossier() -> None:
     assert task_entry["kind"] == "context"
     assert task_entry["context_is_evidence"] is False
     assert task_entry["task_id"] == str(task_id)
+
+
+@pytest.mark.asyncio
+async def test_task_dossier_preview_hash_is_checked_before_transport() -> None:
+    investigation_id = uuid4()
+    transport = Transport(
+        TurnSubmission(
+            TurnSubmissionStatus.SUCCEEDED,
+            output_text="Interprétation consultative fondée sur le dossier transmis.",
+        )
+    )
+    tool, _sample_blob_id = make_tool(investigation_id=investigation_id, transport=transport)
+    arguments = {
+        "consultation_type": "interpretation",
+        "question": "Interprète les preuves observées de cette tâche.",
+        "task_context": {
+            "investigation_id": str(investigation_id),
+            "task_id": str(uuid4()),
+            "task_key": "lead-preview",
+            "title": "Analyser les observations disponibles",
+            "status": "ready",
+        },
+    }
+
+    preview = await tool.preview_dossier(
+        arguments,
+        make_context(investigation_id, key="operator:advisor:task-preview"),
+    )
+
+    assert preview.status is ToolInvocationStatus.SUCCEEDED, preview.output
+    preview_sha256 = preview.output["dossier_sha256"]
+    assert len(preview_sha256) == 64
+    assert transport.calls == []
+
+    sent = await tool.execute(
+        {**arguments, "expected_dossier_sha256": preview_sha256},
+        make_context(investigation_id, key="operator:advisor:task-preview-send"),
+    )
+
+    assert sent.status is ToolInvocationStatus.SUCCEEDED, sent.output
+    assert transport.calls[0]["context_sha256"]
+    assert sent.output["bridge_provenance"]["dossier_sha256"] == preview_sha256
+
+
+@pytest.mark.asyncio
+async def test_task_dossier_preview_change_refuses_before_transport() -> None:
+    investigation_id = uuid4()
+    transport = Transport(
+        TurnSubmission(
+            TurnSubmissionStatus.SUCCEEDED,
+            output_text="This fake response must never be reached.",
+        )
+    )
+    tool, _sample_blob_id = make_tool(investigation_id=investigation_id, transport=transport)
+    arguments = {
+        "consultation_type": "critique",
+        "question": "Critique les observations disponibles.",
+        "expected_dossier_sha256": "0" * 64,
+    }
+
+    result = await tool.execute(
+        arguments,
+        make_context(investigation_id, key="operator:advisor:stale-dossier-preview"),
+    )
+
+    assert result.error_code == "task_consultation_preview_stale"
+    assert result.output["confirmed_non_execution"] is True
+    assert result.output["expected_dossier_sha256"] == "0" * 64
+    assert len(result.output["dossier_sha256"]) == 64
+    assert transport.calls == []
 
 
 @pytest.mark.asyncio
