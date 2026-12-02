@@ -62,7 +62,7 @@ export function WorkspaceScreenshotsPanel({
       ) : null}
       {screenshots.isPending ? <p role="status">Chargement des captures…</p> : null}
       {screenshots.error ? (
-        <p className="error-message" role="alert">
+        <p className="error-message" role="status">
           Les captures du workspace n’ont pas pu être lues : {screenshots.error.message}
         </p>
       ) : null}

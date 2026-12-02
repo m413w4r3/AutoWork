@@ -116,6 +116,11 @@ class _UnitOfWorkFactory:
             return None
         return self.binding
 
+    async def get(self, workspace_id: str):
+        if workspace_id != self.binding.workspace_id:
+            return None
+        return self.binding
+
     async def _commit(self) -> None:
         self.commit_count += 1
 
