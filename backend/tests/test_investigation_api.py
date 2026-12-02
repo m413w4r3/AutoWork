@@ -775,6 +775,30 @@ def test_human_finding_api_rejects_agent_identity_and_forged_author() -> None:
     assert forged.status_code == 422
 
 
+def test_human_finding_api_rejects_operator_client_identity() -> None:
+    client, _store = _client()
+
+    class _OperatorClientIdentityProvider:
+        mode = "authenticated"
+        verified = True
+
+        async def current(self) -> Identity:
+            return Identity(
+                actor_id="operator:claude-client",
+                scopes=frozenset({IdentityScope.OPERATOR_CLIENT}),
+            )
+
+    client.app.state.identity_provider = _OperatorClientIdentityProvider()
+    rejected = client.post(
+        f"/api/investigations/{INVESTIGATION_ID}/findings",
+        json=_human_finding_payload(),
+        headers={"Idempotency-Key": "operator-client-must-not-write"},
+    )
+
+    assert rejected.status_code == 403, rejected.text
+    assert rejected.json()["detail"]["code"] == "verified_human_operator_required"
+
+
 def test_operator_advisor_consult_returns_bounded_untrusted_text() -> None:
     class OperatorIdentityProvider:
         async def current(self):
