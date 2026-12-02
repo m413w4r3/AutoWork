@@ -42,6 +42,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    # Block concurrent finding writes between the check and the drop so a
+    # human-authored version cannot slip in and lose its attribution.
+    bind.execute(text("LOCK TABLE investigation_finding_versions IN ACCESS EXCLUSIVE MODE"))
     authored_count = bind.scalar(
         text(
             "SELECT count(*) FROM investigation_finding_versions "
