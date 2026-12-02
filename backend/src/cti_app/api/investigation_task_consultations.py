@@ -44,7 +44,9 @@ from cti_app.application.investigation_persistence import VersionConflictError
 from cti_app.application.investigation_state import InvestigationStateVersionConflict
 from cti_app.application.investigation_task_context import (
     TaskContextError,
+    TaskContextPreviewV1,
     build_task_context,
+    project_task_context_preview,
     task_context_arguments,
 )
 from cti_app.application.operator_tool_invocation import (
@@ -78,6 +80,13 @@ class TaskConsultationResponseV1(BaseModel):
     context_task_id: UUID
     task_context_sha256: str
     consultation: InvestigationConsultationV1
+
+
+class TaskConsultationContextPreviewRequestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    include_previous_consultation: bool = False
+    anchor: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _invocation_idempotency_prefix(investigation_id: UUID, idempotency_key: str) -> str:
@@ -238,6 +247,40 @@ async def request_task_consultation(
             task_context_sha256=task_context.sha256,
             consultation=entry,
         )
+
+
+@router.post(
+    "/{investigation_id}/tasks/{task_id}/consultations/preview",
+    response_model=TaskContextPreviewV1,
+)
+async def preview_task_consultation_context(
+    investigation_id: UUID,
+    task_id: UUID,
+    payload: TaskConsultationContextPreviewRequestV1,
+    request: Request,
+) -> TaskContextPreviewV1:
+    """Project the sanitized task-context argument without creating an invocation."""
+    await _require_verified_human_operator(request)
+    factory = _composition_factory(request)
+    async with _uow_factory(request)() as uow:
+        investigation = await uow.analyst_investigations.get(investigation_id)
+        if investigation is None:
+            raise _http_error(404, "investigation_not_found")
+        task = await uow.investigation_tasks.get(task_id)
+        if task is None or task.investigation_id != investigation_id:
+            raise _http_error(404, "task_not_found")
+        try:
+            bundle = await build_task_context(
+                uow=uow,
+                task=task,
+                factory=factory,
+                investigation=investigation,
+                include_previous_consultation=payload.include_previous_consultation,
+                anchor=payload.anchor,
+            )
+        except TaskContextError as exc:
+            raise _http_error(422, exc.code) from exc
+        return project_task_context_preview(bundle)
 
 
 __all__ = ["router"]

@@ -554,8 +554,14 @@ describe("TaskCard Bridge entry point", () => {
     expect(
       screen.getByText(/ni résultat de tâche, ni preuve, ni décision/),
     ).toBeVisible();
+    // The read-only context preview is a POST (it carries the draft question)
+    // but creates no invocation; any other mutation on open is still a failure.
     expect(
-      recorder.calls.filter((call) => call.init?.method === "POST"),
+      recorder.calls.filter(
+        (call) =>
+          call.init?.method === "POST" &&
+          !call.url.endsWith("/consultations/preview"),
+      ),
     ).toEqual([]);
   });
 });

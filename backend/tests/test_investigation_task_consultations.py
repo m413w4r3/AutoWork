@@ -33,6 +33,10 @@ from cti_app.application.investigation_persistence import (
     InMemoryToolInvocationRepository,
     InMemoryWorkContributionRepository,
 )
+from cti_app.application.investigation_task_context import (
+    TaskContextBundle,
+    project_task_context_preview,
+)
 from cti_app.application.operator_tool_invocation import (
     OperatorToolInvocationError,
     OperatorToolInvocationResult,
@@ -324,6 +328,108 @@ def _seed_prior_consultation(store: _Store, *, task_id: UUID) -> ToolInvocation:
     return prior
 
 
+def test_task_context_preview_masks_sample_aliases_and_keeps_context_digest() -> None:
+    restricted_sample_id = "restricted-sample-private-alias"
+    restricted_sample_hash = "f" * 64
+    context = {
+        "claim_refs": ["S1P1", restricted_sample_id],
+        "evidence_refs": ["observation-1", restricted_sample_hash],
+        "sample_refs": [restricted_sample_id, restricted_sample_hash],
+        "human_contributions": [{"id": "contribution-1", "file_sha256": restricted_sample_hash}],
+        "result_refs": [
+            {"kind": "sample", "id": restricted_sample_id},
+            {"kind": "artifact", "file_sha256": restricted_sample_hash},
+            {"kind": "artifact", "content_sha256": restricted_sample_hash},
+        ],
+    }
+    bundle = TaskContextBundle(
+        context=context,
+        warnings=(
+            {
+                "field": f"task_context.result_refs.{restricted_sample_id}",
+                "code": "task_context_field_omitted_sensitive",
+                "detail_safe": "A sensitive reference was omitted.",
+            },
+        ),
+        sha256=hashlib.sha256(canonical_json_bytes(context)).hexdigest(),
+    )
+
+    preview = project_task_context_preview(bundle)
+    serialized = preview.model_dump_json()
+
+    assert preview.task_context_sha256 == bundle.sha256
+    assert restricted_sample_id not in serialized
+    assert restricted_sample_hash not in serialized
+    claim_group = next(item for item in preview.included if item.category == "claim_refs")
+    assert claim_group.count == 2
+    assert claim_group.identifiers_masked == 1
+    assert all(reference.identifier != restricted_sample_id for reference in claim_group.references)
+    evidence_group = next(item for item in preview.included if item.category == "evidence_refs")
+    assert evidence_group.count == 2
+    assert evidence_group.identifiers_masked == 1
+    assert all(
+        reference.identifier != restricted_sample_hash for reference in evidence_group.references
+    )
+    sample_group = next(item for item in preview.included if item.category == "sample_refs")
+    assert sample_group.count == 2
+    assert sample_group.identifiers_masked == 2
+    assert sample_group.references == ()
+    result_group = next(item for item in preview.included if item.category == "result_refs")
+    assert result_group.count == 3
+    assert result_group.identifiers_masked == 3
+    assert all(reference.identifier is None for reference in result_group.references)
+    assert all(reference.sha256 is None for reference in result_group.references)
+    contribution_group = next(
+        item for item in preview.included if item.category == "human_contributions"
+    )
+    assert contribution_group.count == 1
+    assert contribution_group.identifiers_masked == 1
+    assert contribution_group.references[0].identifier is None
+    assert contribution_group.references[0].sha256 is None
+    assert preview.omitted[0].reason_code == "task_context_field_omitted_sensitive"
+
+
+def test_task_context_preview_masks_sample_result_ref_without_sample_refs() -> None:
+    restricted_sample_id = "restricted-result-sample-private-alias"
+    context = {"result_refs": [{"kind": "sample", "id": restricted_sample_id}]}
+    bundle = TaskContextBundle(
+        context=context,
+        sha256=hashlib.sha256(canonical_json_bytes(context)).hexdigest(),
+    )
+
+    preview = project_task_context_preview(bundle)
+    result_group = next(item for item in preview.included if item.category == "result_refs")
+
+    assert restricted_sample_id not in preview.model_dump_json()
+    assert result_group.count == 1
+    assert result_group.identifiers_masked == 1
+    assert result_group.references[0].identifier is None
+
+
+def test_task_consultation_context_preview_is_read_only() -> None:
+    restricted_sample_id = "restricted-sample-private-alias"
+    store = _Store()
+    task = replace(
+        _make_task(),
+        sample_refs=(restricted_sample_id,),
+        evidence_refs=("observation-1",),
+        result_refs=({"kind": "sample", "id": restricted_sample_id},),
+    )
+    asyncio.run(store.tasks.add(task))
+    client, service = _client(store)
+    path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations/preview"
+
+    response = client.post(path, json={"include_previous_consultation": False})
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["scope"] == "task_context_only"
+    assert payload["task_context_sha256"] is not None
+    assert restricted_sample_id not in response.text
+    assert len(service.calls) == 0
+    assert len(asyncio.run(store.invocations.list_for_investigation(INVESTIGATION_ID))) == 0
+
+
 def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     anchor = SimpleNamespace(anchor="lead:0001", excerpt="Extrait canonique de l'article.")
     store = _Store(anchors=(anchor,))
@@ -345,6 +451,14 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
         "anchor": "lead:0001",
         "expected_working_state_version": 1,
     }
+
+    preview_response = client.post(
+        f"{path}/preview",
+        json={"include_previous_consultation": True, "anchor": "lead:0001"},
+    )
+    assert preview_response.status_code == 200, preview_response.text
+    preview_sha256 = preview_response.json()["task_context_sha256"]
+    assert len(service.calls) == 0
 
     response = client.post(path, json=body, headers={"Idempotency-Key": "task-consult-1"})
 
@@ -384,6 +498,7 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert invocation.task_id is None and invocation.agent_session_id is None
     assert payload["context_task_id"] == str(task.id)
     assert payload["invocation_status"] == "succeeded"
+    assert payload["task_context_sha256"] == preview_sha256
     assert payload["consultation"]["invocation_id"] == payload["invocation_id"]
     assert payload["consultation"]["context_task_id"] == str(task.id)
     assert payload["consultation"]["requester_actor_kind"] == "human"

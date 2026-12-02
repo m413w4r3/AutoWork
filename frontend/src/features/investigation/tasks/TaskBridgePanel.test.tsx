@@ -12,6 +12,7 @@ import {
   wrapperFor,
 } from "../api/testSupport";
 import type {
+  TaskConsultationContextPreviewV1,
   TaskConsultationResponseV1,
   TaskConsultationV1,
 } from "../api/taskConsultations";
@@ -25,6 +26,36 @@ afterEach(() => {
 const INVESTIGATION_URL = `/api/investigations/${INVESTIGATION_ID}`;
 const LEDGER_URL = `${INVESTIGATION_URL}/consultations?task_id=${TASK_ID}`;
 const CONSULTATION_URL = `${INVESTIGATION_URL}/tasks/${TASK_ID}/consultations`;
+const PREVIEW_URL = `${CONSULTATION_URL}/preview`;
+
+function contextPreview(): TaskConsultationContextPreviewV1 {
+  return {
+    scope: "task_context_only",
+    task_context_sha256: "c".repeat(64),
+    included: [
+      {
+        category: "evidence_refs",
+        count: 1,
+        references: [{ identifier: "observation-1", sha256: null }],
+        identifiers_masked: 0,
+      },
+      {
+        category: "sample_refs",
+        count: 1,
+        references: [],
+        identifiers_masked: 1,
+      },
+    ],
+    omitted: [
+      {
+        field: "task_context.result_refs.secret",
+        reason_code: "task_context_field_omitted_sensitive",
+        count: 1,
+        reason: "A sensitive reference was omitted.",
+      },
+    ],
+  };
+}
 
 function ledgerRow(
   overrides: Partial<TaskConsultationV1> = {},
@@ -85,6 +116,7 @@ function renderPanel(task = makeTask()) {
 function standardHandler(options: {
   ledger?: TaskConsultationV1[];
   submit?: (init: RequestInit | undefined, index: number) => Response;
+  preview?: (init: RequestInit | undefined) => Response;
 }) {
   let submits = 0;
   return ({ url, init }: { url: string; init: RequestInit | undefined }) => {
@@ -97,6 +129,9 @@ function standardHandler(options: {
         investigation_id: INVESTIGATION_ID,
         consultations: options.ledger ?? [],
       });
+    }
+    if (url === PREVIEW_URL && method === "POST") {
+      return options.preview?.(init) ?? jsonResponse(contextPreview());
     }
     if (url === CONSULTATION_URL && method === "POST") {
       const index = submits;
@@ -130,6 +165,60 @@ describe("TaskBridgePanel", () => {
         (option) => option.value,
       ),
     ).toEqual(["interpretation", "critique", "pivot_strategy"]);
+  });
+
+  it("affiche le hash, les catégories et les omissions avant l’envoi sans exposer l’alias d’échantillon", async () => {
+    const user = userEvent.setup();
+    const recorder = installFetch(standardHandler({}));
+    renderPanel();
+    await openPanel(user);
+    await user.type(
+      screen.getByLabelText("Question pour Bridge"),
+      "Interprète les preuves disponibles.",
+    );
+
+    expect(await screen.findByText("c".repeat(64))).toBeVisible();
+    expect(screen.getByText("observation-1")).toBeVisible();
+    expect(screen.getByText(/1 identifiant\(s\) masqué\(s\)/)).toBeVisible();
+    expect(
+      screen.getByText(/task_context_field_omitted_sensitive/),
+    ).toBeVisible();
+    expect(screen.queryByText("restricted-sample-private-alias")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+    ).toBeEnabled();
+    const previewRequest = recorder.calls.find(
+      (call) => call.url === PREVIEW_URL && call.init?.method === "POST",
+    );
+    expect(previewRequest).toBeDefined();
+    if (previewRequest === undefined)
+      throw new Error("context preview was not requested");
+    expect(bodyOf(previewRequest.init)).toEqual({
+      include_previous_consultation: false,
+    });
+    expect(headersOf(previewRequest.init)["Idempotency-Key"]).toBeUndefined();
+  });
+
+  it("garde l’envoi disponible quand l’aperçu en lecture seule échoue", async () => {
+    const user = userEvent.setup();
+    installFetch(
+      standardHandler({
+        preview: () => errorResponse(503, "preview_unavailable"),
+      }),
+    );
+    renderPanel();
+    await openPanel(user);
+    await user.type(
+      screen.getByLabelText("Question pour Bridge"),
+      "Interprète les preuves disponibles.",
+    );
+
+    expect(
+      await screen.findByText(/Aperçu indisponible \(preview_unavailable\)/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Envoyer la demande à Bridge" }),
+    ).toBeEnabled();
   });
 
   it("envoie la demande avec CAS, idempotence et affiche l’état reçu du registre", async () => {
