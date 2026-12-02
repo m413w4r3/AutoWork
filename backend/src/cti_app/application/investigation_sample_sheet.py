@@ -95,6 +95,8 @@ def build_investigation_sample_sheet(
     findings: Sequence[InvestigationFinding],
     invocations: Sequence[ToolInvocation],
     g2_authorized: bool,
+    restricted_sample_identifiers: Sequence[str] = (),
+    restricted_inventory_complete: bool = True,
 ) -> tuple[InvestigationSampleSheetEntryV1, ...]:
     """Group canonical investigation evidence by sample SHA-256 without copying payloads."""
     associations_by_sha: dict[str, list[SampleAssociation]] = defaultdict(list)
@@ -103,7 +105,31 @@ def build_investigation_sample_sheet(
 
     samples_by_id = {sample.id: sample for sample in samples}
     results: list[InvestigationSampleSheetEntryV1] = []
-    for sha256, sample_associations in sorted(associations_by_sha.items()):
+    restricted_identifiers = {value.casefold() for value in restricted_sample_identifiers}
+    observed_sample_hashes = {
+        value
+        for item in observations
+        if item.source.casefold() == "virustotal" or item.kind.value.startswith("vt_")
+        for value in (item.object_id,)
+        if isinstance(value, str) and len(value) == 64 and _HASH_PATTERN.fullmatch(value)
+    }
+    observed_sample_hashes.update(
+        value
+        for item in invocations
+        if item.tool_name in {"vt.download_sample", "vt.behaviour_pcap"}
+        for value in (item.normalized_parameters.get("file_hash"),)
+        if isinstance(value, str) and len(value) == 64 and _HASH_PATTERN.fullmatch(value)
+    )
+    sample_hashes = set(associations_by_sha)
+    if restricted_inventory_complete:
+        sample_hashes.update(observed_sample_hashes - set(associations_by_sha))
+    for sha256 in sorted(sample_hashes):
+        sample_associations = associations_by_sha.get(sha256, [])
+        if not g2_authorized and (
+            sha256.casefold() in restricted_identifiers
+            or not restricted_inventory_complete
+        ):
+            continue
         linked_sample_ids = {
             association.sample_id
             for association in sample_associations

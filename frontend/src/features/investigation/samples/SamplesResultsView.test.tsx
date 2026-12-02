@@ -643,6 +643,74 @@ describe("SamplesResultsView", () => {
     expect(screen.getByText(VERIFIED_ALIAS)).toBeInTheDocument();
   });
 
+  it("ouvre la fiche d’un échantillon bootstrap non associé", async () => {
+    const handler = (request: RecordedRequest): Response => {
+      if (request.url.endsWith("/bootstrap/inventory")) {
+        return jsonResponse({
+          ...inventory,
+          discovered: [
+            ...inventory.discovered,
+            {
+              ...inventory.seeds[0],
+              ioc_id: "ioc-disc-unassociated-sample",
+              kind: "sample",
+              origin: "discovered",
+              value: SHA_C,
+              hashes: [{ hash_type: "sha256", value: SHA_C }],
+              associations: [],
+              quarantined: [],
+            },
+          ],
+        });
+      }
+      if (request.url === "/api/investigations/inv-1") {
+        return jsonResponse({
+          ...investigation,
+          sample_sheet: [
+            {
+              sample_sha256: SHA_C,
+              sample_type: "sample",
+              display_name: null,
+              file_extension: null,
+              hash_aliases: [],
+              identity_details_visible: false,
+              acquisition_status: "not_recorded",
+              archive_status: "not_archived",
+              associations: [],
+              static_observations: [],
+              yara_observations: [],
+              vt_observations: [],
+              findings: [],
+              pcap_status: "attention_required",
+              pcap_operations: [],
+            },
+          ],
+        });
+      }
+      return baseHandler(readyPlan)(request);
+    };
+    renderView(handler);
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("tab", { name: "Résultats et analyses" }),
+    );
+
+    expect(await screen.findByText("Non associé — échantillon bootstrap / VT"))
+      .toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Ouvrir les sources dans le détail existant",
+      }),
+    );
+
+    const objectsTab = screen.getByRole("tab", { name: "IOC et échantillons" });
+    expect(objectsTab).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(screen.getByRole("tabpanel", { name: "IOC et échantillons" }))
+        .getAllByText(SHA_C).length,
+    ).toBeGreaterThan(0);
+  });
+
   it("filtre par type, seed/découvert, disponibilité, état G3 et source", async () => {
     renderView(baseHandler(readyPlan));
     await screen.findByRole("table", { name: /Inventaire filtré/ });

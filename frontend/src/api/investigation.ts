@@ -276,6 +276,7 @@ export interface InvestigationView {
   observations: InvestigationObservation[];
   sample_associations: InvestigationSampleAssociation[];
   sample_sheet?: InvestigationSampleSheetEntry[];
+  sample_sheet_restriction_inventory_complete?: boolean;
   opinion_draft: InvestigationOpinionDraft | null;
   budget: Record<BudgetDimension, BudgetDimensionView>;
   blocked_decisions: BlockedInvestigationDecision[];
