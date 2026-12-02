@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 export type AnalystInvestigationStatus =
   | "queued"
@@ -288,6 +293,14 @@ export interface InvestigationView {
   acquire_hits_allowed: boolean;
 }
 
+export interface InvestigationObservationPage {
+  investigation_id: string;
+  items: InvestigationObservation[];
+  total: number;
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
 export interface InvestigationSummary extends Pick<
   InvestigationView,
   | "id"
@@ -542,6 +555,8 @@ export const investigationQueryKeys = {
     ["subject-investigations", subjectId] as const,
   detail: (investigationId: string) =>
     ["investigation", investigationId] as const,
+  observations: (investigationId: string) =>
+    ["investigation-observations", investigationId] as const,
   sampleComparisons: (investigationId: string) =>
     ["investigation-sample-comparisons", investigationId] as const,
   sampleComparison: (investigationId: string, blobId: string) =>
@@ -572,6 +587,34 @@ export function getInvestigation(
   return investigationRequest(
     `/api/investigations/${encodeURIComponent(investigationId)}`,
   );
+}
+
+export function getInvestigationObservations(
+  investigationId: string,
+  params: { cursor?: string; limit?: number } = {},
+): Promise<InvestigationObservationPage> {
+  const search = new URLSearchParams();
+  if (params.cursor !== undefined) search.set("cursor", params.cursor);
+  if (params.limit !== undefined) search.set("limit", String(params.limit));
+  const query = search.size > 0 ? `?${search.toString()}` : "";
+  return investigationRequest(
+    `/api/investigations/${encodeURIComponent(investigationId)}/evidence-observations${query}`,
+  );
+}
+
+export function useInvestigationObservationPages(investigationId: string | null) {
+  return useInfiniteQuery({
+    queryKey: investigationQueryKeys.observations(investigationId ?? "none"),
+    queryFn: ({ pageParam }) =>
+      getInvestigationObservations(investigationId ?? "", {
+        cursor: pageParam ?? undefined,
+        limit: 1_000,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more ? (lastPage.next_cursor ?? undefined) : undefined,
+    enabled: Boolean(investigationId),
+  });
 }
 
 export function listSampleComparisons(investigationId: string): Promise<{

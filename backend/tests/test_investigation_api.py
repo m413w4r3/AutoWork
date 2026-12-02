@@ -286,7 +286,7 @@ class _Items:
         descending: bool = False,
         section: str = "tool_invocations",
     ):
-        del cursor, section
+        del section
         rows = [
             item
             for item in self.rows
@@ -299,10 +299,15 @@ class _Items:
             ),
             reverse=descending,
         )
+        offset = 0 if cursor is None else int(cursor)
+        items = tuple(rows[offset : offset + limit])
+        next_offset = offset + len(items)
+        has_more = next_offset < len(rows)
         return SimpleNamespace(
-            items=tuple(rows[:limit]),
-            next_cursor=None,
-            has_more=len(rows) > limit,
+            items=items,
+            total=len(rows),
+            next_cursor=str(next_offset) if has_more else None,
+            has_more=has_more,
         )
 
     async def get(self, identity: UUID):
@@ -2628,6 +2633,51 @@ def test_compact_activity_projection_paginates_and_omits_raw_invocation_paramete
     assert body["operator"]["active_subagent_count"] is None
     assert str(blob_id) not in encoded
     assert "normalized_parameters" not in encoded
+
+
+def test_evidence_observation_pages_are_bounded_and_report_an_exact_total() -> None:
+    client, store = _client()
+    client.post(f"/api/subjects/{SUBJECT_ID}/investigations", json=_start_body())
+    observations = [
+        EvidenceObservation(
+            investigation_id=INVESTIGATION_ID,
+            kind=EvidenceKind.OTHER,
+            blob_id=uuid4(),
+            sha256=hashlib.sha256(str(index).encode()).hexdigest(),
+            source="simulated-tool",
+            source_version="1",
+            observed_at=datetime(2026, 11, 24, tzinfo=UTC) + timedelta(seconds=index),
+            object_type="report",
+            object_id=f"safe-object-{index}",
+        )
+        for index in range(1_001)
+    ]
+    store.observations.extend(observations)
+
+    first = client.get(
+        f"/api/investigations/{INVESTIGATION_ID}/evidence-observations?limit=1000"
+    )
+    assert first.status_code == 200
+    first_body = first.json()
+    assert len(first_body["items"]) == 1_000
+    assert first_body["total"] == 1_001
+    assert first_body["has_more"] is True
+    assert first_body["next_cursor"] is not None
+    assert str(observations[0].blob_id) not in first.text
+
+    second = client.get(
+        f"/api/investigations/{INVESTIGATION_ID}/evidence-observations",
+        params={"cursor": first_body["next_cursor"], "limit": 1000},
+    )
+    assert second.status_code == 200
+    assert len(second.json()["items"]) == 1
+    assert second.json()["total"] == 1_001
+    assert second.json()["has_more"] is False
+
+    rejected = client.get(
+        f"/api/investigations/{INVESTIGATION_ID}/evidence-observations?limit=1001"
+    )
+    assert rejected.status_code == 422
 
 
 def test_g2_can_authorize_the_bridge_advisor_provider_only_when_the_tool_exists() -> None:
