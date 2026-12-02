@@ -15,6 +15,7 @@ import hashlib
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,7 +24,10 @@ from cti_app.application.investigation_advisor_tools import (
     sanitize_advisor_task_context,
 )
 from cti_app.application.investigation_consultations import (
+    MAX_CONSULTATION_RESPONSE_BYTES,
+    ConsultationResponseError,
     consultation_ledger,
+    read_consultation_response,
 )
 from cti_app.domain.investigation import canonical_json_bytes
 from cti_app.domain.investigation_task import InvestigationTaskV1
@@ -258,8 +262,7 @@ def project_task_context_preview(
                 if isinstance(item.get(key), str)
             )
             restricted_match = any(
-                isinstance(item.get(key), str)
-                and item[key].casefold() in restricted_values
+                isinstance(item.get(key), str) and item[key].casefold() in restricted_values
                 for key in (
                     "id",
                     "revision_id",
@@ -497,6 +500,7 @@ async def assemble_task_context(
     factory: Any,
     investigation: Any,
     include_previous_consultation: bool = False,
+    previous_consultation_id: UUID | None = None,
     anchor: str | None = None,
     idempotency_prefix: str | None = None,
 ) -> dict[str, Any]:
@@ -523,7 +527,7 @@ async def assemble_task_context(
             "kind": task.assigned_actor_kind.value,
             "actor_id": task.assigned_actor_id,
         }
-    if include_previous_consultation:
+    if include_previous_consultation or previous_consultation_id is not None:
         entries = await consultation_ledger(uow, factory.artifact_store).list_for_investigation(
             task.investigation_id, context_task_id=task.id
         )
@@ -532,14 +536,47 @@ async def assemble_task_context(
             for entry in entries
             if idempotency_prefix is None or not entry.operation_key.startswith(idempotency_prefix)
         ]
-        if prior:
-            last = prior[-1]
-            context["previous_consultation"] = {
-                "invocation_id": str(last.invocation_id),
-                "type": last.consultation_type,
-                "output_sha256": last.output_sha256,
-                "parse_status": last.parse_status.value,
+        selected = (
+            next(
+                (entry for entry in prior if entry.invocation_id == previous_consultation_id),
+                None,
+            )
+            if previous_consultation_id is not None
+            else (prior[-1] if prior else None)
+        )
+        if previous_consultation_id is not None and selected is None:
+            raise TaskContextError("task_consultation_previous_not_found")
+        if selected is not None:
+            previous: dict[str, Any] = {
+                "invocation_id": str(selected.invocation_id),
+                "type": selected.consultation_type,
+                "question": selected.question,
+                "output_sha256": selected.output_sha256,
+                "parse_status": selected.parse_status.value,
+                "advisory_only": selected.advisory_only,
+                "is_evidence": False,
             }
+            if selected.response_observation_id is not None and selected.readable:
+                try:
+                    response = await read_consultation_response(
+                        investigation_id=task.investigation_id,
+                        invocation_id=selected.invocation_id,
+                        invocations=uow.tool_invocations,
+                        observations=uow.evidence_observations,
+                        artifact_store=factory.artifact_store,
+                        max_text_bytes=MAX_CONSULTATION_RESPONSE_BYTES,
+                    )
+                except ConsultationResponseError as exc:
+                    if previous_consultation_id is not None:
+                        raise TaskContextError(
+                            "task_consultation_previous_response_unavailable"
+                        ) from exc
+                else:
+                    previous["response_text"] = response.text
+                    previous["response_text_truncated"] = response.text_truncated
+            elif previous_consultation_id is not None:
+                raise TaskContextError("task_consultation_previous_response_unavailable")
+            context["previous_consultation"] = previous
     if anchor is not None:
         context["editorial_anchor"] = await _editorial_anchor(factory, investigation, anchor)
     return context
@@ -552,6 +589,7 @@ async def build_task_context(
     factory: Any,
     investigation: Any,
     include_previous_consultation: bool = False,
+    previous_consultation_id: UUID | None = None,
     anchor: str | None = None,
     idempotency_prefix: str | None = None,
 ) -> TaskContextBundle:
@@ -562,6 +600,7 @@ async def build_task_context(
         factory=factory,
         investigation=investigation,
         include_previous_consultation=include_previous_consultation,
+        previous_consultation_id=previous_consultation_id,
         anchor=anchor,
         idempotency_prefix=idempotency_prefix,
     )

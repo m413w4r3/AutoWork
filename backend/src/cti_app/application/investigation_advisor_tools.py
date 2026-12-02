@@ -78,6 +78,7 @@ from cti_app.application.external_effects import (
     resolve_bridge_vt_file_report_hashes,
     restricted_sample_identifiers,
 )
+from cti_app.application.investigation_consultations import MAX_CONSULTATION_RESPONSE_BYTES
 from cti_app.application.investigation_persistence import InvestigationTaskLockBusyError
 from cti_app.application.investigation_service import InvestigationService
 from cti_app.application.investigation_tools import (
@@ -333,7 +334,15 @@ _TASK_CONTEXT_CONTRIBUTION_FIELDS = (
     "origin",
     "import_status",
 )
-_TASK_CONTEXT_PREVIOUS_FIELDS = ("invocation_id", "type", "output_sha256", "parse_status")
+_TASK_CONTEXT_PREVIOUS_FIELDS = (
+    "invocation_id",
+    "type",
+    "question",
+    "output_sha256",
+    "parse_status",
+    "response_text",
+    "response_text_truncated",
+)
 _TASK_CONTEXT_ANCHOR = re.compile(r"[a-z][a-z0-9:_-]{0,127}")
 _TASK_CONTEXT_SHA256 = re.compile(r"[0-9a-f]{64}")
 _TASK_CONTEXT_RESULT_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
@@ -674,7 +683,7 @@ def _task_context_contributions(
 
 def _task_context_previous_consultation(
     value: object, *, warnings: list[dict[str, str]]
-) -> dict[str, str | None] | None:
+) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, Mapping):
@@ -716,12 +725,63 @@ def _task_context_previous_consultation(
         field="previous_consultation.output_sha256",
         warnings=warnings,
     )
-    return {
+    question = _task_context_safe_text(
+        value.get("question"),
+        field="previous_consultation.question",
+        limit=MAX_TASK_CONTEXT_TEXT_CHARS,
+        warnings=warnings,
+        allow_empty=True,
+    )
+    raw_response_text = value.get("response_text")
+    response_text: str | None = None
+    response_text_truncated = value.get("response_text_truncated") is True
+    if raw_response_text is not None:
+        if not isinstance(raw_response_text, str):
+            _task_context_warning(
+                warnings,
+                "previous_consultation.response_text",
+                "task_context_field_invalid",
+                "The previous Bridge response was malformed and was omitted.",
+            )
+        else:
+            try:
+                _require_safe_operator_payload(raw_response_text)
+            except ValueError:
+                _task_context_warning(
+                    warnings,
+                    "previous_consultation.response_text",
+                    "task_context_field_omitted_sensitive",
+                    "The previous Bridge response contained credential-like material "
+                    "and was omitted.",
+                )
+            else:
+                encoded_response = raw_response_text.encode("utf-8")
+                if len(encoded_response) > MAX_CONSULTATION_RESPONSE_BYTES:
+                    raw_response_text = encoded_response[:MAX_CONSULTATION_RESPONSE_BYTES].decode(
+                        "utf-8", "ignore"
+                    )
+                    response_text_truncated = True
+                    _task_context_warning(
+                        warnings,
+                        "previous_consultation.response_text",
+                        "task_context_field_truncated",
+                        "The previous Bridge response exceeded its 64 KiB bound and was shortened.",
+                    )
+                response_text = raw_response_text
+    result: dict[str, Any] = {
         "invocation_id": invocation_id,
         "type": consultation_type,
+        "question": question,
         "output_sha256": output_sha256,
         "parse_status": parse_status,
+        "advisory_only": True,
+        "is_evidence": False,
     }
+    if response_text is not None:
+        result["response_text"] = response_text
+    if response_text_truncated:
+        result["response_text_truncated"] = True
+    return result
 
 
 def _task_context_editorial_anchor(

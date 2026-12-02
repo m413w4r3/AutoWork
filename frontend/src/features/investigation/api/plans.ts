@@ -184,6 +184,9 @@ export interface InvestigationConsultationV1 {
   visible_recovery_disabled_reason: string | null;
   requester_actor_kind: ToolInvocationActorKind | null;
   requester_actor_id: string | null;
+  question?: string | null;
+  dossier_sha256?: string | null;
+  parent_consultation_id?: Uuid | null;
   task_id: Uuid | null;
   agent_session_id: Uuid | null;
   call_observation_id: Uuid | null;

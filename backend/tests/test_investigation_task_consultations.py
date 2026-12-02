@@ -51,6 +51,8 @@ from cti_app.config import Settings
 from cti_app.domain.investigation import (
     DisclosureBounds,
     EnvelopeAuthorityKind,
+    EvidenceKind,
+    EvidenceObservation,
     InvestigationBudget,
     InvestigationEnvelope,
     TLPLevel,
@@ -149,9 +151,12 @@ class _Decisions:
 
 
 class _ArtifactStore:
+    def __init__(self) -> None:
+        self.payloads: dict[UUID, dict[str, Any]] = {}
+
     async def read_json(self, blob_id: UUID, *, max_bytes: int | None = None) -> dict[str, Any]:
-        del blob_id, max_bytes
-        return {}
+        del max_bytes
+        return dict(self.payloads.get(blob_id, {}))
 
 
 class _ArticleSnapshots:
@@ -394,21 +399,89 @@ def _client(store: _Store) -> tuple[_SyncClient, _TaskAdvisorService]:
 
 
 def _seed_prior_consultation(store: _Store, *, task_id: UUID) -> ToolInvocation:
+    call_id = uuid4()
+    response_id = uuid4()
+    call_blob_id = uuid4()
+    response_blob_id = uuid4()
+    response_text = "Réponse Bridge précédente non fiable."
+    response_sha256 = hashlib.sha256(response_text.encode("utf-8")).hexdigest()
     prior = ToolInvocation(
         investigation_id=INVESTIGATION_ID,
         operation_key="operator:prior-consultation:payload",
         tool_name="advisor.consult",
         schema_version=ADVISOR_SCHEMA_VERSION,
-        normalized_parameters={"consultation_type": "critique", "question": "Question précédente"},
+        normalized_parameters={
+            "consultation_type": "critique",
+            "question": "Question précédente",
+            "expected_dossier_sha256": "d" * 64,
+        },
         purpose="Consultation précédente",
         status=ToolInvocationStatus.SUCCEEDED,
         actor_kind=ToolInvocationActorKind.HUMAN,
         actor_id="analyst:prior",
         context_task_id=task_id,
+        response_refs=(call_id, response_id),
         created_at=NOW - timedelta(minutes=5),
         updated_at=NOW - timedelta(minutes=5),
     )
     asyncio.run(store.invocations.add_if_absent(prior))
+    store.artifact_store.payloads[call_blob_id] = {
+        "schema": "operator-advisor-call.v1",
+        "consultation_type": "critique",
+        "output": {
+            "parse_status": "parsed",
+            "readable": True,
+            "usable": True,
+            "advisory_text": "[UNTRUSTED ADVISORY]\nRéponse Bridge précédente non fiable.",
+            "output_sha256": response_sha256,
+            "extracted_elements": {},
+        },
+    }
+    store.artifact_store.payloads[response_blob_id] = {
+        "schema": "operator-advisor-response-link.v1",
+        "stage": "response_received",
+        "raw_response_sha256": response_sha256,
+    }
+    asyncio.run(
+        store.observations.append_if_absent(
+            EvidenceObservation(
+                id=call_id,
+                investigation_id=INVESTIGATION_ID,
+                kind=EvidenceKind.OTHER,
+                blob_id=call_blob_id,
+                sha256="a" * 64,
+                source="advisor.consult",
+                source_version=ADVISOR_SCHEMA_VERSION,
+                observed_at=NOW - timedelta(minutes=5),
+                object_type="advisor_call",
+                object_id=f"advisor-{prior.id}-call",
+                invocation_ref=prior.id,
+                limitations=(
+                    "Bridge output is untrusted advisory text and is not canonical analysis.",
+                ),
+            )
+        )
+    )
+    asyncio.run(
+        store.observations.append_if_absent(
+            EvidenceObservation(
+                id=response_id,
+                investigation_id=INVESTIGATION_ID,
+                kind=EvidenceKind.OTHER,
+                blob_id=response_blob_id,
+                sha256="b" * 64,
+                source="advisor.consult.response",
+                source_version=ADVISOR_SCHEMA_VERSION,
+                observed_at=NOW - timedelta(minutes=5),
+                object_type="advisor_response_received",
+                object_id=f"advisor-{prior.id}-response",
+                invocation_ref=prior.id,
+                limitations=(
+                    "Raw Bridge text is untrusted advisory material, not canonical analysis.",
+                ),
+            )
+        )
+    )
     return prior
 
 
@@ -668,6 +741,7 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
         "consultation_type": "interpretation",
         "question": "  Interprète les faits observés de cette tâche.  ",
         "include_previous_consultation": True,
+        "previous_consultation_id": str(prior.id),
         "anchor": "lead:0001",
         "expected_working_state_version": 1,
         "expected_dossier_sha256": "e" * 64,
@@ -679,6 +753,7 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
             "consultation_type": "interpretation",
             "question": body["question"],
             "include_previous_consultation": True,
+            "previous_consultation_id": str(prior.id),
             "anchor": "lead:0001",
         },
     )
@@ -712,6 +787,12 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert [row["id"] for row in context["human_contributions"]] == [str(linked.id)]
     assert context["previous_consultation"]["invocation_id"] == str(prior.id)
     assert context["previous_consultation"]["type"] == "critique"
+    assert context["previous_consultation"]["question"] == "Question précédente"
+    assert (
+        context["previous_consultation"]["response_text"] == "Réponse Bridge précédente non fiable."
+    )
+    assert context["previous_consultation"]["advisory_only"] is True
+    assert context["previous_consultation"]["is_evidence"] is False
     assert context["editorial_anchor"]["anchor"] == "lead:0001"
     assert (
         context["editorial_anchor"]["text_sha256"]
@@ -732,6 +813,9 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert payload["consultation"]["invocation_id"] == payload["invocation_id"]
     assert payload["consultation"]["context_task_id"] == str(task.id)
     assert payload["consultation"]["requester_actor_kind"] == "human"
+    assert payload["consultation"]["question"] == "Interprète les faits observés de cette tâche."
+    assert payload["consultation"]["dossier_sha256"] == dossier_sha256
+    assert payload["consultation"]["parent_consultation_id"] == str(prior.id)
     sanitized = sanitize_advisor_task_context(
         context, investigation_id=INVESTIGATION_ID, warnings=[]
     )
@@ -750,6 +834,36 @@ def test_task_consultation_reuses_advisor_consult_and_attribution() -> None:
     assert (
         len(asyncio.run(store.invocations.list_for_investigation(INVESTIGATION_ID))) == 2
     )  # the prior seeded consultation plus this one
+
+
+def test_task_consultation_follow_up_rejects_a_consultation_from_another_task() -> None:
+    store = _Store()
+    task = _make_task()
+    other_task = _make_task(task_key="autre-tache")
+    asyncio.run(store.tasks.add(task))
+    asyncio.run(store.tasks.add(other_task))
+    other_consultation = _seed_prior_consultation(store, task_id=other_task.id)
+    client, service = _client(store)
+    path = f"/api/investigations/{INVESTIGATION_ID}/tasks/{task.id}/consultations"
+    body = {
+        "consultation_type": "critique",
+        "question": "Poursuis l'analyse précédente.",
+        "include_previous_consultation": True,
+        "previous_consultation_id": str(other_consultation.id),
+        "expected_working_state_version": 1,
+        "expected_dossier_sha256": "e" * 64,
+    }
+
+    preview = client.post(
+        f"{path}/preview",
+        json={key: value for key, value in body.items() if not key.startswith("expected_")},
+    )
+    assert preview.status_code == 422
+    assert preview.json()["detail"]["code"] == "task_consultation_previous_not_found"
+    response = client.post(path, json=body, headers={"Idempotency-Key": "wrong-task-follow-up"})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "task_consultation_previous_not_found"
+    assert service.calls == []
 
 
 def test_task_consultation_never_mutates_task_status() -> None:

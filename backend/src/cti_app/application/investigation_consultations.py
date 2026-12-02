@@ -109,6 +109,9 @@ class InvestigationConsultationV1(BaseModel):
     visible_recovery_disabled_reason: str | None = None
     requester_actor_kind: ToolInvocationActorKind | None = None
     requester_actor_id: str | None = None
+    question: str | None = None
+    dossier_sha256: str | None = None
+    parent_consultation_id: UUID | None = None
     task_id: UUID | None = None
     agent_session_id: UUID | None = None
     context_task_id: UUID | None = None
@@ -626,15 +629,20 @@ class InvestigationConsultationLedger:
         if not invocations:
             return ()
         observations = await self._observations.list_for_investigation(investigation_id)
-        reconciled_ids, irrecoverable_ids = await self._invocation_decision_ids(
-            investigation_id
-        )
+        reconciled_ids, irrecoverable_ids = await self._invocation_decision_ids(investigation_id)
         entries: list[InvestigationConsultationV1] = []
         for invocation in invocations:
             extract = await extract_advisor_consultation(
                 invocation, observations, self._artifact_store
             )
             editorial_target = _editorial_target(extract.consultation_type, extract)
+            task_context = _mapping(invocation.normalized_parameters.get("task_context"))
+            previous_consultation = _mapping(task_context.get("previous_consultation"))
+            raw_parent_id = previous_consultation.get("invocation_id")
+            try:
+                parent_consultation_id = UUID(str(raw_parent_id)) if raw_parent_id else None
+            except (TypeError, ValueError):
+                parent_consultation_id = None
             entries.append(
                 InvestigationConsultationV1(
                     investigation_id=invocation.investigation_id,
@@ -645,6 +653,11 @@ class InvestigationConsultationLedger:
                     invocation_version=invocation.version,
                     requester_actor_kind=invocation.actor_kind,
                     requester_actor_id=invocation.actor_id,
+                    question=_text(invocation.normalized_parameters.get("question")),
+                    dossier_sha256=_sha256(
+                        invocation.normalized_parameters.get("expected_dossier_sha256")
+                    ),
+                    parent_consultation_id=parent_consultation_id,
                     task_id=invocation.task_id,
                     agent_session_id=getattr(invocation, "agent_session_id", None),
                     context_task_id=invocation.context_task_id,
