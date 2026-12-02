@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 
 import {
@@ -15,6 +16,12 @@ import {
   type InvestigationObservation,
   type InvestigationSampleAssociation,
   type InvestigationView,
+  type FindingAssessment,
+  type FindingKind,
+  type FindingNovelty,
+  type HumanFindingWriteRequest,
+  investigationQueryKeys,
+  useWriteHumanInvestigationFinding,
 } from "../../api/investigation";
 import { InvestigationApiError } from "../../api/investigation";
 import {
@@ -32,6 +39,11 @@ import {
   type SampleQualificationState,
 } from "../../api/investigationGovernance";
 import { envelopeAccessState } from "./overview/envelopeAccess";
+import { ObservationReferencePicker } from "./opinion/ReferencePicker";
+import {
+  findingWriteErrorMessage,
+  isFindingWriteConflict,
+} from "./findingWriteErrors";
 
 const FINDING_KIND_LABELS: Record<InvestigationFinding["kind"], string> = {
   new_sample: "Nouvel échantillon",
@@ -121,13 +133,141 @@ function observationLabel(id: string): string {
 }
 
 export function InvestigationFindings({
+  investigationId,
+  expectedVersion,
   findings,
   observations,
 }: {
+  investigationId: string;
+  expectedVersion: number;
   findings: InvestigationFinding[];
   observations: InvestigationObservation[];
 }) {
+  const queryClient = useQueryClient();
+  const writeFinding = useWriteHumanInvestigationFinding();
+  const [editingFinding, setEditingFinding] =
+    useState<InvestigationFinding | null>(null);
+  const [kind, setKind] = useState<FindingKind>("capability");
+  const [assessment, setAssessment] = useState<FindingAssessment>("supported");
+  const [statement, setStatement] = useState("");
+  const [subjectRef, setSubjectRef] = useState("");
+  const [observationRefs, setObservationRefs] = useState<string[]>([]);
+  const [claimRefs, setClaimRefs] = useState("");
+  const [novelty, setNovelty] = useState<FindingNovelty | "">("");
+  const [scope, setScope] = useState("");
+  const [limitations, setLimitations] = useState("");
+  const [writeStatus, setWriteStatus] = useState<string | null>(null);
+  const [humanAuthoredFindingIds, setHumanAuthoredFindingIds] = useState<
+    Set<string>
+  >(() => new Set());
   const byId = new Map(observations.map((item) => [item.id, item]));
+
+  function resetForm() {
+    setEditingFinding(null);
+    setKind("capability");
+    setAssessment("supported");
+    setStatement("");
+    setSubjectRef("");
+    setObservationRefs([]);
+    setClaimRefs("");
+    setNovelty("");
+    setScope("");
+    setLimitations("");
+    setWriteStatus(null);
+    writeFinding.reset();
+  }
+
+  function beginRevision(finding: InvestigationFinding) {
+    setEditingFinding(finding);
+    setKind(finding.kind);
+    setAssessment(finding.assessment);
+    setStatement(finding.statement);
+    setSubjectRef("");
+    setObservationRefs(finding.observation_refs);
+    setClaimRefs(finding.claim_refs.join("\n"));
+    setNovelty(finding.novelty ?? "");
+    setScope(finding.scope);
+    setLimitations(finding.limitations.join("\n"));
+    setWriteStatus(null);
+    writeFinding.reset();
+  }
+
+  function splitLines(value: string): string[] {
+    return [
+      ...new Set(
+        value
+          .split("\n")
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+
+  async function submitFinding(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setWriteStatus(null);
+    const shared = {
+      expected_version: expectedVersion,
+      assessment,
+      statement: statement.trim(),
+      ...(subjectRef.trim() ? { subject_ref: subjectRef.trim() } : {}),
+      observation_refs: [...new Set(observationRefs)],
+      claim_refs: splitLines(claimRefs),
+      novelty: novelty === "" ? null : novelty,
+      scope: scope.trim(),
+      limitations: splitLines(limitations),
+    };
+    const request: HumanFindingWriteRequest = editingFinding
+      ? {
+          ...shared,
+          action: "revise",
+          finding_id: editingFinding.id,
+          expected_finding_version: editingFinding.version,
+        }
+      : { ...shared, action: "propose", kind };
+    const response = await writeFinding
+      .mutateAsync({
+        investigationId,
+        request,
+      })
+      .catch(() => undefined);
+    if (response === undefined) return;
+
+    const result = response.output.data?.result;
+    const authoredId = editingFinding?.logical_id ?? result?.finding_id;
+    if (authoredId !== undefined) {
+      setHumanAuthoredFindingIds(
+        (previous) => new Set([...previous, authoredId]),
+      );
+    }
+    const actionLabel = editingFinding
+      ? "Révision enregistrée"
+      : "Finding proposé";
+    const recordedAssessment = result?.assessment_recorded;
+    setWriteStatus(
+      result?.assessment_downgrade_code
+        ? `${actionLabel} par l’analyste humain vérifié par le serveur. L’évaluation a été ajustée selon les preuves citées${recordedAssessment ? ` : ${ASSESSMENT_LABELS[recordedAssessment]}` : "."}`
+        : `${actionLabel} par l’analyste humain vérifié par le serveur.`,
+    );
+    setEditingFinding(null);
+    setKind("capability");
+    setAssessment("supported");
+    setStatement("");
+    setSubjectRef("");
+    setObservationRefs([]);
+    setClaimRefs("");
+    setNovelty("");
+    setScope("");
+    setLimitations("");
+  }
+
+  function reloadAfterConflict() {
+    resetForm();
+    void queryClient.invalidateQueries({
+      queryKey: investigationQueryKeys.detail(investigationId),
+    });
+  }
+
   return (
     <section
       className="job-card"
@@ -141,6 +281,13 @@ export function InvestigationFindings({
           {findings.map((finding) => (
             <li key={finding.id}>
               <h3>{FINDING_KIND_LABELS[finding.kind]}</h3>
+              {humanAuthoredFindingIds.has(finding.logical_id) ||
+              humanAuthoredFindingIds.has(finding.id) ? (
+                <p>
+                  <strong>Auteur :</strong> analyste humain vérifié par le
+                  serveur
+                </p>
+              ) : null}
               <p>{finding.statement}</p>
               <p>
                 <strong>Évaluation :</strong>{" "}
@@ -173,10 +320,160 @@ export function InvestigationFindings({
                   {finding.claim_refs.join(", ")}
                 </p>
               ) : null}
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => beginRevision(finding)}
+              >
+                Réviser ce finding
+              </button>
             </li>
           ))}
         </ul>
       )}
+      <form
+        onSubmit={(event) => void submitFinding(event)}
+        aria-busy={writeFinding.isPending}
+      >
+        <h3>{editingFinding ? "Réviser le finding" : "Proposer un finding"}</h3>
+        <p>
+          <strong>Auteur humain :</strong> le serveur attribue l’action à
+          l’opérateur humain vérifié. Aucun auteur n’est saisi dans ce
+          formulaire.
+        </p>
+        {editingFinding ? (
+          <p>
+            Révision de la version {editingFinding.version} · type :{" "}
+            {FINDING_KIND_LABELS[editingFinding.kind]}
+          </p>
+        ) : (
+          <label>
+            Type de finding
+            <select
+              value={kind}
+              onChange={(event) =>
+                setKind(event.currentTarget.value as FindingKind)
+              }
+            >
+              {Object.entries(FINDING_KIND_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          Évaluation
+          <select
+            value={assessment}
+            onChange={(event) =>
+              setAssessment(event.currentTarget.value as FindingAssessment)
+            }
+          >
+            {Object.entries(ASSESSMENT_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Constat
+          <textarea
+            required
+            maxLength={8_000}
+            value={statement}
+            onChange={(event) => setStatement(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          Objet concerné (facultatif)
+          <input
+            value={subjectRef}
+            onChange={(event) => setSubjectRef(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          Nouveauté
+          <select
+            value={novelty}
+            onChange={(event) =>
+              setNovelty(event.currentTarget.value as FindingNovelty | "")
+            }
+          >
+            <option value="">Non précisée</option>
+            {Object.entries(NOVELTY_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Portée
+          <input
+            maxLength={2_000}
+            value={scope}
+            onChange={(event) => setScope(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          Affirmations citées (une référence par ligne)
+          <textarea
+            value={claimRefs}
+            onChange={(event) => setClaimRefs(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          Limites (une par ligne)
+          <textarea
+            value={limitations}
+            onChange={(event) => setLimitations(event.currentTarget.value)}
+          />
+        </label>
+        <ObservationReferencePicker
+          observations={observations}
+          investigationId={investigationId}
+          selectedIds={observationRefs}
+          onChange={setObservationRefs}
+        />
+        {writeFinding.error ? (
+          <div className="error-message" role="alert">
+            <p>{findingWriteErrorMessage(writeFinding.error)}</p>
+            {isFindingWriteConflict(writeFinding.error) ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={reloadAfterConflict}
+              >
+                Recharger l’enquête
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {writeStatus ? <p role="status">{writeStatus}</p> : null}
+        {editingFinding ? (
+          <button
+            type="button"
+            className="button button--secondary"
+            onClick={resetForm}
+          >
+            Annuler la révision
+          </button>
+        ) : null}
+        <button
+          type="submit"
+          className="button button--primary"
+          disabled={writeFinding.isPending || statement.trim().length === 0}
+        >
+          {writeFinding.isPending
+            ? "Enregistrement…"
+            : editingFinding
+              ? "Enregistrer la révision"
+              : "Proposer le finding"}
+        </button>
+      </form>
     </section>
   );
 }
