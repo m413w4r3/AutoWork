@@ -405,7 +405,7 @@ export function InvestigationFindings({
             <option value="">Non précisée</option>
             {Object.entries(NOVELTY_LABELS).map(([value, label]) => (
               <option key={value} value={value}>
-                {label}
+                {value === "new_to_article" ? "Information nouvelle" : label}
               </option>
             ))}
           </select>
@@ -437,6 +437,7 @@ export function InvestigationFindings({
           investigationId={investigationId}
           selectedIds={observationRefs}
           onChange={setObservationRefs}
+          showTechnicalProvenance={false}
         />
         {writeFinding.error ? (
           <div className="error-message" role="alert">
