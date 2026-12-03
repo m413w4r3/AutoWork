@@ -1,7 +1,8 @@
 # F4-D — Cockpit d’enquête M24 : manques (a)–(h), conception et découpage
 
-Statut : **conception ; lots B1–B7 et F1–F6 livrés ; F7a (étapes 1–11) livré, F7b
-(étapes 12–24) en cours**. Base de conception : `7e4a0e5e` (branche
+**Statut courant (2026-12-03).** F7b est clôturé : M24-1 rapporte le parcours 1–24 ; M24-2 et M24-3 rapportent des rejeux en 32 étapes ; `make test-investigation-browser` existe toujours (Makefile:675). Ces rapports attestent des fournisseurs/adaptateurs synthétiques, pas d'appels live.
+
+**Historique du 2026-11-23 :** conception ; lots B1–B7 et F1–F6 livrés ; F7a (étapes 1–11) livré, F7b (étapes 12–24) en cours. Base de conception : `7e4a0e5e` (branche
 `m24-1/f4d-cockpit-design`). Tête Alembic livrée à `1c88ac5b` : `0029_note_anchor_identity`
 — les pins d'ancre **et** `content_blocks` sont dans `0029` ; le lot B5a n'a pas créé de
 `0030`. Légende : **[V]** vérifié dans le code à la base de conception ; **[I]** inférence de
@@ -18,8 +19,8 @@ B4+B5a (`0029_note_anchor_identity`), B5b (rendu Typst) et B5c (blocs de Note da
 sont livrés ; côté frontend, F1 (`tasks/TaskBridgePanel.tsx`), F2 (`opinion/AnchorPicker.tsx`),
 F3 (`opinion/NoteContentBlocks.tsx`), F4 (`tasks/OperatorsPanel.tsx`), F5
 (`overview/EnvelopeLifecycleSection.tsx`) et F6 (`tasks/TimelinePanel.tsx`) sont livrés.
-F7 est scindé : **F7a** livre les étapes 1–11 (`make test-investigation-browser`,
-`Makefile:648`) ; **F7b** couvre les étapes 12–24 et reste ouvert.
+État historique au 2026-11-23 : F7 est scindé : **F7a** livre les étapes 1–11
+(`make test-investigation-browser`, `Makefile:648`) ; **F7b** couvre les étapes 12–24 et reste ouvert.
 
 ## 1. Inventaire vérifié des manques
 
@@ -246,7 +247,9 @@ ancres/la proposition ». Test Vitest sur chaque code.
 
 ## 6. Vrai parcours navigateur (24 étapes)
 
-**Réalisé par étapes (2026-11-23).** **F7a** livre les étapes **1–11** : cible
+Les statuts F7a/F7b ci-dessous sont l’instantané historique du 2026-11-23 ; le statut courant figure en tête de ce document.
+
+**Réalisé par étapes (état historique du 2026-11-23).** **F7a** livre les étapes **1–11** : cible
 `make test-investigation-browser` (`Makefile:648`), config
 `frontend/playwright.investigation.config.ts`, launcher
 `backend/tests/workflow_emulator/m24_browser_server.py` et spec
@@ -349,7 +352,7 @@ d’abord quand une route manque, puis frontend. Chaque lot ≤ ~1 jour d’agen
 | **F4** | Panneau opérateurs : ops/budget/broker/handoff/instructions | `tasks/OperatorsPanel.tsx`, `api/agentSessions.ts`, `tasks/labels.ts`, tests | B6 | `pnpm test --run OperatorsPanel agentSessions` |
 | **F5** | G2 extend/revoke dans la Vue d’ensemble (sans doublon d’approbation) | `overview/EnvelopeLifecycleSection.tsx` (nouveau), `overview/OverviewView.tsx`, `overview/EnvelopeSection.tsx` (lien seulement), tests | — | `pnpm test --run EnvelopeLifecycleSection OverviewView` |
 | **F6** | Timeline : nouveaux types/labels/filtres | `tasks/TimelinePanel.tsx`, `tasks/labels.ts`, `api/tasks.ts`, tests | B7 | `pnpm test --run TimelinePanel` |
-| **F7** | Parcours navigateur réel + cible Make + config Playwright. **F7a livré : étapes 1–11. F7b ouvert : étapes 12–24.** | `backend/tests/workflow_emulator/m24_browser_server.py` (livré), `backend/tests/workflow_emulator/test_m24_browser_server.py` (livré), `frontend/playwright.investigation.config.ts` (livré), `frontend/e2e-real/investigation-workshop/workshop_real.spec.ts` (livré, étapes 1–11), `Makefile` (cible livrée) | B1–B7, F1–F6 | `make test-investigation-browser` (**étapes 1–11**), `test_m24_browser_server.py` (attestation/loopback/shutdown) ; oracle 12–24 à livrer par F7b |
+| **F7** | État historique au 2026-11-23 : parcours navigateur réel + cible Make + config Playwright. **F7a livré : étapes 1–11. F7b ouvert : étapes 12–24.** | `backend/tests/workflow_emulator/m24_browser_server.py` (livré), `backend/tests/workflow_emulator/test_m24_browser_server.py` (livré), `frontend/playwright.investigation.config.ts` (livré), `frontend/e2e-real/investigation-workshop/workshop_real.spec.ts` (livré, étapes 1–11), `Makefile` (cible livrée) | B1–B7, F1–F6 | `make test-investigation-browser` (**étapes 1–11**, selon l’état du 2026-11-23), `test_m24_browser_server.py` (attestation/loopback/shutdown) ; oracle 12–24 à livrer par F7b à cette date |
 
 **Ordre** : B1 → B2 → B3 ; B4 → B5a → B5b ; B6 (après merges ID-3/ID-4) → B7 ;
 F5 peut démarrer immédiatement ; F2 après B4 ; F1 après B3 ; F3 après B5a (F3 peut

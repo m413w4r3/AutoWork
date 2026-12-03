@@ -2,6 +2,10 @@
 
 Verified by a read-only Luna xhigh scout (code + M25 report). "Exercised" = recorded in M25 reports, not re-run here. Rows still to complete: Office/OOXML parsers, tshark, Workspace Agent, Codex/DeepSeek profiles (scout output truncated).
 
+## État courant — 2026-12-03 (ajout)
+
+Observation datée, sans remplacement des lignes M25 ci-dessous : Ghidra / `native.inspect` sont activés (`GHIDRA_ENABLED=true`, `NATIVE_ANALYSIS_ENABLED=true`, `NATIVE_ANALYSIS_PROVIDER=ghidra_mcp`, valeurs résolues depuis `.env`). Le script synthétique passe sur un ELF généré de 126 octets ; ce n’est pas un échantillon réel et aucun opérateur n’a appelé `native.inspect`. L’image `analysis-worker` a été reconstruite. Voir [HANDOVER_2026-12-03.md](HANDOVER_2026-12-03.md) et [DAILY_USE.md](DAILY_USE.md). Les SHA qui y figurent restent des observations datées.
+
 | Capability | Implemented | Default config | Announced | Executable | Exercised M25 | Note |
 |---|---|---|---|---|---|---|
 | native.inspect | schema/adapter only | off | not exposed | NO runner | no | must not be recommended (UI-82) |

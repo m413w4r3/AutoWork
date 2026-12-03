@@ -39,7 +39,7 @@ figure source pertinente et disponible
 
 ## Cas A — chaîne BlueMoon : la figure source prime
 
-- **Source :** bulletin CN, p. 5, [PDF de référence](../references/20261005_NP_TLP%20WHITE_ChapsVision_Bulletin-APT-CN-2609.pdf).
+- **Source :** bulletin CN, p. 5 (document non disponible dans le dépôt).
 - **Ce que montre le visuel :** la figure 1 suit l’opération depuis le leurre
   et l’URL contrôlée par l’acteur, au travers des étapes d’exploitation
   BlueMoon, jusqu’au shellcode et aux charges attribuées aux acteurs affichés.
@@ -59,7 +59,7 @@ figure source pertinente et disponible
 
 ## Cas B — journalisation BlueMoon : une capture de code est informative
 
-- **Source :** bulletin CN, p. 6, [PDF de référence](../references/20261005_NP_TLP%20WHITE_ChapsVision_Bulletin-APT-CN-2609.pdf).
+- **Source :** bulletin CN, p. 6 (document non disponible dans le dépôt).
 - **Ce que montre le visuel :** la figure 2 est une capture de code JavaScript
   qui journalise les états d’échec et de succès, les tentatives de nouvelle
   exécution et le renvoi du journal complet.
@@ -79,7 +79,7 @@ figure source pertinente et disponible
 
 ## Cas C — dates d’enregistrement par acteur : timeline
 
-- **Source :** bulletin CN, pp. 46–48, figures 13–15, [PDF de référence](../references/20261005_NP_TLP%20WHITE_ChapsVision_Bulletin-APT-CN-2609.pdf).
+- **Source :** bulletin CN, pp. 46–48, figures 13–15 (document non disponible dans le dépôt).
 - **Ce que montre le visuel :** les dates de création des domaines racines sont
   placées sur un axe temporel, avec des séries/couleurs par acteur; les figures
   suivantes zooment sur les créations de septembre et montrent les autres
@@ -103,7 +103,7 @@ figure source pertinente et disponible
 
 ## Cas D — correspondance information / étape / identifiant : tableau
 
-- **Source annoncée par le plan :** bulletin RU, pp. 14–15, [DOCX de référence](../references/20250331_NP_TLP%20WHITE_ChapsVision_Bulletin-APT-RU-2503.docx).
+- **Source annoncée par le plan :** bulletin RU, pp. 14–15 (document non disponible dans le dépôt).
 - **Ce que montrent effectivement ces pages :** l’extraction paginée du DOCX
   associe la p. 14 à une capture de métadonnées PDF et à du texte sur un autre
   PDF; la p. 15 contient des captures de messages du forum Albion et une URL de
@@ -128,8 +128,7 @@ figure source pertinente et disponible
 
 ## Cas E — relations entre page, fichier et URL
 
-- **Source :** bulletin RU, p. 40 selon la pagination enregistrée dans le DOCX,
-  [DOCX de référence](../references/20250331_NP_TLP%20WHITE_ChapsVision_Bulletin-APT-RU-2503.docx).
+- **Source :** bulletin RU, p. 40 selon la pagination enregistrée dans le DOCX (document non disponible dans le dépôt).
 - **Ce que montre le visuel :** la page contient des captures de script HTML
   invoquant `ExecuteShellCommand` dans MMC et de commandes PowerShell; le texte
   adjacent décrit une URL distante et le téléchargement puis l’exécution d’une

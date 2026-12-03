@@ -16,6 +16,10 @@ SHA de base de ce worktree : `703ef333d57342ea4d4c24463c977206f4070579`
 
 Les identifiants ci-dessous reprennent les formes présentes dans les documents M25.1. Les SHA sont ceux explicitement associés au code ou au déploiement dans ces documents ; `—` signifie qu’aucun SHA de code précis n’y est attribué au critère. Dans la colonne mode, `—` signifie qu’aucune exécution n’est attestée.
 
+## État courant — 2026-12-03 (ajout)
+
+Cette note complète les lignes historiques sans les effacer : Ghidra / `native.inspect` sont activés (`GHIDRA_ENABLED=true`, `NATIVE_ANALYSIS_ENABLED=true`, `NATIVE_ANALYSIS_PROVIDER=ghidra_mcp`, valeurs résolues depuis `.env`) ; le script synthétique passe sur un ELF généré de 126 octets, pas sur un échantillon réel ; aucun opérateur n’a appelé `native.inspect` ; l’image `analysis-worker` a été reconstruite. Voir [HANDOVER_2026-12-03.md](HANDOVER_2026-12-03.md) et [DAILY_USE.md](DAILY_USE.md). Les SHA des lignes ci-dessous restent des observations datées.
+
 ## Critères
 
 | Famille | Identifiant | Critère d’acceptation | Statut | Oracle / preuve documentée | SHA du code concerné | Mode |

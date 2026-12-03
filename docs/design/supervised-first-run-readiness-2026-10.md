@@ -78,8 +78,6 @@ pas les smokes live.
 | W17 | [`test_w17_real_typst_draft_preview_preserves_structure_and_limits`](../../backend/tests/workflow_emulator/test_w17_opinion_draft_preview_quality.py) | Rendu Typst local, structure du brouillon, limites et note placée après son ancre. |
 | W18 | [`test_w18_supervised_first_run_recovers_without_replaying_confirmed_effects`](../../backend/tests/workflow_emulator/test_w18_supervised_first_run_recovery.py) | Parcours intégré avec fournisseurs simulés; interruption, redémarrage worker, réconciliation, preview/révision, publication V6, repin explicite et rendu final après frontières de reprise. |
 
-La procédure future, ses commandes Make, champs de routes et conditions de
-reprise sont dans
-[investigation-supervised-first-run.md](../operations/investigation-supervised-first-run.md).
+L’ancien playbook a été supprimé. Voir son [entrée de suppression dans l’index des documents](../README.md#historical-documents-and-intentional-deletions).
 Le statut reste NO_GO jusqu’à la résolution des blocages ci-dessus et à la
 validation live supervisée.

@@ -24,7 +24,7 @@ Barre du sujet : **Article · IOC · Sources et fichiers · Pipeline · Enquête
 
 ## 3. Lancer une investigation
 Onglet **Enquête / Avis de l'analyste** → bloc **Synthèse et enquêtes du sujet** → bouton de l'enquête existante (`En cours · run … · synthèse … · version`) ou **Lancer l'atelier d'investigation** sur la **Synthèse exacte à investiguer** (version, SHA-256 canonique, état « Vérifiée »).
-Une seule enquête existe par version de synthèse. Le cockpit s'ouvre avec cinq vues : **Vue d'ensemble · Plan et tâches · Échantillons et résultats · Workspace et notes · Note de l'analyste**.
+Une seule enquête existe par version de synthèse. Le cockpit s'ouvre avec six vues : **Vue d'ensemble · Plan et tâches · Échantillons et résultats · Détections · Workspace et notes · Note de l'analyste**.
 **⚠ Limite constatée (UI-51)** : sur un onglet neuf, l'enquête existante n'est pas présélectionnée ; elle se trouve dans le repli **Synthèse et enquêtes du sujet** et le seul bouton visible hors repli est « Lancer l'atelier d'investigation » (risque de doublon). Ouvrez le repli et cliquez la ligne **En cours** ; ne lancez pas une seconde enquête.
 
 ## 4. Comprendre et gérer les autorisations (G2)
