@@ -126,45 +126,6 @@ export function WorkshopTypedErrorState({
   );
 }
 
-export function WorkshopToolUnavailableState({
-  tools,
-  reasons,
-}: {
-  tools: readonly string[];
-  reasons?: Readonly<Record<string, string>>;
-}) {
-  return (
-    <WorkshopStateBanner tone="warning" title="Outil indisponible">
-      <p>
-        Capacités locales indisponibles :{" "}
-        {tools.length === 0 ? "aucune n’est déclarée" : tools.join(", ")}.
-      </p>
-      {tools.length > 0 ? (
-        <ul>
-          {tools.map((tool) => (
-            <li key={tool}>
-              <code>{tool}</code>
-              {reasons?.[tool] ? ` — ${reasons[tool]}` : ""}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </WorkshopStateBanner>
-  );
-}
-
-export function WorkshopG2DeniedState({ reason }: { reason?: string | null }) {
-  return (
-    <WorkshopStateBanner tone="warning" title="G2 refusé">
-      <p>
-        Une décision humaine a refusé cette action. Aucun droit externe n’est
-        accordé par ce refus.
-      </p>
-      {reason ? <p>{reason}</p> : null}
-    </WorkshopStateBanner>
-  );
-}
-
 export function WorkshopConflictState({
   reason,
   expectedVersion,
@@ -264,38 +225,6 @@ export function WorkshopSyncingState({ detail }: { detail?: string }) {
         l’agent hôte.
       </p>
       {detail ? <p>{detail}</p> : null}
-    </WorkshopStateBanner>
-  );
-}
-
-export function WorkshopSessionLostState({
-  reason,
-}: {
-  reason?: string | null;
-}) {
-  return (
-    <WorkshopStateBanner tone="warning" title="Session agent perdue">
-      <p>
-        La session doit être réconciliée avant toute relance ; la continuité ne
-        dépend pas de la mémoire du CLI.
-      </p>
-      {reason ? <p>{reason}</p> : null}
-    </WorkshopStateBanner>
-  );
-}
-
-export function WorkshopBridgeUnavailableState({
-  reason,
-}: {
-  reason?: string | null;
-}) {
-  return (
-    <WorkshopStateBanner tone="warning" title="Bridge indisponible">
-      <p>
-        La rédaction ou la revue Bridge attend la disponibilité du service.
-        Aucune provenance Bridge n’est fabriquée entre-temps.
-      </p>
-      {reason ? <p>{reason}</p> : null}
     </WorkshopStateBanner>
   );
 }
