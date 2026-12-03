@@ -102,7 +102,6 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MD5 = re.compile(r"^[0-9a-f]{32}$")
 _SHA1 = re.compile(r"^[0-9a-f]{40}$")
 _UUID_TEXT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_REVISION = re.compile(r"^rev-[0-9a-f]{32}$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MAX_SUMMARY_TEXT = 256
 _MAX_LIMITATION_TEXT = 512
@@ -167,15 +166,6 @@ class ContextNoteOmission:
     path: str
     reason: str
     revision_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class CitedObservation:
-    """One observation id cited by the handoff and/or the task."""
-
-    observation: EvidenceObservation
-    cited_by: tuple[str, ...]
-    referenced_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

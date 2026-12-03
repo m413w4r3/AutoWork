@@ -28,7 +28,6 @@ from cti_app.application.model_gateway import (
 from cti_app.application.persistence import (
     PRODUCTION_ROUTING_DECISION_STALE_CODE,
     ProductionRoutingDecisionRepository,
-    UnitOfWork,
     UnitOfWorkFactory,
 )
 from cti_app.application.production_artifact_reuse import (
@@ -1204,19 +1203,6 @@ class ProductionWorkflowOrchestrator:
             repair_actions=result.repair_actions,
             dropped_blocks=result.dropped_blocks,
         )
-
-    async def _subject_context(
-        self,
-        uow: UnitOfWork,
-        subject_id: UUID,
-        snapshot: ProductionInputSnapshot | None = None,
-    ) -> tuple[str, str]:
-        """Canonical subject title and discovery context from the frozen snapshot."""
-        if snapshot is None:
-            raise ValueError("production_input_snapshot_missing")
-        if snapshot.subject_id != subject_id:
-            raise ValueError("production_input_snapshot_subject_mismatch")
-        return snapshot.subject_title, snapshot.discovery_summary
 
     async def _execute_sources_stage(
         self,

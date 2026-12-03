@@ -1411,7 +1411,6 @@ class ResearchContextBuilder:
         restricted_sample_references.update(
             value.casefold() for value in restricted_sample_identifiers(policy_omitted_samples)
         )
-        restricted_sample_hashes: set[str] = set()
         restricted_observation_ids: set[UUID] = set()
         restricted_invocation_ids: set[UUID] = set()
         if (
@@ -1488,11 +1487,6 @@ class ResearchContextBuilder:
             or sample_index.all_samples_unverified
             or not sample_index.inventory_complete
         ):
-            restricted_sample_hashes = {
-                reference
-                for reference in restricted_sample_references
-                if _is_sample_hash(reference)
-            }
             observations = tuple(
                 item for item in observations if item.id not in restricted_observation_ids
             )
@@ -2719,64 +2713,6 @@ class ResearchContextBuilder:
             )
             return len(anchor_values), anchor_items
 
-        if section == "new_evidence":
-            new_evidence_observations = observations[page_slice]
-            new_evidence_items = await self._evidence_context(
-                new_evidence_observations,
-                available_capabilities=tool_context.available_capabilities,
-            )
-            return len(observations), tuple(
-                evidence_item.model_dump(mode="json") for evidence_item in new_evidence_items
-            )
-        if section == "evidence_index":
-            evidence_index_observations = observations[page_slice]
-            evidence_index_items = tuple(
-                self._evidence_index((observation,))[0][0]
-                for observation in evidence_index_observations
-            )
-            return len(observations), tuple(
-                evidence_item.model_dump(mode="json") for evidence_item in evidence_index_items
-            )
-        if section == "finding_versions":
-            all_finding_values = tuple(
-                await self._findings.list_for_investigation(investigation_id)
-            )
-            ordered_findings = tuple(self._order_findings(all_finding_values))
-            selected_findings = ordered_findings[page_slice]
-            finding_rows, _ = self._finding_context(
-                selected_findings,
-                observation_ids={observation.id for observation in observations},
-                max_items=limit,
-            )
-            return len(ordered_findings), tuple(
-                finding.model_dump(mode="json") for finding in finding_rows
-            )
-        if section == "findings":
-            all_finding_values = tuple(
-                await self._findings.list_for_investigation(investigation_id)
-            )
-            latest_findings = self._latest_finding_versions(all_finding_values)
-            selected_findings = tuple(
-                sorted(
-                    latest_findings,
-                    key=lambda finding: (finding.created_at, str(finding.id)),
-                    reverse=True,
-                )[page_slice]
-            )
-            finding_rows, _ = self._finding_context(
-                selected_findings,
-                observation_ids={observation.id for observation in observations},
-                max_items=limit,
-            )
-            finding_by_id = {finding.finding_id: finding for finding in finding_rows}
-            ordered_finding_rows = tuple(
-                finding_by_id[finding.id]
-                for finding in selected_findings
-                if finding.id in finding_by_id
-            )
-            return len(latest_findings), tuple(
-                finding.model_dump(mode="json") for finding in ordered_finding_rows
-            )
         if section == "opinion_notes":
             current_opinion = (
                 await self._opinions.get(investigation_opinion_id(investigation_id))
@@ -2796,57 +2732,6 @@ class ResearchContextBuilder:
                 max_items=limit,
             )
             return len(opinion_notes), tuple(note.model_dump(mode="json") for note in note_rows)
-        if section == "tool_coverage":
-            tool_invocations = (
-                tuple(await self._invocations.list_for_investigation(investigation_id))
-                if self._invocations is not None
-                else ()
-            )
-            selected_tool_invocations = tuple(
-                sorted(
-                    tool_invocations,
-                    key=lambda invocation: (invocation.created_at, invocation.id.hex),
-                    reverse=True,
-                )[page_slice]
-            )
-            observation_by_id = {observation.id: observation for observation in observations}
-            coverage_rows: list[ToolCoverageEntryV1] = []
-            for tool_invocation in selected_tool_invocations:
-                linked_observations = tuple(
-                    observation_by_id[ref]
-                    for ref in reversed(tool_invocation.response_refs[-4:])
-                    if ref in observation_by_id
-                )
-                linked_observation = linked_observations[0] if linked_observations else None
-                summary_facts: Mapping[str, Any] | str | None = None
-                if linked_observation is not None and self._evidence_summaries is not None:
-                    for candidate_observation in linked_observations:
-                        summary_facts = await self._evidence_summaries.summary(
-                            candidate_observation
-                        )
-                        if summary_facts is not None:
-                            linked_observation = candidate_observation
-                            break
-                coverage_rows.append(
-                    ToolCoverageEntryV1(
-                        invocation_id=tool_invocation.id,
-                        tool_name=_truncate(_safe_untrusted(tool_invocation.tool_name), 128),
-                        parameter_key=_coverage_parameter_key(tool_invocation),
-                        argument_key_sha256=_coverage_argument_key_sha256(tool_invocation),
-                        normalized_parameters=_coverage_normalized_parameters(tool_invocation),
-                        status=tool_invocation.status,
-                        observation_id=(
-                            linked_observation.id if linked_observation is not None else None
-                        ),
-                        error_code=_coverage_error_code(tool_invocation, summary_facts),
-                        summary=_tool_coverage_summary(
-                            tool_invocation, linked_observation, summary_facts
-                        ),
-                    )
-                )
-            return len(tool_invocations), tuple(
-                coverage.model_dump(mode="json") for coverage in coverage_rows
-            )
         if section == "sample_deltas":
             sample_invocations = (
                 tuple(await self._invocations.list_for_investigation(investigation_id))
@@ -3313,13 +3198,6 @@ class ResearchContextBuilder:
             version=version,
             content_sha256=content_sha256,
         )
-
-    @staticmethod
-    def _latest_finding_versions(
-        findings: Sequence[InvestigationFinding],
-    ) -> tuple[InvestigationFinding, ...]:
-        superseded_ids = {item.supersedes for item in findings if item.supersedes is not None}
-        return tuple(item for item in findings if item.id not in superseded_ids)
 
     async def _rule_corpus_inventory_context(
         self,
@@ -4868,14 +4746,6 @@ class ResearchContextBuilder:
         count += sum(len(item.excerpt) > 96 for item in article.publication_anchors)
         return count
 
-    def _available_tools(
-        self, context: ToolExecutionContext, registry: ToolRegistry | None
-    ) -> tuple[ToolDefinition, ...]:
-        selected = registry or self._registry
-        if selected is not None:
-            return selected.list_available(context)
-        return ()
-
     def register_local_tools(
         self, registry: InMemoryToolRegistry, read_port: InvestigationReadPort
     ) -> None:
@@ -5502,15 +5372,6 @@ def _truncate(value: str, maximum: int) -> str:
     if len(clean) <= maximum:
         return clean
     return clean[: max(0, maximum - 1)].rstrip() + "…"
-
-
-def _evidence_summary_for(
-    observation: EvidenceObservation, summaries: tuple[EvidenceSummaryV1, ...]
-) -> str:
-    for item in summaries:
-        if item.evidence_id == observation.id:
-            return item.summary
-    return f"{observation.kind.value}: {observation.object_type} {observation.object_id}"
 
 
 async def provider_authorization_blocked_capabilities(

@@ -2921,23 +2921,6 @@ class ProductionEditorialEnrichmentRevisionService:
         return _render_current_synthesis(payload)
 
     @staticmethod
-    def _assert_requested_placement(
-        *,
-        candidate: EditorialEnrichmentV1,
-        element_kind: EditorialEnrichmentElementKind,
-        targeted_request: TargetedEditorialRevisionRequest | None,
-        synthesis: Any,
-        evidence_pack: Any | None = None,
-    ) -> None:
-        enrichment_revision_rules.assert_requested_placement(
-            candidate=candidate,
-            element_kind=element_kind,
-            targeted_request=targeted_request,
-            synthesis=synthesis,
-            evidence_pack=evidence_pack,
-        )
-
-    @staticmethod
     def _targeted_refusal(
         reason: str,
         restart_stage: ProductionStage | None,

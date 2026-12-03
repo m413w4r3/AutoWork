@@ -31,7 +31,6 @@ _SOURCE_EXTRACTION_RAW_BUCKET = "source-extractions-raw"
 _SOURCE_EXTRACTION_CANONICAL_BUCKET = "source-extractions-canonical"
 _REPAIR_EVIDENCE_BUCKET = "production-repair-evidence"
 REPAIR_CORRECTION_BUCKET = "production-repair-corrections"
-REPAIR_EVIDENCE_BUCKET = _REPAIR_EVIDENCE_BUCKET
 
 
 class ProductionReuseStorageUnavailableError(RuntimeError):
