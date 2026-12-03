@@ -1,6 +1,8 @@
 # M3 / P09 — registre d'invariants multi-provenance
 
-Statut : contrat verrouillé avant implémentation. Le lot 09 l'implémente sans le redéfinir.
+Statut : **historique / implémenté autrement**. Les tables d’invariants sont présentes dans la
+baseline gelée `0001_baseline` ; `backend/tests/test_invariant_registry_persistence.py` les vérifie.
+Ce document conserve la conception initiale et n’est plus un plan d’implémentation actif.
 
 ## Périmètre
 
@@ -110,7 +112,11 @@ Expose un chemin applicatif de saisie manuelle par un analyste identifié. Une s
 
 L'identité de replay doit être déterministe à partir de l'investigation, du type, de la représentation canonique du motif et de la provenance canonique pertinente. La contrainte d'idempotence est protégée en PostgreSQL, pas seulement par un pre-check Python.
 
-Créer exactement `backend/migrations/versions/0011_invariant_registry.py` avec `down_revision = "0010_code_features"`. Ne modifie jamais 0001–0010.
+**Plan historique remplacé :** la proposition initiale prévoyait
+`backend/migrations/versions/0011_invariant_registry.py` avec `down_revision = "0010_code_features"`.
+Cette migration n’a pas été créée : `0011` est `0011_editorial_workspace.py`, et les tables
+`candidate_invariants`, `candidate_invariant_provenances`, `candidate_invariant_transitions` et
+`invariant_rejections` sont déjà dans la baseline gelée. Ne pas appliquer l’ancienne proposition.
 
 La décomposition SQLAlchemy peut suivre l'architecture existante, mais elle doit rendre requêtables : invariants, provenances, transitions de statut et journal de rejets. Si une nouvelle table possède un vrai `blob_id` FK, l'ajouter au comptage de références de `BlobRepository`.
 

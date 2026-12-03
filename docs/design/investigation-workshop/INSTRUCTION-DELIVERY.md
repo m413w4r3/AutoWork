@@ -1,6 +1,11 @@
-# M24.1 F3-D — Livraison des instructions de session (conception)
-**Statut :** conception, aucun code. Base `6c78ffa2`. Remplace la lacune « Known gap » de
-[SESSION-RUNNER.md](SESSION-RUNNER.md):171-180 après acceptation ; ne modifie ni ADR-0011 ni
+# M24.1 F3-D — Livraison des instructions de session (conception historique)
+**Statut courant (2026-12-03) : implémenté.** La migration `0027_instruction_delivery` ajoute
+les états et champs de livraison ; l’API porte les actions signées `pull`/`ack`, exposées au
+shim comme `instruction.pending` et `instruction.ack`.
+
+**Historique de conception (base `6c78ffa2`) :** ce document conserve le plan rédigé avant
+l’implémentation. Il remplaçait la lacune « Known gap » de
+[SESSION-RUNNER.md](SESSION-RUNNER.md):171-180 après acceptation ; il ne modifie ni ADR-0011 ni
 ADR-0007. Vocabulaire : [GLOSSARY.md](GLOSSARY.md). Contrat hôte : SESSION-RUNNER §6.
 **VÉRIFIÉ** = lu dans le code à ce HEAD ; **INFÉRÉ** = non prouvé.
 
