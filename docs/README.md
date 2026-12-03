@@ -1,6 +1,6 @@
 # AutoWork — documentation authority index
 
-Updated for coding agents, 2026-11-23. This index is **navigation and
+Updated for coding agents, 2026-12-03. This index is **navigation and
 precedence**, not an assertion that every historical statement or currently
 deployed environment was revalidated. Review actual code, schemas, runtime
 capabilities, migration state and tests before asserting operational behavior.
@@ -61,7 +61,7 @@ separate approval and state/backup preflight.
 | Operator-led workflows | [`operations/operator-playbook-medium.md`](operations/operator-playbook-medium.md) | ACTIVE_REFERENCE; verify deployment |
 | Disk capacity and safe Docker cleanup | [`operations/disk-capacity.md`](operations/disk-capacity.md) | ACTIVE_REFERENCE; capacity probe availability depends on host/MinIO access |
 | M24 November fresh start and guarded local reset | [`operations/november-fresh-start.md`](operations/november-fresh-start.md) | ACTIVE_REFERENCE; reset requires separate authorization and disposable data |
-| Operator CTI skill bundle (proposed) | [`operations/operator-skills.md`](operations/operator-skills.md) | PROPOSED; runtime loading and behavior gates pending |
+| Operator CTI skill bundle | [`operations/operator-skills.md`](operations/operator-skills.md) | ACTIVE_REFERENCE; describes eleven guides and staging/validation scripts; runtime discovery and behavioral validation still require runtime verification |
 | Coding orchestration | [`operations/paseo-agent-orchestration.md`](operations/paseo-agent-orchestration.md) | ACTIVE_REFERENCE (recommended setup, not verified host config) |
 | Host CLI spike (Codex/Claude operators) | [`operations/host-cli-spike-2026-11.md`](operations/host-cli-spike-2026-11.md) | ATTESTED host facts (2026-11-23); resume/live-instruction and production close-cleanup remain UNPROVEN |
 | Source collection | [`source_collection_and_evidence.md`](source_collection_and_evidence.md) | ACTIVE_REFERENCE; older workflow statements may be historical |
@@ -70,6 +70,19 @@ separate approval and state/backup preflight.
 | Investigation workshop design and host runner (M24/M24.1) | [`design/investigation-workshop/SESSION-RUNNER.md`](design/investigation-workshop/SESSION-RUNNER.md), [`WORKSPACE-AGENT.md`](design/investigation-workshop/WORKSPACE-AGENT.md), [`BROKER-RELAY-EGRESS.md`](design/investigation-workshop/BROKER-RELAY-EGRESS.md), [`INSTRUCTION-DELIVERY.md`](design/investigation-workshop/INSTRUCTION-DELIVERY.md), [`COCKPIT-F4.md`](design/investigation-workshop/COCKPIT-F4.md), [`GLOSSARY.md`](design/investigation-workshop/GLOSSARY.md) | ACTIVE_REFERENCE for implementers; `BROKER-RELAY-EGRESS.md` is normative for the delivered network model (netns without route, entrypoint forwarder, broker UDS relay, CONNECT egress); `INSTRUCTION-DELIVERY.md` supersedes the former SESSION-RUNNER instruction-queue "Known gap"; `COCKPIT-F4.md` records delivered lots and the F7a/F7b split; see "Superseded passages" below |
 | VT fake-provider capability report | [`operations/m24-1-vt-fake-capabilities.md`](operations/m24-1-vt-fake-capabilities.md) | ACTIVE_REFERENCE; fake-provider evidence only, no live VT call, credential or quota claim |
 | Other accepted ADRs | [`adr/`](adr/) | ACTIVE_REFERENCE unless expressly superseded; dated decisions must be interpreted in sequence |
+
+## Current deployment snapshot
+
+The dated observations in [the 2026-12-03 handover](m25-1-operational-readiness/HANDOVER_2026-12-03.md) report Alembic head `0034_investigation_finding_author` and active Ghidra flags (`GHIDRA_ENABLED=true`, `NATIVE_ANALYSIS_ENABLED=true`, `NATIVE_ANALYSIS_PROVIDER=ghidra_mcp`). Its initial deployment row records images built from `main@0404acca`; a later addendum reports redeployment from `d0f69d99`. It does **not** establish `main@62295449` as the deployed SHA; that SHA is the base of this documentation update. Compose and Settings retain disabled defaults: `compose.yaml` uses false/false/none ([lines 288–297](../compose.yaml)), and `config.py` defaults to false/false/none ([lines 600–613](../backend/src/cti_app/config.py)). Treat these as dated observations, not a live runtime check.
+
+## Dated workshop and readiness snapshots
+
+| Scope | Documents | Status |
+|---|---|---|
+| M24 reports and captures | [`m24/FINAL-REPORT.md`](m24/FINAL-REPORT.md), [`m24/M24-1-FINAL-REPORT.md`](m24/M24-1-FINAL-REPORT.md), [`m24/M24-2-FINAL-REPORT.md`](m24/M24-2-FINAL-REPORT.md), [`m24/M24-3-CONSOLIDATION-REPORT.md`](m24/M24-3-CONSOLIDATION-REPORT.md), [`m24/M24-2-CAPTURES.md`](m24/M24-2-CAPTURES.md) | HISTORICAL |
+| M25 operational workshop | [`m25-operational-workshop/OPERATOR_GUIDE.md`](m25-operational-workshop/OPERATOR_GUIDE.md), [`m25-operational-workshop/FINAL_REPORT.md`](m25-operational-workshop/FINAL_REPORT.md), [`m25-operational-workshop/ACCEPTANCE_MATRIX.md`](m25-operational-workshop/ACCEPTANCE_MATRIX.md) | HISTORICAL (M25) |
+| M25.1 daily use and handover | [`m25-1-operational-readiness/DAILY_USE.md`](m25-1-operational-readiness/DAILY_USE.md), [`m25-1-operational-readiness/HANDOVER_2026-12-03.md`](m25-1-operational-readiness/HANDOVER_2026-12-03.md) | ACTIVE_REFERENCE; recorded SHAs are dated observations |
+| M25.1 readiness snapshots | [`m25-1-operational-readiness/CAPABILITY_MATRIX.md`](m25-1-operational-readiness/CAPABILITY_MATRIX.md), [`m25-1-operational-readiness/ACCEPTANCE_MATRIX.md`](m25-1-operational-readiness/ACCEPTANCE_MATRIX.md), [`m25-1-operational-readiness/REAL_BROWSER_REPLAY.md`](m25-1-operational-readiness/REAL_BROWSER_REPLAY.md) | HISTORICAL snapshots |
 
 ## Superseded passages (M24.1 documentation alignment, 2026-11-23)
 
@@ -90,7 +103,7 @@ current contracts; the delivered model, code and tests take precedence:
   sandboxed CLI can read the D7 secret.
 - `design/investigation-workshop/COCKPIT-F4.md`: `0030_note_content_blocks` does not exist;
   `0029_note_anchor_identity` carries both the anchor identity and `content_blocks`. The
-  browser journey is split: F7a steps 1–11 delivered, F7b steps 12–24 open.
+  2026-11-23 snapshot recorded F7a steps 1–11 delivered and F7b steps 12–24 open. **Status update (2026-12-03): F7b is closed**, based on the 1–24 run in `m24/M24-1-FINAL-REPORT.md` and the 32-step runs reported by M24-2/M24-3; the Make target `test-investigation-browser` remains present. These reports document synthetic providers/adapters, not live provider calls.
 
 ## Historical documents and intentional deletions
 

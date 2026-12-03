@@ -476,3 +476,7 @@ réels, et parcours navigateur F7b (étapes 12–24).
 3. Quelle rétention pour les blobs de contributions importées et les journaux bornés, sachant qu’aucun transcript brut n’est persisté ?
 
 Décisions humaines déjà tranchées et retirées des questions : compte OS = utilisateur hôte, sans compte dédié (M24-02) ; `bridge_only` limité aux enquêtes créées par l’atelier M24, pas le défaut global ; pas de question sur l’adaptateur de référence (05B3/06 livrent les deux probes).
+
+## Superseded/Status update 2026-12-03
+
+Cette note met à jour uniquement l’état de livraison ; elle ne modifie pas les décisions acceptées ci-dessus. L’état de tête `0025_opinion_note_proposals`, la cible `make test-migrations` et le statut F7b ouvert rapportés dans le corps sont historiques. La tête de migration du dépôt est maintenant `0034_investigation_finding_author` ; `test-migrations-compose` existe dans le Makefile, tandis que `test-migrations` n’y est pas défini. F7b est clôturé selon le parcours 1–24 rapporté dans `docs/m24/M24-1-FINAL-REPORT.md` et les rejeux en 32 étapes rapportés dans `docs/m24/M24-2-FINAL-REPORT.md` et `docs/m24/M24-3-CONSOLIDATION-REPORT.md`. Ces rapports attestent des fournisseurs/adaptateurs synthétiques, pas d'appels live.
