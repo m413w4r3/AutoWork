@@ -294,15 +294,6 @@ export function visualElementRefs(
   });
 }
 
-export function sameElementIdentity(
-  block: Pick<EditorialWorkspaceBlock, "element_kind" | "element_key">,
-  identity: VisualElementIdentity,
-): boolean {
-  return (
-    block.element_kind === identity.kind && block.element_key === identity.key
-  );
-}
-
 /** Anchor paragraph excerpt used by the provisional move preview. */
 export function paragraphExcerpt(
   block: EditorialWorkspaceBlock,

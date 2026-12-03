@@ -9,7 +9,6 @@ export const ANCHOR_ONE_ID = "anchor-one";
 export const ANCHOR_TWO_ID = "anchor-two";
 export const CHART_BLOCK_ID = "chart-block";
 export const FIGURE_A_BLOCK_ID = "figure-a-block";
-export const FIGURE_B_BLOCK_ID = "figure-b-block";
 export const DIAGRAM_BLOCK_ID = "diagram-block";
 
 const ALL_VISUAL_OPERATIONS = [

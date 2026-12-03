@@ -33,11 +33,3 @@ export function groupNotesByAnchor(notes: AnalystNoteV1[]): NoteAnchorGroup[] {
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([anchor, bucket]) => ({ anchor, notes: bucket }));
 }
-
-export function notesWithoutBridgeProvenance(
-  notes: AnalystNoteV1[],
-): AnalystNoteV1[] {
-  return notes.filter(
-    (note) => note.bridge_authored !== true || note.bridge_draft_ref == null,
-  );
-}
