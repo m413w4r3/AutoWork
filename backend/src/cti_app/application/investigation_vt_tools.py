@@ -425,7 +425,6 @@ _ALTERNATIVE_CAPABILITIES = {
         "vt.behaviour",
     ),
 }
-_VT_ALTERNATIVES = tuple(_ALTERNATIVE_CAPABILITIES)
 
 
 def virustotal_tool_capabilities(capabilities: VirusTotalCapabilities) -> frozenset[str]:

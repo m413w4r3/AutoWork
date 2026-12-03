@@ -102,7 +102,6 @@ from cti_app.application.research_context_builder import (
     provider_authorization_blocked_capabilities,
     provider_download_blocked_capabilities,
 )
-from cti_app.application.sample_acquisition import SAMPLES_QUARANTINE_BUCKET
 from cti_app.application.virustotal import (
     VirusTotalInvalidInputError,
     normalize_file_hash,
@@ -129,7 +128,6 @@ from cti_app.domain.editorial import (
     AnalystDecisionTargetType,
     AnalystDecisionType,
 )
-from cti_app.domain.entities import SampleState
 from cti_app.domain.external_effects import (
     EvidenceReference,
     ExternalEffectAuthority,
@@ -1190,7 +1188,8 @@ class InvestigationService:
                         state=state,
                         tool_context=tool_context,
                         budget_remaining={
-                            dimension.value: amount for dimension, amount in budget.remaining.items()
+                            dimension.value: amount
+                            for dimension, amount in budget.remaining.items()
                         },
                         registry=self._registry,
                     )
@@ -1226,11 +1225,12 @@ class InvestigationService:
             ) -> bool:
                 nonlocal inventory_gate_refused
                 try:
-                    current_identifiers, inventory_complete = (
-                        await self._context_builder.current_restricted_sample_state(
-                            investigation_id,
-                            envelope=approved_envelope,
-                        )
+                    (
+                        current_identifiers,
+                        inventory_complete,
+                    ) = await self._context_builder.current_restricted_sample_state(
+                        investigation_id,
+                        envelope=approved_envelope,
                     )
                 except Exception:
                     current_identifiers = ()
@@ -1435,8 +1435,7 @@ class InvestigationService:
                 blocked=turn.submissions_made == 0,
                 context_usage=context_usage,
                 confirmed_non_submission=(
-                    turn.submission_state == "pre_submission"
-                    and turn.submissions_made == 0
+                    turn.submission_state == "pre_submission" and turn.submissions_made == 0
                 ),
             )
             await self._commit_current_uow()
@@ -1453,9 +1452,7 @@ class InvestigationService:
                     await self._commit_current_uow()
                     state = updated
             if turn.failure_stage == "restricted_sample_prompt_gate":
-                action = (
-                    "bridge_prompt_gate_refused:review_source_text_after_redaction_then_retry"
-                )
+                action = "bridge_prompt_gate_refused:review_source_text_after_redaction_then_retry"
                 if action not in state.recent_actions:
                     updated = replace(
                         state,
@@ -1466,10 +1463,7 @@ class InvestigationService:
                     await self._commit_current_uow()
                     state = updated
                 return state
-            if (
-                turn.failure_stage == "restricted_sample_inventory_gate"
-                or inventory_gate_refused
-            ):
+            if turn.failure_stage == "restricted_sample_inventory_gate" or inventory_gate_refused:
                 action = (
                     "bridge_sample_alias_set_incomplete:complete sample classification and "
                     "envelope review or retry after the canonical inventory is readable"
@@ -2353,10 +2347,13 @@ class InvestigationService:
                     family="advisor.consult",
                 ):
                     return FrameworkPreSubmissionProof.DISCLOSURE_REVOKED
-            if agent_session_id is not None and not await self._agent_session_allows_external_effect(
-                investigation_id=investigation.id,
-                task_id=task_id,
-                session_id=agent_session_id,
+            if (
+                agent_session_id is not None
+                and not await self._agent_session_allows_external_effect(
+                    investigation_id=investigation.id,
+                    task_id=task_id,
+                    session_id=agent_session_id,
+                )
             ):
                 return FrameworkPreSubmissionProof.OPERATOR_INTERRUPTED
             return None
@@ -2633,60 +2630,6 @@ class InvestigationService:
             references=references,
             canonical_payload_cache=canonical_payload_cache,
         )
-
-    async def _verified_local_download_reuse(
-        self,
-        investigation: AnalystInvestigation,
-        references: tuple[EvidenceReference, ...],
-    ) -> bool:
-        """Prove a local quarantine hit before exempting it from egress disclosure."""
-        hash_references = tuple(
-            reference for reference in references if reference.kind == "sample_hash"
-        )
-        if (
-            len(hash_references) != 1
-            or self._samples is None
-            or self._artifact_store is None
-            or self._evidence_summaries is None
-        ):
-            return False
-        requested_hash = hash_references[0].id
-        if len(requested_hash) != 64:
-            return False
-        try:
-            if normalize_file_hash(requested_hash) != requested_hash:
-                return False
-        except (TypeError, ValueError, VirusTotalInvalidInputError):
-            return False
-        samples = await self._samples.list_by_subject_and_sha256(
-            investigation.subject_id, requested_hash
-        )
-        if len(samples) != 1:
-            return False
-        sample = samples[0]
-        if (
-            sample.external_llm_allowed
-            or sample.expected_hash not in {None, requested_hash}
-            or sample.state not in {SampleState.QUARANTINED, SampleState.REVIEW_CANDIDATE}
-        ):
-            return False
-        descriptor = await self._evidence_summaries.blob_metadata(sample.blob_id)
-        if descriptor is None:
-            return False
-        size = descriptor.get("byte_size")
-        if (
-            descriptor.get("sha256") != requested_hash
-            or descriptor.get("logical_bucket") != SAMPLES_QUARANTINE_BUCKET
-            or isinstance(size, bool)
-            or not isinstance(size, int)
-            or size < 0
-        ):
-            return False
-        try:
-            content = await self._artifact_store.read_bytes(sample.blob_id, max_bytes=size)
-        except Exception:
-            return False
-        return len(content) == size and hashlib.sha256(content).hexdigest() == requested_hash
 
     async def _vt_source_disclosure_restricted(
         self,
@@ -3633,9 +3576,7 @@ class InvestigationService:
                 and (
                     not item.response_refs
                     or item.normalized_parameters.get(_ADVISOR_PARAMETERS_REDACTED) is True
-                    or item.normalized_parameters.get(
-                        _LEGACY_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER
-                    )
+                    or item.normalized_parameters.get(_LEGACY_ADVISOR_PREFLIGHT_REFUSAL_PARAMETER)
                     is True
                 )
                 for item in all_matching_invocations
@@ -4067,9 +4008,7 @@ class InvestigationService:
         # Abandon keeps any persisted provider response linked for audit;
         # only an executed result can attach new references.
         retained_refs = (
-            invocation.response_refs
-            if outcome is InvocationReconciliationOutcome.ABANDON
-            else refs
+            invocation.response_refs if outcome is InvocationReconciliationOutcome.ABANDON else refs
         )
         if outcome is InvocationReconciliationOutcome.ABANDON:
             details["persisted_response_refs"] = [str(item) for item in retained_refs]
@@ -5081,7 +5020,8 @@ class InvestigationService:
             and current.investigation_id == investigation_id
             and current.task_id == task_id
             and current.task_lease_fence == task.lease_fence
-            and current.state in (
+            and current.state
+            in (
                 AgentSessionState.RUNNING,
                 AgentSessionState.AWAITING_INSTRUCTION,
             )
@@ -5242,9 +5182,7 @@ class InvestigationService:
                 budget.release(operation_key)
             else:
                 in_memory_reservation = next(
-                    item
-                    for item in budget.reservations
-                    if item.operation_key == operation_key
+                    item for item in budget.reservations if item.operation_key == operation_key
                 )
                 consumed = dict(in_memory_reservation.amounts)
                 consumed.update(context_usage)

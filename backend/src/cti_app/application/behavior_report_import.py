@@ -489,10 +489,6 @@ def _port(value: object) -> int | None:
     return value if isinstance(value, int) and 0 <= value <= 65535 else None
 
 
-def _safe_scalar(value: object) -> str | None:
-    return _safe_text(value, 128)
-
-
 def _first_value(item: Mapping[str, Any], *keys: str) -> object:
     for key in keys:
         if key in item and item[key] is not None:

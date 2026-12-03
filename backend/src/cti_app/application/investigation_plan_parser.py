@@ -54,16 +54,6 @@ LEAD_FIELDS: tuple[str, ...] = (
     "depends_on",
 )
 _MANDATORY_FIELDS = tuple(name for name in LEAD_FIELDS if name != "depends_on")
-_TEXT_FIELDS = frozenset(
-    {
-        "title",
-        "objective",
-        "cti_justification",
-        "interest",
-        "conclusion_criteria",
-        "limits",
-    }
-)
 _REF_FIELDS = frozenset(
     {
         "claim_refs",

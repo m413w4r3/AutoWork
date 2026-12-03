@@ -1189,10 +1189,6 @@ def _p10_text(value: Any) -> str:
     return str(value)
 
 
-def _parse_proposal_response(output_text: str) -> ProposalResponse:
-    return _parse_proposal_response_details(output_text).response
-
-
 def _parse_proposal_response_details(
     output_text: str,
     *,
@@ -2226,31 +2222,6 @@ def _provenance_catalog(invariants: Sequence[Any]) -> dict[str, InvariantProvena
 
 def _provenance_ref(provenance: InvariantProvenance) -> str:
     return _sha256_json(canonical_provenance(provenance))
-
-
-def _persisted_references(items: Sequence[Any], kind: str) -> list[dict[str, Any]]:
-    result = []
-    for item in items:
-        value = _mapping_or_attrs(item)
-        selected: dict[str, Any] = {"kind": kind}
-        for key in (
-            "id",
-            "sample_id",
-            "blob_id",
-            "blob_sha256",
-            "feature_blob_id",
-            "feature_blob_sha256",
-            "extractor_version",
-            "tool_version",
-            "escaper_compatibility_version",
-            "intel_pic_hash_escape_version",
-            "parameters_sha256",
-            "ruleset_sha256",
-        ):
-            if key in value and value[key] is not None:
-                selected[key] = _bounded_json(value[key], drop_timestamps=True)
-        result.append(selected)
-    return sorted(result, key=lambda item: _canonical_json(item))
 
 
 def _invariant_context(value: Any) -> dict[str, Any]:

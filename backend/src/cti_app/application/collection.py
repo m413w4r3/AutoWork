@@ -21,7 +21,6 @@ from cti_app.application.acquisition_fallbacks import (
     AcquisitionRequest,
     AcquisitionStrategy,
     _same_acquisition_publisher,
-    _typed_probe_outcome,
     article_rejection_reason,
     bridge_article_response_rejection,
     bridge_location_metadata_rejection,
@@ -3511,106 +3510,6 @@ class SubjectCollectionService:
             )
         return tuple(probes)
 
-    async def _record_fallback_failure(
-        self,
-        collection_id: UUID,
-        job_id: UUID,
-        *,
-        requested_url: str,
-        method: SourceAcquisitionMethod,
-        reason: str,
-        reason_code: CollectionFailureReason,
-        outcome: str = "failed",
-        final_url: str | None = None,
-        redirect_chain: Sequence[str] = (),
-        http_status: int | None = None,
-        declared_content_type: str | None = None,
-        detected_content_type: str | None = None,
-        encoded_size: int | None = None,
-        allowed_headers: dict[str, str] | None = None,
-        model_run_id: UUID | None = None,
-        consultation_id: str | None = None,
-        prompt_sha256: str | None = None,
-        response_sha256: str | None = None,
-        duration_ms: int | None = None,
-        strategy_name: str | None = None,
-        strategy_version: str = "1",
-        encoded_sha256: str | None = None,
-        decoded_size: int | None = None,
-        decoded_sha256: str | None = None,
-    ) -> None:
-        now = datetime.now(UTC)
-        async with self._uow_factory() as uow:
-            collection = await _require_collection(uow, collection_id)
-            subject = await uow.subjects.get(collection.subject_id)
-            if subject is None or collection.state in (
-                _COLLECTED_STATES | {CollectionState.FETCHING}
-            ):
-                return
-            await uow.collection_policy_snapshots.add_if_absent(self._policy_snapshot)
-            attempt = CollectionAttempt(
-                collection_id=collection.id,
-                job_id=job_id,
-                manual_lease_id=None,
-                policy_snapshot_id=self._policy_snapshot.id,
-                requested_url=requested_url,
-                final_url=final_url,
-                redirect_chain=tuple(redirect_chain),
-                attempted_at=now - timedelta(milliseconds=max(duration_ms or 0, 0)),
-                completed_at=now,
-                http_status=http_status,
-                declared_content_type=(declared_content_type or "").split(";", 1)[0] or None,
-                detected_content_type=detected_content_type,
-                encoded_size=encoded_size,
-                encoded_sha256=encoded_sha256,
-                decoded_size=decoded_size,
-                decoded_sha256=decoded_sha256,
-                content_encoding=None,
-                allowed_headers=allowed_headers or {},
-                outcome=AttemptOutcome.ERROR,
-                failure_reason=reason,
-                reason_code=reason_code,
-                candidate_resolution_url=_same_site_redirect_candidate(
-                    requested_url, final_url, redirect_chain
-                ),
-                candidate_resolution_provenance=(
-                    CollectionResolutionProvenance.SAME_SITE_HTTP_REDIRECT
-                    if _same_site_redirect_candidate(requested_url, final_url, redirect_chain)
-                    else None
-                ),
-                strategy_name=strategy_name,
-                strategy_version=strategy_version,
-                duration_ms=duration_ms,
-            )
-            await uow.collection_attempts.append(attempt)
-            collection.record_fallback_attempt(attempt.id)
-            await uow.source_collections.save(collection)
-            await uow.provenance.append(
-                _fallback_attempt_event(
-                    collection,
-                    max(
-                        (subject.tlp, collection.source_tlp),
-                        key=lambda item: tuple(TLP).index(item),
-                    ),
-                    method=method,
-                    requested_url=requested_url,
-                    outcome=outcome,
-                    attempt_id=attempt.id,
-                    reason_code=reason_code.value,
-                    model_run_id=model_run_id,
-                    consultation_id=consultation_id,
-                    prompt_sha256=prompt_sha256,
-                    response_sha256=response_sha256,
-                    strategy_name=strategy_name,
-                    strategy_version=strategy_version,
-                    duration_ms=duration_ms,
-                    http_status=http_status,
-                    byte_count=encoded_size,
-                    sha256=encoded_sha256,
-                )
-            )
-            await uow.commit()
-
     async def _record_fallback_probe(
         self,
         collection_id: UUID,
@@ -3837,43 +3736,6 @@ class SubjectCollectionService:
                 )
             )
             await uow.commit()
-
-    async def _record_fallback_skip(
-        self,
-        collection: SourceCollection,
-        *,
-        job_id: UUID,
-        method: SourceAcquisitionMethod,
-        reason_code: str,
-        outcome: AcquisitionOutcome | str = AcquisitionOutcome.SKIPPED,
-        requested_url: str | None = None,
-        model_run_id: UUID | None = None,
-        consultation_id: str | None = None,
-        prompt_sha256: str | None = None,
-        response_sha256: str | None = None,
-        duration_ms: int = 0,
-    ) -> None:
-        await self._record_fallback_probe(
-            collection.id,
-            job_id,
-            AcquisitionProbe(
-                strategy_name=method.value,
-                strategy_version="1",
-                method=method,
-                requested_url=requested_url or collection.canonical_url,
-                outcome=_typed_probe_outcome(outcome),
-                reason_code=reason_code,
-                response=None,
-                http_status=None,
-                encoded_size=None,
-                encoded_sha256=None,
-                duration_ms=duration_ms,
-                model_run_id=str(model_run_id) if model_run_id else None,
-                consultation_id=consultation_id,
-                prompt_sha256=prompt_sha256,
-                response_sha256=response_sha256,
-            ),
-        )
 
     async def _fallback_diagnostic(
         self,

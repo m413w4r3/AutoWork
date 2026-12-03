@@ -399,11 +399,6 @@ def render_advisor_wire_input(
     return build_advisor_dossier(prompt_data).text
 
 
-def _raw_source_block(text: str) -> tuple[str | None, str | None, int]:
-    """Return a source only when exactly one complete source block was found."""
-    return _source_result(_raw_source_blocks(_sanitize_wire_text(text)))
-
-
 def _source_result(
     blocks: list[_RawSourceBlock],
 ) -> tuple[str | None, str | None, int]:

@@ -692,7 +692,8 @@ class HostSessionReleaseService:
             current = await uow.agent_sessions.get(session.id)
             if (
                 current is None
-                or current.state not in (
+                or current.state
+                not in (
                     AgentSessionState.CLOSED,
                     AgentSessionState.FAILED,
                     AgentSessionState.LOST,
@@ -1827,8 +1828,7 @@ class SessionService:
                 )
                 current = await self._persist(uow, current.with_state(restored, now=timestamp))
             if (
-                current.state
-                in (AgentSessionState.CLOSED, AgentSessionState.LOST)
+                current.state in (AgentSessionState.CLOSED, AgentSessionState.LOST)
                 and result.termination_summary is not None
             ):
                 current = await self._persist(
@@ -2836,12 +2836,6 @@ class SessionService:
                 "no canonical note resolver is wired; note-referenced instructions are unavailable"
             )
         return self._note_resolver
-
-    async def _require_current_task_lease(
-        self, uow: SessionUnitOfWork, session: AgentSessionV1, now: datetime
-    ) -> None:
-        task = await uow.investigation_tasks.get(session.task_id)
-        self._require_instruction_authority(session, task, now)
 
     @staticmethod
     def _require_instruction_authority(

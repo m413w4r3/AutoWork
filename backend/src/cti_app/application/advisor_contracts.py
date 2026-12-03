@@ -3249,15 +3249,6 @@ def _strict_text_list(value: Any, safe_text: Callable[[str, int], str]) -> list[
     return result
 
 
-def _is_one_sentence(value: str) -> bool:
-    stripped = value.strip()
-    if not stripped or stripped[-1] not in ".!?…":
-        return False
-    # The model emits sentence-shaped array items, so a second sentence delimiter
-    # followed by a capital is treated as an accidental multi-sentence paragraph.
-    return re.search(r"[.!?…][\"'»)]?\s+[A-ZÀ-Þ0-9]", stripped[:-1]) is None
-
-
 __all__ = [
     "ADVISOR_RESPONSE_SCHEMA_V3",
     "extract_json_object",

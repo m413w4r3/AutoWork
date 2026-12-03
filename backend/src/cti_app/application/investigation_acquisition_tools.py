@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import time
@@ -1312,12 +1311,6 @@ def _bounded_strings(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
             }
         )
     return result
-
-
-def _extractor_version_summary(summary: Mapping[str, Any]) -> str:
-    versions = summary.get("extractors", {})
-    stable = json.dumps(versions, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(stable.encode()).hexdigest()[:24]
 
 
 def _uuid_refs(values: Sequence[str | UUID]) -> tuple[UUID, ...]:
