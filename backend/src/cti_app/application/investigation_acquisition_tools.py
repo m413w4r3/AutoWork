@@ -324,8 +324,6 @@ class LocalSampleAnalysisService:
                 goodware_summary = await self._goodware_summary(
                     sample.investigation_id,
                     static_features=static_result,
-                    code_feature_set=None,
-                    capability_set=None,
                 )
                 extractor_results = {
                     name: dict(family_result)
@@ -444,8 +442,6 @@ class LocalSampleAnalysisService:
         investigation_id: UUID,
         *,
         static_features: Any | None,
-        code_feature_set: Any | None,
-        capability_set: Any | None,
     ) -> dict[str, Any]:
         if self._goodware is None:
             return {"available": False, "reason": "goodware_measurement_service_unavailable"}

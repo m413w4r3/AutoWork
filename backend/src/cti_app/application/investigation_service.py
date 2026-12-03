@@ -692,7 +692,7 @@ class InvestigationService:
 
     @staticmethod
     def unapproved_budget_for(investigation: AnalystInvestigation) -> InvestigationBudget:
-        return InvestigationService._unapproved_budget(investigation)
+        return InvestigationService._unapproved_budget()
 
     async def commit_current_uow(self) -> None:
         await self._commit_current_uow()
@@ -1139,9 +1139,7 @@ class InvestigationService:
             envelope = await self._envelopes.get(investigation_id)
             if envelope is None and state.turn_index >= investigation.budget.max_cycles:
                 return await self.conclude(investigation_id, StopReason.BUDGET_EXHAUSTED)
-            budget = (
-                envelope.budget if envelope is not None else self._unapproved_budget(investigation)
-            )
+            budget = envelope.budget if envelope is not None else self._unapproved_budget()
             snapshot = await self._context_builder.article_snapshots.resolve(
                 investigation.synthesis_artifact_id
             )
@@ -4928,7 +4926,7 @@ class InvestigationService:
         return "bridge_submission_blocked:external_llm_policy:" + ":".join(details)
 
     @staticmethod
-    def _unapproved_budget(investigation: AnalystInvestigation) -> InvestigationBudget:
+    def _unapproved_budget() -> InvestigationBudget:
         return InvestigationBudget(
             limits={
                 BudgetDimension.VT_UNITS: 0,

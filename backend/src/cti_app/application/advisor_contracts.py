@@ -1140,7 +1140,7 @@ def _resolve_typed_json_aliases(
             return {"measurement_id": str(measurement.get("measurement_id")), "sha256": digest}
         return {"fact_id": str(item.get("fact_id"))}
 
-    def resolve_ref_list(values: object, prefix: str, key: str) -> list[Any]:
+    def resolve_ref_list(values: object, prefix: str) -> list[Any]:
         if not isinstance(values, list):
             return values if isinstance(values, list) else []
         resolved: list[Any] = []
@@ -1206,9 +1206,7 @@ def _resolve_typed_json_aliases(
                 block_copy["sentences"] = [
                     {
                         **dict(sentence),
-                        "assertion_ids": resolve_ref_list(
-                            sentence.get("assertion_ids"), "A", "assertion_ids"
-                        ),
+                        "assertion_ids": resolve_ref_list(sentence.get("assertion_ids"), "A"),
                     }
                     if isinstance(sentence, Mapping)
                     else sentence
@@ -1226,9 +1224,7 @@ def _resolve_typed_json_aliases(
         result["motifs"] = [
             {
                 **dict(motif),
-                "measurement_refs": resolve_ref_list(
-                    motif.get("measurement_refs"), "M", "measurement_refs"
-                ),
+                "measurement_refs": resolve_ref_list(motif.get("measurement_refs"), "M"),
             }
             if isinstance(motif, Mapping)
             else motif
@@ -1236,12 +1232,12 @@ def _resolve_typed_json_aliases(
         ]
     elif consultation_type == "suricata_draft":
         if "fact_refs" in result:
-            result["fact_refs"] = resolve_ref_list(result["fact_refs"], "F", "fact_refs")
+            result["fact_refs"] = resolve_ref_list(result["fact_refs"], "F")
         if isinstance(result.get("invariants"), list):
             result["invariants"] = [
                 {
                     **dict(item),
-                    "fact_refs": resolve_ref_list(item.get("fact_refs"), "F", "fact_refs"),
+                    "fact_refs": resolve_ref_list(item.get("fact_refs"), "F"),
                 }
                 if isinstance(item, Mapping)
                 else item
@@ -1257,11 +1253,9 @@ def _resolve_typed_json_aliases(
                 if not isinstance(row, Mapping):
                     continue
                 row_copy = dict(row)
-                row_copy["refs"] = resolve_ref_list(row.get("refs"), "R", "refs")
+                row_copy["refs"] = resolve_ref_list(row.get("refs"), "R")
                 if key == "edges":
-                    row_copy["direction_refs"] = resolve_ref_list(
-                        row.get("direction_refs"), "R", "direction_refs"
-                    )
+                    row_copy["direction_refs"] = resolve_ref_list(row.get("direction_refs"), "R")
                 rows[row_index] = row_copy
         result["figure_plan"] = plan
     return result, warnings

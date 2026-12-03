@@ -973,7 +973,7 @@ class SessionService:
         if not created:
             await self._deliver_secret(provisioned, key)
             return provisioned
-        prepared = await self._prepare_host(operator, provisioned, request, key, timestamp)
+        prepared = await self._prepare_host(operator, provisioned, request, key)
         try:
             session = await self._transition_prepared(prepared.session, timestamp)
         except Exception:
@@ -1041,7 +1041,7 @@ class SessionService:
         if not created:
             await self._deliver_secret(provisioned, key)
             return provisioned
-        prepared = await self._prepare_host(operator, provisioned, request, key, timestamp)
+        prepared = await self._prepare_host(operator, provisioned, request, key)
         try:
             ready = await self._transition_prepared(prepared.session, timestamp)
         except Exception:
@@ -1050,7 +1050,7 @@ class SessionService:
             )
             raise
         prepared = PreparedAgentSession(session=ready, secret=prepared.secret)
-        await self._host_start(operator, ready, timestamp)
+        await self._host_start(operator, ready)
         return await self._activate_prepared(operator, investigation_id, prepared, timestamp)
 
     # ----------------------------------------------------------------- start
@@ -1082,7 +1082,7 @@ class SessionService:
             task = await self._locked_task(uow, investigation_id, session.task_id)
             await self._require_startable_locked(uow, session, task)
             await uow.commit()
-        await self._host_start(operator, session, timestamp)
+        await self._host_start(operator, session)
         try:
             return await self._activate_lease(operator, investigation_id, session_id, timestamp)
         except Exception:
@@ -2180,7 +2180,6 @@ class SessionService:
         prepared: PreparedAgentSession,
         request: _PrepareRequest,
         key: str,
-        timestamp: datetime,
     ) -> PreparedAgentSession:
         """Host prepare + one-shot secret delivery, with no lock held."""
         session = prepared.session
@@ -2256,9 +2255,7 @@ class SessionService:
                 uow, current.with_state(AgentSessionState.READY, now=timestamp)
             )
 
-    async def _host_start(
-        self, operator: AgenticOperatorPort, session: AgentSessionV1, timestamp: datetime
-    ) -> None:
+    async def _host_start(self, operator: AgenticOperatorPort, session: AgentSessionV1) -> None:
         """Start the host run with no lock held; a dead or failed run is durably failed.
 
         An adapter exception is the same outcome as ``alive=False``: a CLI may

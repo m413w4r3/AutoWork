@@ -516,7 +516,6 @@ class _VirusTotalAdapter:
 
     async def _run(
         self,
-        arguments: Mapping[str, Any],
         context: ToolExecutionContext,
         operation: _ToolOperation,
     ) -> ToolResult:
@@ -653,7 +652,7 @@ class _VirusTotalAdapter:
                     ),
                 )
             except (VirusTotalCapabilityDisabledError, VirusTotalRouteUnavailableError):
-                presend_proof = self._proven_presend_refusal(state)
+                presend_proof = self._proven_presend_refusal()
                 return self._result(
                     state,
                     ToolInvocationStatus.UNAVAILABLE,
@@ -666,7 +665,7 @@ class _VirusTotalAdapter:
                     zero_cost=presend_proof is not None,
                 )
             except VirusTotalConfigurationError:
-                presend_proof = self._proven_presend_refusal(state)
+                presend_proof = self._proven_presend_refusal()
                 return self._result(
                     state,
                     ToolInvocationStatus.UNAVAILABLE,
@@ -870,9 +869,7 @@ class _VirusTotalAdapter:
         )
 
     @staticmethod
-    def _proven_presend_refusal(
-        state: _ExecutionState,
-    ) -> FrameworkPreSubmissionProof | None:
+    def _proven_presend_refusal() -> FrameworkPreSubmissionProof | None:
         """Only claim no-send when neither a request nor an effect was recorded.
 
         ``VirusTotalRouteUnavailableError`` is also raised when a fallback route
@@ -969,7 +966,7 @@ class _FileReportAdapter(_VirusTotalAdapter):
             state.output["limitations"] = list(limitations)
             return self._result(state, ToolInvocationStatus.SUCCEEDED)
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
 
 class _ObjectReportAdapter(_VirusTotalAdapter):
@@ -1094,7 +1091,7 @@ class _ObjectReportAdapter(_VirusTotalAdapter):
             state.output["limitations"] = list(limitations)
             return self._result(state, ToolInvocationStatus.SUCCEEDED)
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
 
 class _RelationshipsAdapter(_VirusTotalAdapter):
@@ -1246,7 +1243,7 @@ class _RelationshipsAdapter(_VirusTotalAdapter):
                 ),
             )
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
 
 class _IntelligenceSearchAdapter(_VirusTotalAdapter):
@@ -1423,7 +1420,7 @@ class _IntelligenceSearchAdapter(_VirusTotalAdapter):
             )
             return self._result(state, status, reason="page_limit" if partial else None)
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
     async def _validate_evidence_refs(
         self, investigation_id: UUID, raw_refs: Any
@@ -1547,7 +1544,7 @@ class _BehaviourAdapter(_VirusTotalAdapter):
             )
             return self._result(state, status, reason="page_limit" if partial else None)
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
 
 def _behaviour_pcap_failure_reason(error: BaseException) -> str:
@@ -1766,7 +1763,7 @@ class _BehaviourPcapAdapter(_VirusTotalAdapter):
             )
             return self._result(state, ToolInvocationStatus.SUCCEEDED)
 
-        return await self._run(arguments, context, operation)
+        return await self._run(context, operation)
 
     async def _saved_report_contains_capture(
         self, investigation_id: UUID, file_hash: str, sandbox_id: str
