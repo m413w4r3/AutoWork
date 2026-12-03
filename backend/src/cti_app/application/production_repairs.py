@@ -1233,15 +1233,6 @@ _PUBLICATION_OUTPUTS = frozenset(
         ProductionDerivedOutput.CHECKPOINT,
     }
 )
-_NARRATIVE_OUTPUTS = frozenset(
-    {
-        ProductionDerivedOutput.EXTRACTION,
-        ProductionDerivedOutput.SYNTHESIS,
-        ProductionDerivedOutput.EDITORIAL_ENRICHMENT,
-        ProductionDerivedOutput.PUBLICATION,
-        ProductionDerivedOutput.CHECKPOINT,
-    }
-)
 _SOURCE_CORPUS_OUTPUTS = frozenset(
     {
         ProductionDerivedOutput.REFERENCES,

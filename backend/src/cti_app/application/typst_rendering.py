@@ -65,7 +65,6 @@ from cti_app.domain.analyst_opinion import (
     AnalystOpinionV1,
     NoteCitationReferenceKind,
     OpinionBlockType,
-    OpinionOperatorFigureV1,
     OpinionProtocolFigureV1,
     normalize_opinion_text,
 )

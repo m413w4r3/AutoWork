@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import ipaddress
 import json
 import os
 import re
@@ -714,13 +713,6 @@ def _mapping_key_secret_type(
     return None
 
 
-def _redact_operational_text(
-    text: str, operational_values: tuple[tuple[str, str, bool], ...]
-) -> tuple[str, int]:
-    cleaned, secret_types = _redact_operational_text_with_types(text, operational_values)
-    return cleaned, len(secret_types)
-
-
 def _redact_operational_text_with_types(
     text: str, operational_values: tuple[tuple[str, str, bool], ...]
 ) -> tuple[str, tuple[str, ...]]:
@@ -1015,23 +1007,6 @@ def _table_cell_ioc_types(table: Mapping[str, Any]) -> tuple[str | None, ...]:
             column_type = column_types[column_index] if column_index < len(column_types) else None
             cell_types.append(column_type or row_type)
     return tuple(cell_types)
-
-
-def _valid_ioc_value(value: str, ioc_type: str | None) -> bool:
-    candidate = value.strip()
-    if ioc_type in {"hash", "md5", "sha1", "sha256"}:
-        return bool(_HASH.fullmatch(candidate))
-    if ioc_type in {"ip", "ipv4", "ipv6"}:
-        candidate = candidate.replace("[.]", ".").replace("(.)", ".")
-        try:
-            address = ipaddress.ip_address(candidate)
-        except ValueError:
-            return False
-        return ioc_type == "ip" or address.version == (4 if ioc_type == "ipv4" else 6)
-    if ioc_type == "domain":
-        candidate = candidate.replace("[.]", ".").replace("(.)", ".").rstrip(".")
-        return bool(_DOMAIN.fullmatch(candidate))
-    return False
 
 
 __all__ = [

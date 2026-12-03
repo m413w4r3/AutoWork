@@ -92,7 +92,6 @@ from cti_app.domain.publication import (
     indicator_source_ids,
 )
 from cti_app.domain.publication_document import (
-    ARTICLE_FORMAT_TIMELINE_MAX_EVENTS,
     PUBLICATION_DOCUMENT_V4_SCHEMA_VERSION,
     PUBLICATION_DOCUMENT_V8_SCHEMA_VERSION,
     PUBLICATION_DOCUMENT_V9_SCHEMA_VERSION,
@@ -628,7 +627,6 @@ QUANTITATIVE_CHART_ASSEMBLY_POLICY_VERSION: Final[str] = (
     "20-publication-v10-local-evidence-backed-bar-charts"
 )
 ARTICLE_FORMAT_POLICY_VERSION: Final[str] = "3-m19-publication-events"
-ARTICLE_TIMELINE_KEY_EVENT_LIMIT: Final[int] = ARTICLE_FORMAT_TIMELINE_MAX_EVENTS
 
 
 def _canonical_digest(payload: dict[str, Any]) -> str:

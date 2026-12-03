@@ -2011,10 +2011,6 @@ def _unique_versions(
     return tuple(sorted({(item.name, item.version) for item in versions}))
 
 
-def _candidate_placeholder() -> None:
-    """Keep a named seam for mypy when L5 adds new field candidate kinds."""
-
-
 def _finding(
     item_id: str,
     kind: str,

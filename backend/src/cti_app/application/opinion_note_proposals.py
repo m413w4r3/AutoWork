@@ -932,18 +932,6 @@ def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _uuid_list(payload: object) -> tuple[UUID, ...]:
-    if not isinstance(payload, (list, tuple)):
-        return ()
-    result: list[UUID] = []
-    for item in payload:
-        try:
-            result.append(item if isinstance(item, UUID) else UUID(str(item)))
-        except (TypeError, ValueError):
-            continue
-    return tuple(dict.fromkeys(result))
-
-
 def default_drafting_question(
     *,
     anchor: str,

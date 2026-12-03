@@ -2944,45 +2944,6 @@ class ProductionSynthesisRevisionService:
         )
 
     @staticmethod
-    def _target_evidence_refs(
-        payload: Mapping[str, Any], target: TargetedEditorialRevisionTarget
-    ) -> list[dict[str, str]]:
-        selected: list[Mapping[str, Any]] = []
-        if target.kind is TargetedEditorialRevisionTargetKind.TITLE:
-            return []
-        if target.kind in {
-            TargetedEditorialRevisionTargetKind.LEAD,
-            TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH,
-        }:
-            paragraphs = payload["lead"]
-            if target.kind is TargetedEditorialRevisionTargetKind.LEAD_PARAGRAPH:
-                paragraphs = [
-                    item for item in paragraphs if _paragraph_id(item) == target.stable_ids[0]
-                ]
-            selected.extend(paragraphs)
-        else:
-            sections = payload["sections"]
-            if target.kind is TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH:
-                sections = [item for item in sections if _section_id(item) == target.parent_id]
-            elif target.kind is TargetedEditorialRevisionTargetKind.SECTION:
-                sections = [
-                    item for item in sections if _section_id(item) in set(target.stable_ids)
-                ]
-            for section in sections:
-                paragraphs = section.get("paragraphs", [])
-                if target.kind is TargetedEditorialRevisionTargetKind.SECTION_PARAGRAPH:
-                    paragraphs = [
-                        item for item in paragraphs if _paragraph_id(item) in set(target.stable_ids)
-                    ]
-                selected.extend(paragraphs)
-        refs = {
-            _canonical_bytes(ref): ref
-            for paragraph in selected
-            for ref in paragraph.get("evidence_refs", [])
-        }
-        return [refs[key] for key in sorted(refs)]
-
-    @staticmethod
     def _revision_evidence_refs(
         before: Mapping[str, Any], after: Mapping[str, Any]
     ) -> list[dict[str, str]]:
