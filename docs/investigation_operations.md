@@ -28,21 +28,19 @@ synchronisation ne les diminue jamais. Une révocation met les droits et budgets
 externes G2 à zéro sans effacer les plafonds historiques.
 
 À la création de l'enveloppe par défaut et lors de l'approbation G2, les
-plafonds globaux sont ajoutés lorsqu'ils sont absents :
+dimensions de budget sont traitées ainsi :
 
-| Réglage | Défaut | Plafond G2 |
+| Réglage | Défaut | Traitement G2 |
 | --- | ---: | --- |
-| `INVESTIGATION_MAX_TOOL_SECONDS` | 3 600 | `TOOL_SECONDS` |
-| `INVESTIGATION_MAX_CONTEXT_BYTES` | 4 000 000 | `CONTEXT_BYTES` |
-| dérivé | 1 000 000 | `CONTEXT_TOKENS` (`CONTEXT_BYTES / 4`) |
+| `INVESTIGATION_MAX_TOOL_SECONDS` | 3 600 | `TOOL_SECONDS` est comptabilisé, sans contrôle d'épuisement G2 |
+| `INVESTIGATION_MAX_CONTEXT_BYTES` | 4 000 000 (hérité, ignoré) | `CONTEXT_BYTES` et `CONTEXT_TOKENS` restent non bornés |
 
-Le dispatcher réserve le coût déclaré en `TOOL_SECONDS` avant d'exécuter un
-outil. Un dépassement renvoie `needs_review` pour cet outil sans faire échouer
-les autres opérations. Les valeurs `CONTEXT_BYTES` et `CONTEXT_TOKENS` sont
-présentes dans l'enveloppe, mais le constructeur de contexte ne les consomme
-pas encore; sa limite locale actuelle reste distincte. Les outils de l'analyse
-locale qui manquent d'un extracteur SMDA ou d'un corpus de référence Goodware
-retournent `partial` avec les observations disponibles.
+Les dimensions `CONTEXT_BYTES` et `CONTEXT_TOKENS` ne sont ni réservées ni
+admises comme plafonds G2; elles restent présentes avec une valeur non bornée
+pour compatibilité. Les plafonds et délais d'exécution locaux par outil restent
+distincts. Les outils de l'analyse locale qui manquent d'un extracteur SMDA ou
+d'un corpus de référence Goodware retournent `partial` avec les observations
+disponibles.
 
 Les recherches externes restent aussi soumises au TLP et aux bornes de
 divulgation de la synthèse vérifiée. La présence d'une clé API n'active pas une

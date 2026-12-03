@@ -85,9 +85,7 @@ enregistrables comme les autres tools. Le port article lit les artefacts
 vérifiés `SYNTHESIS`/`EXTRACTION` et le pack ; un fournisseur absent donne
 `unavailable` pour l’outil concerné.
 
-L’état SQL sera un adaptateur futur de `InvestigationStateRepository`. Le lot B
-fournit le contrat CAS et son fake en mémoire ; il ne modifie ni `persistence.py`
-ni l’infrastructure ni le schéma.
+Le dépôt d'état SQLAlchemy est implémenté avec CAS et intégré à l'Unit of Work.
 
 ## Preuves et nouveauté
 

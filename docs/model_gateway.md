@@ -330,8 +330,8 @@ table ni dans les logs. Les sorties complètes vivent dans `model-outputs/` sur 
 | `OPENAI_BRIDGE_API_KEY` | clé Bearer optionnelle du bridge |
 | `OPENAI_RESEARCH_MODEL` | nom configurable pour la recherche |
 | `OPENAI_STRUCTURED_MODEL` | nom configurable pour l'extraction structurée |
-| `OPENAI_DRAFTING_MODEL` | nom réservé aux futures synthèses premium |
-| `OPENAI_CRITIC_MODEL` | nom réservé aux futures critiques |
+| `OPENAI_DRAFTING_MODEL` | nom configurable utilisé par les adaptateurs drafting |
+| `OPENAI_CRITIC_MODEL` | nom configurable utilisé par les adaptateurs critic |
 | `QWEN_BASE_URL` | base du endpoint compatible Chat Completions |
 | `QWEN_API_KEY` | clé du gateway, jamais versionnée |
 | `QWEN_MODEL` | modèle demandé, par défaut `Qwen3-32B` |

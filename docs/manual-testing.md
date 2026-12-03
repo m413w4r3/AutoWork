@@ -35,7 +35,7 @@ Ce scénario vise exactement deux sujets sélectionnés, dans l’ordre
    `/editions/{edition_id}`, puis naviguer vers la capacité explicite
    `/editions/{edition_id}/selection`. L’édition peut contenir N sujets
    éditorialement éligibles
-   (par exemple les 22 de la base locale actuelle) — ce n’est pas un
+   (par exemple N sujets selon l'état de la base) — ce n’est pas un
    problème : le sélecteur du lot de production démarre toujours à
    `0 sélectionné pour ce lot`, aucun sujet n’étant présélectionné à
    l’ouverture ou au rechargement de la page.

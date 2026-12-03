@@ -22,8 +22,9 @@ contextuel, jamais une preuve primaire. La collecte ne fait toujours ni extracti
 création de claim ou d'artefact dérivé.
 
 Le workflow métier préparé est : Sources → Analyse → Rédaction → Validation. Pour un article
-principal, il deviendra Sources → Analyse → Synthèse → Pivots → Validation. Seule l'étape Sources
-est opérationnelle dans cet incrément.
+principal, il deviendra Sources → Analyse → Synthèse → Pivots → Validation. Le pipeline de
+production livré comprend Sources → Références → Extraction → Projection de pertinence →
+Synthèse → Enrichissement éditorial → Assemblage.
 
 ## Sécurité HTTP et états
 

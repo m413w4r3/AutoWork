@@ -59,8 +59,9 @@ isolement réseau n'existe. Si Bubblewrap n'est pas disponible, `unshare` et
 seccomp n'isolent pas le système de fichiers. Le résultat et les observations
 portent alors la limitation « isolation réseau seule, pas de confinement du
 système de fichiers ». Les déploiements de production doivent activer
-`LOCAL_ANALYSIS_REQUIRE_FILESYSTEM_CONFINEMENT=true` ; le défaut reste `false`
-pour les hôtes où les user namespaces ou Bubblewrap ne sont pas disponibles.
+`LOCAL_ANALYSIS_REQUIRE_FILESYSTEM_CONFINEMENT` vaut `true` par défaut ; une
+valeur explicitement `false` permet le mode sans confinement pour les hôtes où
+les user namespaces ou Bubblewrap ne sont pas disponibles.
 Avec ce réglage activé, une analyse retourne `unavailable` sans lancer l'outil
 si Bubblewrap ne passe pas sa sonde. Le test
 `test_process_has_no_proxy_or_key_environment_and_socket_calls_are_blocked`

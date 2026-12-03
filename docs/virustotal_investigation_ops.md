@@ -9,11 +9,12 @@ appelant choisit un type d’opération, jamais un chemin HTTP.
 | Opération | Capability | Résultat |
 |---|---|---|
 | Rapport fichier | `file_report` | Rapport normalisé et corps JSON brut |
+| Rapport d'objet (IP, domaine, URL) | `file_report` | Rapport objet, limité aux IOC confirmés de l'enquête |
 | Relation d’objet | `file_relationships` | Pages pour un fichier, une IP, un domaine ou une URL |
 | Intelligence Search | `intelligence_search` | Pages de résultats, dork effective, `descriptors_only` et `order` |
 | Rapports Behaviour | `behaviour_reports` | Pages brutes et résumés de sandbox, date, tags, indicateurs PCAP/HTML et sections présentes |
 | Téléchargement | `file_download` | Octets streamés vers le sink, tailles et empreintes calculées |
-| PCAP Behaviour | `behaviour_pcap` | Capability réservée au téléchargement PCAP ; aucune route n’est ajoutée dans ce lot |
+| PCAP Behaviour | `behaviour_pcap` | Téléchargement via la route v3 `/file_behaviours/{sandbox_id}/pcap`, si activé et configuré |
 
 Les capabilities restent désactivées par défaut. Les paramètres `Settings`
 ajoutés pour activer les opérations sont :
@@ -21,6 +22,7 @@ ajoutés pour activer les opérations sont :
 - `VIRUSTOTAL_OBJECT_RELATIONSHIPS_ENABLED`
 - `VIRUSTOTAL_INTELLIGENCE_SEARCH_ENABLED`
 - `VIRUSTOTAL_BEHAVIOUR_REPORTS_ENABLED`
+- `VIRUSTOTAL_BEHAVIOUR_PCAP_ENABLED`
 
 Les flags existants `VIRUSTOTAL_FILE_REPORT_ENABLED` et
 `VIRUSTOTAL_FILE_DOWNLOAD_ENABLED` restent séparés. Le téléchargement exige

@@ -3,7 +3,7 @@
 > **Version cible :** 1.0  
 > **Mode d'exécution :** ponctuel, déclenché à la demande pour une édition mensuelle  
 > **Livrable de référence :** bulletin composite de type `RU06v2` : résumé d'édition, articles principaux techniques, notes d'analyste, figures, IOC et brèves  
-> **Capacités disponibles :** API OpenAI avec recherche web, Qwen3-32B local, VirusTotal Intelligence/Retrohunt sans plafond budgétaire, Shodan et outils d'analyse locaux
+> **Capacités disponibles :** API OpenAI avec recherche web, Qwen3-32B local, VirusTotal Intelligence/Retrohunt, Shodan et outils d'analyse locaux
 
 ## 1. Résumé de la proposition
 
@@ -787,6 +787,10 @@ Services typés recommandés :
 Chaque fonction vérifie TLP, autorisation, idempotence et provenance avant l'action.
 
 ## 12. Commandes de bout en bout
+
+Les commandes `cti …` ci-dessous sont des pseudo-commandes illustratives, non
+implémentées comme CLI. La sélection et le lancement du lot passent par les
+routes API de sélection et de production.
 
 ```bash
 # Édition et recherche

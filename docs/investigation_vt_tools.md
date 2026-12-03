@@ -1,10 +1,12 @@
 # Outils VirusTotal de l'enquête
 
-Le module `cti_app.application.investigation_vt_tools` enregistre quatre
-adaptateurs passifs derrière `ToolRegistry`. Ils appellent uniquement
-`VirusTotalPort` et `VirusTotalObservationService` : aucune URL ni route HTTP
-ne vient des arguments Bridge. Les pages brutes restent dans l'archive VT ;
-les observations de preuve les référencent par blob et SHA-256.
+Le module `cti_app.application.investigation_vt_tools` enregistre cinq
+adaptateurs passifs derrière `ToolRegistry`, plus `vt.behaviour_pcap` lorsque
+sa capability et les ports d'archive requis sont disponibles. Les outils
+passent par `VirusTotalPort` et les ports de persistance et de preuve requis ;
+aucune URL ni route HTTP ne vient des arguments Bridge. Les pages brutes restent
+dans l'archive VT ; les observations de preuve les référencent par blob et
+SHA-256.
 
 ## Capacités
 
@@ -14,9 +16,11 @@ les observations de preuve les référencent par blob et SHA-256.
 | Capability D1 | Clé du registre |
 |---|---|
 | `file_report` | `vt.file_report` |
+| `file_report` | `vt.object_report` |
 | `file_relationships` | `vt.relationships` |
 | `intelligence_search` | `vt.intelligence_search` |
 | `behaviour_reports` | `vt.behaviour` |
+| `behaviour_pcap` | `vt.behaviour_pcap` (conditionnel) |
 
 La composition fournit l'objet produit par
 `virustotal_capabilities_from_settings(settings)` dans `workers/tasks.py`.
@@ -40,9 +44,11 @@ supplémentaires refusées.
 | Outil | Arguments | Résumé de sortie |
 |---|---|---|
 | `vt.file_report` | `file_hash` (MD5/SHA-1/SHA-256) | hash, nom et type assainis, taille, statistiques des moteurs, dates d'analyse/soumission/modification, tags bornés, route fournisseur et pages |
+| `vt.object_report` | `object_type` (`ip_addresses`, `domains`, `urls`), `object_id` | attributs résumés, route et références de preuve pour un IOC confirmé de l'enquête |
 | `vt.relationships` | `object_type` (`file`, `ip_address`, `domain`, `url`), `object_id`, `relation` et `cursor` facultatif | objet normalisé, relation, compte, descripteurs bornés, route, pages et curseur de reprise si le plafond est atteint |
 | `vt.intelligence_search` | dork `query`, `justification`, `evidence_refs` (1–16 observations/findings de la même enquête), `cursor` et `order` facultatifs | `effective_query`, descripteurs/identifiants, routes, pages et curseur éventuel |
 | `vt.behaviour` | `file_hash` et `cursor` facultatif | sandbox, date, tags, indicateurs PCAP/rapport HTML, sections disponibles, route et pages |
+| `vt.behaviour_pcap` (conditionnel) | `file_hash`, `sandbox_id` d'un rapport Behaviour persisté | PCAP borné, empreintes et référence de capture persistée |
 
 Les relations sont contrôlées par la table `VIRUSTOTAL_RELATIONSHIPS_BY_OBJECT_TYPE`
 de D1 avant l'appel au port. Une URL d'objet est validée puis ancrée par
@@ -93,7 +99,8 @@ un fichier, ni l'appartenance à une famille.
 |---|---|---|
 | Capability désactivée, route absente ou non autorisation VT | `unavailable` | `reason=capability_unavailable`, sans retry implicite |
 | Quota VT | `unavailable` | `reason=quota`, `retry_after` si fourni |
-| TLP `AMBER`/`RED` ou `do_not_submit` | `policy_denied` | refus local, aucun appel VT |
+| TLP `AMBER`/`RED` | `policy_denied` | refus local, aucun appel VT |
+| `do_not_submit` seul | — | ne bloque pas VT |
 | Relation/dork/identifiant invalide | `failed` | validation avant l'appel concerné |
 | 404 explicitement « not found » | `empty` | observation négative ancrée à l'objet |
 | 404 sans code explicite, transport, 5xx ou réponse incompatible | `failed` | pas de résultat vide inventé |
