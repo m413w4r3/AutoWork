@@ -175,14 +175,6 @@
   align-items: center;
 }
 
-.workspace-notes__filter {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.65rem;
-  align-items: end;
-  margin-bottom: 0.85rem;
-}
-
 .workspace-notes__file-list {
   display: grid;
   gap: 0.45rem;
@@ -208,10 +200,6 @@
 .workspace-notes__file-button[aria-pressed="true"] {
   border-color: #1f6042;
   outline: 2px solid #1f6042;
-}
-
-.workspace-notes__file-detail {
-  margin-top: 1rem;
 }
 
 .workspace-notes__content {
