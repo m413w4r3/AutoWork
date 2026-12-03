@@ -13547,51 +13547,6 @@ def _opinion_source_ref(
     return f"opinion:{opinion_id}:v{version}:{opinion_sha256}:{block_type}"
 
 
-def _advisor_prompt_observation_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return observation UUIDs explicitly carried by the advisor input payload."""
-    refs: list[str] = []
-
-    def add(value: Any) -> None:
-        if not isinstance(value, str):
-            return
-        try:
-            parsed = UUID(value)
-        except ValueError:
-            return
-        canonical = str(parsed)
-        if value == canonical:
-            refs.append(canonical)
-
-    def add_rows(key: str) -> None:
-        rows = prompt_data.get(key, ())
-        if not isinstance(rows, (list, tuple)):
-            return
-        for row in rows:
-            if isinstance(row, Mapping):
-                add(row.get("evidence_id"))
-
-    add_rows("evidence")
-    add_rows("measured_facts")
-    add_rows("candidate_rules")
-    add_rows("measurements")
-    review_text = prompt_data.get("review_text")
-    if isinstance(review_text, Mapping):
-        review_refs = review_text.get("evidence_refs", ())
-        if isinstance(review_refs, (list, tuple)):
-            for ref in review_refs:
-                add(ref)
-    units = prompt_data.get("units", ())
-    if isinstance(units, (list, tuple)):
-        for unit in units:
-            if not isinstance(unit, Mapping):
-                continue
-            review_refs = unit.get("evidence_refs", ())
-            if isinstance(review_refs, (list, tuple)):
-                for ref in review_refs:
-                    add(ref)
-    return tuple(dict.fromkeys(refs))
-
-
 def _advisor_target_source_refs(prompt_data: Mapping[str, Any]) -> tuple[str, ...]:
     """Keep the reviewed canonical opinion attached locally, outside the prompt."""
     if prompt_data.get("consultation_type") != "review_text":
@@ -13766,14 +13721,6 @@ def _advisor_source_refs(
                     )
                 )
     return tuple(refs)
-
-
-def _parse_json_array(value: str) -> list[Any]:
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError:
-        return []
-    return parsed if isinstance(parsed, list) else []
 
 
 def _bounded_text_list(value: Any) -> list[str] | None:

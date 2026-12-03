@@ -412,10 +412,6 @@ def _normalize_source_whitespace(source: str) -> str:
     return " ".join(source.split())
 
 
-def _sanitize_wire_text(text: str) -> str:
-    return _sanitize_wire_text_with_offsets(text)[0]
-
-
 def _sanitize_wire_text_with_offsets(text: str) -> tuple[str, str, array[int]]:
     """Normalize line endings for parsing while retaining their source offsets."""
     source_text = sanitize_bridge_output_text(text)

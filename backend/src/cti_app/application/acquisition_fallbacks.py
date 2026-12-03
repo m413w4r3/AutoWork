@@ -3166,9 +3166,6 @@ def default_acquisition_strategies(
     def on(name: str) -> bool:
         return enabled.get(name, True)
 
-    def on_any(*names: str) -> bool:
-        return next((enabled[name] for name in names if name in enabled), True)
-
     if browser_adapter is None and (browser_service_url or browser_control_socket):
         from cti_app.application.browser_acquisition import SidecarBrowserAdapter
 
